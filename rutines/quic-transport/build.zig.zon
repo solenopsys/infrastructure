@@ -1,0 +1,12 @@
+.{
+    .name = .quic_transport,
+    .version = "0.1.0",
+    .fingerprint = 0xb570aa8638282c06,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .wt = .{ .path = "../../rutines/wt" },
+        .wt_host = .{ .path = "../../tools/wt-host", .lazy = true },
+        .revolution = .{ .path = "../../platform/revolution" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

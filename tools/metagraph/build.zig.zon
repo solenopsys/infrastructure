@@ -1,0 +1,12 @@
+.{
+    .name = .metagraph,
+    .version = "0.1.0",
+    .fingerprint = 0xc7c60684e89ca8d9,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

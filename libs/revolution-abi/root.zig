@@ -1,0 +1,93 @@
+//! Contracts shared by Revolution and independently built programs.
+pub const version: u16 = 1;
+pub const hal = @import("hal.zig");
+pub const owner = @import("owner.zig");
+pub const reactor = @import("reactor.zig");
+pub const ipc = @import("ipc.zig");
+
+pub const Error = error{ Unsupported, InvalidConfiguration, UnknownSet, AccessDenied, QueueFull, Busy };
+pub const Status = enum(u32) { ok, unsupported, invalid_configuration, unknown_set, access_denied, queue_full, busy };
+
+pub const rutine_set = struct {
+    pub const Id = u16;
+    pub const Isolation = enum(u8) { trusted, hardware };
+    pub const Flags = packed struct(u16) {
+        autostart: bool = false,
+        manages_sets: bool = false,
+        reserved: u14 = 0,
+    };
+    pub const Member = extern struct {
+        endpoint: rutine.Endpoint = 0,
+        flags: Flags = .{},
+    };
+};
+
+pub const rutine = struct {
+    pub const Endpoint = ipc.ProgramId;
+    pub const LegacyEntry = *const fn ([*]u8, usize) callconv(.c) usize;
+
+    /// Trusted native routine call. The context token is valid for this call only.
+    pub const Call = extern struct {
+        abi_version: u16 = version,
+        byte_size: u16 = @sizeOf(Call),
+        endpoint: Endpoint,
+        reserved: u16 = 0,
+        token: *anyopaque,
+        operations: *const Operations,
+        message: ipc.Message,
+
+        pub fn valid(self: *const Call) bool {
+            return self.abi_version == version and self.byte_size == @sizeOf(Call) and
+                self.endpoint != 0 and self.reserved == 0;
+        }
+    };
+
+    comptime {
+        if (@sizeOf(usize) == 8 and (@sizeOf(Call) != 64 or @offsetOf(Call, "message") != 24 or
+            @sizeOf(Operations) != 48)) @compileError("Revolution routine call v1 layout changed");
+    }
+
+    pub const Operations = extern struct {
+        send: *const fn (*anyopaque, *const ipc.Message) callconv(.c) Status,
+        lifecycle: *const fn (*anyopaque, owner.Lifecycle, rutine_set.Id) callconv(.c) Status,
+        is_running: *const fn (*anyopaque, rutine_set.Id) callconv(.c) bool,
+        register_block: *const fn (*anyopaque, ipc.BlockId, [*]u8, u32) callconv(.c) Status,
+        block: *const fn (*anyopaque, *const ipc.Message) callconv(.c) ?[*]u8,
+        state: *const fn (*anyopaque) callconv(.c) *anyopaque,
+    };
+};
+
+pub fn asError(status: Status) Error!void {
+    return switch (status) {
+        .ok => {},
+        .unsupported => error.Unsupported,
+        .invalid_configuration => error.InvalidConfiguration,
+        .unknown_set => error.UnknownSet,
+        .access_denied => error.AccessDenied,
+        .queue_full => error.QueueFull,
+        .busy => error.Busy,
+    };
+}
+
+pub fn asStatus(result: Error!void) Status {
+    result catch |err| return switch (err) {
+        error.Unsupported => .unsupported,
+        error.InvalidConfiguration => .invalid_configuration,
+        error.UnknownSet => .unknown_set,
+        error.AccessDenied => .access_denied,
+        error.QueueFull => .queue_full,
+        error.Busy => .busy,
+    };
+    return .ok;
+}
+
+/// Source-level disk service used by cooperative storage clients. Offsets and
+/// lengths are bytes; the implementation defines the required sector alignment.
+pub const storage = struct {
+    pub const SectorDevice = struct {
+        context: *anyopaque,
+        read: *const fn (*anyopaque, u64, []u8) anyerror!void,
+        write: *const fn (*anyopaque, u64, []const u8) anyerror!void,
+        flush: *const fn (*anyopaque) anyerror!void,
+    };
+};

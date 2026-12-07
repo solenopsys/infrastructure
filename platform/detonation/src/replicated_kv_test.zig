@@ -1,0 +1,207 @@
+const std = @import("std");
+const vsr = @import("vsr");
+const kv = @import("replicated_kv.zig");
+const embedded = vsr.embedded;
+const allocator = std.testing.allocator;
+const cluster_id = 7;
+const replicas = 3;
+const protocol_size = embedded.Storage.storage_size_min + 1024 * 1024;
+const kv_size = 2 * 1024 * 1024;
+const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
+
+const Disk = struct {
+    bytes: []u8,
+
+    fn device(self: *Disk) @import("revolution-abi").storage.SectorDevice {
+        return .{ .context = self, .read = read, .write = write, .flush = flush };
+    }
+    fn read(context: *anyopaque, offset: u64, buffer: []u8) !void {
+        const self: *Disk = @ptrCast(@alignCast(context));
+        @memcpy(buffer, self.bytes[offset..][0..buffer.len]);
+    }
+    fn write(context: *anyopaque, offset: u64, buffer: []const u8) !void {
+        const self: *Disk = @ptrCast(@alignCast(context));
+        @memcpy(self.bytes[offset..][0..buffer.len], buffer);
+    }
+    fn flush(_: *anyopaque) !void {}
+};
+
+const Node = struct {
+    arena: std.heap.ArenaAllocator = undefined,
+    disk: Disk = undefined,
+    kv_state: kv.State = undefined,
+    replica: embedded.Node = undefined,
+    up: bool = false,
+};
+
+const Harness = struct {
+    const Packet = struct { destination: embedded.Transport.Destination, bytes: []u8 };
+    nodes: [replicas]Node = @splat(.{}),
+    packets: std.ArrayList(Packet) = .empty,
+    clock: vsr.stdx.TimeSim = .{ .resolution = tick_ns, .offset_type = .linear, .offset_coefficient_A = 0, .offset_coefficient_B = 0 },
+    client: embedded.Client = undefined,
+    pool: vsr.message_pool.MessagePool = undefined,
+    now: u64 = 0,
+    registered: bool = false,
+    reply: u64 = 0,
+
+    fn start(self: *Harness, index: usize, format: bool) !void {
+        const node = &self.nodes[index];
+        node.arena = .init(allocator);
+        errdefer node.arena.deinit();
+        const heap = node.arena.allocator();
+        try node.kv_state.open(.{
+            .device = node.disk.device(),
+            .base = protocol_size,
+            .size = kv_size,
+            .allocator = heap,
+        });
+        try node.replica.open(heap, .{
+            .storage = .{ .size = protocol_size, .device = .{ .context = &node.disk, .read = Disk.read, .write = Disk.write, .flush = Disk.flush } },
+            .format = format,
+            .cluster = cluster_id,
+            .index = @intCast(index),
+            .count = replicas,
+            .nonce = 10 + index + @as(u128, self.now),
+            .clock = self.clock.interface(),
+            .transport = .{ .context = self, .send = send },
+            .application = node.kv_state.application(),
+        });
+        node.up = true;
+    }
+
+    fn stop(self: *Harness, index: usize) void {
+        const node = &self.nodes[index];
+        if (!node.up) return;
+        node.up = false;
+        // Simulate losing all volatile state while keeping the disk device.
+        node.arena.deinit();
+    }
+
+    fn send(context: *anyopaque, destination: embedded.Transport.Destination, bytes: []const u8) void {
+        const self: *Harness = @ptrCast(@alignCast(context));
+        const copy = allocator.dupe(u8, bytes) catch @panic("packet allocation failed");
+        self.packets.append(allocator, .{ .destination = destination, .bytes = copy }) catch @panic("packet queue allocation failed");
+    }
+
+    fn tick(self: *Harness) void {
+        self.now += 1;
+        self.clock.tick();
+        for (&self.nodes) |*node| {
+            if (node.up) node.replica.tick();
+        }
+        self.client.tick();
+        var delivered = self.packets;
+        self.packets = .empty;
+        defer delivered.deinit(allocator);
+        for (delivered.items) |packet| {
+            defer allocator.free(packet.bytes);
+            switch (packet.destination) {
+                .replica => |index| if (self.nodes[index].up) self.nodes[index].replica.replica.message_bus.receive(packet.bytes),
+                .client => |id| if (id == self.client.id) self.client.message_bus.receive(packet.bytes),
+            }
+        }
+    }
+
+    fn put(self: *Harness, value: u8) !u64 {
+        return self.request(&.{ @backingInt(kv.Command.put), 1, 0, 'k', value });
+    }
+
+    fn request(self: *Harness, payload: []const u8) !u64 {
+        self.reply = 0;
+        try embedded.request(&self.client, replied, @intFromPtr(self), payload);
+        for (0..5000) |_| {
+            self.tick();
+            if (self.reply != 0) return self.reply;
+        }
+        return error.CommitTimeout;
+    }
+
+    fn waitApplied(self: *Harness, op: u64) !void {
+        for (0..5000) |_| {
+            self.tick();
+            var ready = true;
+            for (&self.nodes) |*node| {
+                if (node.up and node.kv_state.operation() < op) ready = false;
+            }
+            if (ready) return;
+        }
+        return error.ApplyTimeout;
+    }
+
+    fn deinit(self: *Harness) void {
+        for (self.packets.items) |packet| allocator.free(packet.bytes);
+        self.packets.deinit(allocator);
+    }
+};
+
+fn registered(context: u128, _: *const vsr.RegisterResult) void {
+    const self: *Harness = @ptrFromInt(@as(usize, @intCast(context)));
+    self.registered = true;
+}
+
+fn replied(context: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
+    const self: *Harness = @ptrFromInt(@as(usize, @intCast(context)));
+    if (body.len == 8) self.reply = std.mem.readInt(u64, body[0..8], .little);
+}
+
+test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
+    const harness = try allocator.create(Harness);
+    defer allocator.destroy(harness);
+    harness.* = .{};
+    defer harness.deinit();
+    const client_options: embedded.Transport.Options = .{ .context = harness, .send = Harness.send };
+    harness.pool = try vsr.message_pool.MessagePool.init(allocator, .client);
+    defer harness.pool.deinit(allocator);
+    harness.client = try embedded.Client.init(allocator, harness.clock.interface(), &harness.pool, .{
+        .cluster = cluster_id,
+        .id = 0x101,
+        .replica_count = replicas,
+        .aof_recovery = false,
+        .message_bus_options = client_options,
+    });
+    defer harness.client.deinit(allocator);
+
+    var disks: usize = 0;
+    defer for (harness.nodes[0..disks], 0..) |*node, i| {
+        harness.stop(i);
+        allocator.free(node.disk.bytes);
+    };
+    for (0..replicas) |i| {
+        harness.nodes[i].disk.bytes = try allocator.alloc(u8, protocol_size + kv_size);
+        disks += 1;
+        @memset(harness.nodes[i].disk.bytes, 0);
+        try harness.start(i, true);
+    }
+
+    harness.client.register(registered, @intFromPtr(harness));
+    for (0..5000) |_| {
+        if (harness.registered) break;
+        harness.tick();
+    }
+    try std.testing.expect(harness.registered);
+    const first = try harness.put('a');
+    try harness.waitApplied(first);
+    const primary = harness.nodes[0].replica.replica.primary_index(harness.nodes[0].replica.replica.view);
+    harness.stop(primary);
+    const second = try harness.put('b');
+    try std.testing.expect(second > first);
+    try harness.waitApplied(second);
+    const read = try harness.request(&.{ @backingInt(kv.Command.get), 1, 0, 'k' });
+    try std.testing.expect(read > second);
+    try harness.waitApplied(read);
+    try harness.start(primary, false);
+    try harness.waitApplied(read);
+    for (&harness.nodes) |*node| {
+        const value = (try node.kv_state.get(allocator, "k")) orelse return error.MissingValue;
+        defer allocator.free(value);
+        try std.testing.expectEqualStrings("b", value);
+    }
+    // Open the application from persisted blocks and its published head, with no replica context.
+    harness.stop(primary);
+    try harness.start(primary, false);
+    const recovered = (try harness.nodes[primary].kv_state.get(allocator, "k")) orelse return error.MissingValue;
+    defer allocator.free(recovered);
+    try std.testing.expectEqualStrings("b", recovered);
+    try std.testing.expectEqual(read, harness.nodes[primary].kv_state.operation());
+}

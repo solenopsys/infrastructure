@@ -1,0 +1,22 @@
+.claude
+zig-out
+.zig-cache
+.DS_Store
+.vscode
+interop/quiche/target
+fuzz/corpus
+interop/runner/matrix-logs
+interop/runner/matrix-results.txt
+node_modules
+interop/browser/certs
+
+# Session handover notes: rewritten wholesale every session, so tracking it
+# put a large diff in history for something no build or test reads. The
+# durable record lives in SPEC/, CHANGELOG.md and TODO.md.
+HANDOFF.md
+
+# Package cache fetched by `zig build --fetch`; never commit it.
+zig-pkg/
+
+# Built by interop/quic-go; SPEC/interop-results.md runs them in place.
+interop/quic-go/*_bin

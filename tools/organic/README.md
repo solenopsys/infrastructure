@@ -1,0 +1,141 @@
+# Organic
+
+Organic is a monolithic Zig CLI with zRun embedded in the executable. It reads
+the section index, loads the selected `.zbc` into the in-process VM, and passes
+the old CLI request shape through `__host("")`:
+
+```sh
+organic <section> [command] [JSON arguments]
+organic --list
+organic <section> <command> --help
+organic --verbose <section> <command> [JSON arguments]
+```
+
+Build command bytecode from the separate `next-arh` checkout. The TypeScript examples below use its `libs/zrun/host` SDK:
+
+```sh
+bun run libs/organic/scripts/build-commands.ts
+```
+
+Build the monolithic executable:
+
+```sh
+cd tools/organic
+zig build -Doptimize=small
+```
+
+Running `organic <section>` prints that section's commands and descriptions;
+`organic <section> <command> --help` prints command-specific usage. `organic
+list` lists all available sections. Organic looks for `organic.json` and
+bytecode beside its executable. Set
+`ORGANIC_INDEX` or `ORGANIC_BUILD_DIR` to select a local build. The buddy store
+defaults to the selected build directory's `organic.buddy`; set
+`ORGANIC_BUDDY_PATH` to place it elsewhere. It does not load a command index
+from another project or from `/tmp` by default.
+`--commands=dir1,dir2` searches those bytecode directories for `<section>.zbc`,
+matching the old CLI's configurable command roots.
+
+The TypeScript command bundler and remote registry helper live in
+`libs/organic`; the executable does not launch zRun as a subprocess. Its native
+`__host` dispatcher exposes built-in synchronous plugins and dynamically
+loaded native plugins. Scripts call them through zRun's `plugin.call` command;
+Organic does not invoke plugin features on its own.
+
+```ts
+import { plugin } from "../../../libs/zrun/host";
+
+const buddy = plugin("buddy");
+const stored = buddy.command<{ hash: string }>("put", { data: block });
+const restored = buddy.command<{ data: string }>("get", { hash: stored.hash });
+
+const wt = plugin("wt");
+const locator = wt.command("parseLocator", { url: "moqt://relay.example/live" });
+```
+
+The command bundler exposes the `scb` stub as `from()`. Load the `scb` shared
+plugin (see below); each builder call prints its method name and arguments to
+the terminal:
+
+```js
+const app = from("alpine:3.20");
+app.run("apk add nodejs");
+app.copy("./src", "/app");
+app.workdir("/app");
+app.env("NODE_ENV", "production");
+app.cmd(["node", "index.js"]);
+```
+
+`buddy` supports `put`, `get`, `delete`, and `flush`. `put` accepts a complete
+4 KiB–1 MiB block matching BuddyBlocks's supported power-of-two sizes. The `wt`
+plugin exposes WT/MoQ locator parsing (including the selected transport and
+derived HTTPS URI) to scripts.
+
+zRun scripts can call services through the built-in `nrpc` plugin. Organic
+connects to Fujin over QUIC only when the script makes a call:
+
+```ts
+import { plugin } from "../../../libs/zrun/host";
+
+const services = plugin("nrpc");
+const result = services.command<{ members: unknown[] }>("call", {
+	target: "services",
+	service: "catalog",
+	method: "listMembers",
+	args: [],
+	deadlineMs: 5000,
+});
+print(JSON.stringify(result.members));
+```
+
+Generated zRun service clients use the same `{target, service, method, args,
+deadlineMs, scope, user, auth}` payload. `args` is sent as the JSON NRPC body,
+and the service response body is parsed by `plugin().command()`. Configure the
+client with `NRPC_ADDRESS` (default `127.0.0.1`), `NRPC_PORT` (default `4434`),
+`NRPC_SERVER_NAME` (`localhost`), `NRPC_CA_FILE` (`ca.crt`), `NRPC_ALPN`
+(`solenopsys-rpc/1`), `NRPC_IDENTITY` (`organic`), `NRPC_TARGET` (`services`),
+`NRPC_SERVICE` (optional default service), and `NRPC_TIMEOUT_MS` (`5000`). A
+call-level `deadlineMs` overrides the configured timeout.
+
+## Native plugins
+
+Before executing a command, Organic loads every `*.so` in
+`<build-dir>/plugins`. Add more directories or individual shared libraries
+with `ORGANIC_PLUGIN_DIR` (a
+comma-separated list of directories) or `--plugins=path1,path2`; a path ending
+in `.so` loads one library, and any other path is scanned for `.so` files.
+The plugin count is not fixed. Each library must export
+`organic_plugin_v1()` and implement the version 1 ABI in
+`../../libs/plugin-abi/src/root.zig`; the C header is at
+`../../libs/plugin-abi/include/organic_plugin.h`. Plugin names must be unique.
+
+`transplit` and `scb` are built in the separate integration checkout.
+From this workspace root, set `INTEGRATION_NATIVE` to that checkout's
+`integration/native` directory and run:
+
+```sh
+organic_bin="$PWD/tools/organic/zig-out/bin/organic"
+(cd "$INTEGRATION_NATIVE/libs/transplit" && zig build -Doptimize=fast)
+(cd "$INTEGRATION_NATIVE/libs/scb" && zig build -Doptimize=fast)
+ORGANIC_PLUGIN_DIR="$INTEGRATION_NATIVE/libs/scb/zig-out/lib,$INTEGRATION_NATIVE/libs/transplit/zig-out/lib" \
+  "$organic_bin" ...
+```
+
+From a zRun script, invoke it as a JSON command:
+
+```ts
+import { plugin } from "../../../libs/zrun/host";
+
+const transplit = plugin("transplit");
+const result = transplit.command<{ code: string }>("transpile", {
+  source: "const answer: number = 42;",
+  loader: "ts", // ts, tsx, js, or jsx
+});
+console.log(result.code);
+```
+
+The native request has the shape
+`{"op":"plugin.call","plugin":"transplit","method":"transpile","payload":{"source":"...","loader":"ts"}}`.
+Responses are JSON objects; `transpile` returns `{ "code": "..." }`.
+The common ABI passes UTF-8 JSON in and returns a plugin-owned response buffer
+with a matching release function, keeping allocation ownership on the plugin
+side. zRun's asynchronous host-task protocol is not enabled by this CLI yet.

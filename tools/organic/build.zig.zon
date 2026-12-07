@@ -1,0 +1,17 @@
+.{
+    .name = .organic,
+    .version = "0.1.0",
+    .fingerprint = 0x2c3d72a547784092,
+    .dependencies = .{
+        .quic_transport = .{ .path = "../../rutines/quic-transport" },
+        .wt = .{ .path = "../../tools/wt-host" },
+    },
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}

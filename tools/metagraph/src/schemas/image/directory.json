@@ -1,0 +1,19 @@
+{
+  "name": "scb.fs.directory",
+  "version": 1,
+  "fields": {
+    "version": "u32",
+    "kind": { "const": "directory" },
+    "entries": [{
+      "name": "string",
+      "mode": "u32",
+      "item": {
+        "variant": {
+          "directory": { "ref": "self" },
+          "file": { "ref": "./file.json" },
+          "symlink": "string"
+        }
+      }
+    }]
+  }
+}

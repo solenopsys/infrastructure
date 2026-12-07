@@ -1,0 +1,27 @@
+const std = @import("std");
+
+pub const Error = std.mem.Allocator.Error || error{
+    BadFormat,
+    MissingBlock,
+    HashCollision,
+    BlockTooLarge,
+    InvalidSchema,
+    InvalidSchemaChange,
+    InvalidValue,
+    UnknownField,
+    WrongRepresentation,
+    StorageFailure,
+    InvalidPartitioning,
+    DuplicateKey,
+    InvalidQuery,
+    WorkerStartFailed,
+    Conflict,
+    MissingCatalog,
+    MissingEntity,
+    EntityExists,
+    InvalidName,
+    TransactionClosed,
+    CommitUncertain,
+    MigrationInProgress,
+    UniqueViolation,
+};

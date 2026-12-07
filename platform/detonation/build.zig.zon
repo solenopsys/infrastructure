@@ -1,0 +1,14 @@
+.{
+    .name = .detonation,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x50e67750e174def,
+    .dependencies = .{
+        .revolution = .{ .path = "../../platform/revolution" },
+        .quic_transport = .{ .path = "../../rutines/quic-transport", .lazy = true },
+        .wt = .{ .path = "../../rutines/wt", .lazy = true },
+        .vsr = .{ .path = "../../rutines/vsr", .lazy = true },
+        .behemoth = .{ .path = "../behemoth", .lazy = true },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "README.md" },
+}

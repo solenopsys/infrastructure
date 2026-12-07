@@ -1,0 +1,12 @@
+{
+  "name": "scb.fs.file",
+  "version": 1,
+  "fields": {
+    "version": "u32",
+    "kind": { "const": "file" },
+    "size": "u64",
+    "mode": "u32",
+    "compression": { "enum": ["none", "deflate"] },
+    "chunks": [{ "ref": "raw" }]
+  }
+}

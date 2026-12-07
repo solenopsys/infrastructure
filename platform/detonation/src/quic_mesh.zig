@@ -1,0 +1,536 @@
+//! Three-guest verification scenario. The network boundary is UDP datagrams
+//! in shared blocks. QUIC state and TLS remain inside each peer routine.
+const std = @import("std");
+const rt = @import("rutineset");
+const net = @import("net_abi");
+const quic = @import("quic-routine");
+const wt = @import("wt-core");
+const cluster = @import("cluster-guest");
+const ProgramEntry = *const fn ([*]u8, usize) callconv(.c) usize;
+
+pub const enabled = true;
+pub const needs_disk = cluster.enabled;
+
+const port = 4433;
+const udp_endpoint = 1;
+const replica_endpoint: rt.Endpoint = 10;
+const ptah_endpoint: rt.Endpoint = 11;
+const max_datagram = 1472;
+const header_len = 42;
+const payload = "detonation-quic-mesh";
+
+var random: std.Random.ChaCha = undefined;
+var epoch_seconds: i64 = 0;
+var started_ns: i64 = 0;
+var bus: *net.NetworkBus = undefined;
+var memory: [12 * 1024 * 1024]u8 = undefined;
+var arena: std.heap.FixedBufferAllocator = undefined;
+var runtime: rt.Runtime = .{};
+var local: u8 = 0;
+var peers: [net.mesh_nodes]Peer = undefined;
+var next_poll: i64 = 0;
+var routines: [net.mesh_nodes]rt.Routine = undefined;
+var sets: [if (cluster.enabled) 4 else 1]rt.RutineSet = undefined;
+const replica_routines = [_]rt.Routine{.{ .endpoint = replica_endpoint, .handle = replicaHandler }};
+var credentials: wt.tls_test_certs.TestCerts = undefined;
+var pins: [1][32]u8 = undefined;
+const alpn = [_][]const u8{"detonation-mesh"};
+const connection_config: quic.ClientConfig = if (cluster.enabled)
+    .{ .disable_pmtud = true, .max_idle_timeout = 2400, .keep_alive_period = 300 }
+else
+    .{ .disable_pmtud = true };
+
+const ClusterKind = enum(u16) {
+    to_replica = 0x7200,
+    to_peer,
+    inbound_released,
+    outbound_released,
+    tick,
+};
+const Direction = enum(u32) { inbound, outbound };
+
+const Application = if (cluster.enabled) struct {
+    const slots = 8;
+    const shared_count = 4;
+    const Shared = struct { bytes: [cluster.wire_limit]u8 = undefined, busy: bool = false };
+    const Packet = struct { len: usize, data: [4 + cluster.wire_limit]u8 };
+    inbound_blocks: [shared_count]Shared = @splat(.{}),
+    outbound_blocks: [shared_count]Shared = @splat(.{}),
+    outbound: [slots]Packet = undefined,
+    first: usize = 0,
+    count: usize = 0,
+    rx: [4 + cluster.wire_limit]u8 = undefined,
+    received: usize = 0,
+
+    fn enqueue(self: *@This(), channel: u2, bytes: []const u8) void {
+        if (bytes.len > cluster.wire_limit or self.count == slots) return;
+        const packet = &self.outbound[(self.first + self.count) % slots];
+        packet.len = 4 + bytes.len;
+        const flags = @as(u32, channel) << 30;
+        std.mem.writeInt(u32, packet.data[0..4], @as(u32, @intCast(bytes.len)) | flags, .little);
+        @memcpy(packet.data[4..packet.len], bytes);
+        self.count += 1;
+    }
+
+    fn blockId(peer: u8, direction: Direction, slot: usize) u32 {
+        return 64 + (@as(u32, peer) - 1) * (2 * shared_count) + @backingInt(direction) * shared_count + @as(u32, @intCast(slot));
+    }
+
+    fn shared(self: *@This(), direction: Direction) *[shared_count]Shared {
+        return switch (direction) {
+            .inbound => &self.inbound_blocks,
+            .outbound => &self.outbound_blocks,
+        };
+    }
+
+    fn transfer(self: *@This(), context: rt.Context, peer: u8, direction: Direction, channel: u2, bytes: []const u8) void {
+        if (bytes.len > cluster.wire_limit) return;
+        const buffers = self.shared(direction);
+        for (buffers, 0..) |*buffer, slot| {
+            if (buffer.busy) continue;
+            @memcpy(buffer.bytes[0..bytes.len], bytes);
+            context.send(.{
+                .target = if (direction == .inbound) replica_endpoint else udp_endpoint + @as(rt.Endpoint, peer),
+                .kind = @backingInt(if (direction == .inbound) ClusterKind.to_replica else ClusterKind.to_peer),
+                .block_id = blockId(peer, direction, slot),
+                .length = @intCast(bytes.len),
+                .aux = channel,
+            }) catch return;
+            buffer.busy = true;
+            return;
+        }
+    }
+
+    fn release(self: *@This(), peer: u8, direction: Direction, id: u32) rt.Error!void {
+        const first_id = blockId(peer, direction, 0);
+        if (id < first_id or id - first_id >= shared_count) return error.InvalidConfiguration;
+        const buffer = &self.shared(direction)[id - first_id];
+        if (!buffer.busy) return error.InvalidConfiguration;
+        buffer.busy = false;
+    }
+
+    fn receive(self: *@This(), context: rt.Context, peer: u8, bytes: []const u8) rt.Error!void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const has_header = self.received >= 4;
+            const header = if (has_header) std.mem.readInt(u32, self.rx[0..4], .little) else 0;
+            const size = header & 0x3fff_ffff;
+            if (size > cluster.wire_limit) return error.InvalidConfiguration;
+            const count = @min(4 + size - self.received, rest.len);
+            @memcpy(self.rx[self.received..][0..count], rest[0..count]);
+            self.received += count;
+            rest = rest[count..];
+            if (self.received < 4) continue;
+            const frame = std.mem.readInt(u32, self.rx[0..4], .little);
+            const len = frame & 0x3fff_ffff;
+            if (len > cluster.wire_limit) return error.InvalidConfiguration;
+            if (self.received == 4 + len) {
+                if (len != 0) self.transfer(context, peer, .inbound, @intCast(frame >> 30), self.rx[4..][0..len]);
+                self.received = 0;
+            }
+        }
+    }
+} else void;
+
+export fn wt_monotonic_ns() i64 {
+    return @intCast(@as(u128, bus.clock_ticks) * std.time.ns_per_s / bus.ticks_per_second);
+}
+
+export fn wt_realtime_seconds() i64 {
+    return epoch_seconds + @divTrunc(wt_monotonic_ns() - started_ns, std.time.ns_per_s);
+}
+
+export fn wt_random_bytes(bytes: [*]u8, len: usize) void {
+    random.fill(bytes[0..len]);
+}
+
+const Peer = struct {
+    id: u8,
+    protocol: quic.State,
+    receive_buffer: [max_datagram]u8 = undefined,
+    transmit_buffer: [max_datagram]u8 = undefined,
+    tx_in_use: bool = false,
+    rx_in_use: bool = false,
+    stream_id: ?u64 = null,
+    read: usize = 0,
+    answered: bool = false,
+    application: Application = if (cluster.enabled) .{} else {},
+    reconnect_after: i64 = 0,
+
+    fn endpoint(self: *const Peer) rt.Endpoint {
+        return udp_endpoint + @as(rt.Endpoint, self.id);
+    }
+
+    fn rxBlock(self: *const Peer) u32 {
+        return self.id;
+    }
+
+    fn txBlock(self: *const Peer) u32 {
+        return self.id + @as(u32, net.mesh_nodes);
+    }
+
+    fn handle(context: rt.Context, message: rt.Message) rt.Error!void {
+        const self = context.data(Peer);
+        if (cluster.enabled and message.source == replica_endpoint) {
+            switch (message.kind) {
+                @backingInt(ClusterKind.to_peer) => {
+                    const data = context.block(message) orelse return error.InvalidConfiguration;
+                    self.application.enqueue(@intCast(message.aux), data);
+                    try context.send(.{
+                        .target = replica_endpoint,
+                        .kind = @backingInt(ClusterKind.outbound_released),
+                        .block_id = message.block_id,
+                    });
+                    return self.forward(context);
+                },
+                @backingInt(ClusterKind.inbound_released) => return self.application.release(self.id, .inbound, message.block_id),
+                else => return error.InvalidConfiguration,
+            }
+        }
+        var descriptor = context.routine.*;
+        descriptor.user_data = &self.protocol;
+        try quic.State.handle(.{ .runtime = context.runtime, .routine = &descriptor }, message);
+        if (cluster.enabled) {
+            try self.forward(context);
+        } else {
+            try self.probe();
+        }
+    }
+
+    fn forward(self: *Peer, context: rt.Context) rt.Error!void {
+        const connection = switch (self.protocol.role) {
+            .client => |connection| blk: {
+                if (connection.isClosed()) {
+                    const now = wt_monotonic_ns();
+                    if (now >= self.reconnect_after) {
+                        const allocator = connection.allocator;
+                        connection.deinit();
+                        connect(self, connection, allocator) catch return error.Unsupported;
+                        self.stream_id = null;
+                        self.application.received = 0;
+                        self.reconnect_after = now + std.time.ns_per_s;
+                    }
+                    return;
+                }
+                break :blk connection;
+            },
+            .server => |server| if (server.entries.items.len != 0)
+                server.entries.items[0].conn
+            else {
+                self.application.received = 0;
+                return;
+            },
+        };
+        if (!connection.isEstablished()) return;
+        if (self.protocol.role == .client and self.stream_id == null) {
+            const stream = connection.openStream() catch return error.Unsupported;
+            stream.send.writeData(&.{ 0, 0, 0, 0 }) catch return error.Unsupported;
+            self.stream_id = stream.stream_id;
+        }
+        const stream = connection.streams.getStream(self.stream_id orelse 0) orelse return;
+        while (stream.recv.read()) |bytes| {
+            defer connection.allocator.free(bytes);
+            try self.application.receive(context, self.id, bytes);
+        }
+        while (self.application.count != 0) {
+            const packet = &self.application.outbound[self.application.first];
+            stream.send.writeData(packet.data[0..packet.len]) catch return;
+            self.application.first = (self.application.first + 1) % Application.slots;
+            self.application.count -= 1;
+        }
+    }
+
+    fn probe(self: *Peer) rt.Error!void {
+        const connection = switch (self.protocol.role) {
+            .client => |client| client,
+            .server => |server| if (server.entries.items.len != 0) server.entries.items[0].conn else return,
+        };
+        if (!connection.isEstablished()) return;
+        if (self.protocol.role == .client and self.stream_id == null) {
+            const stream = connection.openStream() catch return error.Unsupported;
+            stream.send.writeData(payload) catch return error.Unsupported;
+            self.stream_id = stream.stream_id;
+        }
+        // An empty client connection starts with bidirectional stream 0.
+        const stream = connection.streams.getStream(self.stream_id orelse 0) orelse return;
+        while (stream.recv.read()) |bytes| {
+            defer connection.allocator.free(bytes);
+            if (bytes.len > payload.len - self.read or
+                !std.mem.eql(u8, bytes, payload[self.read..][0..bytes.len])) return error.InvalidConfiguration;
+            self.read += bytes.len;
+        }
+        if (self.read == payload.len and self.protocol.role == .server and !self.answered) {
+            stream.send.writeData(payload) catch return error.Unsupported;
+            self.answered = true;
+        }
+    }
+};
+
+fn connect(peer: *Peer, client: *quic.Connection, allocator: std.mem.Allocator) !void {
+    try quic.connectInto(client, allocator, "localhost", connection_config, .{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = &alpn,
+        .server_name = "localhost",
+        .cert_hashes = &pins,
+    }, null);
+    client.paths[0].local_addr = peer.protocol.local;
+    client.paths[0].peer_addr = peer.protocol.remote;
+}
+
+fn sendWire(index: u8, channel: u2, bytes: []const u8) void {
+    if (index < net.mesh_nodes and index + 1 != local)
+        peers[index].application.transfer(replicaContext(), index + 1, .outbound, channel, bytes);
+}
+
+fn replicaContext() rt.Context {
+    return .{ .runtime = &runtime, .routine = &replica_routines[0] };
+}
+
+fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (!cluster.enabled) return;
+    if (message.flags & rt.delivery_error != 0) return error.InvalidConfiguration;
+    if (message.source == udp_endpoint and message.kind == @backingInt(ClusterKind.tick)) {
+        cluster.tick(@intCast(wt_monotonic_ns())) catch |err| {
+            std.log.err("VSR KV tick: {s}", .{@errorName(err)});
+            return error.Unsupported;
+        };
+        return;
+    }
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes)
+        return error.InvalidConfiguration;
+    const id: u8 = @intCast(message.source - udp_endpoint);
+    if (id == local) return error.InvalidConfiguration;
+    switch (message.kind) {
+        @backingInt(ClusterKind.to_replica) => {
+            const bytes = context.block(message) orelse return error.InvalidConfiguration;
+            // Return the borrowed buffer before the replica sends any replies.
+            try context.send(.{
+                .target = message.source,
+                .kind = @backingInt(ClusterKind.inbound_released),
+                .block_id = message.block_id,
+            });
+            if (message.aux == 2) {
+                cluster.receiveApi(id - 1, bytes);
+            } else {
+                cluster.receive(message.aux == 1, bytes);
+            }
+        },
+        @backingInt(ClusterKind.outbound_released) => try peers[id - 1].application.release(id, .outbound, message.block_id),
+        else => return error.InvalidConfiguration,
+    }
+}
+
+pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntry, disk_offset: u64, heap: ?[]u8) !void {
+    bus = network;
+    local = net.meshNode(bus.local_mac) orelse return error.InvalidGuestAddress;
+    if (bus.ticks_per_second == 0) return error.InvalidGuestClock;
+    random = .init(config[8..40].*);
+    @memset(config[8..40], 0);
+    const epoch = std.mem.readInt(i64, config[40..48], .little);
+    epoch_seconds = if (cluster.enabled) @divTrunc(epoch, std.time.ns_per_s) else epoch;
+    started_ns = wt_monotonic_ns();
+    arena = .init(&memory);
+    const allocator = arena.allocator();
+
+    // Existing TLS fixture, used only by this scenario. Enforce the pin.
+    try credentials.load();
+    const certificate = credentials.entries[0].cert;
+    std.crypto.hash.sha2.Sha256.hash(certificate.cert_chain_der[0], &pins[0], .{});
+    routines[0] = .{ .endpoint = udp_endpoint, .handle = udpCompletion };
+
+    var index: usize = 1;
+    for (1..net.mesh_nodes + 1) |id| {
+        const remote: u8 = @intCast(id);
+        if (remote == local) continue;
+        const peer = &peers[remote - 1];
+        peer.* = .{
+            .id = remote,
+            .protocol = .{
+                .role = undefined,
+                .local = quic.address.ipv4(ip(local), port),
+                .remote = quic.address.ipv4(ip(remote), port),
+                .udp = udp_endpoint,
+                .timer = udp_endpoint,
+            },
+        };
+        if (local < remote) {
+            const client = try allocator.create(quic.Connection);
+            try connect(peer, client, allocator);
+            peer.protocol.role = .{ .client = client };
+        } else {
+            const server = try allocator.create(quic.ConnectionManager);
+            var retry_key: [16]u8 = undefined;
+            var reset_key: [16]u8 = undefined;
+            random.fill(&retry_key);
+            random.fill(&reset_key);
+            server.* = .init(allocator, .{
+                .cert_chain_der = certificate.cert_chain_der,
+                .private_key_bytes = certificate.private_key_bytes,
+                .alpn = &alpn,
+            }, connection_config, retry_key, reset_key);
+            server.max_connections = 1;
+            peer.protocol.role = .{ .server = server };
+        }
+        routines[index] = .{ .endpoint = peer.endpoint(), .handle = Peer.handle, .user_data = peer };
+        index += 1;
+    }
+    sets[0] = .{ .id = 1, .routines = &routines, .autostart = true };
+    if (cluster.enabled) {
+        sets[1] = .{ .id = 2, .routines = &replica_routines, .autostart = true };
+        sets[2] = .{ .id = ptah_endpoint, .routines = &.{.{ .endpoint = ptah_endpoint, .handle = cluster.handlePtah, .manages_sets = true }}, .autostart = true };
+        sets[3] = .{ .id = cluster.managed_set, .routines = &.{.{ .endpoint = cluster.managed_set, .handle = cluster.handleWorker }} };
+    }
+    try runtime.init(&sets, .trusted, network);
+    const udp = udpContext();
+    for (1..net.mesh_nodes + 1) |id| {
+        if (id == local) continue;
+        const peer = &peers[id - 1];
+        try udp.registerBlock(peer.rxBlock(), &peer.receive_buffer);
+        try udp.registerBlock(peer.txBlock(), &peer.transmit_buffer);
+        if (cluster.enabled) {
+            const peer_context: rt.Context = .{ .runtime = &runtime, .routine = &routines[if (id < local) id else id - 1] };
+            for (0..Application.shared_count) |slot| {
+                try peer_context.registerBlock(Application.blockId(peer.id, .inbound, slot), &peer.application.inbound_blocks[slot].bytes);
+                try replicaContext().registerBlock(Application.blockId(peer.id, .outbound, slot), &peer.application.outbound_blocks[slot].bytes);
+            }
+        }
+    }
+    if (cluster.enabled) {
+        var nonce: [16]u8 = undefined;
+        random.fill(&nonce);
+        try cluster.init(.{
+            .index = local - 1,
+            .nonce = std.mem.readInt(u128, &nonce, .little) | 1,
+            .epoch = @intCast(epoch),
+            .now = @intCast(wt_monotonic_ns()),
+            .driver = disk_driver orelse return error.MissingDiskDriver,
+            .disk_offset = disk_offset,
+            .memory = heap orelse return error.MissingClusterMemory,
+            .send = sendWire,
+            .api_test = std.mem.eql(u8, config[0..8], "PTAH0001"),
+        });
+    }
+}
+
+fn udpContext() rt.Context {
+    return .{ .runtime = &runtime, .routine = &routines[0] };
+}
+
+pub fn tick() !bool {
+    const context = udpContext();
+    while (bus.rx.pop()) |frame| {
+        const datagram = parseFrame(frame) orelse continue;
+        const peer = &peers[datagram.source - 1];
+        if (peer.rx_in_use) continue;
+        @memcpy(peer.receive_buffer[0..datagram.bytes.len], datagram.bytes);
+        context.send(.{
+            .target = peer.endpoint(),
+            .kind = @backingInt(quic.Kind.receive),
+            .block_id = peer.rxBlock(),
+            .length = @intCast(datagram.bytes.len),
+        }) catch continue;
+        peer.rx_in_use = true;
+    }
+
+    var complete = true;
+    const now = wt_monotonic_ns();
+    const poll = now >= next_poll;
+    if (poll) next_poll = now + std.time.ns_per_ms;
+    for (1..net.mesh_nodes + 1) |id| {
+        if (id == local) continue;
+        const peer = &peers[id - 1];
+        complete = complete and peer.read == payload.len;
+        if (!poll or peer.tx_in_use) continue;
+        try context.send(.{ .target = peer.endpoint(), .kind = @backingInt(quic.Kind.timer) });
+        try context.send(.{
+            .target = peer.endpoint(),
+            .kind = @backingInt(quic.Kind.transmit_buffer),
+            .block_id = peer.txBlock(),
+            .length = max_datagram,
+        });
+        peer.tx_in_use = true;
+    }
+    if (cluster.enabled and poll)
+        try context.send(.{ .target = replica_endpoint, .kind = @backingInt(ClusterKind.tick) });
+    if (cluster.enabled and poll)
+        try context.send(.{ .target = ptah_endpoint, .kind = @backingInt(ClusterKind.tick) });
+    try runtime.tick();
+    return complete and !cluster.enabled;
+}
+
+pub fn report() void {
+    std.log.warn("QUIC mesh {}: frames rx={} tx={} dropped={} delivered={}", .{
+        local, bus.received, bus.transmitted, bus.dropped, runtime.bus.delivered,
+    });
+    for (1..net.mesh_nodes + 1) |id| {
+        if (id == local) continue;
+        const peer = &peers[id - 1];
+        const connection = switch (peer.protocol.role) {
+            .client => |client| client,
+            .server => |server| if (server.entries.items.len != 0) server.entries.items[0].conn else continue,
+        };
+        std.log.warn("QUIC mesh peer {}: {s} read={}", .{ id, @tagName(connection.state), peer.read });
+    }
+}
+
+fn udpCompletion(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes or
+        message.flags & rt.delivery_error != 0 or message.status != 0) return error.InvalidConfiguration;
+    const peer = &peers[message.source - udp_endpoint - 1];
+    switch (message.kind) {
+        @backingInt(quic.Kind.received) => peer.rx_in_use = false,
+        @backingInt(quic.Kind.transmit_ready) => {
+            peer.tx_in_use = false;
+            const data = context.block(message) orelse return error.InvalidConfiguration;
+            if (data.len != 0) sendFrame(peer.id, data);
+        },
+        else => return error.InvalidConfiguration,
+    }
+}
+
+fn ip(node: u8) [4]u8 {
+    return .{ 10, 44, 0, node };
+}
+
+fn parseFrame(frame: []const u8) ?struct { source: u8, bytes: []const u8 } {
+    if (frame.len < header_len or frame[14] != 0x45 or frame[23] != 17 or
+        std.mem.readInt(u16, frame[12..14], .big) != 0x0800 or
+        std.mem.readInt(u16, frame[20..22], .big) & 0x3fff != 0 or
+        !std.mem.eql(u8, frame[0..6], &bus.local_mac) or
+        !std.mem.eql(u8, frame[30..34], &ip(local))) return null;
+    const source = net.meshNode(frame[6..12].*) orelse return null;
+    if (source == local or !std.mem.eql(u8, frame[26..30], &ip(source))) return null;
+    const ip_len = std.mem.readInt(u16, frame[16..18], .big);
+    const udp_len = std.mem.readInt(u16, frame[38..40], .big);
+    if (udp_len < 8 or udp_len > max_datagram + 8 or ip_len != udp_len + 20 or
+        @as(usize, ip_len) + 14 > frame.len or
+        std.mem.readInt(u16, frame[34..36], .big) != port or
+        std.mem.readInt(u16, frame[36..38], .big) != port) return null;
+    return .{ .source = source, .bytes = frame[header_len..][0 .. udp_len - 8] };
+}
+
+fn sendFrame(remote: u8, data: []const u8) void {
+    var frame: [header_len + max_datagram]u8 = undefined;
+    @memset(frame[0..header_len], 0);
+    frame[0..5].* = net.mesh_mac_prefix;
+    frame[5] = remote;
+    frame[6..12].* = bus.local_mac;
+    std.mem.writeInt(u16, frame[12..14], 0x0800, .big);
+    frame[14] = 0x45;
+    std.mem.writeInt(u16, frame[16..18], @intCast(data.len + 28), .big);
+    frame[22] = 64;
+    frame[23] = 17;
+    frame[26..30].* = ip(local);
+    frame[30..34].* = ip(remote);
+    var sum: u32 = 0;
+    var index: usize = 14;
+    while (index < 34) : (index += 2) sum += std.mem.readInt(u16, frame[index..][0..2], .big);
+    while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
+    std.mem.writeInt(u16, frame[24..26], ~@as(u16, @truncate(sum)), .big);
+    std.mem.writeInt(u16, frame[34..36], port, .big);
+    std.mem.writeInt(u16, frame[36..38], port, .big);
+    std.mem.writeInt(u16, frame[38..40], @intCast(data.len + 8), .big);
+    @memcpy(frame[header_len..][0..data.len], data);
+    _ = bus.tx.push(frame[0 .. header_len + data.len]);
+}

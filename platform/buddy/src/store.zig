@@ -1,0 +1,1183 @@
+const std = @import("std");
+const fmt = @import("format.zig");
+const alloc_mod = @import("allocator.zig");
+const IoUring = std.os.linux.IoUring;
+
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
+extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isize;
+extern "c" fn ftruncate(fd: c_int, length: i64) c_int;
+extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+extern "c" fn mkstemp(template: [*:0]u8) c_int;
+extern "c" fn unlink(path: [*:0]const u8) c_int;
+extern "c" fn clock_gettime(clock_id: c_int, ts: *Timespec) c_int;
+const Timespec = extern struct { sec: i64, nsec: i64 };
+
+const O_RDWR: c_int = 2;
+const O_CREAT: c_int = 64;
+const O_CLOEXEC: c_int = 0x80000;
+
+pub const ProfileStats = extern struct {
+    allocator_ns: u64 = 0,
+    allocator_ops: u64 = 0,
+    hash_ns: u64 = 0,
+    hash_ops: u64 = 0,
+    tree_read_ns: u64 = 0,
+    tree_read_ops: u64 = 0,
+    payload_read_ns: u64 = 0,
+    payload_read_ops: u64 = 0,
+    tree_write_ns: u64 = 0,
+    tree_write_ops: u64 = 0,
+    payload_write_ns: u64 = 0,
+    payload_write_ops: u64 = 0,
+    header_write_ns: u64 = 0,
+    header_write_ops: u64 = 0,
+};
+
+pub const ProfileDetails = struct {
+    payload_buffer_ns: u64 = 0,
+    payload_buffer_ops: u64 = 0,
+    leaf_page_prepare_ns: u64 = 0,
+    leaf_page_prepare_ops: u64 = 0,
+    branch_page_prepare_ns: u64 = 0,
+    branch_page_prepare_ops: u64 = 0,
+    tree_insert_ns: u64 = 0,
+    tree_insert_ops: u64 = 0,
+    index_update_ns: u64 = 0,
+    index_update_ops: u64 = 0,
+    branch_cache_copy_ns: u64 = 0,
+    branch_cache_copy_ops: u64 = 0,
+    get_buffer_alloc_ns: u64 = 0,
+    get_buffer_alloc_ops: u64 = 0,
+    write_batch_ns: u64 = 0,
+    write_batch_ops: u64 = 0,
+    read_batch_ns: u64 = 0,
+    read_batch_ops: u64 = 0,
+    startup_branch_page_reads: u64 = 0,
+    startup_leaf_page_reads: u64 = 0,
+    startup_route_ns: u64 = 0,
+    startup_route_ops: u64 = 0,
+    startup_index_insert_ns: u64 = 0,
+    startup_index_insert_ops: u64 = 0,
+    startup_payload_read_batches: u64 = 0,
+};
+
+const PendingPayloadWrite = struct { offset: u64, bytes: []const u8 };
+const PendingPageWrite = struct { offset: u64, bytes: [fmt.page_size]u8 };
+const StartupEntry = struct { leaf_ref: fmt.NodeRef, data_ref: fmt.DataRef, len: usize };
+const MetadataPageLoad = struct { offset: u64, kind: fmt.PageKind };
+
+pub const Store = struct {
+    allocator: std.mem.Allocator,
+    fd: c_int,
+    ring: IoUring,
+    buddy: alloc_mod.BuddyBlocks,
+    header: fmt.ContainerHeader,
+    index: std.AutoHashMap([32]u8, fmt.DataRef),
+    branch_cache: std.AutoHashMap(u64, fmt.BranchPage),
+    leaf_cache: std.AutoHashMap(u64, fmt.LeafPage),
+    leaf_hashes: std.AutoHashMap(u64, [32]u8),
+    reserved_metadata_pages: std.AutoHashMap(u64, void),
+    active_leaf_page: u64 = 0,
+    active_branch_page: u64 = 0,
+    profiling: bool = false,
+    profile: ProfileStats = .{},
+    profile_details: ProfileDetails = .{},
+    batch_mode: bool = false,
+    pending_header: bool = false,
+    pending_payloads: std.ArrayListUnmanaged(PendingPayloadWrite) = .empty,
+    pending_pages: std.ArrayListUnmanaged(PendingPageWrite) = .empty,
+    pending_page_slots: std.AutoHashMap(u64, usize),
+
+    pub fn enableProfiling(self: *Store, enabled: bool) void {
+        self.profiling = enabled;
+    }
+
+    pub fn resetProfile(self: *Store) void {
+        self.profile = .{};
+        self.profile_details = .{};
+    }
+
+    pub fn openFile(allocator: std.mem.Allocator, path: [*:0]const u8, initial_megabytes: u64) !Store {
+        return openFileInternal(allocator, path, initial_megabytes, false);
+    }
+
+    /// Opens a file and retains timing counters for the startup index rebuild.
+    /// Profiling is disabled again before this function returns.
+    pub fn openFileProfiled(allocator: std.mem.Allocator, path: [*:0]const u8, initial_megabytes: u64) !Store {
+        return openFileInternal(allocator, path, initial_megabytes, true);
+    }
+
+    fn openFileInternal(allocator: std.mem.Allocator, path: [*:0]const u8, initial_megabytes: u64, profile_startup: bool) !Store {
+        if (initial_megabytes == 0) return error.InvalidManagedSize;
+        const initial = std.math.mul(u64, initial_megabytes, 1024 * 1024) catch return error.SizeOverflow;
+        var ring = try IoUring.init(512, 0);
+        errdefer ring.deinit();
+        const fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, @as(c_int, 0o644));
+        if (fd < 0) return error.OpenFailed;
+        errdefer _ = close(fd);
+        const end = try fileSize(fd);
+        if (end == 0) {
+            if (ftruncate(fd, @intCast(initial)) != 0) return error.ResizeFailed;
+            var buddy = try alloc_mod.BuddyBlocks.init(allocator, initial);
+            errdefer buddy.deinit();
+            try buddy.reserve(0, 0);
+            var store = Store{
+                .allocator = allocator,
+                .fd = fd,
+                .ring = ring,
+                .buddy = buddy,
+                .header = .{ .magic_bytes = .{ 'B', 'U', 'D', 'D', 'Y', 'B', 'L', 'K' }, .version = fmt.format_version, .header_bytes = 64, .flags = 0, .root_ref = 0, .managed_bytes = initial, .generation = 1, .checksum = 0, .reserved = @splat(0) },
+                .index = std.AutoHashMap([32]u8, fmt.DataRef).init(allocator),
+                .branch_cache = std.AutoHashMap(u64, fmt.BranchPage).init(allocator),
+                .leaf_cache = std.AutoHashMap(u64, fmt.LeafPage).init(allocator),
+                .leaf_hashes = std.AutoHashMap(u64, [32]u8).init(allocator),
+                .reserved_metadata_pages = std.AutoHashMap(u64, void).init(allocator),
+                .pending_page_slots = std.AutoHashMap(u64, usize).init(allocator),
+            };
+            errdefer store.index.deinit();
+            errdefer store.branch_cache.deinit();
+            errdefer store.leaf_cache.deinit();
+            errdefer store.leaf_hashes.deinit();
+            errdefer store.reserved_metadata_pages.deinit();
+            errdefer store.pending_page_slots.deinit();
+            try store.writeHeader();
+            return store;
+        }
+        var header: fmt.ContainerHeader = undefined;
+        try ringReadExact(&ring, fd, std.mem.asBytes(&header), 0);
+        if (!std.mem.eql(u8, &header.magic_bytes, fmt.magic) or header.version != fmt.format_version) return error.InvalidFormat;
+        if (header.managed_bytes % fmt.macro_size != 0 or end < header.managed_bytes) return error.InvalidFormat;
+        var buddy = try alloc_mod.BuddyBlocks.init(allocator, header.managed_bytes);
+        errdefer buddy.deinit();
+        try buddy.reserve(0, 0);
+        var store = Store{
+            .allocator = allocator,
+            .fd = fd,
+            .ring = ring,
+            .buddy = buddy,
+            .header = header,
+            .index = std.AutoHashMap([32]u8, fmt.DataRef).init(allocator),
+            .branch_cache = std.AutoHashMap(u64, fmt.BranchPage).init(allocator),
+            .leaf_cache = std.AutoHashMap(u64, fmt.LeafPage).init(allocator),
+            .leaf_hashes = std.AutoHashMap(u64, [32]u8).init(allocator),
+            .reserved_metadata_pages = std.AutoHashMap(u64, void).init(allocator),
+            .pending_page_slots = std.AutoHashMap(u64, usize).init(allocator),
+        };
+        errdefer store.index.deinit();
+        errdefer store.branch_cache.deinit();
+        errdefer store.leaf_cache.deinit();
+        errdefer store.leaf_hashes.deinit();
+        errdefer store.reserved_metadata_pages.deinit();
+        errdefer store.pending_page_slots.deinit();
+        store.profiling = profile_startup;
+        try store.rebuildIndex();
+        store.profiling = false;
+        return store;
+    }
+
+    pub fn deinit(self: *Store) void {
+        self.index.deinit();
+        self.branch_cache.deinit();
+        self.leaf_cache.deinit();
+        self.leaf_hashes.deinit();
+        self.reserved_metadata_pages.deinit();
+        self.pending_payloads.deinit(self.allocator);
+        self.pending_pages.deinit(self.allocator);
+        self.pending_page_slots.deinit();
+        self.buddy.deinit();
+        self.ring.deinit();
+        _ = close(self.fd);
+    }
+
+    pub fn flush(self: *Store) !void {
+        try self.writeHeader();
+        _ = try self.ring.fsync(0, self.fd, 0);
+        const submitted = try self.ring.submit_and_wait(1);
+        if (submitted != 1) return error.RingSubmitFailed;
+        const cqe = try self.ring.copy_cqe();
+        if (cqe.res != 0) return error.SyncFailed;
+    }
+
+    pub fn grow(self: *Store, megabytes: u64) !void {
+        if (megabytes == 0) return error.InvalidGrowth;
+        const added = std.math.mul(u64, megabytes, 1024 * 1024) catch return error.SizeOverflow;
+        const target = std.math.add(u64, self.header.managed_bytes, added) catch return error.SizeOverflow;
+        if (ftruncate(self.fd, @intCast(target)) != 0) return error.ResizeFailed;
+        try self.buddy.grow(added);
+        self.header.managed_bytes = target;
+        self.header.generation +%= 1;
+        try self.writeHeader();
+    }
+
+    pub fn put(self: *Store, payload: []const u8) ![32]u8 {
+        const class = try fmt.classForLength(payload.len);
+        const hash_started = self.profileStart();
+        const digest = fmt.hash(payload);
+        self.profileHash(hash_started);
+        if (self.index.get(digest)) |existing| {
+            const block_size = try fmt.classSize(existing.size_class);
+            const bytes = try self.readPayload(existing, @intCast(block_size));
+            defer self.allocator.free(bytes);
+            if (!std.mem.eql(u8, &fmt.hash(bytes), &digest)) return error.IntegrityError;
+            return digest;
+        }
+        const offset = try self.allocateBlock(class);
+        errdefer self.buddy.release(offset, class) catch {};
+        const size = try fmt.classSize(class);
+        // classForLength only accepts exact power-of-two block sizes, so the
+        // caller's bytes already fill the selected class; no padded copy is needed.
+        try self.writePayload(payload, offset);
+        const data_ref = try fmt.DataRef.init(offset, class);
+        const leaf_ref = try self.allocNode(.leaf);
+        errdefer self.freeNode(leaf_ref) catch {};
+        const leaf_started = self.profileStart();
+        var leaf = try self.readLeaf(leaf_ref);
+        if (leaf.data[leaf_ref.slot] != 0) return error.CorruptTree;
+        leaf.header.entry_count += 1;
+        leaf.data[leaf_ref.slot] = data_ref.raw();
+        leaf.payload_len[leaf_ref.slot] = @intCast(size);
+        self.profileDetail(&self.profile_details.leaf_page_prepare_ns, &self.profile_details.leaf_page_prepare_ops, leaf_started);
+        try self.writePage(leaf_ref, std.mem.asBytes(&leaf));
+        const insert_started = self.profileStart();
+        try self.insertLeaf(leaf_ref, digest);
+        self.profileDetail(&self.profile_details.tree_insert_ns, &self.profile_details.tree_insert_ops, insert_started);
+        errdefer self.removeLeafFromTree(leaf_ref, digest) catch {};
+        const index_started = self.profileStart();
+        try self.index.put(digest, data_ref);
+        errdefer _ = self.index.remove(digest);
+        try self.leaf_hashes.put(leaf_ref.raw(), digest);
+        errdefer _ = self.leaf_hashes.remove(leaf_ref.raw());
+        self.profileDetail(&self.profile_details.index_update_ns, &self.profile_details.index_update_ops, index_started);
+        self.header.generation +%= 1;
+        try self.writeHeader();
+        return digest;
+    }
+
+    /// Inserts a group of blocks. Input slices remain borrowed until this call returns;
+    /// payload bytes are submitted directly from those slices, without staging copies.
+    pub fn putMany(self: *Store, payloads: []const []const u8, digests: [][32]u8) !void {
+        if (payloads.len != digests.len) return error.LengthMismatch;
+        var first: usize = 0;
+        while (first < payloads.len) {
+            const end = @min(first + 250, payloads.len);
+            self.batch_mode = true;
+            for (payloads[first..end], digests[first..end]) |payload, *digest| {
+                digest.* = self.put(payload) catch |err| {
+                    self.batch_mode = false;
+                    self.submitPendingWrites() catch {};
+                    return err;
+                };
+            }
+            self.batch_mode = false;
+            try self.submitPendingWrites();
+            first = end;
+        }
+    }
+
+    pub fn get(self: *Store, digest: [32]u8) !?[]u8 {
+        const ref = self.index.get(digest) orelse return null;
+        const size = try fmt.classSize(ref.size_class);
+        const bytes = try self.readPayload(ref, @intCast(size));
+        const hash_started = self.profileStart();
+        const actual_hash = fmt.hash(bytes);
+        self.profileHash(hash_started);
+        if (!std.mem.eql(u8, &actual_hash, &digest)) {
+            self.allocator.free(bytes);
+            return if (self.index.contains(digest)) error.IntegrityError else null;
+        }
+        return bytes;
+    }
+
+    /// Reads into caller-owned memory, without allocating or copying a result buffer.
+    pub fn getInto(self: *Store, digest: [32]u8, out: []u8) !bool {
+        const ref = self.index.get(digest) orelse return false;
+        const size = try fmt.classSize(ref.size_class);
+        if (out.len != size) return error.InvalidOutputLength;
+        try self.readExact(out, ref.offset());
+        const hash_started = self.profileStart();
+        const actual_hash = fmt.hash(out);
+        self.profileHash(hash_started);
+        if (!std.mem.eql(u8, &actual_hash, &digest)) return error.IntegrityError;
+        return true;
+    }
+
+    pub fn outputLength(self: *const Store, digest: [32]u8) ?usize {
+        const ref = self.index.get(digest) orelse return null;
+        return fmt.classSize(ref.size_class) catch null;
+    }
+
+    /// Reads and verifies blocks directly into caller-owned output slices in ring batches.
+    pub fn getMany(self: *Store, digests: []const [32]u8, outputs: []const []u8) !void {
+        if (digests.len != outputs.len) return error.LengthMismatch;
+        var first: usize = 0;
+        while (first < digests.len) {
+            const end = @min(first + 128, digests.len);
+            const count = end - first;
+            const io_started = self.profileStart();
+            for (digests[first..end], outputs[first..end]) |digest, out| {
+                const ref = self.index.get(digest) orelse return error.NotFound;
+                const size = try fmt.classSize(ref.size_class);
+                if (out.len != size) return error.InvalidOutputLength;
+                const sqe = try self.ring.read(0, self.fd, .{ .buffer = out }, ref.offset());
+                sqe.user_data = out.len;
+            }
+            const submitted = try self.ring.submit_and_wait(@intCast(count));
+            if (submitted != count) return error.RingSubmitFailed;
+            for (0..count) |_| {
+                const cqe = try self.ring.copy_cqe();
+                if (cqe.res < 0 or cqe.res == 0 or @as(usize, @intCast(cqe.res)) != cqe.user_data)
+                    return error.ReadFailed;
+            }
+            self.profileDetail(&self.profile_details.read_batch_ns, &self.profile_details.read_batch_ops, io_started);
+            for (digests[first..end], outputs[first..end]) |digest, out| {
+                const hash_started = self.profileStart();
+                const actual = fmt.hash(out);
+                self.profileHash(hash_started);
+                if (!std.mem.eql(u8, &actual, &digest)) return error.IntegrityError;
+            }
+            first = end;
+        }
+    }
+
+    pub fn has(self: *Store, digest: [32]u8) bool {
+        return self.index.contains(digest);
+    }
+
+    pub fn delete(self: *Store, digest: [32]u8) !bool {
+        const ref = self.index.get(digest) orelse return false;
+        if (self.header.root_ref == 0) return false;
+        const found = self.findLeaf(digest) catch return false;
+        const len: usize = @intCast(try fmt.classSize(ref.size_class));
+        const payload = try self.readPayload(ref, len);
+        defer self.allocator.free(payload);
+        if (!std.mem.eql(u8, &fmt.hash(payload), &digest)) return error.IntegrityError;
+        try self.removeLeafFromTree(found.leaf, digest);
+        _ = self.index.remove(digest);
+        _ = self.leaf_hashes.remove(found.leaf.raw());
+        try self.buddy.release(ref.offset(), ref.size_class);
+        try self.freeNode(found.leaf);
+        if (found.parent) |p| try self.freeNode(p);
+        self.header.generation +%= 1;
+        try self.writeHeader();
+        return true;
+    }
+
+    const PathEntry = struct { ref: fmt.NodeRef, next_raw: u64, bit_index: u8, side: u1 };
+    const Found = struct {
+        leaf: fmt.NodeRef,
+        parent: ?fmt.NodeRef = null,
+        grand: ?fmt.NodeRef = null,
+        side: u1 = 0,
+        parent_side: u1 = 0,
+        path: [256]PathEntry = undefined,
+        path_len: usize = 0,
+    };
+
+    fn findLeaf(self: *Store, digest: [32]u8) !Found {
+        if (self.header.root_ref == 0) return error.NotFound;
+        var current = fmt.NodeRef.fromRaw(self.header.root_ref);
+        var parent: ?fmt.NodeRef = null;
+        var grand: ?fmt.NodeRef = null;
+        var side: u1 = 0;
+        var parent_side: u1 = 0;
+        var path: [256]PathEntry = undefined;
+        var path_len: usize = 0;
+        while (current.pageKind() == .branch) {
+            const branch = try self.readBranchPtr(current);
+            const bit = branch.bit_index[current.slot];
+            const child_side = fmt.bitAt(digest, bit);
+            const next_raw = if (child_side == 0) branch.child0[current.slot] else branch.child1[current.slot];
+            path[path_len] = .{ .ref = current, .next_raw = next_raw, .bit_index = bit, .side = child_side };
+            path_len += 1;
+            grand = parent;
+            parent = current;
+            parent_side = side;
+            side = child_side;
+            current = fmt.NodeRef.fromRaw(next_raw);
+            if (current.raw() == 0) return error.CorruptTree;
+        }
+        return .{ .leaf = current, .parent = parent, .grand = grand, .side = side, .parent_side = parent_side, .path = path, .path_len = path_len };
+    }
+
+    fn insertLeaf(self: *Store, leaf: fmt.NodeRef, digest: [32]u8) !void {
+        if (self.header.root_ref == 0) {
+            self.header.root_ref = leaf.raw();
+            return;
+        }
+        const candidate = try self.findLeaf(digest);
+        const candidate_hash = try self.hashAtLeaf(candidate.leaf);
+        if (std.mem.eql(u8, &candidate_hash, &digest)) return error.DuplicateHash;
+        var differing: u8 = 0;
+        while (differing < 255 and fmt.bitAt(candidate_hash, differing) == fmt.bitAt(digest, differing)) : (differing += 1) {}
+        if (differing >= 256) return error.DuplicateHash;
+        var parent_ref: ?fmt.NodeRef = null;
+        var parent_side: u1 = 0;
+        var current = fmt.NodeRef.fromRaw(self.header.root_ref);
+        for (candidate.path[0..candidate.path_len]) |entry| {
+            if (entry.bit_index >= differing) break;
+            parent_ref = entry.ref;
+            parent_side = entry.side;
+            current = fmt.NodeRef.fromRaw(entry.next_raw);
+        }
+        const branch_ref = try self.allocNode(.branch);
+        const branch_started = self.profileStart();
+        var branch = try self.readBranch(branch_ref);
+        if (branch.child0[branch_ref.slot] != 0 or branch.child1[branch_ref.slot] != 0)
+            return error.CorruptTree;
+        branch.header.entry_count += 1;
+        branch.bit_index[branch_ref.slot] = differing;
+        if (fmt.bitAt(digest, differing) == 0) {
+            branch.child0[branch_ref.slot] = leaf.raw();
+            branch.child1[branch_ref.slot] = current.raw();
+        } else {
+            branch.child0[branch_ref.slot] = current.raw();
+            branch.child1[branch_ref.slot] = leaf.raw();
+        }
+        self.profileDetail(&self.profile_details.branch_page_prepare_ns, &self.profile_details.branch_page_prepare_ops, branch_started);
+        try self.writePage(branch_ref, std.mem.asBytes(&branch));
+        if (parent_ref) |p| {
+            var parent_page = try self.readBranch(p);
+            if (parent_side == 0) parent_page.child0[p.slot] = branch_ref.raw() else parent_page.child1[p.slot] = branch_ref.raw();
+            try self.writePage(p, std.mem.asBytes(&parent_page));
+        } else self.header.root_ref = branch_ref.raw();
+    }
+
+    fn removeLeafFromTree(self: *Store, leaf: fmt.NodeRef, digest: [32]u8) !void {
+        const found = try self.findLeaf(digest);
+        if (found.leaf.raw() != leaf.raw()) return error.CorruptTree;
+        if (found.parent) |parent| {
+            const p = try self.readBranch(parent);
+            const sibling_raw = if (found.side == 0) p.child1[parent.slot] else p.child0[parent.slot];
+            if (found.grand) |grand| {
+                var g = try self.readBranch(grand);
+                if (found.parent_side == 0) g.child0[grand.slot] = sibling_raw else g.child1[grand.slot] = sibling_raw;
+                try self.writePage(grand, std.mem.asBytes(&g));
+            } else self.header.root_ref = sibling_raw;
+        } else self.header.root_ref = 0;
+    }
+
+    fn readBranch(self: *Store, ref: fmt.NodeRef) !fmt.BranchPage {
+        return (try self.readBranchPtr(ref)).*;
+    }
+
+    fn readBranchPtr(self: *Store, ref: fmt.NodeRef) !*const fmt.BranchPage {
+        if (ref.slot >= 240) return error.CorruptTree;
+        if (self.branch_cache.getPtr(ref.pageOffset())) |page| {
+            if (page.header.kind != @backingInt(fmt.PageKind.branch)) return error.CorruptTree;
+            return page;
+        }
+        var page = std.mem.zeroes(fmt.BranchPage);
+        const started = self.profileStart();
+        try self.readExact(std.mem.asBytes(&page), ref.pageOffset());
+        self.profileTreeRead(started);
+        if (self.profiling) self.profile_details.startup_branch_page_reads += 1;
+        if (page.header.kind != @backingInt(fmt.PageKind.branch)) return error.CorruptTree;
+        try self.cacheBranch(ref, page);
+        return self.branch_cache.getPtr(ref.pageOffset()).?;
+    }
+
+    fn readLeaf(self: *Store, ref: fmt.NodeRef) !fmt.LeafPage {
+        return (try self.readLeafPtr(ref)).*;
+    }
+
+    fn readLeafPtr(self: *Store, ref: fmt.NodeRef) !*const fmt.LeafPage {
+        if (ref.slot >= 340) return error.CorruptTree;
+        if (self.leaf_cache.getPtr(ref.pageOffset())) |page| {
+            if (page.header.kind != @backingInt(fmt.PageKind.leaf)) return error.CorruptTree;
+            return page;
+        }
+        var page = std.mem.zeroes(fmt.LeafPage);
+        const started = self.profileStart();
+        try self.readExact(std.mem.asBytes(&page), ref.pageOffset());
+        self.profileTreeRead(started);
+        if (self.profiling) self.profile_details.startup_leaf_page_reads += 1;
+        if (page.header.kind != @backingInt(fmt.PageKind.leaf)) return error.CorruptTree;
+        try self.leaf_cache.put(ref.pageOffset(), page);
+        return self.leaf_cache.getPtr(ref.pageOffset()).?;
+    }
+
+    fn hashAtLeaf(self: *Store, ref: fmt.NodeRef) ![32]u8 {
+        if (self.leaf_hashes.get(ref.raw())) |digest| return digest;
+        const page = try self.readLeafPtr(ref);
+        const data_ref = fmt.DataRef.fromRaw(page.data[ref.slot]);
+        const size = try fmt.classSize(data_ref.size_class);
+        if (page.payload_len[ref.slot] != size) return error.CorruptTree;
+        const bytes = try self.readPayload(data_ref, @intCast(size));
+        defer self.allocator.free(bytes);
+        const started = self.profileStart();
+        const digest = fmt.hash(bytes);
+        self.profileHash(started);
+        try self.leaf_hashes.put(ref.raw(), digest);
+        return digest;
+    }
+
+    fn payloadLengthFor(self: *Store, digest: [32]u8) ?usize {
+        const found = self.findLeaf(digest) catch return null;
+        const page = self.readLeafPtr(found.leaf) catch return null;
+        return page.payload_len[found.leaf.slot];
+    }
+
+    fn rebuildIndex(self: *Store) !void {
+        if (self.header.root_ref == 0) return;
+        var stack = std.ArrayList(fmt.NodeRef).empty;
+        defer stack.deinit(self.allocator);
+        var entries = std.ArrayList(StartupEntry).empty;
+        defer entries.deinit(self.allocator);
+        try stack.append(self.allocator, fmt.NodeRef.fromRaw(self.header.root_ref));
+        while (stack.items.len != 0) {
+            var refs: [128]fmt.NodeRef = undefined;
+            var ref_count: usize = 0;
+            while (ref_count < refs.len) {
+                const ref = stack.pop() orelse break;
+                refs[ref_count] = ref;
+                ref_count += 1;
+            }
+            try self.prefetchMetadataPages(refs[0..ref_count]);
+            for (refs[0..ref_count]) |ref| {
+                if (ref.pageKind() == .branch) {
+                    const b = try self.readBranchPtr(ref);
+                    const a = fmt.NodeRef.fromRaw(b.child0[ref.slot]);
+                    const c = fmt.NodeRef.fromRaw(b.child1[ref.slot]);
+                    try stack.append(self.allocator, a);
+                    try stack.append(self.allocator, c);
+                    try self.reserveMetadataPage(ref.pageOffset());
+                    if (b.header.entry_count < b.child0.len) self.active_branch_page = ref.pageOffset();
+                } else {
+                    const leaf = try self.readLeafPtr(ref);
+                    const data = fmt.DataRef.fromRaw(leaf.data[ref.slot]);
+                    const len: usize = @intCast(try fmt.classSize(data.size_class));
+                    if (leaf.payload_len[ref.slot] != len) return error.CorruptTree;
+                    try self.reserveMetadataPage(ref.pageOffset());
+                    if (leaf.header.entry_count < leaf.data.len) self.active_leaf_page = ref.pageOffset();
+                    try self.buddy.reserve(data.offset(), data.size_class);
+                    try entries.append(self.allocator, .{ .leaf_ref = ref, .data_ref = data, .len = len });
+                }
+            }
+        }
+
+        // Gather all leaf references first, then read payloads in bounded batches.
+        // The tree walk discovers independent offsets, so one io_uring submission
+        // can overlap many payload reads instead of paying one submit/wait per leaf.
+        var first: usize = 0;
+        while (first < entries.items.len) {
+            var end = first;
+            var batch_bytes: usize = 0;
+            while (end < entries.items.len and end - first < 128) {
+                const next_size = entries.items[end].len;
+                if (end != first and batch_bytes + next_size > 4 * 1024 * 1024) break;
+                batch_bytes += next_size;
+                end += 1;
+            }
+            const batch_count = end - first;
+            const bytes = try self.allocator.alloc(u8, batch_bytes);
+            defer self.allocator.free(bytes);
+            var cursor: usize = 0;
+            const read_started = self.profileStart();
+            for (entries.items[first..end]) |entry| {
+                const payload = bytes[cursor .. cursor + entry.len];
+                const sqe = try self.ring.read(0, self.fd, .{ .buffer = payload }, entry.data_ref.offset());
+                sqe.user_data = entry.len;
+                cursor += entry.len;
+            }
+            const submitted = try self.ring.submit_and_wait(@intCast(batch_count));
+            if (submitted != batch_count) return error.RingSubmitFailed;
+            for (0..batch_count) |_| {
+                const cqe = try self.ring.copy_cqe();
+                if (cqe.res < 0 or cqe.res == 0 or @as(usize, @intCast(cqe.res)) != cqe.user_data)
+                    return error.ReadFailed;
+            }
+            if (self.profiling) {
+                self.profile.payload_read_ns += self.profileElapsed(read_started);
+                self.profile.payload_read_ops += batch_count;
+                self.profile_details.startup_payload_read_batches += 1;
+            }
+
+            cursor = 0;
+            for (entries.items[first..end]) |entry| {
+                const payload = bytes[cursor .. cursor + entry.len];
+                const hash_started = self.profileStart();
+                const digest = fmt.hash(payload);
+                self.profileHash(hash_started);
+                const route_started = self.profileStart();
+                const routed = try self.findLeaf(digest);
+                self.profileDetail(&self.profile_details.startup_route_ns, &self.profile_details.startup_route_ops, route_started);
+                if (routed.leaf.raw() != entry.leaf_ref.raw()) return error.IntegrityError;
+                const insert_started = self.profileStart();
+                try self.index.put(digest, entry.data_ref);
+                self.profileDetail(&self.profile_details.startup_index_insert_ns, &self.profile_details.startup_index_insert_ops, insert_started);
+                try self.leaf_hashes.put(entry.leaf_ref.raw(), digest);
+                cursor += entry.len;
+            }
+            first = end;
+        }
+    }
+
+    fn prefetchMetadataPages(self: *Store, refs: []const fmt.NodeRef) !void {
+        var loads: [128]MetadataPageLoad = undefined;
+        var load_count: usize = 0;
+        for (refs) |ref| {
+            const already_cached = if (ref.pageKind() == .branch)
+                self.branch_cache.contains(ref.pageOffset())
+            else
+                self.leaf_cache.contains(ref.pageOffset());
+            if (already_cached) continue;
+            var duplicate = false;
+            for (loads[0..load_count]) |load| {
+                if (load.offset == ref.pageOffset()) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                loads[load_count] = .{ .offset = ref.pageOffset(), .kind = ref.pageKind() };
+                load_count += 1;
+            }
+        }
+        if (load_count == 0) return;
+
+        const buffer = try self.allocator.alloc(u8, load_count * fmt.page_size);
+        defer self.allocator.free(buffer);
+        const started = self.profileStart();
+        for (loads[0..load_count], 0..) |load, i| {
+            const page_bytes = buffer[i * fmt.page_size ..][0..fmt.page_size];
+            const sqe = try self.ring.read(0, self.fd, .{ .buffer = page_bytes }, load.offset);
+            sqe.user_data = fmt.page_size;
+        }
+        const submitted = try self.ring.submit_and_wait(@intCast(load_count));
+        if (submitted != load_count) return error.RingSubmitFailed;
+        for (0..load_count) |_| {
+            const cqe = try self.ring.copy_cqe();
+            if (cqe.res < 0 or cqe.res != fmt.page_size) return error.ReadFailed;
+        }
+        if (self.profiling) {
+            self.profile.tree_read_ns += self.profileElapsed(started);
+            self.profile.tree_read_ops += load_count;
+        }
+
+        for (loads[0..load_count], 0..) |load, i| {
+            const page_bytes = buffer[i * fmt.page_size ..][0..fmt.page_size];
+            switch (load.kind) {
+                .branch => {
+                    var page: fmt.BranchPage = undefined;
+                    @memcpy(std.mem.asBytes(&page), page_bytes);
+                    if (self.profiling) self.profile_details.startup_branch_page_reads += 1;
+                    try self.branch_cache.put(load.offset, page);
+                },
+                .leaf => {
+                    var page: fmt.LeafPage = undefined;
+                    @memcpy(std.mem.asBytes(&page), page_bytes);
+                    if (self.profiling) self.profile_details.startup_leaf_page_reads += 1;
+                    try self.leaf_cache.put(load.offset, page);
+                },
+            }
+        }
+    }
+
+    fn reserveMetadataPage(self: *Store, offset: u64) !void {
+        const result = try self.reserved_metadata_pages.getOrPut(offset);
+        if (!result.found_existing) try self.buddy.reserve(offset, 0);
+    }
+
+    fn allocNode(self: *Store, kind: fmt.PageKind) !fmt.NodeRef {
+        switch (kind) {
+            .leaf => {
+                if (self.active_leaf_page != 0) {
+                    if (self.leaf_cache.getPtr(self.active_leaf_page)) |page| {
+                        for (page.data, 0..) |value, slot| {
+                            if (value == 0) return fmt.NodeRef.init(self.active_leaf_page >> 12, @intCast(slot), kind);
+                        }
+                    }
+                }
+                const offset = try self.allocateBlock(0);
+                var page = std.mem.zeroes(fmt.LeafPage);
+                page.header.kind = @backingInt(kind);
+                try self.leaf_cache.put(offset, page);
+                self.active_leaf_page = offset;
+                return fmt.NodeRef.init(offset >> 12, 0, kind);
+            },
+            .branch => {
+                if (self.active_branch_page != 0) {
+                    if (self.branch_cache.getPtr(self.active_branch_page)) |page| {
+                        for (page.child0, 0..) |child0, slot| {
+                            if (child0 == 0 and page.child1[slot] == 0)
+                                return fmt.NodeRef.init(self.active_branch_page >> 12, @intCast(slot), kind);
+                        }
+                    }
+                }
+                const offset = try self.allocateBlock(0);
+                var page = std.mem.zeroes(fmt.BranchPage);
+                page.header.kind = @backingInt(kind);
+                try self.branch_cache.put(offset, page);
+                self.active_branch_page = offset;
+                return fmt.NodeRef.init(offset >> 12, 0, kind);
+            },
+        }
+    }
+    fn freeNode(self: *Store, ref: fmt.NodeRef) !void {
+        const page_offset = ref.pageOffset();
+        switch (ref.pageKind()) {
+            .branch => {
+                const page = self.branch_cache.getPtr(page_offset) orelse return error.CorruptTree;
+                if (page.child0[ref.slot] == 0 and page.child1[ref.slot] == 0) return error.CorruptTree;
+                page.child0[ref.slot] = 0;
+                page.child1[ref.slot] = 0;
+                page.bit_index[ref.slot] = 0;
+                page.header.entry_count -= 1;
+                if (page.header.entry_count == 0) {
+                    _ = self.branch_cache.remove(page_offset);
+                    if (self.active_branch_page == page_offset) self.active_branch_page = 0;
+                    _ = self.reserved_metadata_pages.remove(page_offset);
+                    try self.buddy.release(page_offset, 0);
+                } else {
+                    try self.writePage(ref, std.mem.asBytes(page));
+                }
+            },
+            .leaf => {
+                const page = self.leaf_cache.getPtr(page_offset) orelse return error.CorruptTree;
+                if (page.data[ref.slot] == 0) return error.CorruptTree;
+                page.data[ref.slot] = 0;
+                page.payload_len[ref.slot] = 0;
+                page.header.entry_count -= 1;
+                _ = self.leaf_hashes.remove(ref.raw());
+                if (page.header.entry_count == 0) {
+                    _ = self.leaf_cache.remove(page_offset);
+                    if (self.active_leaf_page == page_offset) self.active_leaf_page = 0;
+                    _ = self.reserved_metadata_pages.remove(page_offset);
+                    try self.buddy.release(page_offset, 0);
+                } else {
+                    try self.writePage(ref, std.mem.asBytes(page));
+                }
+            },
+        }
+    }
+    fn readPayload(self: *Store, ref: fmt.DataRef, len: usize) ![]u8 {
+        const size = try fmt.classSize(ref.size_class);
+        if (len > size) return error.CorruptTree;
+        const allocation_started = self.profileStart();
+        const out = try self.allocator.alloc(u8, len);
+        self.profileDetail(&self.profile_details.get_buffer_alloc_ns, &self.profile_details.get_buffer_alloc_ops, allocation_started);
+        errdefer self.allocator.free(out);
+        const started = self.profileStart();
+        try self.readExact(out, ref.offset());
+        self.profilePayloadRead(started);
+        return out;
+    }
+    fn writePage(self: *Store, ref: fmt.NodeRef, bytes: []const u8) !void {
+        const started = self.profileStart();
+        if (self.batch_mode) {
+            try self.queuePageWrite(ref.pageOffset(), bytes);
+        } else {
+            try self.writeExact(bytes, ref.pageOffset());
+        }
+        self.profileTreeWrite(started);
+        if (ref.pageKind() == .branch and bytes.len == fmt.page_size) {
+            var page: fmt.BranchPage = undefined;
+            const copy_started = self.profileStart();
+            @memcpy(std.mem.asBytes(&page), bytes);
+            self.profileDetail(&self.profile_details.branch_cache_copy_ns, &self.profile_details.branch_cache_copy_ops, copy_started);
+            try self.cacheBranch(ref, page);
+        } else if (ref.pageKind() == .leaf and bytes.len == fmt.page_size) {
+            var page: fmt.LeafPage = undefined;
+            @memcpy(std.mem.asBytes(&page), bytes);
+            try self.leaf_cache.put(ref.pageOffset(), page);
+        }
+    }
+
+    fn cacheBranch(self: *Store, ref: fmt.NodeRef, page: fmt.BranchPage) !void {
+        try self.branch_cache.put(ref.pageOffset(), page);
+    }
+    fn writePayload(self: *Store, bytes: []const u8, offset: u64) !void {
+        const started = self.profileStart();
+        if (self.batch_mode) {
+            try self.pending_payloads.append(self.allocator, .{ .offset = offset, .bytes = bytes });
+        } else {
+            try self.writeExact(bytes, offset);
+        }
+        self.profilePayloadWrite(started);
+    }
+    fn writeHeader(self: *Store) !void {
+        const started = self.profileStart();
+        if (self.batch_mode) {
+            self.pending_header = true;
+        } else {
+            try self.writeExact(std.mem.asBytes(&self.header), 0);
+        }
+        self.profileHeaderWrite(started);
+    }
+
+    fn queuePageWrite(self: *Store, offset: u64, bytes: []const u8) !void {
+        if (bytes.len != fmt.page_size) return error.InvalidPageWriteLength;
+        const result = try self.pending_page_slots.getOrPut(offset);
+        if (result.found_existing) {
+            @memcpy(&self.pending_pages.items[result.value_ptr.*].bytes, bytes);
+            return;
+        }
+        const slot = self.pending_pages.items.len;
+        try self.pending_pages.append(self.allocator, .{ .offset = offset, .bytes = undefined });
+        result.value_ptr.* = slot;
+        @memcpy(&self.pending_pages.items[slot].bytes, bytes);
+    }
+
+    fn submitPendingWrites(self: *Store) !void {
+        const batch_started = self.profileStart();
+        var queued: usize = 0;
+        for (self.pending_payloads.items) |write| {
+            const sqe = try self.ring.write(0, self.fd, write.bytes, write.offset);
+            sqe.user_data = write.bytes.len;
+            queued += 1;
+        }
+        for (self.pending_pages.items) |*write| {
+            const sqe = try self.ring.write(0, self.fd, &write.bytes, write.offset);
+            sqe.user_data = fmt.page_size;
+            queued += 1;
+        }
+        if (self.pending_header) {
+            const header_bytes = std.mem.asBytes(&self.header);
+            const sqe = try self.ring.write(0, self.fd, header_bytes, 0);
+            sqe.user_data = header_bytes.len;
+            sqe.flags |= std.os.linux.IOSQE_IO_DRAIN;
+            queued += 1;
+        }
+        if (queued != 0) {
+            const submitted = try self.ring.submit_and_wait(@intCast(queued));
+            if (submitted != queued) return error.RingSubmitFailed;
+            for (0..queued) |_| {
+                const cqe = try self.ring.copy_cqe();
+                if (cqe.res < 0) return error.WriteFailed;
+                if (cqe.res == 0 or @as(usize, @intCast(cqe.res)) != cqe.user_data)
+                    return error.WriteFailed;
+            }
+        }
+        self.pending_payloads.clearRetainingCapacity();
+        self.pending_pages.clearRetainingCapacity();
+        self.pending_page_slots.clearRetainingCapacity();
+        self.pending_header = false;
+        self.profileDetail(&self.profile_details.write_batch_ns, &self.profile_details.write_batch_ops, batch_started);
+    }
+
+    fn allocateBlock(self: *Store, class: u4) !u64 {
+        const started = self.profileStart();
+        const offset = try self.buddy.allocate(class);
+        if (self.profiling) {
+            self.profile.allocator_ns += self.profileElapsed(started);
+            self.profile.allocator_ops += 1;
+        }
+        return offset;
+    }
+
+    fn profileStart(self: *const Store) i64 {
+        return if (self.profiling) nowNs() else 0;
+    }
+
+    fn readExact(self: *Store, out: []u8, offset: u64) !void {
+        try ringReadExact(&self.ring, self.fd, out, offset);
+    }
+
+    fn writeExact(self: *Store, bytes: []const u8, offset: u64) !void {
+        try ringWriteExact(&self.ring, self.fd, bytes, offset);
+    }
+
+    fn profileElapsed(self: *const Store, started: i64) u64 {
+        return if (self.profiling) @intCast(nowNs() - started) else 0;
+    }
+
+    fn profileHash(self: *Store, started: i64) void {
+        if (!self.profiling) return;
+        self.profile.hash_ns += self.profileElapsed(started);
+        self.profile.hash_ops += 1;
+    }
+
+    fn profileTreeRead(self: *Store, started: i64) void {
+        if (!self.profiling) return;
+        self.profile.tree_read_ns += self.profileElapsed(started);
+        self.profile.tree_read_ops += 1;
+    }
+
+    fn profilePayloadRead(self: *Store, started: i64) void {
+        if (!self.profiling) return;
+        self.profile.payload_read_ns += self.profileElapsed(started);
+        self.profile.payload_read_ops += 1;
+    }
+
+    fn profileTreeWrite(self: *Store, started: i64) void {
+        if (!self.profiling) return;
+        self.profile.tree_write_ns += self.profileElapsed(started);
+        self.profile.tree_write_ops += 1;
+    }
+
+    fn profilePayloadWrite(self: *Store, started: i64) void {
+        if (!self.profiling) return;
+        self.profile.payload_write_ns += self.profileElapsed(started);
+        self.profile.payload_write_ops += 1;
+    }
+
+    fn profileHeaderWrite(self: *Store, started: i64) void {
+        if (!self.profiling) return;
+        self.profile.header_write_ns += self.profileElapsed(started);
+        self.profile.header_write_ops += 1;
+    }
+
+    fn profileDetail(self: *Store, ns: *u64, ops: *u64, started: i64) void {
+        if (!self.profiling) return;
+        ns.* += self.profileElapsed(started);
+        ops.* += 1;
+    }
+};
+
+fn fileSize(fd: c_int) !u64 {
+    const size = lseek(fd, 0, 2);
+    if (size < 0) return error.SeekFailed;
+    return @intCast(size);
+}
+
+fn ringReadExact(ring: *IoUring, fd: c_int, out: []u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < out.len) {
+        _ = try ring.read(0, fd, .{ .buffer = out[done..] }, offset + done);
+        _ = try ring.submit_and_wait(1);
+        const cqe = try ring.copy_cqe();
+        if (cqe.res <= 0) return error.ReadFailed;
+        done += @intCast(cqe.res);
+    }
+}
+
+fn ringWriteExact(ring: *IoUring, fd: c_int, bytes: []const u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        _ = try ring.write(0, fd, bytes[done..], offset + done);
+        _ = try ring.submit_and_wait(1);
+        const cqe = try ring.copy_cqe();
+        if (cqe.res <= 0) return error.WriteFailed;
+        done += @intCast(cqe.res);
+    }
+}
+
+fn readExact(fd: c_int, out: []u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < out.len) {
+        const n = pread(fd, out.ptr + done, out.len - done, @intCast(offset + done));
+        if (n <= 0) return error.ReadFailed;
+        done += @intCast(n);
+    }
+}
+fn writeExact(fd: c_int, bytes: []const u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = pwrite(fd, bytes.ptr + done, bytes.len - done, @intCast(offset + done));
+        if (n <= 0) return error.WriteFailed;
+        done += @intCast(n);
+    }
+}
+
+test "put get delete and reopen" {
+    var name = "/tmp/buddy-mvp-XXXXXX".* ++ [_:0]u8{0};
+    const tmp_fd = mkstemp(&name);
+    try std.testing.expect(tmp_fd >= 0);
+    _ = close(tmp_fd);
+    defer _ = unlink(&name);
+    {
+        var store = try Store.openFile(std.testing.allocator, &name, 2);
+        defer store.deinit();
+        const block = try randomBlock(std.testing.allocator, 4096, 1);
+        defer std.testing.allocator.free(block);
+        const digest = try store.put(block);
+        try std.testing.expect(store.has(digest));
+        const got = (try store.get(digest)).?;
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualSlices(u8, block, got);
+        try store.flush();
+    }
+    {
+        var store = try Store.openFile(std.testing.allocator, &name, 2);
+        defer store.deinit();
+        const block = try randomBlock(std.testing.allocator, 4096, 1);
+        defer std.testing.allocator.free(block);
+        const digest = fmt.hash(block);
+        const got = (try store.get(digest)).?;
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualSlices(u8, block, got);
+        try std.testing.expect(try store.delete(digest));
+        try std.testing.expect(!(try store.delete(digest)));
+        try store.flush();
+    }
+}
+
+test "batched blocks survive close and reopen" {
+    var name = "/tmp/buddy-roundtrip-XXXXXX".* ++ [_:0]u8{0};
+    const tmp_fd = mkstemp(&name);
+    try std.testing.expect(tmp_fd >= 0);
+    _ = close(tmp_fd);
+    defer _ = unlink(&name);
+
+    const count = 64;
+    const block_size = 4096;
+    const payloads = try std.testing.allocator.alloc([]const u8, count);
+    defer std.testing.allocator.free(payloads);
+    const outputs = try std.testing.allocator.alloc([]u8, count);
+    defer std.testing.allocator.free(outputs);
+    const digests = try std.testing.allocator.alloc([32]u8, count);
+    defer std.testing.allocator.free(digests);
+    const data = try std.testing.allocator.alloc(u8, count * block_size);
+    defer std.testing.allocator.free(data);
+    const readback = try std.testing.allocator.alloc(u8, count * block_size);
+    defer std.testing.allocator.free(readback);
+
+    for (0..count) |i| {
+        const start = i * block_size;
+        const block = data[start .. start + block_size];
+        const generated = try randomBlock(std.testing.allocator, block_size, i + 1);
+        defer std.testing.allocator.free(generated);
+        @memcpy(block, generated);
+        payloads[i] = block;
+        outputs[i] = readback[start .. start + block_size];
+        digests[i] = fmt.hash(block);
+    }
+
+    {
+        var store = try Store.openFile(std.testing.allocator, &name, 8);
+        try store.putMany(payloads, digests);
+        try store.flush();
+        store.deinit();
+    }
+
+    {
+        var store = try Store.openFile(std.testing.allocator, &name, 8);
+        defer store.deinit();
+        try store.getMany(digests, outputs);
+        try std.testing.expectEqualSlices(u8, data, readback);
+    }
+}
+
+test "packed Patricia pages, full 4 KiB blocks, deletion, reopen and growth" {
+    var name = "/tmp/buddy-mvp-XXXXXX".* ++ [_:0]u8{0};
+    const tmp_fd = mkstemp(&name);
+    try std.testing.expect(tmp_fd >= 0);
+    _ = close(tmp_fd);
+    defer _ = unlink(&name);
+    var store = try Store.openFile(std.testing.allocator, &name, 8);
+    const digests = try std.testing.allocator.alloc([32]u8, 700);
+    defer std.testing.allocator.free(digests);
+    for (digests, 0..) |*digest, i| {
+        const data = try randomBlock(std.testing.allocator, 4096, i + 2);
+        defer std.testing.allocator.free(data);
+        digest.* = try store.put(data);
+    }
+    for (digests, 0..) |digest, i| {
+        const data = (try store.get(digest)).?;
+        defer std.testing.allocator.free(data);
+        const expected = try randomBlock(std.testing.allocator, 4096, i + 2);
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualSlices(u8, expected, data);
+    }
+    for (digests, 0..) |digest, i| if (i % 2 == 0) {
+        try std.testing.expect(try store.delete(digest));
+    };
+    const replacement = try randomBlock(std.testing.allocator, 4096, 1000);
+    defer std.testing.allocator.free(replacement);
+    _ = try store.put(replacement);
+    try store.grow(1);
+    try store.flush();
+    store.deinit();
+    store = try Store.openFile(std.testing.allocator, &name, 8);
+    defer store.deinit();
+    for (digests, 0..) |digest, i| try std.testing.expectEqual(i % 2 == 1, store.has(digest));
+}
+
+test "generated data workload benchmark" {
+    var name = "/tmp/buddy-bench-XXXXXX".* ++ [_:0]u8{0};
+    const tmp_fd = mkstemp(&name);
+    try std.testing.expect(tmp_fd >= 0);
+    _ = close(tmp_fd);
+    defer _ = unlink(&name);
+    var store = try Store.openFile(std.testing.allocator, &name, 8);
+    defer store.deinit();
+    const count = 129;
+    const digests = try std.testing.allocator.alloc([32]u8, count);
+    defer std.testing.allocator.free(digests);
+    const class_counts = [_]usize{ 64, 32, 16, 8, 4, 2, 1, 1, 1 };
+    var t0 = nowNs();
+    var item: usize = 0;
+    for (class_counts, 0..) |amount, class| {
+        const size: usize = @intCast(try fmt.classSize(@intCast(class)));
+        for (0..amount) |ordinal| {
+            const payload = try randomBlock(std.testing.allocator, size, item + ordinal * 1000 + 1);
+            defer std.testing.allocator.free(payload);
+            digests[item] = try store.put(payload);
+            item += 1;
+        }
+    }
+    const put_ns = nowNs() - t0;
+    t0 = nowNs();
+    for (digests) |digest| {
+        const got = (try store.get(digest)).?;
+        defer std.testing.allocator.free(got);
+    }
+    const get_ns = nowNs() - t0;
+    t0 = nowNs();
+    for (digests) |digest| try std.testing.expect(try store.delete(digest));
+    const delete_ns = nowNs() - t0;
+    try store.flush();
+    t0 = nowNs();
+    store.deinit();
+    store = try Store.openFile(std.testing.allocator, &name, 4);
+    const reopen_ns = nowNs() - t0;
+    // Keep timings live for optimization/debug builds without writing into the
+    // build runner's test protocol stream.
+    std.mem.doNotOptimizeAway(put_ns);
+    std.mem.doNotOptimizeAway(get_ns);
+    std.mem.doNotOptimizeAway(delete_ns);
+    std.mem.doNotOptimizeAway(reopen_ns);
+}
+
+test "hash mismatch blocks reads and deletion" {
+    var name = "/tmp/buddy-corrupt-XXXXXX".* ++ [_:0]u8{0};
+    const tmp_fd = mkstemp(&name);
+    try std.testing.expect(tmp_fd >= 0);
+    _ = close(tmp_fd);
+    defer _ = unlink(&name);
+    var store = try Store.openFile(std.testing.allocator, &name, 1);
+    defer store.deinit();
+    const payload = try randomBlock(std.testing.allocator, 4096, 71);
+    defer std.testing.allocator.free(payload);
+    const digest = try store.put(payload);
+    const data_ref = store.index.get(digest).?;
+    const changed: [1]u8 = .{'X'};
+    try writeExact(store.fd, &changed, data_ref.offset());
+    try std.testing.expectError(error.IntegrityError, store.get(digest));
+    try std.testing.expectError(error.IntegrityError, store.delete(digest));
+    try std.testing.expect(store.has(digest));
+}
+
+test "only complete allocator-sized blocks are accepted" {
+    var name = "/tmp/buddy-size-XXXXXX".* ++ [_:0]u8{0};
+    const tmp_fd = mkstemp(&name);
+    try std.testing.expect(tmp_fd >= 0);
+    _ = close(tmp_fd);
+    defer _ = unlink(&name);
+    var store = try Store.openFile(std.testing.allocator, &name, 1);
+    defer store.deinit();
+    const bad = try std.testing.allocator.alloc(u8, 4095);
+    defer std.testing.allocator.free(bad);
+    try std.testing.expectError(error.InvalidBlockSize, store.put(bad));
+}
+
+fn nowNs() i64 {
+    var ts: Timespec = undefined;
+    _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
+    return ts.sec * 1_000_000_000 + ts.nsec;
+}
+
+fn randomBlock(allocator: std.mem.Allocator, size: usize, seed: usize) ![]u8 {
+    const block = try allocator.alloc(u8, size);
+    var state: u64 = @intCast(seed +% 0x9e3779b9);
+    for (block) |*byte| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        byte.* = @truncate(state >> 24);
+    }
+    return block;
+}

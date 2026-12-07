@@ -1,0 +1,64 @@
+const std = @import("std");
+const blocks = @import("../storage/blocks.zig");
+const Error = @import("../errors.zig").Error;
+const Hash = blocks.Hash;
+
+const name = "catalog.head";
+const lock_name = "catalog.lock";
+const payload_size = 4 + @sizeOf(Hash);
+const record_size = payload_size + @sizeOf(Hash);
+
+/// The directory belongs to one block store. Keep it open while using Head.
+pub const Head = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+
+    pub fn read(self: Head) Error!?Hash {
+        const file = self.dir.openFile(self.io, name, .{}) catch |failure| switch (failure) {
+            error.FileNotFound => return null,
+            else => return error.StorageFailure,
+        };
+        defer file.close(self.io);
+        var bytes: [record_size + 1]u8 = undefined;
+        const count = file.readPositionalAll(self.io, &bytes, 0) catch return error.StorageFailure;
+        if (count != record_size or !std.mem.eql(u8, bytes[0..4], "BHC1")) return error.BadFormat;
+        var checksum: Hash = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes[0..payload_size], &checksum, .{});
+        if (!std.mem.eql(u8, &checksum, bytes[payload_size..record_size])) return error.BadFormat;
+        return bytes[4..payload_size].*;
+    }
+
+    /// Call after flushing every block referenced by replacement.
+    pub fn publish(self: Head, expected: ?Hash, replacement: Hash) Error!void {
+        const locked = self.dir.createFile(self.io, lock_name, .{ .truncate = false, .lock = .exclusive }) catch return error.StorageFailure;
+        defer locked.close(self.io);
+        if (!equal(try self.read(), expected)) return error.Conflict;
+
+        // Open a real directory descriptor for the final fsync, including
+        // when the caller supplied cwd() or a non-iterable directory.
+        const dir = self.dir.openDir(self.io, ".", .{ .iterate = true }) catch return error.StorageFailure;
+        defer dir.close(self.io);
+        var staging = dir.createFileAtomic(self.io, name, .{ .replace = true }) catch return error.StorageFailure;
+        defer staging.deinit(self.io);
+        var bytes: [record_size]u8 = undefined;
+        @memcpy(bytes[0..4], "BHC1");
+        @memcpy(bytes[4..payload_size], &replacement);
+        std.crypto.hash.sha2.Sha256.hash(bytes[0..payload_size], bytes[payload_size..record_size], .{});
+        staging.file.writeStreamingAll(self.io, &bytes) catch return error.StorageFailure;
+        staging.file.sync(self.io) catch return error.StorageFailure;
+        staging.replace(self.io) catch |failure| switch (failure) {
+            error.Canceled => return error.CommitUncertain,
+            else => return error.StorageFailure,
+        };
+        const directory: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+        directory.sync(self.io) catch return error.CommitUncertain;
+    }
+};
+
+fn equal(a: ?Hash, b: ?Hash) bool {
+    if (a) |left| {
+        if (b) |right| return std.mem.eql(u8, &left, &right);
+        return false;
+    }
+    return b == null;
+}

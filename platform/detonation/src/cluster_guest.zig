@@ -1,0 +1,364 @@
+//! Fixed three-node acceptance workload for VSR, QUIC and Behemoth KV.
+const std = @import("std");
+const vsr = @import("vsr");
+const kv = @import("replicated_kv.zig");
+const ptah = @import("ptah.zig");
+const rt = @import("rutineset");
+const Disk = @import("disk-client").Disk;
+
+pub const enabled = true;
+pub const replicas = 3;
+pub const managed_set = ptah.set_id;
+pub const wire_limit = vsr.constants.message_size_max;
+pub const WireSend = *const fn (index: u8, channel: u2, bytes: []const u8) void;
+
+const embedded = vsr.embedded;
+const cluster_id = 0x4445544f4e4154494f4e;
+const client_prefix: u128 = 0x44545600000000000000000000000000;
+const client_mask: u128 = 0xffff_ff00_0000_0000_0000_0000_0000_00ff;
+const control = 0;
+const header_size = 4096;
+const protocol_size = 64 * 1024 * 1024;
+const kv_size = 16 * 1024 * 1024;
+const disk_magic = "DTVSR001";
+const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
+
+var disk: Disk = undefined;
+var volume: Region = undefined;
+var state: kv.State = undefined;
+var allocator: std.mem.Allocator = undefined;
+var heap: std.heap.FixedBufferAllocator = undefined;
+var node: embedded.Node = undefined;
+var pool: vsr.message_pool.MessagePool = undefined;
+var client: embedded.Client = undefined;
+var index: u8 = undefined;
+var wire_send: WireSend = undefined;
+var clock_ns: u64 = 0;
+var wall_ns: u64 = 0;
+var next_tick: u64 = 0;
+var registered = false;
+var step: enum { register_pending, registering, first, wait_view, second, reading, done } = .register_pending;
+var client_commit: u64 = 0;
+var first_view: ?u32 = null;
+var seen: u64 = 0;
+var loopback: vsr.stdx.RingBufferType(Packet, .{ .array = 32 }) = .init();
+
+const Packet = struct { client: bool, bytes: []u8 };
+const Region = struct {
+    device: @import("revolution-abi").storage.SectorDevice,
+    base: u64,
+    fn interface(self: *Region) embedded.Device {
+        return .{ .context = self, .read = read, .write = write, .flush = flush };
+    }
+    fn read(context: *anyopaque, offset: u64, bytes: []u8) !void {
+        const self: *Region = @ptrCast(@alignCast(context));
+        try self.device.read(self.device.context, self.base + offset, bytes);
+    }
+    fn write(context: *anyopaque, offset: u64, bytes: []const u8) !void {
+        const self: *Region = @ptrCast(@alignCast(context));
+        try self.device.write(self.device.context, self.base + offset, bytes);
+    }
+    fn flush(context: *anyopaque) !void {
+        const self: *Region = @ptrCast(@alignCast(context));
+        try self.device.flush(self.device.context);
+    }
+};
+
+pub fn init(options: struct {
+    index: u8,
+    nonce: u128,
+    epoch: u64,
+    now: u64,
+    driver: @import("disk-client").Driver,
+    disk_offset: u64,
+    memory: []u8,
+    send: WireSend,
+    api_test: bool,
+}) !void {
+    index = options.index;
+    wire_send = options.send;
+    testing_ptah = options.api_test;
+    heap = .init(options.memory);
+    allocator = heap.allocator();
+    disk = .{ .driver = options.driver, .base = options.disk_offset };
+    try disk.initialize();
+    const device = disk.device();
+    var header: [header_size]u8 = undefined;
+    try device.read(device.context, 0, &header);
+    const fresh = for (header) |byte| {
+        if (byte != 0) break false;
+    } else true;
+    reopened = !fresh;
+    if (!fresh and (!std.mem.eql(u8, header[0..8], disk_magic) or header[8] != index))
+        return error.UnexpectedReplicaDisk;
+
+    const time: vsr.stdx.Time = .{
+        .context = @constCast(&{}),
+        .vtable = &.{ .monotonic = monotonic, .realtime = realtime },
+    };
+    wall_ns = options.epoch;
+    clock_ns = options.now;
+    volume = .{ .device = device, .base = header_size };
+    try state.open(.{
+        .device = device,
+        .base = header_size + protocol_size,
+        .size = kv_size,
+        .allocator = allocator,
+    });
+    try node.open(allocator, .{
+        .cluster = cluster_id,
+        .count = replicas,
+        .index = index,
+        .nonce = options.nonce,
+        .format = fresh,
+        .storage = .{ .device = volume.interface(), .size = protocol_size },
+        .clock = time,
+        .transport = .{ .context = @constCast(&{}), .send = onSend },
+        .application = state.application(),
+    });
+    if (fresh) {
+        @memcpy(header[0..8], disk_magic);
+        header[8] = index;
+        try device.write(device.context, 0, &header);
+        try device.flush(device.context);
+    }
+    {
+        pool = try vsr.message_pool.MessagePool.init(allocator, .client);
+        client = try embedded.Client.init(allocator, time, &pool, .{
+            .cluster = cluster_id,
+            .id = client_prefix | (options.nonce & ~client_mask) | index,
+            .replica_count = replicas,
+            .aof_recovery = false,
+            .message_bus_options = .{ .context = @constCast(&{}), .send = onSend },
+        });
+    }
+    std.log.warn("KV REPLICA READY index={} reopened={} op={}", .{ index, !fresh, state.operation() });
+}
+
+fn monotonic(_: *anyopaque) vsr.stdx.Instant {
+    return .{ .ns = clock_ns };
+}
+fn realtime(_: *anyopaque) vsr.stdx.InstantUnix {
+    return .{ .ns = wall_ns + clock_ns };
+}
+
+fn onSend(_: *anyopaque, destination: embedded.Transport.Destination, bytes: []const u8) void {
+    const remote = switch (destination) {
+        .replica => |peer| peer,
+        .client => |id| if (id & (client_mask & ~@as(u128, 0xff)) == client_prefix and @as(u8, @truncate(id)) < replicas) @as(u8, @truncate(id)) else return,
+    };
+    const to_client = destination == .client;
+    if (remote != index) {
+        wire_send(remote, @intFromBool(to_client), bytes);
+        return;
+    }
+    if (loopback.full()) return;
+    const copy = allocator.dupe(u8, bytes) catch return;
+    loopback.push_assume_capacity(.{ .client = to_client, .bytes = copy });
+}
+
+pub fn receive(to_client: bool, bytes: []const u8) void {
+    if (to_client) {
+        client.message_bus.receive(bytes);
+    } else {
+        node.replica.message_bus.receive(bytes);
+    }
+}
+
+pub fn tick(now: u64) !void {
+    clock_ns = now;
+    if (now < next_tick) return;
+    next_tick = now + tick_ns;
+    node.tick();
+
+    client.tick();
+    if (step == .register_pending and node.replica.status == .normal and node.replica.clock.realtime_synchronized() != null) {
+        client.register(onRegister, 0);
+        step = .registering;
+    }
+    if (index == control and !testing_ptah and pending_api == null) {
+        switch (step) {
+            .register_pending => {},
+            .registering => if (registered) {
+                try embedded.request(&client, onReply, 0, &.{ @backingInt(kv.Command.put), 1, 0, 'k', 'a' });
+                step = .first;
+            },
+            .first => if (client_commit != 0) {
+                first_view = client.view;
+                std.log.warn("KV CLIENT COMMIT value=a op={} primary={}", .{
+                    client_commit, node.replica.primary_index(first_view.?),
+                });
+                client_commit = 0;
+                step = .wait_view;
+            },
+            .wait_view => if (node.replica.status == .normal and node.replica.view > first_view.?) {
+                try embedded.request(&client, onReply, 0, &.{ @backingInt(kv.Command.put), 1, 0, 'k', 'b' });
+                step = .second;
+            },
+            .second => if (client_commit != 0) {
+                std.log.warn("KV CLIENT COMMIT value=b op={} primary={}", .{
+                    client_commit, node.replica.primary_index(client.view),
+                });
+                client_commit = 0;
+                try embedded.request(&client, onReply, 0, &.{ @backingInt(kv.Command.get), 1, 0, 'k' });
+                step = .reading;
+            },
+            .reading => if (client_commit != 0 and state.operation() >= client_commit) {
+                const value = (try state.get(allocator, "k")) orelse return error.MissingValue;
+                defer allocator.free(value);
+                if (!std.mem.eql(u8, value, "b")) return error.UnexpectedValue;
+                std.log.warn("KV CLIENT GET value=b op={}", .{client_commit});
+                step = .done;
+            },
+            .done => {},
+        }
+    }
+
+    const pending = loopback.count;
+    for (0..pending) |_| {
+        const packet = loopback.pop().?;
+        receive(packet.client, packet.bytes);
+        allocator.free(packet.bytes);
+    }
+    if (state.operation() > seen) {
+        if (state.get(allocator, "k") catch null) |value| {
+            defer allocator.free(value);
+            if (value.len == 1) {
+                std.log.warn("KV APPLIED index={} value={c} op={}", .{ index, value[0], state.operation() });
+                seen = state.operation();
+            }
+        }
+    }
+}
+
+fn onRegister(_: u128, _: *const vsr.RegisterResult) void {
+    registered = true;
+}
+fn onReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
+    const op = if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0;
+    if (token == recovery_token) {
+        recovery_op = op;
+        recovery_requested = false;
+        return;
+    }
+    if (pending_api) |*pending| {
+        pending.commit = op;
+    } else {
+        client_commit = op;
+    }
+}
+
+const ApiRequest = struct { peer: u8, request: ptah.Request, commit: ?u64 = null };
+var queued_api: ?ApiRequest = null;
+var pending_api: ?ApiRequest = null;
+var seen_assignment: ?u64 = null;
+var testing_ptah = false;
+var api_phase: u8 = 0;
+var api_retry_at: u64 = 0;
+var ptah_agent: ptah.Agent = .{};
+var reopened = false;
+var recovery_requested = false;
+var recovery_op: u64 = 0;
+const recovery_token = 1;
+
+pub fn receiveApi(peer: u8, bytes: []const u8) void {
+    const decoded = ptah.decode(bytes) catch return;
+    if (decoded.kind == .request) {
+        if (queued_api == null and pending_api == null)
+            queued_api = .{ .peer = peer, .request = decoded.request };
+    } else if (testing_ptah) {
+        testResponse(peer, decoded.request, decoded.value);
+    }
+}
+
+fn sendApi(peer: u8, kind: @import("quic-codec").envelope.Kind, request: ptah.Request, value: u8) void {
+    var buffer: [536]u8 = undefined;
+    const bytes = ptah.encode(&buffer, kind, request.method, &request.id, value) catch unreachable;
+    wire_send(peer, 2, bytes);
+}
+
+pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (ptah_agent.observe(message)) return;
+    if (seen_assignment != state.operation()) {
+        const key = ptah.assignmentKey(index);
+        const value = state.get(allocator, &key) catch return;
+        defer if (value) |data| allocator.free(data);
+        const desired = if (value) |data| std.mem.eql(u8, data, &.{1}) else false;
+        if (desired and reopened and (recovery_op == 0 or state.operation() < recovery_op)) {
+            if (recovery_op == 0 and !recovery_requested and registered and client.request_inflight == null) {
+                embedded.request(&client, onReply, recovery_token, &(.{ @backingInt(kv.Command.get), key.len, 0 } ++ key)) catch return;
+                recovery_requested = true;
+            }
+            return;
+        }
+        const changed = ptah_agent.reconcile(context, desired) catch |err| switch (err) {
+            error.Busy => return,
+            else => return err,
+        };
+        if (changed) std.log.warn("PTAH node={} set={} running={}", .{ index, managed_set, desired });
+        seen_assignment = state.operation();
+    }
+
+    if (pending_api) |pending| {
+        if (pending.commit) |op| {
+            if (op == 0 or (state.operation() >= op and (pending.request.method != .deploy or ptah_agent.ready))) {
+                const desired = pending.request.method == .deploy;
+                const running = context.isRunning(managed_set);
+                const code: ptah.Response = if (op == 0 or desired != running) .unavailable else if (running) .running else .stopped;
+                sendApi(pending.peer, .response, pending.request, @backingInt(code));
+                pending_api = null;
+            }
+        }
+    }
+    if (queued_api) |request| {
+        if (request.request.method == .status) {
+            const result: ptah.Response = if (context.isRunning(managed_set)) .running else .stopped;
+            const flags: u8 = if (reopened) ptah.reopened_flag else 0;
+            sendApi(request.peer, .response, request.request, @backingInt(result) | flags);
+            queued_api = null;
+        } else if (registered and client.request_inflight == null and pending_api == null) {
+            const key = ptah.assignmentKey(index);
+            const value: u8 = @intFromBool(request.request.method == .deploy);
+            embedded.request(&client, onReply, 0, &(.{ @backingInt(kv.Command.put), key.len, 0 } ++ key ++ .{value})) catch return;
+            pending_api = request;
+            queued_api = null;
+        }
+    }
+    if (testing_ptah) testTick();
+}
+
+pub const handleWorker = ptah.handleWorker;
+
+fn testRequest() ?struct { destination: u8, method: ptah.Method, expected: ptah.Response } {
+    return switch (index) {
+        0 => switch (api_phase) {
+            0 => .{ .destination = 1, .method = .status, .expected = .stopped },
+            1 => .{ .destination = 2, .method = .deploy, .expected = .running },
+            2 => .{ .destination = 2, .method = .status, .expected = .running },
+            3 => .{ .destination = 2, .method = .stop, .expected = .stopped },
+            4 => .{ .destination = 2, .method = .status, .expected = .stopped },
+            else => null,
+        },
+        1 => if (api_phase == 0) .{ .destination = 0, .method = .status, .expected = .stopped } else null,
+        else => null,
+    };
+}
+
+fn testTick() void {
+    const request = testRequest() orelse return;
+    if (clock_ns < api_retry_at) return;
+    api_retry_at = clock_ns + std.time.ns_per_s;
+    const id: [8]u8 = .{ index, api_phase, 0, 0, 0, 0, 0, 0 };
+    sendApi(request.destination, .request, .{ .method = request.method, .id = id }, 0);
+}
+
+fn testResponse(peer: u8, request: ptah.Request, value: u8) void {
+    const expected = testRequest() orelse return;
+    if (peer != expected.destination or request.method != expected.method or request.id[0] != index or
+        request.id[1] != api_phase or value & ~ptah.reopened_flag != @backingInt(expected.expected)) return;
+    if (index == 0 and api_phase == 1) std.log.warn("PTAH DEPLOY COMMITTED node=2", .{});
+    if (index == 0 and api_phase == 2 and value & ptah.reopened_flag == 0) return;
+    api_phase += 1;
+    api_retry_at = 0;
+    if (testRequest() == null) std.log.warn("PTAH API PASS node={}", .{index});
+}

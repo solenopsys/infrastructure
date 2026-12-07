@@ -1,0 +1,12 @@
+.{
+    .name = .revolution,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xb53301ee80a383f7,
+    .dependencies = .{
+        .buddy = .{ .path = "../buddy" },
+        .abi = .{ .path = "../../libs/revolution-abi" },
+        .sql = .{ .path = "../../libs/sql" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "programs", "tools" },
+}

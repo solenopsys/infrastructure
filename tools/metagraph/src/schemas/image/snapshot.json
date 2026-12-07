@@ -1,0 +1,7 @@
+{
+  "name": "scb.fs.snapshot",
+  "version": 1,
+  "fields": {
+    "root": { "ref": "./directory.json" }
+  }
+}

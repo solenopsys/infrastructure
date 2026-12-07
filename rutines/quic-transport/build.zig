@@ -1,0 +1,70 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const host_sockets = b.option(bool, "host-sockets", "Build the legacy socket RPC API") orelse false;
+    const wt = b.dependency("wt", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const revolution = b.dependency("revolution", .{});
+    const codec = b.addModule("quic-codec", .{
+        .root_source_file = b.path("src/codec.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const routine = b.addModule("quic-routine", .{
+        .root_source_file = b.path("src/routine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "wt-core", .module = wt.module("wt-core") },
+            .{ .name = "rutineset", .module = revolution.module("rutineset") },
+        },
+    });
+
+    const native_check = b.createModule(.{
+        .root_source_file = b.path("src/routine_check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quic-routine", .module = routine }},
+    });
+    const check_step = b.step("check", "Compile the QUIC routine");
+    check_step.dependOn(&b.addObject(.{ .name = "quic_routine_check", .root_module = native_check }).step);
+
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/routine_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quic-routine", .module = routine },
+            .{ .name = "wt-test-platform", .module = wt.module("wt-test-platform") },
+            .{ .name = "rutineset", .module = revolution.module("rutineset") },
+        },
+    }) });
+    b.step("test", "Run the QUIC IPC tests").dependOn(&b.addRunArtifact(tests).step);
+
+    if (!host_sockets) return;
+    const module = b.addModule("quic-transport", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const wt_host = b.lazyDependency("wt_host", .{ .target = target, .optimize = optimize }) orelse return;
+    module.addImport("wt", wt_host.module("wt"));
+    module.addImport("quic-codec", codec);
+    const lib = b.addLibrary(.{
+        .name = "quic_transport",
+        .linkage = .static,
+        .root_module = module,
+    });
+    b.installArtifact(lib);
+    const check = b.createModule(.{
+        .root_source_file = b.path("src/compile_check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check.addImport("quic-transport", module);
+    check_step.dependOn(&b.addObject(.{ .name = "quic_transport_check", .root_module = check }).step);
+}
