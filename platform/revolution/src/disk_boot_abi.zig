@@ -3,7 +3,7 @@ const abi = @import("revolution-abi");
 pub const magic = "RVBUDDY1".*;
 pub const address: usize = 0x4280_0000;
 pub const max_images = 16;
-pub const cluster_heap_size = 64 * 1024 * 1024;
+pub const mib = 1024 * 1024;
 pub const Hash = [32]u8;
 
 pub const Record = extern struct {
@@ -12,7 +12,15 @@ pub const Record = extern struct {
     size: u32,
     kind: enum(u32) { kernel = 1, owner = 2, routine = 3, disk_driver = 4, network_driver = 5, _ },
     member: abi.rutine_set.Member,
-    reserved: u32,
+    set_id: abi.rutine_set.Id,
+    reserved: u16,
+};
+
+pub const Options = packed struct(u32) {
+    probe_storage: bool = false,
+    reserved_low: u7 = 0,
+    application_heap_mib: u8 = 0,
+    reserved_high: u16 = 0,
 };
 
 pub const Manifest = extern struct {
@@ -20,7 +28,7 @@ pub const Manifest = extern struct {
     entry: u64,
     kernel_end: u64,
     count: u32,
-    reserved: u32,
+    options: Options,
     records: [max_images]Record,
 };
 
@@ -28,6 +36,7 @@ pub const Image = extern struct {
     address: usize = 0,
     size: usize = 0,
     member: abi.rutine_set.Member = .{},
+    set_id: abi.rutine_set.Id = 0,
 };
 pub const Handoff = extern struct {
     magic: [8]u8,
@@ -35,25 +44,22 @@ pub const Handoff = extern struct {
     images: [max_images]Image,
     disk_driver: Image = .{},
     scratch_lba: u32 = 0,
+    options: Options = .{},
     network_driver: Image = .{},
-    node_config: [48]u8 = @splat(0),
-    cluster_heap: Image = .{},
+    application_config: [48]u8 = @splat(0),
+    application_heap: Image = .{},
 };
 
 pub const ProgramEntry = abi.rutine.LegacyEntry;
-pub const RoutineImage = extern struct {
-    entry: ProgramEntry,
-    member: abi.rutine_set.Member,
-};
+pub const RoutineImage = abi.rutine_set.Image;
 
 pub const OwnerContext = extern struct {
     routines: [max_images - 1]RoutineImage,
     count: usize,
     cpu_count: u8,
-    cluster: bool,
-    disk_driver: ?ProgramEntry,
-    scratch_lba: u32,
+    execution_delegated: bool,
     output: [256]u8,
+    report: *const fn ([*]const u8, usize) callconv(.c) void,
 };
 
 pub fn mcbMemorySize(image: []const u8) ?usize {
@@ -68,6 +74,6 @@ pub fn mcbMemorySize(image: []const u8) ?usize {
 }
 
 comptime {
-    if (@sizeOf(Record) != 56 or @offsetOf(Manifest, "records") != 32)
+    if (@sizeOf(Record) != 56 or @offsetOf(Record, "set_id") != 52 or @offsetOf(Manifest, "records") != 32)
         @compileError("disk manifest wire format changed");
 }

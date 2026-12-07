@@ -16,14 +16,14 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "vsr", .module = vsr.module("vsr") },
                 .{ .name = "behemoth", .module = behemoth.module("behemoth") },
+                .{ .name = "block-store", .module = revolution.module("block-store") },
                 .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
                 .{ .name = "revolution-abi", .module = shared },
             },
         }) });
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
     }
-    const disk_revolution = b.dependency("revolution", .{ .@"baremetal-arch" = .aarch64 });
-    addDiskBoot(b, disk_revolution, false);
+    addDiskBoot(b, revolution, false);
     const runtime = revolution.module("rutineset");
     const app = b.addModule("detonation", .{
         .root_source_file = b.path("src/root.zig"),
@@ -58,9 +58,9 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "rutineset", .module = runtime },
                     .{ .name = "vsr", .module = vsr.module("vsr") },
                     .{ .name = "behemoth", .module = behemoth.module("behemoth") },
+                    .{ .name = "block-store", .module = revolution.module("block-store") },
                     .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
                     .{ .name = "revolution-abi", .module = shared },
-                    .{ .name = "disk-client", .module = revolution.module("disk-client") },
                     .{ .name = "ipc_abi", .module = runtime.import_table.get("ipc_abi").? },
                 },
             });
@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quic-codec", .module = transport.module("quic-codec") },
                 .{ .name = "wt-core", .module = wt.module("wt-core") },
                 .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
+                .{ .name = "revolution-abi", .module = shared },
                 .{ .name = "cluster-guest", .module = cluster },
             },
         }));
@@ -103,28 +104,16 @@ pub fn build(b: *std.Build) void {
 
 fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) void {
     const kernel = revolution.module("qemu_kernel");
-    const shared = revolution.module("revolution-abi");
-    const abi = b.createModule(.{
-        .root_source_file = revolution.path("src/disk_boot_abi.zig"),
-        .imports = &.{.{ .name = "revolution-abi", .module = shared }},
-    });
-    const runtime = revolution.module("rutineset");
-    const no_quic = b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") });
     const imports: []const std.Build.Module.Import = &.{
-        .{ .name = "disk_boot_abi", .module = abi },
-        .{ .name = "revolution-abi", .module = shared },
-        .{ .name = "rutineset", .module = runtime },
-        .{ .name = "quic-test", .module = no_quic },
-        .{ .name = "storage_abi", .module = revolution.module("qemu_storage_abi") },
-        .{ .name = "ipc_abi", .module = runtime.import_table.get("ipc_abi").? },
+        .{ .name = "rutineset", .module = revolution.module("rutineset") },
+        .{ .name = "quic-test", .module = b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }) },
     };
-    const owner = diskProgram(b, revolution, kernel, "boot-owner", "src/disk_owner.zig", imports, null);
     const pack = b.addSystemCommand(&.{"python3"});
     pack.addFileArg(revolution.path("tools/make_boot_disk.py"));
     pack.addFileArg(revolution.namedLazyPath("disk_boot_writer"));
     pack.addFileArg(revolution.namedLazyPath("disk_boot_efi"));
     pack.addFileArg(revolution.namedLazyPath("qemu_kernel"));
-    pack.addFileArg(owner);
+    pack.addFileArg(revolution.namedLazyPath("disk_boot_owner"));
     const image_name = if (cluster) "detonation-kv.img" else "detonation.img";
     const image = pack.addOutputFileArg(image_name);
     const services = .{
@@ -137,10 +126,16 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
         .{ "scenario-client", 1, 1 },
         .{ "scenario-worker", 2, 0 },
     };
-    inline for (services, 0..) |service, index| {
+    if (cluster) {
+        const options = b.addOptions();
+        options.addOption(usize, "index", 8);
+        const worker = nativeProgram(b, revolution, kernel, "ptah-worker", "src/native_service_entry.zig", imports, options);
+        pack.addPrefixedFileArg("40:40:4=", worker);
+        pack.addPrefixedFileArg("40:41:4=", worker);
+    } else inline for (services, 0..) |service, index| {
         const options = b.addOptions();
         options.addOption(usize, "index", index);
-        const program = diskProgram(b, revolution, kernel, service[0], "src/disk_service.zig", imports, options);
+        const program = nativeProgram(b, revolution, kernel, service[0], "src/native_service_entry.zig", imports, options);
         pack.addPrefixedFileArg(b.fmt("{d}:{d}=", .{ service[1], service[2] }), program);
     }
     pack.addArg("--disk-driver");
@@ -149,7 +144,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
     if (cluster) {
         pack.addArg("--network-driver");
         pack.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));
-        pack.addArgs(&.{ "--data-mib", "96" });
+        pack.addArgs(&.{ "--data-mib", "96", "--heap-mib", "64" });
         const test_cluster = b.addSystemCommand(&.{"python3"});
         test_cluster.addFileArg(b.path("tools/qemu_kv_cluster.py"));
         test_cluster.addFileArg(image);
@@ -192,15 +187,30 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
             test_api.addFileArg(client.getEmittedBin());
             test_api.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
             b.step("qemu-management-test", "Read cluster state over host NRPC and detect stale reports").dependOn(&test_api.step);
+            const test_mosaic = b.addSystemCommand(&.{"python3"});
+            test_mosaic.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+            test_mosaic.addFileInput(b.path("tools/qemu_wt_forward.py"));
+            test_mosaic.addFileArg(image);
+            test_mosaic.addArg("--mosaic");
+            test_mosaic.addFileArg(client.getEmittedBin());
+            test_mosaic.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+            b.step("qemu-mosaic-test", "Verify WT block operations, replication and failover").dependOn(&test_mosaic.step);
         }
         return;
     }
+    pack.addArg("--probe-storage");
     b.step("boot-disk", "Build the Detonation disk with separately packed services").dependOn(&install.step);
 
     const verify = b.addSystemCommand(&.{"python3"});
     verify.addFileArg(revolution.path("tools/qemu_boot_disk_test.py"));
     verify.addFileArg(image);
-    verify.addArg("--detonation");
+    verify.addArgs(&.{
+        "--probe-storage",
+        "--expect",
+        "[microcore] RUTINESET IMAGE CHECK PASS",
+        "--expect",
+        "[microcore] BUDDY DISK BOOT PASS routines=8",
+    });
     if (b.option([]const u8, "aavmf-firmware", "AArch64 UEFI firmware for the boot test")) |firmware| {
         verify.addArg("--firmware");
         verify.addFileArg(.{ .cwd_relative = firmware });
@@ -208,7 +218,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
     b.step("qemu-boot-disk-test", "Cold boot Detonation services from a Buddy disk").dependOn(&verify.step);
 }
 
-fn diskProgram(
+fn nativeProgram(
     b: *std.Build,
     revolution: *std.Build.Dependency,
     kernel: *std.Build.Module,

@@ -40,11 +40,11 @@ def kernel_records(path):
             raise ValueError("kernel segments overlap or cross the boot handoff")
         end = address + memory_size
         for start in range(0, len(data), MAX_BLOCK):
-            records.append((address + start, 1, data[start:start + MAX_BLOCK], 0, 0))
+            records.append((address + start, 1, data[start:start + MAX_BLOCK], 0, 0, 0))
     return entry, end, records
 
 
-def write_buddy(library, container, root, kernel, owner, routines, disk_driver, network_driver):
+def write_buddy(library, container, root, kernel, owner, routines, disk_driver, network_driver, options):
     lib = ctypes.CDLL(str(library.resolve()))
     lib.buddy_store_open.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p)]
     lib.buddy_store_put.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
@@ -67,20 +67,32 @@ def write_buddy(library, container, root, kernel, owner, routines, disk_driver, 
 
     try:
         entry, end, records = kernel_records(kernel)
-        records.append((0, 2, owner.read_bytes(), 0, 0))
+        records.append((0, 2, owner.read_bytes(), 0, 0, 0))
         if disk_driver:
-            records.append((FAT_SIZE // SECTOR, 4, disk_driver.read_bytes(), 0, 0))
+            records.append((FAT_SIZE // SECTOR, 4, disk_driver.read_bytes(), 0, 0, 0))
         if network_driver:
-            records.append((0, 5, network_driver.read_bytes(), 0, 0))
+            records.append((0, 5, network_driver.read_bytes(), 0, 0, 0))
         for argument in routines:
             spec, separator, path = argument.partition("=")
-            endpoint, flags = map(int, spec.split(":")) if separator else (0, 0)
-            records.append((0, 3, Path(path if separator else spec).read_bytes(), endpoint, flags))
+            set_id = 0
+            if separator:
+                fields = [int(field) for field in spec.split(":")]
+                if len(fields) == 3:
+                    set_id, endpoint, flags = fields
+                    if not set_id:
+                        raise ValueError("explicit RutineSet ID must be nonzero")
+                else:
+                    endpoint, flags = fields
+                if not 0 < endpoint <= 65535 or not 0 <= flags <= 7 or not 0 <= set_id <= 65535:
+                    raise ValueError("invalid routine membership")
+            else:
+                endpoint, flags = 0, 0
+            records.append((0, 3, Path(path if separator else spec).read_bytes(), endpoint, flags, set_id))
         if len(records) > MAX_RECORDS:
             raise ValueError("boot graph exceeds the manifest capacity")
-        manifest = struct.pack("<8sQQII", b"RVBUDDY1", entry, end, len(records), 0)
-        for address, kind, data, endpoint, flags in records:
-            manifest += struct.pack("<32sQIIHHI", put(data), address, len(data), kind, endpoint, flags, 0)
+        manifest = struct.pack("<8sQQII", b"RVBUDDY1", entry, end, len(records), options)
+        for address, kind, data, endpoint, flags, set_id in records:
+            manifest += struct.pack("<32sQIIHHHH", put(data), address, len(data), kind, endpoint, flags, set_id, 0)
         manifest = manifest.ljust(32 + 56 * MAX_RECORDS, b"\0")
         root.write_bytes(put(manifest))
         if lib.buddy_store_flush(handle) != 0:
@@ -93,17 +105,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("library", "efi", "kernel", "owner", "output"):
         parser.add_argument(field, type=Path)
-    parser.add_argument("routines", nargs="+", help="MCB paths, optionally prefixed with endpoint:flags=")
+    parser.add_argument("routines", nargs="+", help="MCB paths, optionally prefixed with [set:]endpoint:flags=")
     parser.add_argument("--disk-driver", type=Path)
     parser.add_argument("--network-driver", type=Path)
     parser.add_argument("--data-mib", type=int)
+    parser.add_argument("--heap-mib", type=int, default=0)
+    parser.add_argument("--probe-storage", action="store_true")
     args = parser.parse_args()
+    if not 0 <= args.heap_mib <= 255 or (args.heap_mib and not args.network_driver):
+        parser.error("--heap-mib must be 0–255 and requires --network-driver")
+    if args.probe_storage and not args.disk_driver:
+        parser.error("--probe-storage requires --disk-driver")
+    options = (args.heap_mib << 8) | int(args.probe_storage)
 
     with tempfile.TemporaryDirectory(prefix="revolution-boot-") as workspace:
         directory = Path(workspace)
         container = directory / "PROGRAMS.BDY"
         root = directory / "BOOTROOT.BIN"
-        write_buddy(args.library, container, root, args.kernel, args.owner, args.routines, args.disk_driver, args.network_driver)
+        write_buddy(args.library, container, root, args.kernel, args.owner, args.routines, args.disk_driver, args.network_driver, options)
         image = directory / "revolution.img"
         with image.open("wb") as file:
             file.truncate(FAT_SIZE)

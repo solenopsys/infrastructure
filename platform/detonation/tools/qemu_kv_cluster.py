@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run VSR and Behemoth on three Revolution guests and stop the first primary."""
 
+import base64
 import hashlib
 import json
 import fcntl
@@ -17,7 +18,7 @@ import threading
 import time
 
 
-def verify(template, directory, ptah=False, management=None, serve=False):
+def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
         reservation.bind(("", 0))
         port = reservation.getsockname()[1]
@@ -39,7 +40,7 @@ def verify(template, directory, ptah=False, management=None, serve=False):
         if generation == 0 and (not serve or not disk.exists()):
             shutil.copyfile(template, disk)
         seed = os.urandom(32)
-        mode = b"MGMT0001" if serve else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
+        mode = b"MGMT0001" if serve or mosaic else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
         config.write_bytes(mode + seed + time.time_ns().to_bytes(8, "little"))
         tokens[index] = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
         subprocess.run(["mcopy", "-o", "-i", disk, config, "::/NODECFG.BIN"], check=True)
@@ -121,6 +122,71 @@ def verify(template, directory, ptah=False, management=None, serve=False):
                                 raise RuntimeError("management gateway exited")
                 except KeyboardInterrupt:
                     return
+        if mosaic:
+            def stop(index):
+                _, process = guests.pop(index)
+                process.kill()
+                process.wait(timeout=5)
+
+            with Forward(port) as proxy:
+                def call(method, *args):
+                    for _ in range(8):
+                        result = subprocess.run(
+                            [client, str(proxy.port), ca, "mosaic", method, json.dumps(args)],
+                            capture_output=True, text=True, timeout=16,
+                            env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0]},
+                        )
+                        if result.returncode == 0:
+                            return json.loads(result.stdout)
+                        time.sleep(0.4)
+                    raise RuntimeError(f"Mosaic {method}: {result.stderr}")
+
+                wait_for(lambda: all(any(index == node and "KV REPLICA READY" in line
+                                         for index, _, line in lines) for node in range(3)), "Mosaic nodes")
+                for marker in range(256):
+                    block = bytes([marker]) * 4096
+                    digest = hashlib.sha256(block).digest()
+                    if digest[0] % 3 == 1:
+                        break
+                block_hash = digest.hex()
+                encoded = base64.b64encode(block).decode()
+                assert call("get", block_hash) == {"error": "not_found"}
+                assert call("put", encoded, "4") == {"error": "invalid_arguments"}
+                result = call("put", encoded, "2")
+                assert result["hash"] == block_hash and result["replicas"] == 2 and result["nodes"] == [1, 2], result
+                assert call("put", encoded, "1") == {"error": "replica_conflict"}
+                assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
+                stop(2)
+                time.sleep(5)
+                result = call("stat", block_hash)
+                assert result["degraded"] and result["reachable_replicas"] == 1, result
+                assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
+                start(2, 1)
+                wait_for(lambda: any(index == 2 and generation == 1 and "KV REPLICA READY" in line
+                                     for index, generation, line in lines), "Mosaic disk restart")
+                deadline = time.monotonic() + 30
+                while call("stat", block_hash)["degraded"]:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("Mosaic replica did not return")
+                    time.sleep(1)
+                stop(1)
+                deadline = time.monotonic() + 30
+                while True:
+                    result = call("get", block_hash)
+                    if result == {"hash": block_hash, "data": encoded}:
+                        break
+                    if result != {"error": "unavailable"} or time.monotonic() > deadline:
+                        raise RuntimeError(f"Mosaic read from the restarted disk failed: {result}")
+                deadline = time.monotonic() + 10
+                while not call("stat", block_hash)["degraded"]:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("Mosaic did not detect the second disconnected replica")
+                    time.sleep(1)
+                result = call("repair", block_hash)
+                assert result["nodes"] == [0, 2] and result["replicas"] == 2, result
+                assert call("stat", block_hash)["nodes"] == [0, 2]
+                print("QEMU MOSAIC PASS: WT put/get/stat/repair, VSR placement, failover and replica disk restart", flush=True)
+            return
         if management:
             wait_for(lambda: any("PTAH DEPLOY COMMITTED node=2" in line for _, _, line in lines), "Ptah deploy")
             with Forward(port) as proxy:
@@ -213,7 +279,8 @@ def verify(template, directory, ptah=False, management=None, serve=False):
 
 if __name__ == "__main__":
     ptah = len(sys.argv) == 3 and sys.argv[2] == "--ptah"
-    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] == "--management" else None
+    mosaic = len(sys.argv) == 5 and sys.argv[2] == "--mosaic"
+    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] in ("--management", "--mosaic") else None
     if len(sys.argv) == 5 and sys.argv[2] == "--serve":
         os.umask(0o077)
         directory = Path(sys.argv[3]).resolve()
@@ -229,6 +296,6 @@ if __name__ == "__main__":
                 (directory / "management.json").unlink(missing_ok=True)
         raise SystemExit(0)
     if len(sys.argv) != 2 and not ptah and management is None:
-        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES]")
+        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES]")
     with tempfile.TemporaryDirectory(prefix="detonation-kv-") as directory:
-        verify(Path(sys.argv[1]), Path(directory), ptah, management)
+        verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic)

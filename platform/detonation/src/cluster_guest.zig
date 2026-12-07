@@ -2,10 +2,11 @@
 const std = @import("std");
 const vsr = @import("vsr");
 const kv = @import("replicated_kv.zig");
+const Mosaic = @import("mosaic_controller.zig").Controller;
 const monitor = @import("monitor.zig");
 const ptah = @import("ptah.zig");
 const rt = @import("rutineset");
-const Disk = @import("disk-client").Disk;
+const SectorDevice = @import("revolution-abi").storage.SectorDevice;
 
 pub const enabled = true;
 pub const replicas = 3;
@@ -21,10 +22,12 @@ const control = 0;
 const header_size = 4096;
 const protocol_size = 64 * 1024 * 1024;
 const kv_size = 16 * 1024 * 1024;
+const mosaic_base = header_size + protocol_size + kv_size;
+const data_size = 96 * 1024 * 1024;
 const disk_magic = "DTVSR001";
 const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
 
-var disk: Disk = undefined;
+var mosaic: Mosaic = undefined;
 var volume: Region = undefined;
 var state: kv.State = undefined;
 var allocator: std.mem.Allocator = undefined;
@@ -46,7 +49,7 @@ var loopback: vsr.stdx.RingBufferType(Packet, .{ .array = 32 }) = .init();
 
 const Packet = struct { client: bool, bytes: []u8 };
 const Region = struct {
-    device: @import("revolution-abi").storage.SectorDevice,
+    device: SectorDevice,
     base: u64,
     fn interface(self: *Region) embedded.Device {
         return .{ .context = self, .read = read, .write = write, .flush = flush };
@@ -70,8 +73,7 @@ pub fn init(options: struct {
     nonce: u128,
     epoch: u64,
     now: u64,
-    driver: @import("disk-client").Driver,
-    disk_offset: u64,
+    device: SectorDevice,
     memory: []u8,
     send: WireSend,
     api_test: bool,
@@ -83,9 +85,7 @@ pub fn init(options: struct {
     testing_kv = options.kv_test;
     heap = .init(options.memory);
     allocator = heap.allocator();
-    disk = .{ .driver = options.driver, .base = options.disk_offset };
-    try disk.initialize();
-    const device = disk.device();
+    const device = options.device;
     var header: [header_size]u8 = undefined;
     try device.read(device.context, 0, &header);
     const fresh = for (header) |byte| {
@@ -108,6 +108,15 @@ pub fn init(options: struct {
         .size = kv_size,
         .allocator = allocator,
     });
+    mosaic = .{
+        .index = index,
+        .count = replicas,
+        .store = .{ .device = device, .base = mosaic_base, .size = data_size - mosaic_base },
+        .metadata = &state,
+        .allocator = allocator,
+        .send = wire_send,
+        .submit = submitMosaic,
+    };
     try node.open(allocator, .{
         .cluster = cluster_id,
         .count = replicas,
@@ -179,7 +188,7 @@ pub fn tick(now: u64) !void {
         client.register(onRegister, 0);
         step = .registering;
     }
-    if (index == control and testing_kv and pending_api == null) {
+    if (index == control and testing_kv and pending_api == null and client.request_inflight == null) {
         switch (step) {
             .register_pending => {},
             .registering => if (registered) {
@@ -265,6 +274,23 @@ var reopened = false;
 var recovery_requested = false;
 var recovery_op: u64 = 0;
 const recovery_token = 1;
+const assignment_prefix = kv.config.root_prefix ++ "ptah/";
+const AssignmentKey = [assignment_prefix.len + 1]u8;
+
+fn assignmentKey(node_index: u8) AssignmentKey {
+    return assignment_prefix.* ++ .{node_index};
+}
+
+fn readAssignment(key: AssignmentKey) !bool {
+    if (try state.configuration(&key)) |assignment| {
+        if (try assignment.unsigned("node") != index or try assignment.unsigned("rutineSet") != managed_set)
+            return error.InvalidAssignment;
+        return assignment.boolean("running");
+    }
+    const value = (try state.get(allocator, &ptah.legacyAssignmentKey(index))) orelse return false;
+    defer allocator.free(value);
+    return std.mem.eql(u8, value, &.{1});
+}
 
 pub fn receiveApi(peer: u8, bytes: []const u8) void {
     const decoded = ptah.decode(bytes) catch return;
@@ -285,10 +311,8 @@ fn sendApi(peer: u8, kind: @import("quic-codec").envelope.Kind, request: ptah.Re
 pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
     if (ptah_agent.observe(message)) return;
     if (seen_assignment != state.operation()) {
-        const key = ptah.assignmentKey(index);
-        const value = state.get(allocator, &key) catch return;
-        defer if (value) |data| allocator.free(data);
-        const desired = if (value) |data| std.mem.eql(u8, data, &.{1}) else false;
+        const key = assignmentKey(index);
+        const desired = readAssignment(key) catch return;
         if (desired and reopened and (recovery_op == 0 or state.operation() < recovery_op)) {
             if (recovery_op == 0 and !recovery_requested and registered and client.request_inflight == null) {
                 embedded.request(&client, onReply, recovery_token, &(.{ @backingInt(kv.Command.get), key.len, 0 } ++ key)) catch return;
@@ -323,17 +347,22 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
             sendApi(request.peer, .response, request.request, @backingInt(result) | flags);
             queued_api = null;
         } else if (registered and client.request_inflight == null and pending_api == null) {
-            const key = ptah.assignmentKey(index);
-            const value: u8 = @intFromBool(request.request.method == .deploy);
-            embedded.request(&client, onReply, 0, &(.{ @backingInt(kv.Command.put), key.len, 0 } ++ key ++ .{value})) catch return;
+            const key = assignmentKey(index);
+            var buffer: [96]u8 = undefined;
+            const json = std.fmt.bufPrint(&buffer, "{{\"node\":{d},\"rutineSet\":{d},\"running\":{s}}}", .{
+                index, managed_set, if (request.request.method == .deploy) "true" else "false",
+            }) catch unreachable;
+            var command: [3 + key.len + buffer.len]u8 = undefined;
+            command[0 .. 3 + key.len].* = .{ @backingInt(kv.Command.config_publish), key.len, 0 } ++ key;
+            @memcpy(command[3 + key.len ..][0..json.len], json);
+            embedded.request(&client, onReply, 0, command[0 .. 3 + key.len + json.len]) catch return;
+            if (testing_ptah) std.log.warn("PTAH {s} queued node={}", .{ @tagName(request.request.method), index });
             pending_api = request;
             queued_api = null;
         }
     }
     if (testing_ptah) testTick();
 }
-
-pub const handleWorker = ptah.handleWorker;
 
 fn testRequest() ?struct { destination: u8, method: ptah.Method, expected: ptah.Response } {
     return switch (index) {
@@ -363,7 +392,10 @@ fn testResponse(peer: u8, request: ptah.Request, value: u8) void {
     if (peer != expected.destination or request.method != expected.method or request.id[0] != index or
         request.id[1] != api_phase or value & ~ptah.reopened_flag != @backingInt(expected.expected)) return;
     if (index == 0 and api_phase == 1) std.log.warn("PTAH DEPLOY COMMITTED node=2", .{});
-    if (index == 0 and api_phase == 2 and value & ptah.reopened_flag == 0) return;
+    if (index == 0 and api_phase == 2) {
+        if (value & ptah.reopened_flag == 0) return;
+        std.log.warn("PTAH RECOVERY OBSERVED node={}", .{peer});
+    }
     api_phase += 1;
     api_retry_at = 0;
     if (testRequest() == null) std.log.warn("PTAH API PASS node={}", .{index});
@@ -382,16 +414,44 @@ pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u
     }) orelse return;
     sample.setDesired(managed_set, desired_assignment);
     monitor_samples.record(index, sample, now);
+    const packet = .{@as(u8, 0)} ++ std.mem.asBytes(&sample).*;
     for (0..replicas) |peer| {
-        if (peer != index) wire_send(@intCast(peer), 3, std.mem.asBytes(&sample));
+        if (peer != index) wire_send(@intCast(peer), 3, &packet);
     }
 }
 
-pub fn receiveReport(peer: u8, bytes: []const u8, now: u64) void {
-    const sample = monitor.Report.decode(bytes) orelse return;
+pub fn receiveControl(peer: u8, bytes: []const u8, now: u64) void {
+    if (bytes.len == 0 or bytes[0] != 0) return;
+    const sample = monitor.Report.decode(bytes[1..]) orelse return;
     monitor_samples.record(peer, sample, now);
 }
 
 pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
     try monitor_samples.writeJson(now, writer);
+}
+
+fn submitMosaic(id: u64, command: []const u8) bool {
+    if (!registered or client.request_inflight != null) return false;
+    embedded.request(&client, onMosaicReply, id, command) catch return false;
+    return true;
+}
+
+fn onMosaicReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
+    const op = if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0;
+    mosaic.committed(@intCast(token), op);
+}
+
+pub fn mosaicRequest(id: u64, method: []const u8, body: []const u8, now: u64, writer: *std.Io.Writer) !?[]const u8 {
+    var reachable: u8 = @as(u8, 1) << @as(u3, @intCast(index));
+    for (monitor_samples.entries, 0..) |entry, peer| {
+        if (entry) |sample| {
+            if (now -| sample.received_ns < monitor.stale_ns)
+                reachable |= @as(u8, 1) << @as(u3, @intCast(peer));
+        }
+    }
+    return mosaic.request(id, method, body, now, reachable, writer);
+}
+
+pub fn receiveMosaic(peer: u8, bytes: []const u8) void {
+    mosaic.receive(peer, bytes);
 }

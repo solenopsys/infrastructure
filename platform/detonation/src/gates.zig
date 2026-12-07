@@ -1,4 +1,4 @@
-//! Read-only NRPC endpoint served over a WT QUIC connection.
+//! NRPC endpoint served over a WT QUIC connection.
 const std = @import("std");
 const codec = @import("quic-codec");
 const quic = @import("quic-routine");
@@ -7,17 +7,19 @@ const rt = @import("rutineset");
 pub const port: u16 = 4434;
 pub const alpn = [_][]const u8{"solenopsys-rpc/1"};
 pub const max_datagram = 1472;
-const limits: codec.Frame.Limits = .{ .max_envelope_bytes = 2048, .max_payload_bytes = 2048 };
+pub const max_payload = 6144;
+const limits: codec.Frame.Limits = .{ .max_envelope_bytes = 2048, .max_payload_bytes = max_payload };
 
 pub const Gateway = struct {
     protocol: quic.State,
     key: [64]u8,
     snapshot: *const fn (*std.Io.Writer) anyerror!void,
+    mosaic: *const fn (u64, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8,
     rx: [max_datagram]u8 = undefined,
     tx: [max_datagram]u8 = undefined,
     rx_busy: bool = false,
     tx_busy: bool = false,
-    request: [codec.Frame.header_size + 4096]u8 = undefined,
+    request: [codec.Frame.header_size + limits.max_envelope_bytes + limits.max_payload_bytes]u8 = undefined,
     length: usize = 0,
     stream_id: ?u64 = null,
     connection_tag: ?u64 = null,
@@ -67,11 +69,13 @@ pub const Gateway = struct {
             self.length += bytes.len;
         }
         if (!stream.recv.allReceived()) return;
-        self.answered = true;
-        self.reply(conn.allocator, &stream.send) catch stream.send.reset(1);
+        self.answered = self.reply(conn.allocator, &stream.send) catch blk: {
+            stream.send.reset(1);
+            break :blk true;
+        };
     }
 
-    fn reply(self: *Gateway, allocator: std.mem.Allocator, stream: anytype) !void {
+    fn reply(self: *Gateway, allocator: std.mem.Allocator, stream: anytype) !bool {
         const request = (try codec.Frame.decode(self.request[0..self.length], limits)) orelse return error.InvalidRequest;
         if (request.consumed != self.length) return error.InvalidRequest;
         const env = try codec.envelope.decode(request.message.envelope);
@@ -80,12 +84,12 @@ pub const Gateway = struct {
         var writer = std.Io.Writer.fixed(&payload);
         const code: []const u8 = if (env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))
             "unauthorized"
-        else if (!std.mem.eql(u8, env.to.service, "cluster") or !std.mem.eql(u8, env.method, "snapshot"))
-            "unknown_method"
-        else blk: {
+        else if (std.mem.eql(u8, env.to.service, "mosaic"))
+            (try self.mosaic(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
+        else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
             self.snapshot(&writer) catch break :blk "response_too_large";
             break :blk "";
-        };
+        } else "unknown_method";
         const response: codec.envelope.Envelope = .{
             .kind = if (code.len == 0) .response else .@"error",
             .request_id = env.request_id,
@@ -102,5 +106,6 @@ pub const Gateway = struct {
         defer allocator.free(frame);
         try stream.writeData(frame);
         stream.close();
+        return true;
     }
 };

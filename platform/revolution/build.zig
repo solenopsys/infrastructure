@@ -39,6 +39,16 @@ pub fn build(b: *std.Build) void {
 
     const tcp_test_ipc = b.createModule(.{ .root_source_file = b.path("src/ipc_abi.zig"), .target = target, .optimize = optimize });
     tcp_test_ipc.addImport("revolution-abi", abi);
+    const rutineset_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/rutineset.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ipc_abi", .module = tcp_test_ipc },
+            .{ .name = "revolution-abi", .module = abi },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(rutineset_tests).step);
     const tcp_test_net = b.createModule(.{ .root_source_file = b.path("src/net_abi.zig"), .target = target, .optimize = optimize });
     tcp_test_net.addImport("ipc_abi", tcp_test_ipc);
     const tcp_test_module = b.createModule(.{ .root_source_file = b.path("programs/tcp_stack.zig"), .target = target, .optimize = optimize });
@@ -132,7 +142,7 @@ pub fn build(b: *std.Build) void {
     });
     qemu_storage_module.addImport("ipc_abi", qemu_ipc_module);
     qemu_module.addImport("storage_abi", qemu_storage_module);
-    _ = b.addModule("disk-client", .{
+    const disk_client = b.addModule("disk-client", .{
         .root_source_file = b.path("src/disk_client.zig"),
         .target = qemu_target,
         .imports = &.{
@@ -140,6 +150,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ipc_abi", .module = qemu_ipc_module },
             .{ .name = "storage_abi", .module = qemu_storage_module },
         },
+    });
+    qemu_module.addImport("disk-client", disk_client);
+    _ = b.addModule("block-store", .{
+        .root_source_file = buddy.path("src/revolution/sector_store.zig"),
+        .imports = &.{.{ .name = "revolution-abi", .module = abi }},
     });
     const qemu_sql_abi_module = b.createModule(.{
         .root_source_file = sql.path("common/abi.zig"),
@@ -692,6 +707,7 @@ fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Buil
             .{ .name = "ipc_abi", .module = b.modules.get("rutineset").?.import_table.get("ipc_abi").? },
         },
     });
+    b.addNamedLazyPath("disk_boot_owner", owner);
     const probe = native_block.add(b, .{
         .name = "disk-boot-probe",
         .source = b.path("programs/disk_boot_probe.zig"),
@@ -713,9 +729,44 @@ fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Buil
     const verify = b.addSystemCommand(&.{"python3"});
     verify.addFileArg(b.path("tools/qemu_boot_disk_test.py"));
     verify.addFileArg(disk);
-    if (b.option([]const u8, "aavmf-firmware", "AArch64 UEFI firmware used for disk boot tests")) |firmware| {
+    verify.addArgs(&.{
+        "--expect", "Hello from native hw!",
+        "--expect", "[disk-routine] Second Buddy program started",
+        "--expect", "[microcore] BUDDY DISK BOOT PASS routines=2",
+    });
+    const firmware = b.option([]const u8, "aavmf-firmware", "AArch64 UEFI firmware used for disk boot tests");
+    if (firmware) |path| {
         verify.addArg("--firmware");
-        verify.addFileArg(.{ .cwd_relative = firmware });
+        verify.addFileArg(.{ .cwd_relative = path });
     }
     b.step("qemu-boot-disk-test", "Cold boot twice from the same Buddy program disk").dependOn(&verify.step);
+
+    const lifecycle_probe = native_block.add(b, .{
+        .name = "native-set-probe",
+        .source = b.path("programs/native_set_probe.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "disk_boot_abi", .module = b.createModule(.{ .root_source_file = b.path("src/disk_boot_abi.zig"), .imports = &.{.{ .name = "revolution-abi", .module = b.modules.get("revolution-abi").? }} }) },
+        },
+    });
+    const pack_native = b.addSystemCommand(&.{"python3"});
+    pack_native.addFileArg(b.path("tools/make_boot_disk.py"));
+    pack_native.addFileArg(writer.getEmittedBin());
+    pack_native.addFileArg(efi.getEmittedBin());
+    pack_native.addFileArg(kernel);
+    pack_native.addFileArg(owner);
+    const native_disk = pack_native.addOutputFileArg("revolution-native-set.img");
+    pack_native.addPrefixedFileArg("20:20:7=", lifecycle_probe);
+    pack_native.addPrefixedFileArg("70:21:4=", lifecycle_probe);
+    pack_native.addPrefixedFileArg("70:22:4=", lifecycle_probe);
+    const verify_native = b.addSystemCommand(&.{"python3"});
+    verify_native.addFileArg(b.path("tools/qemu_boot_disk_test.py"));
+    verify_native.addFileArg(native_disk);
+    verify_native.addArg("--native-set");
+    if (firmware) |path| {
+        verify_native.addArg("--firmware");
+        verify_native.addFileArg(.{ .cwd_relative = path });
+    }
+    b.step("qemu-native-set-test", "Boot and manage a multi-routine set from Buddy blocks").dependOn(&verify_native.step);
 }

@@ -7,16 +7,25 @@ const quic = @import("quic-routine");
 const wt = @import("wt-core");
 const gates = @import("gates.zig");
 const cluster = @import("cluster-guest");
-const ProgramEntry = *const fn ([*]u8, usize) callconv(.c) usize;
+const SectorDevice = @import("revolution-abi").storage.SectorDevice;
 
 pub const enabled = true;
 pub const needs_disk = cluster.enabled;
+pub const completion_marker = "[microcore] QUIC MESH PASS node=";
+
+pub fn accepts(config: *const [48]u8) bool {
+    const mode = config[0..8];
+    if (std.mem.eql(u8, mode, "QMSH0001")) return true;
+    return cluster.enabled and (std.mem.eql(u8, mode, "PTAH0001") or
+        std.mem.eql(u8, mode, "MGMT0001") or std.mem.eql(u8, mode, "MGMTEST1"));
+}
 
 const port: u16 = 4433;
 const udp_endpoint = 1;
 const replica_endpoint: rt.Endpoint = 10;
 const ptah_endpoint: rt.Endpoint = 11;
 const gates_endpoint: rt.Endpoint = 12;
+const mosaic_endpoint: rt.Endpoint = 25;
 const management_peer = 254;
 const management_source_port: u16 = 4435;
 const gates_rx_block = 50;
@@ -41,10 +50,25 @@ var peers: [net.mesh_nodes]Peer = undefined;
 var next_poll: i64 = 0;
 var routines: [net.mesh_nodes]rt.Routine = undefined;
 var sets: [if (cluster.enabled) 5 else 1]rt.RutineSet = undefined;
+const mosaic_routines = [_]rt.Routine{.{ .endpoint = mosaic_endpoint, .handle = mosaicHandler }};
+var mosaic_rpc = MosaicRequest{};
+const MosaicRequest = struct {
+    id: ?u64 = null,
+    method: [16]u8 = undefined,
+    method_len: usize = 0,
+    body: [gates.max_payload]u8 = undefined,
+    body_len: usize = 0,
+    output: [gates.max_payload]u8 = undefined,
+    output_len: usize = 0,
+    result: ?[]const u8 = null,
+};
 const replica_routines = [_]rt.Routine{.{ .endpoint = replica_endpoint, .handle = replicaHandler }};
 var credentials: wt.tls_test_certs.TestCerts = undefined;
 var pins: [1][32]u8 = undefined;
 const alpn = [_][]const u8{"detonation-mesh"};
+// WT may extend its idle deadline while probing outstanding stream data.
+// The cluster mesh reconnects independently when a peer stops replying.
+const mesh_peer_silence_ns = 6 * std.time.ns_per_s;
 const connection_config: quic.ClientConfig = if (cluster.enabled)
     .{ .disable_pmtud = true, .max_idle_timeout = 2400, .keep_alive_period = 300 }
 else
@@ -99,8 +123,9 @@ const Application = if (cluster.enabled) struct {
         for (buffers, 0..) |*buffer, slot| {
             if (buffer.busy) continue;
             @memcpy(buffer.bytes[0..bytes.len], bytes);
+            const inbound = if (channel == 3 and bytes.len > 0 and bytes[0] != 0) mosaic_endpoint else replica_endpoint;
             context.send(.{
-                .target = if (direction == .inbound) replica_endpoint else udp_endpoint + @as(rt.Endpoint, peer),
+                .target = if (direction == .inbound) inbound else udp_endpoint + @as(rt.Endpoint, peer),
                 .kind = @backingInt(if (direction == .inbound) ClusterKind.to_replica else ClusterKind.to_peer),
                 .block_id = blockId(peer, direction, slot),
                 .length = @intCast(bytes.len),
@@ -166,6 +191,7 @@ const Peer = struct {
     answered: bool = false,
     application: Application = if (cluster.enabled) .{} else {},
     reconnect_after: i64 = 0,
+    server_entry_id: ?u64 = null,
 
     fn endpoint(self: *const Peer) rt.Endpoint {
         return udp_endpoint + @as(rt.Endpoint, self.id);
@@ -181,6 +207,8 @@ const Peer = struct {
 
     fn handle(context: rt.Context, message: rt.Message) rt.Error!void {
         const self = context.data(Peer);
+        if (cluster.enabled and message.source == mosaic_endpoint and message.kind == @backingInt(ClusterKind.inbound_released))
+            return self.application.release(self.id, .inbound, message.block_id);
         if (cluster.enabled and message.source == replica_endpoint) {
             switch (message.kind) {
                 @backingInt(ClusterKind.to_peer) => {
@@ -207,11 +235,15 @@ const Peer = struct {
         }
     }
 
+    fn stale(connection: *const quic.Connection, now: i64) bool {
+        return connection.isEstablished() and now -| connection.last_packet_received_time >= mesh_peer_silence_ns;
+    }
+
     fn forward(self: *Peer, context: rt.Context) rt.Error!void {
+        const now = wt_monotonic_ns();
         const connection = switch (self.protocol.role) {
             .client => |connection| blk: {
-                if (connection.isClosed()) {
-                    const now = wt_monotonic_ns();
+                if (connection.isClosed() or stale(connection, now)) {
                     if (now >= self.reconnect_after) {
                         const allocator = connection.allocator;
                         connection.deinit();
@@ -224,11 +256,18 @@ const Peer = struct {
                 }
                 break :blk connection;
             },
-            .server => |server| if (server.entries.items.len != 0)
-                server.entries.items[0].conn
-            else {
-                self.application.received = 0;
-                return;
+            .server => |server| blk: {
+                if (server.entries.items.len == 0) return;
+                const entry = server.entries.items[0];
+                if (stale(entry.conn, now)) {
+                    server.removeConnection(entry);
+                    return;
+                }
+                if (self.server_entry_id != entry.id) {
+                    self.server_entry_id = entry.id;
+                    self.application.received = 0;
+                }
+                break :blk entry.conn;
             },
         };
         if (!connection.isEstablished()) return;
@@ -321,7 +360,7 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
                 .block_id = message.block_id,
             });
             if (message.aux == 3) {
-                cluster.receiveReport(id - 1, bytes, @intCast(wt_monotonic_ns()));
+                cluster.receiveControl(id - 1, bytes, @intCast(wt_monotonic_ns()));
             } else if (message.aux == 2) {
                 cluster.receiveApi(id - 1, bytes);
             } else {
@@ -333,7 +372,7 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
     }
 }
 
-pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntry, disk_offset: u64, heap: ?[]u8, vcpus: u8, counter: *const fn () u64) !void {
+pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
     cpu_count = vcpus;
     const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
     gate_enabled = cluster.enabled and (test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
@@ -402,7 +441,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntr
     if (cluster.enabled) {
         sets[1] = .{ .id = 2, .routines = &replica_routines, .autostart = true };
         sets[2] = .{ .id = ptah_endpoint, .routines = &.{.{ .endpoint = ptah_endpoint, .handle = cluster.handlePtah, .manages_sets = true }}, .autostart = true };
-        sets[3] = .{ .id = cluster.managed_set, .routines = &.{.{ .endpoint = cluster.managed_set, .handle = cluster.handleWorker }} };
+        sets[3] = .{ .id = mosaic_endpoint, .routines = &mosaic_routines, .autostart = true };
     }
     if (cluster.enabled and gate_enabled) {
         const server = try allocator.create(quic.ConnectionManager);
@@ -416,10 +455,10 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntr
             .alpn = &gates.alpn,
         }, .{
             .disable_pmtud = true,
-            .max_idle_timeout = 2000,
+            .max_idle_timeout = 12000,
             .handshake_timeout = 4000,
-            .initial_max_data = 8192,
-            .initial_max_stream_data_bidi_remote = 8192,
+            .initial_max_data = 16 * 1024,
+            .initial_max_stream_data_bidi_remote = 16 * 1024,
             .initial_max_streams_bidi = 1,
             .initial_max_streams_uni = 0,
         }, retry_key, reset_key);
@@ -434,12 +473,14 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntr
             },
             .key = key,
             .snapshot = gatewaySnapshot,
+            .mosaic = gatewayMosaic,
         };
         gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gates.Gateway.handle, .user_data = &gate };
         sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
     }
     const count = if (cluster.enabled and !gate_enabled) sets.len - 1 else sets.len;
     try runtime.init(sets[0..count], .trusted, network);
+    try runtime.installImages(images);
     runtime.counter = counter;
     const udp = udpContext();
     if (gate_enabled) {
@@ -467,8 +508,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntr
             .nonce = std.mem.readInt(u128, &nonce, .little) | 1,
             .epoch = @intCast(epoch),
             .now = @intCast(wt_monotonic_ns()),
-            .driver = disk_driver orelse return error.MissingDiskDriver,
-            .disk_offset = disk_offset,
+            .device = device orelse return error.MissingStorage,
             .memory = heap orelse return error.MissingClusterMemory,
             .send = sendWire,
             .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),
@@ -518,32 +558,45 @@ pub fn tick() !bool {
         const peer = &peers[id - 1];
         complete = complete and peer.read == payload.len;
         if (!poll or peer.tx_in_use) continue;
-        try context.send(.{ .target = peer.endpoint(), .kind = @backingInt(quic.Kind.timer) });
-        try context.send(.{
-            .target = peer.endpoint(),
-            .kind = @backingInt(quic.Kind.transmit_buffer),
-            .block_id = peer.txBlock(),
-            .length = max_datagram,
-        });
-        peer.tx_in_use = true;
+        peer.tx_in_use = try scheduleTransmit(context, peer.endpoint(), peer.txBlock());
     }
-    if (cluster.enabled and poll)
-        try context.send(.{ .target = replica_endpoint, .kind = @backingInt(ClusterKind.tick) });
-    if (cluster.enabled and poll)
-        try context.send(.{ .target = ptah_endpoint, .kind = @backingInt(ClusterKind.tick) });
-    if (poll and gate_enabled and !gate.tx_busy) {
-        try context.send(.{ .target = gates_endpoint, .kind = @backingInt(quic.Kind.timer) });
-        try context.send(.{
-            .target = gates_endpoint,
-            .kind = @backingInt(quic.Kind.transmit_buffer),
-            .block_id = gates_tx_block,
-            .length = max_datagram,
-        });
-        gate.tx_busy = true;
+    if (cluster.enabled and poll) {
+        try scheduleTick(context, replica_endpoint);
+        try scheduleTick(context, ptah_endpoint);
+        if (gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null)
+            try scheduleTick(context, mosaic_endpoint);
     }
-    try runtime.tick();
+    if (poll and gate_enabled and !gate.tx_busy)
+        gate.tx_busy = try scheduleTransmit(context, gates_endpoint, gates_tx_block);
+    // The UDP routine receives completions from all peers. Drain more than
+    // one round so a burst of completions can catch up with ingress.
+    for (0..net.mesh_nodes) |_| try runtime.tick();
     if (cluster.enabled) cluster.reportNode(&runtime, @intCast(now), bus.ticks_per_second, cpu_count);
     return complete and !cluster.enabled;
+}
+
+fn scheduleTick(context: rt.Context, endpoint: rt.Endpoint) !void {
+    context.send(.{ .target = endpoint, .kind = @backingInt(ClusterKind.tick) }) catch |err| switch (err) {
+        error.QueueFull => {}, // The next poll retries without advancing the service.
+        else => return err,
+    };
+}
+
+fn scheduleTransmit(context: rt.Context, endpoint: rt.Endpoint, block: u32) !bool {
+    context.send(.{ .target = endpoint, .kind = @backingInt(quic.Kind.timer) }) catch |err| switch (err) {
+        error.QueueFull => return false,
+        else => return err,
+    };
+    context.send(.{
+        .target = endpoint,
+        .kind = @backingInt(quic.Kind.transmit_buffer),
+        .block_id = block,
+        .length = max_datagram,
+    }) catch |err| switch (err) {
+        error.QueueFull => return false,
+        else => return err,
+    };
+    return true;
 }
 
 pub fn report() void {
@@ -638,4 +691,50 @@ fn sendFrame(remote: u8, data: []const u8) void {
     std.mem.writeInt(u16, frame[38..40], @intCast(data.len + 8), .big);
     @memcpy(frame[header_len..][0..data.len], data);
     _ = bus.tx.push(frame[0 .. header_len + data.len]);
+}
+
+fn gatewayMosaic(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (mosaic_rpc.id != id) {
+        if (method.len > mosaic_rpc.method.len) return "unknown_method";
+        if (body.len > mosaic_rpc.body.len) return "invalid_arguments";
+        mosaic_rpc.id = id;
+        mosaic_rpc.result = null;
+        mosaic_rpc.method_len = method.len;
+        mosaic_rpc.body_len = body.len;
+        @memcpy(mosaic_rpc.method[0..method.len], method);
+        @memcpy(mosaic_rpc.body[0..body.len], body);
+    }
+    if (mosaic_rpc.result) |code| {
+        if (code.len == 0) try writer.writeAll(mosaic_rpc.output[0..mosaic_rpc.output_len]);
+        return code;
+    }
+    return null;
+}
+
+fn mosaicHandler(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (message.flags & rt.delivery_error != 0) return error.InvalidConfiguration;
+    if (message.source == udp_endpoint and message.kind == @backingInt(ClusterKind.tick)) {
+        const id = mosaic_rpc.id orelse return;
+        if (mosaic_rpc.result != null) return;
+        var writer = std.Io.Writer.fixed(&mosaic_rpc.output);
+        mosaic_rpc.result = cluster.mosaicRequest(
+            id,
+            mosaic_rpc.method[0..mosaic_rpc.method_len],
+            mosaic_rpc.body[0..mosaic_rpc.body_len],
+            @intCast(wt_monotonic_ns()),
+            &writer,
+        ) catch "response_too_large";
+        mosaic_rpc.output_len = writer.buffered().len;
+        return;
+    }
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes or
+        message.kind != @backingInt(ClusterKind.to_replica) or message.aux != 3)
+        return error.InvalidConfiguration;
+    const bytes = context.block(message) orelse return error.InvalidConfiguration;
+    try context.send(.{
+        .target = message.source,
+        .kind = @backingInt(ClusterKind.inbound_released),
+        .block_id = message.block_id,
+    });
+    cluster.receiveMosaic(@intCast(message.source - udp_endpoint - 1), bytes);
 }

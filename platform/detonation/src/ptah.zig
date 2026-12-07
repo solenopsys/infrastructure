@@ -4,7 +4,8 @@ const codec = @import("quic-codec");
 const Frame = codec.Frame;
 const envelope = codec.envelope;
 
-pub const set_id = 40;
+const worker = @import("ptah_worker.zig");
+pub const set_id = worker.set_id;
 pub const service = "ptah";
 pub const Method = enum {
     status,
@@ -48,37 +49,39 @@ pub fn decode(bytes: []const u8) !struct { kind: envelope.Kind, request: Request
     };
 }
 
-pub fn assignmentKey(index: u8) [5]u8 {
+pub fn legacyAssignmentKey(index: u8) [5]u8 {
     return .{ 'p', 't', 'a', 'h', index };
 }
 
 const rt = @import("rutineset");
-const worker_check = 0x7300;
-const worker_ready = 0x7301;
-
 pub const Agent = struct {
     ready: bool = false,
+    probe_pending: bool = false,
 
     pub fn observe(self: *Agent, message: rt.Message) bool {
-        if (message.source != set_id or message.kind != worker_ready) return false;
+        if (message.source != worker.secondary or message.kind != worker.ready) return false;
         self.ready = true;
         return true;
     }
 
     pub fn reconcile(self: *Agent, context: rt.Context, desired: bool) rt.Error!bool {
-        if (context.isRunning(set_id) == desired) return false;
-        if (desired) {
-            try context.start(set_id);
-            try context.send(.{ .target = set_id, .kind = worker_check });
-        } else {
-            try context.stop(set_id);
+        const changed = context.isRunning(set_id) != desired;
+        if (changed) {
+            if (desired) {
+                try context.start(set_id);
+            } else {
+                try context.stop(set_id);
+            }
+            self.ready = false;
+            self.probe_pending = desired;
         }
-        self.ready = false;
-        return true;
+        if (desired and self.probe_pending) {
+            context.send(.{ .target = worker.primary, .kind = worker.check }) catch |err| switch (err) {
+                error.QueueFull => return error.Busy,
+                else => return err,
+            };
+            self.probe_pending = false;
+        }
+        return changed;
     }
 };
-
-pub fn handleWorker(context: rt.Context, message: rt.Message) rt.Error!void {
-    if (message.kind == worker_check)
-        try context.send(.{ .target = message.source, .kind = worker_ready });
-}

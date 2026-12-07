@@ -18,10 +18,14 @@ const ScenarioState = extern struct {
 var state: ScenarioState = .{};
 
 pub fn check(cpu_count: u8) !void {
-    try checkSets(cpu_count, &sets);
+    try checkSets(cpu_count, &sets, &.{});
 }
 
-pub fn checkSets(cpu_count: u8, loaded_sets: []const rt.RutineSet) !void {
+pub fn checkImages(cpu_count: u8, images: []const rt.NativeImage) !void {
+    try checkSets(cpu_count, &.{}, images);
+}
+
+fn checkSets(cpu_count: u8, loaded_sets: []const rt.RutineSet, images: []const rt.NativeImage) !void {
     state = .{};
     if (runtime.init(loaded_sets, .hardware, &state.node)) |_| {
         return error.MissingIsolationCheck;
@@ -30,10 +34,8 @@ pub fn checkSets(cpu_count: u8, loaded_sets: []const rt.RutineSet) !void {
     }
     try runtime.init(loaded_sets, detonation.isolation, &state.node);
 
-    const client_routine = for (loaded_sets) |set| {
-        if (set.id == client and set.routines.len == 1 and set.routines[0].endpoint == client)
-            break &set.routines[0];
-    } else return error.MissingClient;
+    try runtime.installImages(images);
+    const client_routine = runtime.findRoutine(client) orelse return error.MissingClient;
     const context: rt.Context = .{ .runtime = &runtime, .routine = client_routine };
     try context.send(.{
         .target = @backingInt(detonation.Service.bootstrap),

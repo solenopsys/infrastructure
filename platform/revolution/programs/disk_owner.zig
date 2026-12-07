@@ -18,7 +18,28 @@ export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
     if (capacity != @sizeOf(boot.OwnerContext)) return 0;
     const context: *boot.OwnerContext = @ptrCast(@alignCast(memory));
     if (context.count == 0 or context.count > context.routines.len) return 0;
+    if (context.execution_delegated) {
+        const message = "[revolution] OWNER HANDOFF READY\r\n";
+        @memcpy(context.output[0..message.len], message);
+        return message.len;
+    }
+    for (context.routines[0..context.count]) |image| {
+        if (image.member.endpoint != 0) return runCatalog(context) catch 0;
+    }
     return run(context) catch 0;
+}
+
+fn runCatalog(context: *boot.OwnerContext) !noreturn {
+    var runtime: rt.Runtime = .{};
+    try runtime.init(&.{}, .trusted, context);
+    try runtime.installImages(context.routines[0..context.count]);
+    try runtime.tick();
+    const message = "[revolution] OWNER RUTINESET CATALOG READY\r\n";
+    context.report(message, message.len);
+    while (true) {
+        try runtime.tick();
+        @import("std").atomic.spinLoopHint();
+    }
 }
 
 fn run(context: *boot.OwnerContext) !usize {

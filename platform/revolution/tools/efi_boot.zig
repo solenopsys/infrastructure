@@ -70,7 +70,7 @@ fn start() !noreturn {
     const handoff_pages = try services.allocatePages(.{ .address = @ptrFromInt(boot.address) }, .loader_data, 1);
     errdefer services.freePages(handoff_pages) catch {};
     const handoff: *boot.Handoff = @ptrCast(handoff_pages.ptr);
-    handoff.* = .{ .magic = boot.magic, .count = 0, .images = @splat(.{}) };
+    handoff.* = .{ .magic = boot.magic, .count = 0, .images = @splat(.{}), .options = manifest.options };
 
     const Page = uefi.Page;
     var program_pages: [boot.max_images][]align(page_size) Page = undefined;
@@ -91,6 +91,7 @@ fn start() !noreturn {
                     .address = address,
                     .size = record.size,
                     .member = record.member,
+                    .set_id = record.set_id,
                 };
                 switch (record.kind) {
                     .disk_driver => {
@@ -110,15 +111,17 @@ fn start() !noreturn {
         };
         @memcpy(destination[0..record.size], block[0..record.size]);
     }
-    const cluster_heap = if (handoff.network_driver.address != 0) blk: {
+    const application_heap = if (handoff.network_driver.address != 0) blk: {
         const node_config = try root.open(std.unicode.utf8ToUtf16LeStringLiteral("NODECFG.BIN"), .read, .{});
         defer node_config.close() catch {};
-        try (FileSource{ .file = node_config }).readAt(0, &handoff.node_config);
-        const pages_for_heap = try services.allocatePages(.any, .loader_data, boot.cluster_heap_size / page_size);
-        handoff.cluster_heap = .{ .address = @intFromPtr(pages_for_heap.ptr), .size = boot.cluster_heap_size };
+        try (FileSource{ .file = node_config }).readAt(0, &handoff.application_config);
+        const heap_size = @as(usize, manifest.options.application_heap_mib) * boot.mib;
+        if (heap_size == 0) break :blk null;
+        const pages_for_heap = try services.allocatePages(.any, .loader_data, heap_size / page_size);
+        handoff.application_heap = .{ .address = @intFromPtr(pages_for_heap.ptr), .size = heap_size };
         break :blk pages_for_heap;
     } else null;
-    errdefer if (cluster_heap) |allocated| services.freePages(allocated) catch {};
+    errdefer if (application_heap) |allocated| services.freePages(allocated) catch {};
     log("Revolution: Buddy manifest, kernel and MCB blocks verified\r\n");
     for (0..2) |_| {
         const map = try services.getMemoryMap(&memory_map);
@@ -132,7 +135,7 @@ fn start() !noreturn {
 }
 
 fn validate(manifest: boot.Manifest) !void {
-    if (!std.mem.eql(u8, &manifest.magic, &boot.magic) or manifest.reserved != 0 or
+    if (!std.mem.eql(u8, &manifest.magic, &boot.magic) or manifest.options.reserved_low != 0 or manifest.options.reserved_high != 0 or
         manifest.count == 0 or manifest.count > boot.max_images or manifest.kernel_end > boot.address or
         manifest.entry < kernel_base or manifest.entry >= manifest.kernel_end)
         return error.InvalidBootManifest;
@@ -145,7 +148,7 @@ fn validate(manifest: boot.Manifest) !void {
     var routines: usize = 0;
     for (manifest.records[0..manifest.count]) |record| {
         if (record.size == 0 or record.size > read_buffer.len or record.reserved != 0) return error.InvalidProgramSize;
-        if (record.kind != .routine and (@as(u16, @bitCast(record.member.flags)) != 0 or record.member.endpoint != 0)) return error.InvalidImageMetadata;
+        if (record.kind != .routine and (@as(u16, @bitCast(record.member.flags)) != 0 or record.member.endpoint != 0 or record.set_id != 0)) return error.InvalidImageMetadata;
         switch (record.kind) {
             .kernel => {
                 if (owner or record.address < kernel_end or record.address >= manifest.kernel_end or
@@ -159,7 +162,7 @@ fn validate(manifest: boot.Manifest) !void {
             },
             .routine => {
                 if (!owner or record.address != 0 or record.member.flags.reserved != 0 or
-                    (record.member.endpoint == 0 and @as(u16, @bitCast(record.member.flags)) != 0)) return error.InvalidRoutineBlock;
+                    (record.member.endpoint == 0 and (@as(u16, @bitCast(record.member.flags)) != 0 or record.set_id != 0))) return error.InvalidRoutineBlock;
                 routines += 1;
             },
             .disk_driver => {
@@ -175,6 +178,8 @@ fn validate(manifest: boot.Manifest) !void {
         }
     }
     if (routines == 0) return error.EmptyRoutineSet;
+    if (manifest.options.probe_storage and !disk_driver) return error.InvalidDiskDriver;
+    if (manifest.options.application_heap_mib != 0 and !network_driver) return error.InvalidNetworkDriver;
 }
 
 fn jump(entry: u64) noreturn {

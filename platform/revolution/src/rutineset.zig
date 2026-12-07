@@ -7,6 +7,8 @@ pub const Endpoint = abi.rutine.Endpoint;
 pub const SetId = abi.rutine_set.Id;
 pub const Isolation = abi.rutine_set.Isolation;
 pub const Error = abi.Error;
+pub const NativeImage = abi.rutine_set.Image;
+pub const started = abi.rutine_set.started;
 
 comptime {
     abi.owner.check(Runtime);
@@ -15,7 +17,9 @@ comptime {
 pub const Routine = struct {
     endpoint: Endpoint,
     handle: *const fn (Context, Message) Error!void,
+    native_entry: ?abi.rutine.LegacyEntry = null,
     manages_sets: bool = false,
+    notify_start: bool = false,
     user_data: ?*anyopaque = null,
 };
 
@@ -60,14 +64,14 @@ pub const Context = struct {
     }
 
     pub fn start(self: Context, id: SetId) Error!void {
-        if (!self.routine.manages_sets) return error.AccessDenied;
         if (self.native) |call| return abi.asError(call.operations.lifecycle(call.token, .start, id));
+        if (!self.routine.manages_sets) return error.AccessDenied;
         try self.runtime.start(id);
     }
 
     pub fn stop(self: Context, id: SetId) Error!void {
-        if (!self.routine.manages_sets) return error.AccessDenied;
         if (self.native) |call| return abi.asError(call.operations.lifecycle(call.token, .stop, id));
+        if (!self.routine.manages_sets) return error.AccessDenied;
         try self.runtime.stop(id);
     }
 
@@ -77,10 +81,20 @@ pub const Context = struct {
     }
 };
 
-/// A single-node cooperative executor for statically linked, trusted callbacks.
+fn nativeHandler(context: Context, message: Message) Error!void {
+    try invokeNative(context, context.routine.native_entry orelse return error.InvalidConfiguration, message);
+}
+
+/// The node-local Owner catalog and cooperative executor for trusted routines.
+/// Keep the Runtime at a stable address after installing its first set.
 pub const Runtime = struct {
     bus: ipc.RouterBus = .{},
-    sets: []const RutineSet = &.{},
+    sets: [ipc.mailbox_count]RutineSet = undefined,
+    routines: [ipc.mailbox_count]Routine = undefined,
+    set_count: usize = 0,
+    routine_count: usize = 0,
+    first_member: [ipc.mailbox_count]usize = undefined,
+    start_pending: [ipc.mailbox_count]bool = @splat(false),
     running: [ipc.mailbox_count]bool = @splat(false),
     user_data: *anyopaque = undefined,
     counter: ?*const fn () u64 = null,
@@ -96,7 +110,7 @@ pub const Runtime = struct {
     };
 
     pub fn snapshot(self: *const Runtime, output: []SetStats) []SetStats {
-        const count = @min(self.sets.len, output.len);
+        const count = @min(self.set_count, output.len);
         for (self.sets[0..count], output[0..count], 0..) |set, *row, index| {
             row.* = .{
                 .id = set.id,
@@ -110,14 +124,76 @@ pub const Runtime = struct {
     }
 
     pub fn init(self: *Runtime, sets: []const RutineSet, isolation: Isolation, user_data: *anyopaque) Error!void {
-        // This executor still needs a user-mode context path, even on an MMU-capable host.
         if (isolation == .hardware) return error.Unsupported;
-        if (sets.len > ipc.mailbox_count) return error.InvalidConfiguration;
+        try validateSets(&.{}, &.{}, sets);
+        self.* = .{ .user_data = user_data };
+        try self.addSets(sets);
+    }
+
+    /// Install additional sets in a live Owner. The Owner copies descriptors
+    /// and can start or stop each set independently of the catalog caller.
+    pub fn install(self: *Runtime, sets: []const RutineSet) Error!void {
+        try validateSets(self.sets[0..self.set_count], self.routines[0..self.routine_count], sets);
+        try self.addSets(sets);
+    }
+
+    /// Install an entire loaded native catalog, grouping members by set ID.
+    /// The executable blocks must remain mapped while the sets are installed.
+    pub fn installImages(self: *Runtime, images: []const NativeImage) Error!void {
+        if (images.len > ipc.mailbox_count) return error.InvalidConfiguration;
+        var sets: [ipc.mailbox_count]RutineSet = undefined;
+        var routines: [ipc.mailbox_count]Routine = undefined;
+        var set_count: usize = 0;
+        var next: usize = 0;
+        for (images) |image| {
+            const id = imageId(image);
+            for (sets[0..set_count]) |set| {
+                if (set.id == id) break;
+            } else {
+                const first = next;
+                for (images) |member| {
+                    if (imageId(member) != id) continue;
+                    if (member.member.flags.reserved != 0 or
+                        member.member.flags.autostart != image.member.flags.autostart)
+                        return error.InvalidConfiguration;
+                    routines[next] = .{
+                        .endpoint = member.member.endpoint,
+                        .handle = nativeHandler,
+                        .native_entry = member.entry,
+                        .manages_sets = member.member.flags.manages_sets,
+                        .notify_start = member.member.flags.notify_start,
+                    };
+                    next += 1;
+                }
+                sets[set_count] = .{
+                    .id = id,
+                    .routines = routines[first..next],
+                    .autostart = image.member.flags.autostart,
+                };
+                set_count += 1;
+            }
+        }
+        try self.install(sets[0..set_count]);
+    }
+
+    fn imageId(image: NativeImage) SetId {
+        return if (image.set_id == 0) image.member.endpoint else image.set_id;
+    }
+
+    fn validateSets(existing: []const RutineSet, routines: []const Routine, incoming: []const RutineSet) Error!void {
+        if (incoming.len > ipc.mailbox_count - existing.len) return error.InvalidConfiguration;
         var endpoints: [ipc.mailbox_count]Endpoint = undefined;
         var count: usize = 0;
-        for (sets, 0..) |set, index| {
+        for (routines) |routine| {
+            endpoints[count] = routine.endpoint;
+            count += 1;
+        }
+        for (incoming, 0..) |set, index| {
             if (set.id == 0 or set.routines.len == 0) return error.InvalidConfiguration;
-            for (sets[0..index]) |previous| {
+            for (existing) |previous| {
+                if (previous.id == set.id) return error.InvalidConfiguration;
+            }
+            for (incoming[0..index]) |previous| {
                 if (previous.id == set.id) return error.InvalidConfiguration;
             }
             for (set.routines) |routine| {
@@ -129,19 +205,37 @@ pub const Runtime = struct {
                 count += 1;
             }
         }
+    }
 
-        self.* = .{ .sets = sets, .user_data = user_data };
+    fn addSets(self: *Runtime, sets: []const RutineSet) Error!void {
+        for (sets) |set| {
+            const copied = self.routines[self.routine_count..][0..set.routines.len];
+            @memcpy(copied, set.routines);
+            self.first_member[self.set_count] = self.routine_count;
+            self.sets[self.set_count] = .{ .id = set.id, .routines = copied, .autostart = set.autostart };
+            self.routine_count += set.routines.len;
+            self.set_count += 1;
+        }
         for (sets) |set| {
             if (set.autostart) try self.start(set.id);
         }
     }
 
+    pub fn findRoutine(self: *const Runtime, endpoint: Endpoint) ?*const Routine {
+        for (self.routines[0..self.routine_count]) |*member| {
+            if (member.endpoint == endpoint) return member;
+        }
+        return null;
+    }
+
     pub fn start(self: *Runtime, id: SetId) Error!void {
-        for (self.sets, 0..) |set, index| {
+        for (self.sets[0..self.set_count], 0..) |set, index| {
             if (set.id != id) continue;
             if (self.running[index]) return;
-            for (set.routines) |routine| {
+            const pending = self.start_pending[self.first_member[index]..][0..set.routines.len];
+            for (set.routines, pending) |routine, *notify| {
                 if (!ipc.register(&self.bus, routine.endpoint)) unreachable;
+                notify.* = routine.notify_start;
             }
             self.running[index] = true;
             return;
@@ -151,11 +245,15 @@ pub const Runtime = struct {
 
     pub fn tick(self: *Runtime) Error!void {
         ipc.dispatch(&self.bus, ipc.queue_capacity);
-        for (self.sets, 0..) |set, index| {
+        for (self.sets[0..self.set_count], 0..) |set, index| {
             if (!self.running[index]) continue;
-            for (set.routines) |*routine| {
+            const pending = self.start_pending[self.first_member[index]..][0..set.routines.len];
+            for (set.routines, pending) |*routine, *notify| {
                 if (!self.bus.submissions.hasRoom()) return;
-                const message = ipc.receive(&self.bus, routine.endpoint) orelse continue;
+                const message = if (notify.*) blk: {
+                    notify.* = false;
+                    break :blk Message{ .kind = started, .target = routine.endpoint };
+                } else ipc.receive(&self.bus, routine.endpoint) orelse continue;
                 const before = if (self.counter) |counter| counter() else 0;
                 const result = routine.handle(.{ .runtime = self, .routine = routine }, message);
                 if (self.counter) |counter| self.handler_ticks[index] +%= counter() -% before;
@@ -166,14 +264,14 @@ pub const Runtime = struct {
     }
 
     pub fn isRunning(self: *const Runtime, id: SetId) bool {
-        for (self.sets, 0..) |set, index| {
+        for (self.sets[0..self.set_count], 0..) |set, index| {
             if (set.id == id) return self.running[index];
         }
         return false;
     }
 
     pub fn stop(self: *Runtime, id: SetId) Error!void {
-        for (self.sets, 0..) |set, index| {
+        for (self.sets[0..self.set_count], 0..) |set, index| {
             if (set.id != id) continue;
             if (!self.running[index]) return;
             for (set.routines) |routine| {
@@ -200,6 +298,16 @@ pub const Runtime = struct {
         return error.UnknownSet;
     }
 };
+
+/// Shared entry adapter for native programs built against the routine ABI.
+pub fn dispatchNative(memory: [*]u8, capacity: usize, handler: *const fn (Context, Message) Error!void) usize {
+    if (capacity != @sizeOf(abi.rutine.Call) or @intFromPtr(memory) % @alignOf(abi.rutine.Call) != 0) return 0;
+    const call: *const abi.rutine.Call = @ptrCast(@alignCast(memory));
+    if (!call.valid()) return 0;
+    const routine: Routine = .{ .endpoint = call.endpoint, .handle = handler };
+    handler(.{ .routine = &routine, .native = call }, call.message) catch return 0;
+    return 1;
+}
 
 /// Call an independently compiled, trusted MCB without exporting Runtime's layout.
 pub fn invokeNative(context: Context, entry: abi.rutine.LegacyEntry, message: Message) Error!void {
@@ -258,3 +366,43 @@ const Native = struct {
         return caller.routine.user_data orelse caller.runtime.user_data;
     }
 };
+
+fn testNativeRoutine(memory: [*]u8, size: usize) callconv(.c) usize {
+    if (size != @sizeOf(abi.rutine.Call)) return 0;
+    const call: *const abi.rutine.Call = @ptrCast(@alignCast(memory));
+    if (!call.valid()) return 0;
+    const handled: *u32 = @ptrCast(@alignCast(call.operations.state(call.token)));
+    handled.* += if (call.message.kind == started and call.message.source == 0) 10 else 1;
+    return 1;
+}
+
+test "Owner installs native sets atomically and runs multiple members under one set ID" {
+    const testing = @import("std").testing;
+    var handled: u32 = 0;
+    var owner: Runtime = .{};
+    try owner.init(&.{}, .trusted, &handled);
+    const members = [_]NativeImage{
+        .{ .entry = testNativeRoutine, .member = .{ .endpoint = 31, .flags = .{ .notify_start = true } }, .set_id = 50 },
+        .{ .entry = testNativeRoutine, .member = .{ .endpoint = 32, .flags = .{ .notify_start = true } }, .set_id = 50 },
+    };
+    const conflicting: NativeImage = .{ .entry = testNativeRoutine, .member = .{ .endpoint = 31 }, .set_id = 51 };
+    try testing.expectError(error.InvalidConfiguration, owner.installImages(&(members ++ .{conflicting})));
+    try testing.expectError(error.UnknownSet, owner.start(50));
+
+    try owner.installImages(&members);
+    try testing.expect(!owner.isRunning(50));
+    try owner.start(50);
+    try owner.start(50);
+    try testing.expect(owner.isRunning(50));
+    const first: Context = .{ .runtime = &owner, .routine = owner.findRoutine(31).? };
+    try first.send(.{ .target = 31 });
+    try first.send(.{ .target = 32 });
+    try testing.expectError(error.Busy, owner.stop(50));
+    try owner.tick();
+    try testing.expectEqual(@as(u32, 20), handled);
+    try owner.tick();
+    try testing.expectEqual(@as(u32, 22), handled);
+    try owner.stop(50);
+    try owner.stop(50);
+    try testing.expect(!owner.isRunning(50));
+}

@@ -204,4 +204,26 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     defer allocator.free(recovered);
     try std.testing.expectEqualStrings("b", recovered);
     try std.testing.expectEqual(read, harness.nodes[primary].kv_state.operation());
+
+    const key = kv.config.root_prefix ++ "test";
+    const header = .{ @backingInt(kv.Command.config_publish), key.len, 0 } ++ key.*;
+    const config_op = try harness.request(&(header ++ "{\"nested\":{\"enabled\":true},\"values\":[true,false]}".*));
+    try harness.waitApplied(config_op);
+    const original = (try harness.nodes[primary].kv_state.configuration(key)).?;
+    const child = (try kv.config.field(original.kv, allocator, original.hash, "nested")).?;
+    const array = (try kv.config.field(original.kv, allocator, original.hash, "values")).?;
+    const enabled = (try kv.config.field(original.kv, allocator, child, "enabled")).?;
+    // Two parents reference the same immutable KV node without duplicating it.
+    try std.testing.expectEqual(enabled, (try kv.config.element(original.kv, allocator, array, 0)).?);
+    try std.testing.expect(try kv.config.readBool(original.kv, allocator, enabled));
+
+    const reordered = try harness.request(&(header ++ "{\"values\":[true,false],\"nested\":{\"enabled\":true}}".*));
+    try harness.waitApplied(reordered);
+    for (&harness.nodes) |*node|
+        try std.testing.expectEqual(original.hash, (try node.kv_state.configuration(key)).?.hash);
+    harness.stop(primary);
+    try harness.start(primary, false);
+    const disk_config = (try harness.nodes[primary].kv_state.configuration(key)).?;
+    try std.testing.expectEqual(original.hash, disk_config.hash);
+    try std.testing.expect(try kv.config.readBool(disk_config.kv, allocator, enabled));
 }

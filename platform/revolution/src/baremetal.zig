@@ -7,6 +7,8 @@ comptime {
 }
 const boot_rutines = @import("boot_rutines");
 const disk_boot = @import("disk_boot_abi.zig");
+const Disk = @import("disk-client").Disk;
+const SectorDevice = abi.storage.SectorDevice;
 const Message = @import("core/message.zig").Message;
 const MessageStatus = @import("core/message.zig").Status;
 const Ring = @import("core/ring.zig").Ring;
@@ -275,27 +277,68 @@ fn loadBlockSized(block_address: usize, image_length: ?usize) ?ProgramEntry {
     return @ptrFromInt(image_address + header.entry_offset);
 }
 
-fn runDiskOwner(handoff: *const disk_boot.Handoff) bool {
+fn ownerReport(bytes: [*]const u8, len: usize) callconv(.c) void {
+    hal.print(bytes[0..len]);
+}
+
+fn runDiskOwner(handoff: *const disk_boot.Handoff, context: *disk_boot.OwnerContext, execution_delegated: bool) bool {
     if (handoff.count < 2 or handoff.count > handoff.images.len) return false;
     const root = handoff.images[0];
     const owner = loadBlockSized(root.address, root.size) orelse return false;
-    var context: disk_boot.OwnerContext = undefined;
     context.count = handoff.count - 1;
     context.cpu_count = hal.core_count;
-    context.cluster = handoff.network_driver.address != 0;
-    context.scratch_lba = handoff.scratch_lba;
-    context.disk_driver = if (context.cluster or handoff.disk_driver.address == 0) null else loadBlockSized(handoff.disk_driver.address, handoff.disk_driver.size) orelse return false;
+    context.execution_delegated = execution_delegated;
+    context.report = ownerReport;
     for (handoff.images[1..handoff.count], 0..) |image, index| {
         context.routines[index] = .{
             .entry = loadBlockSized(image.address, image.size) orelse return false,
             .member = image.member,
+            .set_id = image.set_id,
         };
     }
-    const written = owner(@ptrCast(&context), @sizeOf(disk_boot.OwnerContext));
+    const written = owner(@ptrCast(context), @sizeOf(disk_boot.OwnerContext));
     if (written == 0 or written > context.output.len) return false;
     hal.print(context.output[0..written]);
-    printNumber("[microcore] BUDDY DISK BOOT PASS routines=", handoff.count - 1, "\r\n");
     return true;
+}
+
+fn openBootDisk(handoff: *const disk_boot.Handoff, disk: *Disk) !SectorDevice {
+    const driver = loadBlockSized(handoff.disk_driver.address, handoff.disk_driver.size) orelse
+        return error.MissingDiskDriver;
+    disk.* = .{ .driver = driver, .base = @as(u64, handoff.scratch_lba) * 512 };
+    try disk.initialize();
+    return disk.device();
+}
+
+fn runDiskBoot(handoff: *disk_boot.Handoff) !void {
+    const network = if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled)
+        handoff.network_driver.address != 0 and boot_rutines.network_app.accepts(&handoff.application_config)
+    else
+        false;
+    const image_check = @hasDecl(boot_rutines, "verifyBootImages") and handoff.network_driver.address == 0;
+    var context: disk_boot.OwnerContext = undefined;
+    if (!runDiskOwner(handoff, &context, network or image_check)) return error.OwnerBootFailed;
+    var disk: Disk = undefined;
+    const needs_disk = if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled)
+        network and boot_rutines.network_app.needs_disk
+    else
+        false;
+    const device = if (needs_disk or handoff.options.probe_storage)
+        try openBootDisk(handoff, &disk)
+    else
+        null;
+    if (handoff.options.probe_storage) hal.print(try @import("boot_storage_check.zig").check(device.?));
+    const images = context.routines[0..context.count];
+    if (@hasDecl(boot_rutines, "verifyBootImages")) {
+        if (image_check) {
+            try boot_rutines.verifyBootImages(hal.core_count, images);
+            hal.print("[microcore] RUTINESET IMAGE CHECK PASS\r\n");
+        }
+    }
+    printNumber("[microcore] BUDDY DISK BOOT PASS routines=", images.len, "\r\n");
+    if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled) {
+        if (network) runNetworkApplication(&handoff.application_config, handoff, images, device);
+    }
 }
 
 fn runHwBlock(block_address: usize) bool {
@@ -1106,10 +1149,10 @@ fn runStoragePrograms() noreturn {
     }
 }
 
-fn runQuicMesh(config: *[48]u8, handoff: ?*const disk_boot.Handoff) noreturn {
-    hal.print("[microcore] QUIC mesh boot\r\n");
+fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, images: []const disk_boot.RoutineImage, device: ?SectorDevice) noreturn {
+    hal.print("[microcore] network application boot\r\n");
     const driver = (if (handoff) |boot| loadBlockSized(boot.network_driver.address, boot.network_driver.size) else loadBlock(driver_block_address)) orelse {
-        hal.print("[microcore] QUIC mesh: driver missing\r\n");
+        hal.print("[microcore] network application: driver missing\r\n");
         hal.systemOff();
     };
     const bus_bytes: [*]u8 = @ptrCast(&network_bus);
@@ -1121,42 +1164,34 @@ fn runQuicMesh(config: *[48]u8, handoff: ?*const disk_boot.Handoff) noreturn {
         network_bus.ticks_per_second = readCounterFrequency();
         _ = driver(bus_bytes, @sizeOf(NetworkBus));
         if (network_bus.driver_failed) {
-            hal.print("[microcore] QUIC mesh: driver failure\r\n");
+            hal.print("[microcore] network application: driver failure\r\n");
             hal.systemOff();
         }
         if (network_bus.link_ready) {
             if (!initialized) {
-                hal.print("[microcore] QUIC mesh driver ready\r\n");
-                const disk_driver = if (boot_rutines.quic_mesh.needs_disk) blk: {
-                    const boot = handoff orelse {
-                        hal.print("[microcore] cluster requires its Buddy boot disk\r\n");
-                        hal.systemOff();
-                    };
-                    break :blk loadBlockSized(boot.disk_driver.address, boot.disk_driver.size);
-                } else null;
-                const disk_offset = if (handoff) |boot| @as(u64, boot.scratch_lba) * 512 else 0;
+                hal.print("[microcore] network application driver ready\r\n");
                 const heap = if (handoff) |boot| blk: {
-                    if (boot.cluster_heap.address == 0) break :blk null;
-                    const ptr: [*]u8 = @ptrFromInt(boot.cluster_heap.address);
-                    break :blk ptr[0..boot.cluster_heap.size];
+                    if (boot.application_heap.address == 0) break :blk null;
+                    const ptr: [*]u8 = @ptrFromInt(boot.application_heap.address);
+                    break :blk ptr[0..boot.application_heap.size];
                 } else null;
-                boot_rutines.quic_mesh.init(&network_bus, config, disk_driver, disk_offset, heap, hal.core_count, readCounter) catch |err| {
+                boot_rutines.network_app.init(&network_bus, config, device, heap, hal.core_count, readCounter, images) catch |err| {
                     printGuestError(err);
                     hal.systemOff();
                 };
-                hal.print("[microcore] QUIC mesh routines ready\r\n");
+                hal.print("[microcore] network application routines ready\r\n");
                 initialized = true;
             }
-            const complete = boot_rutines.quic_mesh.tick() catch |err| {
+            const complete = boot_rutines.network_app.tick() catch |err| {
                 printGuestError(err);
                 hal.systemOff();
             };
             if (!complete and network_bus.clock_ticks >= next_report) {
                 next_report = network_bus.clock_ticks + network_bus.ticks_per_second * 5;
-                boot_rutines.quic_mesh.report();
+                boot_rutines.network_app.report();
             }
             if (complete and !passed) {
-                printNumber("[microcore] QUIC MESH PASS node=", net.meshNode(network_bus.local_mac).?, "\r\n");
+                printNumber(boot_rutines.network_app.completion_marker, net.meshNode(network_bus.local_mac).?, "\r\n");
                 passed = true;
             }
         }
@@ -1165,7 +1200,7 @@ fn runQuicMesh(config: *[48]u8, handoff: ?*const disk_boot.Handoff) noreturn {
 }
 
 fn printGuestError(err: anyerror) void {
-    hal.print("[microcore] QUIC mesh: ");
+    hal.print("[microcore] network application: ");
     hal.print(@errorName(err));
     hal.print("\r\n");
 }
@@ -1317,22 +1352,19 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
         if (builtin.cpu.arch == .aarch64) {
             const handoff: *disk_boot.Handoff = @ptrFromInt(disk_boot.address);
             if (eqlBytes(&handoff.magic, &disk_boot.magic)) {
-                if (runDiskOwner(handoff)) {
-                    if (@hasDecl(boot_rutines, "quic_mesh") and boot_rutines.quic_mesh.enabled) {
-                        if (handoff.network_driver.address != 0 and (eqlBytes(handoff.node_config[0..8], "QMSH0001") or
-                            eqlBytes(handoff.node_config[0..8], "PTAH0001") or
-                            eqlBytes(handoff.node_config[0..8], "MGMT0001") or
-                            eqlBytes(handoff.node_config[0..8], "MGMTEST1")))
-                            runQuicMesh(&handoff.node_config, handoff);
-                    }
-                } else hal.print("[microcore] BUDDY DISK BOOT FAIL\r\n");
+                runDiskBoot(handoff) catch |err| {
+                    hal.print("[microcore] BUDDY DISK BOOT FAIL ");
+                    hal.print(@errorName(err));
+                    hal.print("\r\n");
+                };
                 hal.systemOff();
             }
         }
 
-        if (@hasDecl(boot_rutines, "quic_mesh") and boot_rutines.quic_mesh.enabled) {
+        if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled) {
             const config: *[48]u8 = @ptrFromInt(0x4e00_0000);
-            if (eqlBytes(config[0..8], "QMSH0001")) runQuicMesh(config, null);
+            if (!boot_rutines.network_app.needs_disk and boot_rutines.network_app.accepts(config))
+                runNetworkApplication(config, null, &.{}, null);
         }
 
         if (boot_rutines.enabled) {

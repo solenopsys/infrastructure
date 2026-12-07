@@ -11,14 +11,25 @@ pub const Status = enum(u32) { ok, unsupported, invalid_configuration, unknown_s
 pub const rutine_set = struct {
     pub const Id = u16;
     pub const Isolation = enum(u8) { trusted, hardware };
+    /// Owner event with source 0, delivered before a member handles its inbox.
+    pub const started: u16 = 0x7100;
     pub const Flags = packed struct(u16) {
         autostart: bool = false,
         manages_sets: bool = false,
-        reserved: u14 = 0,
+        notify_start: bool = false,
+        reserved: u13 = 0,
     };
     pub const Member = extern struct {
         endpoint: rutine.Endpoint = 0,
         flags: Flags = .{},
+    };
+
+    /// An Owner-resolved executable block and its RutineSet membership.
+    /// A zero set ID denotes a legacy manifest with one set per endpoint.
+    pub const Image = extern struct {
+        entry: rutine.LegacyEntry,
+        member: Member,
+        set_id: Id = 0,
     };
 };
 

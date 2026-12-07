@@ -19,5 +19,6 @@ pub fn check(comptime T: type) void {
     const start: *const fn (*T, @import("root.zig").rutine_set.Id) @import("root.zig").Error!void = T.start;
     const stop: @TypeOf(start) = T.stop;
     const running: *const fn (*const T, @import("root.zig").rutine_set.Id) bool = T.isRunning;
-    _ = .{ start, stop, running };
+    const install_images: *const fn (*T, []const @import("root.zig").rutine_set.Image) @import("root.zig").Error!void = T.installImages;
+    _ = .{ start, stop, running, install_images };
 }
