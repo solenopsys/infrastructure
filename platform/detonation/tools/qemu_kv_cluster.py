@@ -18,7 +18,7 @@ import threading
 import time
 
 
-def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False):
+def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False, config_test=False):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
         reservation.bind(("", 0))
         port = reservation.getsockname()[1]
@@ -40,7 +40,7 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
         if generation == 0 and (not serve or not disk.exists()):
             shutil.copyfile(template, disk)
         seed = os.urandom(32)
-        mode = b"MGMT0001" if serve or mosaic else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
+        mode = b"MGMT0001" if serve or mosaic or config_test else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
         config.write_bytes(mode + seed + time.time_ns().to_bytes(8, "little"))
         tokens[index] = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
         subprocess.run(["mcopy", "-o", "-i", disk, config, "::/NODECFG.BIN"], check=True)
@@ -122,6 +122,54 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                                 raise RuntimeError("management gateway exited")
                 except KeyboardInterrupt:
                     return
+        if config_test:
+            def ready(generation):
+                return all(any(index == node and boot == generation and "KV REPLICA READY" in line
+                               for index, boot, line in lines) for node in range(3))
+
+            wait_for(lambda: ready(0), "three settings nodes")
+            with Forward(port) as proxy:
+                def call(method, *args, auth=None):
+                    for _ in range(8):
+                        result = subprocess.run(
+                            [client, str(proxy.port), ca, "config", method, json.dumps(args)],
+                            capture_output=True, text=True, timeout=16,
+                            env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0] if auth is None else auth},
+                        )
+                        if result.returncode == 0:
+                            response = json.loads(result.stdout)
+                            if response != {"error": "unavailable"}:
+                                return response
+                        time.sleep(0.4)
+                    raise RuntimeError(f"Config {method} unavailable: {result.stderr}")
+
+                assert call("set", "/services/api/port", 1, auth="bad") == {"error": "unauthorized"}
+                assert call("get", "") == {}
+                assert call("set", "broken/path", 1) == {"error": "invalid_arguments"}
+                assert call("set", "/services/api", {"port": 443, "hosts": ["old", "edge"]})["revision"] > 0
+                assert call("set", "/services/api/port", 8443)["revision"] > 0
+                assert call("set", "/services/api/hosts/0", "gateway")["revision"] > 0
+                assert call("set", "/services/ui/a~1b~0", None)["revision"] > 0
+                assert call("set", "/services/api/port/extra", True) == {"error": "update_rejected"}
+                expected = {"services": {"api": {"port": 8443, "hosts": ["gateway", "edge"]}, "ui": {"a/b~": None}}}
+                assert call("get", "/services/api/port") == 8443
+                assert call("get", "/services") == expected["services"]
+                assert call("get", "/services/ui/a~1b~0") is None
+                assert call("get", "/missing") == {"error": "not_found"}
+                assert call("get", "") == expected
+
+                for index in range(3):
+                    _, process = guests.pop(index)
+                    process.kill()
+                    process.wait(timeout=5)
+                for index in range(3):
+                    start(index, 1)
+                wait_for(lambda: ready(1), "three settings nodes restarted on their original disks")
+                assert call("get", "") == expected
+                assert call("set", "/services/api/port", 9443)["revision"] > 0
+                assert call("get", "/services/api") == {"port": 9443, "hosts": ["gateway", "edge"]}
+                print("QEMU CONFIG PASS: WT path writes, subtree reads and full cluster disk restart", flush=True)
+            return
         if mosaic:
             def stop(index):
                 _, process = guests.pop(index)
@@ -280,7 +328,8 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
 if __name__ == "__main__":
     ptah = len(sys.argv) == 3 and sys.argv[2] == "--ptah"
     mosaic = len(sys.argv) == 5 and sys.argv[2] == "--mosaic"
-    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] in ("--management", "--mosaic") else None
+    config_test = len(sys.argv) == 5 and sys.argv[2] == "--config"
+    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] in ("--management", "--mosaic", "--config") else None
     if len(sys.argv) == 5 and sys.argv[2] == "--serve":
         os.umask(0o077)
         directory = Path(sys.argv[3]).resolve()
@@ -296,6 +345,6 @@ if __name__ == "__main__":
                 (directory / "management.json").unlink(missing_ok=True)
         raise SystemExit(0)
     if len(sys.argv) != 2 and not ptah and management is None:
-        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES]")
+        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --config CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES]")
     with tempfile.TemporaryDirectory(prefix="detonation-kv-") as directory:
-        verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic)
+        verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic, config_test=config_test)

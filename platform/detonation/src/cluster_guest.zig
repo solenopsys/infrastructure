@@ -2,6 +2,7 @@
 const std = @import("std");
 const vsr = @import("vsr");
 const kv = @import("replicated_kv.zig");
+const Configuration = @import("config_api.zig").Controller;
 const Mosaic = @import("mosaic_controller.zig").Controller;
 const monitor = @import("monitor.zig");
 const ptah = @import("ptah.zig");
@@ -28,6 +29,7 @@ const disk_magic = "DTVSR001";
 const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
 
 var mosaic: Mosaic = undefined;
+var configuration: Configuration = undefined;
 var volume: Region = undefined;
 var state: kv.State = undefined;
 var allocator: std.mem.Allocator = undefined;
@@ -108,6 +110,7 @@ pub fn init(options: struct {
         .size = kv_size,
         .allocator = allocator,
     });
+    configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
         .index = index,
         .count = replicas,
@@ -454,4 +457,19 @@ pub fn mosaicRequest(id: u64, method: []const u8, body: []const u8, now: u64, wr
 
 pub fn receiveMosaic(peer: u8, bytes: []const u8) void {
     mosaic.receive(peer, bytes);
+}
+
+fn submitConfig(id: u64, command: []const u8) bool {
+    if (!registered or client.request_inflight != null) return false;
+    embedded.request(&client, onConfigReply, id, command) catch return false;
+    return true;
+}
+
+fn onConfigReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
+    const op = if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0;
+    configuration.committed(@intCast(token), op);
+}
+
+pub fn configRequest(id: u64, method: []const u8, body: []const u8, now: u64, writer: *std.Io.Writer) !?[]const u8 {
+    return configuration.request(id, method, body, now, writer);
 }

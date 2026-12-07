@@ -14,7 +14,8 @@ pub const Gateway = struct {
     protocol: quic.State,
     key: [64]u8,
     snapshot: *const fn (*std.Io.Writer) anyerror!void,
-    mosaic: *const fn (u64, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8,
+    mosaic: Request,
+    configuration: Request,
     rx: [max_datagram]u8 = undefined,
     tx: [max_datagram]u8 = undefined,
     rx_busy: bool = false,
@@ -24,6 +25,8 @@ pub const Gateway = struct {
     stream_id: ?u64 = null,
     connection_tag: ?u64 = null,
     answered: bool = false,
+
+    const Request = *const fn (u64, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8;
 
     pub fn handle(context: rt.Context, message: rt.Message) rt.Error!void {
         const gate = context.data(Gateway);
@@ -86,6 +89,8 @@ pub const Gateway = struct {
             "unauthorized"
         else if (std.mem.eql(u8, env.to.service, "mosaic"))
             (try self.mosaic(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
+        else if (std.mem.eql(u8, env.to.service, "config"))
+            (try self.configuration(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
             self.snapshot(&writer) catch break :blk "response_too_large";
             break :blk "";

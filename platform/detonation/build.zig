@@ -179,22 +179,21 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
                     .imports = &.{.{ .name = "quic-transport", .module = transport.module("quic-transport") }},
                 }),
             });
-            const test_api = b.addSystemCommand(&.{"python3"});
-            test_api.addFileArg(b.path("tools/qemu_kv_cluster.py"));
-            test_api.addFileInput(b.path("tools/qemu_wt_forward.py"));
-            test_api.addFileArg(image);
-            test_api.addArg("--management");
-            test_api.addFileArg(client.getEmittedBin());
-            test_api.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
-            b.step("qemu-management-test", "Read cluster state over host NRPC and detect stale reports").dependOn(&test_api.step);
-            const test_mosaic = b.addSystemCommand(&.{"python3"});
-            test_mosaic.addFileArg(b.path("tools/qemu_kv_cluster.py"));
-            test_mosaic.addFileInput(b.path("tools/qemu_wt_forward.py"));
-            test_mosaic.addFileArg(image);
-            test_mosaic.addArg("--mosaic");
-            test_mosaic.addFileArg(client.getEmittedBin());
-            test_mosaic.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
-            b.step("qemu-mosaic-test", "Verify WT block operations, replication and failover").dependOn(&test_mosaic.step);
+            const integration_tests = .{
+                .{ "--management", "qemu-management-test", "Read cluster state over host NRPC and detect stale reports" },
+                .{ "--mosaic", "qemu-mosaic-test", "Verify WT block operations, replication and failover" },
+                .{ "--config", "qemu-config-test", "Verify WT settings and recovery on the original disks" },
+            };
+            inline for (integration_tests) |entry| {
+                const integration = b.addSystemCommand(&.{"python3"});
+                integration.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+                integration.addFileInput(b.path("tools/qemu_wt_forward.py"));
+                integration.addFileArg(image);
+                integration.addArg(entry[0]);
+                integration.addFileArg(client.getEmittedBin());
+                integration.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+                b.step(entry[1], entry[2]).dependOn(&integration.step);
+            }
         }
         return;
     }

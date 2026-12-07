@@ -7,7 +7,7 @@ pub const config = @import("config_graph.zig");
 const block_store = @import("block-store");
 pub const mosaic_key_prefix = "mosaic/";
 
-pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4 };
+pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5 };
 
 pub const Volume = @import("behemoth-revolution").Volume;
 
@@ -48,6 +48,18 @@ pub const State = struct {
         return .{ .kv = self.kv, .allocator = allocator, .hash = root };
     }
 
+    pub fn writeSettings(self: *State, path: *const config.Path, writer: *std.Io.Writer) !bool {
+        if (self.operation() < self.required) return error.KVRecovering;
+        return config.writeSettings(self.kv, self.volume.allocator, path, writer);
+    }
+
+    pub fn settingsUpdateAccepted(self: *State, op: u64) !bool {
+        const allocator = self.volume.allocator;
+        const value = (try self.get(allocator, &config.rejectionKey(op))) orelse return true;
+        allocator.free(value);
+        return false;
+    }
+
     pub fn operation(self: *const State) u64 {
         return self.volume.head.operation;
     }
@@ -66,8 +78,19 @@ pub const State = struct {
             self.kv.put(key, payload[end..]) catch @panic("Behemoth put failed");
         }
         if (command == .config_publish) {
+            if (std.mem.eql(u8, key, config.settings_key)) return false;
             config.publish(&self.kv, self.volume.allocator, key, payload[end..]) catch |err| switch (err) {
                 error.InvalidConfiguration, error.ConfigurationTooComplex => return false,
+                else => @panic("Behemoth configuration write failed"),
+            };
+        }
+        if (command == .config_set) {
+            if (!std.mem.eql(u8, key, config.settings_key)) return false;
+            config.set(&self.kv, self.volume.allocator, payload[end..]) catch |err| switch (err) {
+                error.InvalidConfiguration, error.InvalidPath, error.PathConflict, error.ConfigurationTooComplex => {
+                    // Persist the decision together with the apply watermark.
+                    self.kv.put(&config.rejectionKey(op), &.{1}) catch @panic("Behemoth configuration write failed");
+                },
                 else => @panic("Behemoth configuration write failed"),
             };
         }
