@@ -5,16 +5,26 @@ const rt = @import("rutineset");
 const net = @import("net_abi");
 const quic = @import("quic-routine");
 const wt = @import("wt-core");
+const gates = @import("gates.zig");
 const cluster = @import("cluster-guest");
 const ProgramEntry = *const fn ([*]u8, usize) callconv(.c) usize;
 
 pub const enabled = true;
 pub const needs_disk = cluster.enabled;
 
-const port = 4433;
+const port: u16 = 4433;
 const udp_endpoint = 1;
 const replica_endpoint: rt.Endpoint = 10;
 const ptah_endpoint: rt.Endpoint = 11;
+const gates_endpoint: rt.Endpoint = 12;
+const management_peer = 254;
+const management_source_port: u16 = 4435;
+const gates_rx_block = 50;
+const gates_tx_block = 51;
+var gate: gates.Gateway = undefined;
+var gate_enabled = false;
+var cpu_count: u8 = 0;
+var gate_routines: [1]rt.Routine = undefined;
 const max_datagram = 1472;
 const header_len = 42;
 const payload = "detonation-quic-mesh";
@@ -30,7 +40,7 @@ var local: u8 = 0;
 var peers: [net.mesh_nodes]Peer = undefined;
 var next_poll: i64 = 0;
 var routines: [net.mesh_nodes]rt.Routine = undefined;
-var sets: [if (cluster.enabled) 4 else 1]rt.RutineSet = undefined;
+var sets: [if (cluster.enabled) 5 else 1]rt.RutineSet = undefined;
 const replica_routines = [_]rt.Routine{.{ .endpoint = replica_endpoint, .handle = replicaHandler }};
 var credentials: wt.tls_test_certs.TestCerts = undefined;
 var pins: [1][32]u8 = undefined;
@@ -310,7 +320,9 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
                 .kind = @backingInt(ClusterKind.inbound_released),
                 .block_id = message.block_id,
             });
-            if (message.aux == 2) {
+            if (message.aux == 3) {
+                cluster.receiveReport(id - 1, bytes, @intCast(wt_monotonic_ns()));
+            } else if (message.aux == 2) {
                 cluster.receiveApi(id - 1, bytes);
             } else {
                 cluster.receive(message.aux == 1, bytes);
@@ -321,10 +333,21 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
     }
 }
 
-pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntry, disk_offset: u64, heap: ?[]u8) !void {
+pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntry, disk_offset: u64, heap: ?[]u8, vcpus: u8, counter: *const fn () u64) !void {
+    cpu_count = vcpus;
+    const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
+    gate_enabled = cluster.enabled and (test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
     bus = network;
     local = net.meshNode(bus.local_mac) orelse return error.InvalidGuestAddress;
     if (bus.ticks_per_second == 0) return error.InvalidGuestClock;
+    const key = if (gate_enabled) blk: {
+        var hash: [32]u8 = undefined;
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        sha.update("detonation-gates/v1");
+        sha.update(config[8..40]);
+        sha.final(&hash);
+        break :blk std.fmt.bytesToHex(hash, .lower);
+    } else undefined;
     random = .init(config[8..40].*);
     @memset(config[8..40], 0);
     const epoch = std.mem.readInt(i64, config[40..48], .little);
@@ -381,8 +404,48 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntr
         sets[2] = .{ .id = ptah_endpoint, .routines = &.{.{ .endpoint = ptah_endpoint, .handle = cluster.handlePtah, .manages_sets = true }}, .autostart = true };
         sets[3] = .{ .id = cluster.managed_set, .routines = &.{.{ .endpoint = cluster.managed_set, .handle = cluster.handleWorker }} };
     }
-    try runtime.init(&sets, .trusted, network);
+    if (cluster.enabled and gate_enabled) {
+        const server = try allocator.create(quic.ConnectionManager);
+        var retry_key: [16]u8 = undefined;
+        var reset_key: [16]u8 = undefined;
+        random.fill(&retry_key);
+        random.fill(&reset_key);
+        server.* = .init(allocator, .{
+            .cert_chain_der = certificate.cert_chain_der,
+            .private_key_bytes = certificate.private_key_bytes,
+            .alpn = &gates.alpn,
+        }, .{
+            .disable_pmtud = true,
+            .max_idle_timeout = 2000,
+            .handshake_timeout = 4000,
+            .initial_max_data = 8192,
+            .initial_max_stream_data_bidi_remote = 8192,
+            .initial_max_streams_bidi = 1,
+            .initial_max_streams_uni = 0,
+        }, retry_key, reset_key);
+        server.max_connections = 1;
+        gate = .{
+            .protocol = .{
+                .role = .{ .server = server },
+                .local = quic.address.ipv4(ip(local), gates.port),
+                .remote = quic.address.ipv4(ip(management_peer), management_source_port),
+                .udp = udp_endpoint,
+                .timer = udp_endpoint,
+            },
+            .key = key,
+            .snapshot = gatewaySnapshot,
+        };
+        gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gates.Gateway.handle, .user_data = &gate };
+        sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
+    }
+    const count = if (cluster.enabled and !gate_enabled) sets.len - 1 else sets.len;
+    try runtime.init(sets[0..count], .trusted, network);
+    runtime.counter = counter;
     const udp = udpContext();
+    if (gate_enabled) {
+        try udp.registerBlock(gates_rx_block, &gate.rx);
+        try udp.registerBlock(gates_tx_block, &gate.tx);
+    }
     for (1..net.mesh_nodes + 1) |id| {
         if (id == local) continue;
         const peer = &peers[id - 1];
@@ -408,7 +471,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, disk_driver: ?ProgramEntr
             .disk_offset = disk_offset,
             .memory = heap orelse return error.MissingClusterMemory,
             .send = sendWire,
-            .api_test = std.mem.eql(u8, config[0..8], "PTAH0001"),
+            .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),
+            .kv_test = std.mem.eql(u8, config[0..8], "QMSH0001"),
         });
     }
 }
@@ -421,6 +485,18 @@ pub fn tick() !bool {
     const context = udpContext();
     while (bus.rx.pop()) |frame| {
         const datagram = parseFrame(frame) orelse continue;
+        if (datagram.source == management_peer) {
+            if (gate.rx_busy) continue;
+            @memcpy(gate.rx[0..datagram.bytes.len], datagram.bytes);
+            context.send(.{
+                .target = gates_endpoint,
+                .kind = @backingInt(quic.Kind.receive),
+                .block_id = gates_rx_block,
+                .length = @intCast(datagram.bytes.len),
+            }) catch continue;
+            gate.rx_busy = true;
+            continue;
+        }
         const peer = &peers[datagram.source - 1];
         if (peer.rx_in_use) continue;
         @memcpy(peer.receive_buffer[0..datagram.bytes.len], datagram.bytes);
@@ -455,7 +531,18 @@ pub fn tick() !bool {
         try context.send(.{ .target = replica_endpoint, .kind = @backingInt(ClusterKind.tick) });
     if (cluster.enabled and poll)
         try context.send(.{ .target = ptah_endpoint, .kind = @backingInt(ClusterKind.tick) });
+    if (poll and gate_enabled and !gate.tx_busy) {
+        try context.send(.{ .target = gates_endpoint, .kind = @backingInt(quic.Kind.timer) });
+        try context.send(.{
+            .target = gates_endpoint,
+            .kind = @backingInt(quic.Kind.transmit_buffer),
+            .block_id = gates_tx_block,
+            .length = max_datagram,
+        });
+        gate.tx_busy = true;
+    }
     try runtime.tick();
+    if (cluster.enabled) cluster.reportNode(&runtime, @intCast(now), bus.ticks_per_second, cpu_count);
     return complete and !cluster.enabled;
 }
 
@@ -474,7 +561,24 @@ pub fn report() void {
     }
 }
 
+fn gatewaySnapshot(writer: *std.Io.Writer) anyerror!void {
+    if (cluster.enabled) try cluster.writeSnapshot(@intCast(wt_monotonic_ns()), writer);
+}
+
 fn udpCompletion(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (gate_enabled and message.source == gates_endpoint) {
+        if (message.flags & rt.delivery_error != 0 or message.status != 0) return error.InvalidConfiguration;
+        switch (message.kind) {
+            @backingInt(quic.Kind.received) => gate.rx_busy = false,
+            @backingInt(quic.Kind.transmit_ready) => {
+                gate.tx_busy = false;
+                const data = context.block(message) orelse return error.InvalidConfiguration;
+                if (data.len != 0) sendFrame(management_peer, data);
+            },
+            else => return error.InvalidConfiguration,
+        }
+        return;
+    }
     if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes or
         message.flags & rt.delivery_error != 0 or message.status != 0) return error.InvalidConfiguration;
     const peer = &peers[message.source - udp_endpoint - 1];
@@ -499,14 +603,15 @@ fn parseFrame(frame: []const u8) ?struct { source: u8, bytes: []const u8 } {
         std.mem.readInt(u16, frame[20..22], .big) & 0x3fff != 0 or
         !std.mem.eql(u8, frame[0..6], &bus.local_mac) or
         !std.mem.eql(u8, frame[30..34], &ip(local))) return null;
-    const source = net.meshNode(frame[6..12].*) orelse return null;
+    const external = gate_enabled and frame[11] == management_peer and std.mem.eql(u8, frame[6..11], &net.mesh_mac_prefix);
+    const source = if (external) management_peer else net.meshNode(frame[6..12].*) orelse return null;
     if (source == local or !std.mem.eql(u8, frame[26..30], &ip(source))) return null;
     const ip_len = std.mem.readInt(u16, frame[16..18], .big);
     const udp_len = std.mem.readInt(u16, frame[38..40], .big);
     if (udp_len < 8 or udp_len > max_datagram + 8 or ip_len != udp_len + 20 or
         @as(usize, ip_len) + 14 > frame.len or
-        std.mem.readInt(u16, frame[34..36], .big) != port or
-        std.mem.readInt(u16, frame[36..38], .big) != port) return null;
+        std.mem.readInt(u16, frame[34..36], .big) != (if (external) management_source_port else port) or
+        std.mem.readInt(u16, frame[36..38], .big) != (if (external) gates.port else port)) return null;
     return .{ .source = source, .bytes = frame[header_len..][0 .. udp_len - 8] };
 }
 
@@ -528,8 +633,8 @@ fn sendFrame(remote: u8, data: []const u8) void {
     while (index < 34) : (index += 2) sum += std.mem.readInt(u16, frame[index..][0..2], .big);
     while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
     std.mem.writeInt(u16, frame[24..26], ~@as(u16, @truncate(sum)), .big);
-    std.mem.writeInt(u16, frame[34..36], port, .big);
-    std.mem.writeInt(u16, frame[36..38], port, .big);
+    std.mem.writeInt(u16, frame[34..36], if (remote == management_peer) gates.port else port, .big);
+    std.mem.writeInt(u16, frame[36..38], if (remote == management_peer) management_source_port else port, .big);
     std.mem.writeInt(u16, frame[38..40], @intCast(data.len + 8), .big);
     @memcpy(frame[header_len..][0..data.len], data);
     _ = bus.tx.push(frame[0 .. header_len + data.len]);

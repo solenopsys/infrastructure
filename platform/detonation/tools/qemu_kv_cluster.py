@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run VSR and Behemoth on three Revolution guests and stop the first primary."""
 
+import hashlib
+import json
+import fcntl
 import os
 from pathlib import Path
 import queue
@@ -14,11 +17,12 @@ import threading
 import time
 
 
-def verify(template, directory, ptah=False):
+def verify(template, directory, ptah=False, management=None, serve=False):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
         reservation.bind(("", 0))
         port = reservation.getsockname()[1]
 
+    tokens = {}
     guests = {}
     readers = []
     lines = []
@@ -32,9 +36,12 @@ def verify(template, directory, ptah=False):
     def start(index, generation):
         config = directory / f"node-{index}.bin"
         disk = directory / f"node-{index}.raw"
-        if generation == 0:
+        if generation == 0 and (not serve or not disk.exists()):
             shutil.copyfile(template, disk)
-        config.write_bytes((b"PTAH0001" if ptah else b"QMSH0001") + os.urandom(32) + time.time_ns().to_bytes(8, "little"))
+        seed = os.urandom(32)
+        mode = b"MGMT0001" if serve else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
+        config.write_bytes(mode + seed + time.time_ns().to_bytes(8, "little"))
+        tokens[index] = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
         subprocess.run(["mcopy", "-o", "-i", disk, config, "::/NODECFG.BIN"], check=True)
         command = [
             "qemu-system-aarch64", "-machine", "virt,gic-version=2", "-cpu", "cortex-a53",
@@ -84,6 +91,71 @@ def verify(template, directory, ptah=False):
     try:
         for index in range(3):
             start(index, 0)
+        if serve or management:
+            from qemu_wt_forward import Forward
+            client, fixtures = management if management else (None, serve)
+            ca = directory / "test-ca.pem"
+            pem = fixtures.read_text().split("pub const test_localhost_pem =", 1)[1].split(";", 1)[0]
+            ca.write_text("\n".join(line.strip()[2:] for line in pem.splitlines() if line.strip()) + "\n")
+        if serve:
+            wait_for(lambda: all(any(i == node and "KV REPLICA READY" in line for i, _, line in lines)
+                                 for node in range(3)), "three management nodes")
+            with Forward(port) as proxy:
+                profile = directory / "management.json"
+                fd = os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", closefd=False) as output_file:
+                        json.dump({"address": "127.0.0.1", "port": proxy.port,
+                                   "alpn": "solenopsys-rpc/1", "server_name": "localhost",
+                                   "ca_file": str(ca.resolve()), "auth": tokens[0]}, output_file)
+                finally:
+                    os.close(fd)
+                print(f"WT management endpoint on 127.0.0.1:{proxy.port}, profile {profile}", flush=True)
+                try:
+                    while True:
+                        i, _, line = output.get()
+                        if line is None:
+                            print(f"node {i} exited", flush=True)
+                            if i == 0:
+                                raise RuntimeError("management gateway exited")
+                except KeyboardInterrupt:
+                    return
+        if management:
+            wait_for(lambda: any("PTAH DEPLOY COMMITTED node=2" in line for _, _, line in lines), "Ptah deploy")
+            with Forward(port) as proxy:
+                def snapshot(token):
+                    for _ in range(8):
+                        result = subprocess.run([client, str(proxy.port), ca], capture_output=True, text=True,
+                                                timeout=12, env={**os.environ, "DETONATION_TEST_TOKEN": token})
+                        if result.returncode == 0:
+                            return json.loads(result.stdout)
+                        time.sleep(0.4)
+                    raise RuntimeError("NRPC snapshot unavailable: " + result.stderr)
+                assert snapshot("bad") == {"error": "unauthorized"}
+                for _ in range(4):
+                    view = snapshot(tokens[0])
+                    fresh = view["nodes"]
+                    if all(node["freshness"] == "fresh" and node["sample_interval_ns"] for node in fresh):
+                        if any(item["id"] == 40 and item["observed"] == "running" for item in fresh[2]["sets"]):
+                            break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError(f"missing fresh inventory: {fresh}")
+                assert len(fresh) == 3 and all(node["vcpus"] == 4 and node["kv_heap_bytes"] > 0 for node in fresh)
+                assert view["totals"]["fresh_nodes"] == 3 and view["totals"]["vcpus"] == 12
+                _, target = guests.pop(2)
+                target.kill()
+                target.wait(timeout=5)
+                time.sleep(5)
+                view = snapshot(tokens[0])
+                stale = view["nodes"]
+                assert stale[2]["freshness"] == "stale"
+                assert [(item["id"], item["observed"]) for item in stale[2]["sets"]] == [(item["id"], item["observed"]) for item in fresh[2]["sets"]]
+                assert stale[0]["freshness"] == stale[1]["freshness"] == "fresh"
+                assert view["totals"]["fresh_nodes"] == 2 and view["totals"]["vcpus"] == 8
+                print("QEMU MANAGEMENT PASS: authenticated NRPC, three nodes, inventory and stale report", flush=True)
+            return
         if ptah:
             wait_for(lambda: any("PTAH DEPLOY COMMITTED node=2" in line for _, _, line in lines), "Ptah deploy")
             _, target = guests.pop(2)
@@ -140,7 +212,23 @@ def verify(template, directory, ptah=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--ptah"):
-        raise SystemExit("usage: qemu_kv_cluster.py BUDDY_DISK_TEMPLATE [--ptah]")
+    ptah = len(sys.argv) == 3 and sys.argv[2] == "--ptah"
+    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] == "--management" else None
+    if len(sys.argv) == 5 and sys.argv[2] == "--serve":
+        os.umask(0o077)
+        directory = Path(sys.argv[3]).resolve()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (directory / "management.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"management directory is already in use: {directory}") from None
+            try:
+                verify(Path(sys.argv[1]), directory, serve=Path(sys.argv[4]))
+            finally:
+                (directory / "management.json").unlink(missing_ok=True)
+        raise SystemExit(0)
+    if len(sys.argv) != 2 and not ptah and management is None:
+        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES]")
     with tempfile.TemporaryDirectory(prefix="detonation-kv-") as directory:
-        verify(Path(sys.argv[1]), Path(directory), len(sys.argv) == 3)
+        verify(Path(sys.argv[1]), Path(directory), ptah, management)

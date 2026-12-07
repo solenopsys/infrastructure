@@ -2,6 +2,7 @@
 const std = @import("std");
 const vsr = @import("vsr");
 const kv = @import("replicated_kv.zig");
+const monitor = @import("monitor.zig");
 const ptah = @import("ptah.zig");
 const rt = @import("rutineset");
 const Disk = @import("disk-client").Disk;
@@ -74,10 +75,12 @@ pub fn init(options: struct {
     memory: []u8,
     send: WireSend,
     api_test: bool,
+    kv_test: bool,
 }) !void {
     index = options.index;
     wire_send = options.send;
     testing_ptah = options.api_test;
+    testing_kv = options.kv_test;
     heap = .init(options.memory);
     allocator = heap.allocator();
     disk = .{ .driver = options.driver, .base = options.disk_offset };
@@ -176,7 +179,7 @@ pub fn tick(now: u64) !void {
         client.register(onRegister, 0);
         step = .registering;
     }
-    if (index == control and !testing_ptah and pending_api == null) {
+    if (index == control and testing_kv and pending_api == null) {
         switch (step) {
             .register_pending => {},
             .registering => if (registered) {
@@ -253,6 +256,8 @@ var queued_api: ?ApiRequest = null;
 var pending_api: ?ApiRequest = null;
 var seen_assignment: ?u64 = null;
 var testing_ptah = false;
+var testing_kv = false;
+var desired_assignment: ?bool = null;
 var api_phase: u8 = 0;
 var api_retry_at: u64 = 0;
 var ptah_agent: ptah.Agent = .{};
@@ -291,6 +296,7 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
             }
             return;
         }
+        desired_assignment = desired;
         const changed = ptah_agent.reconcile(context, desired) catch |err| switch (err) {
             error.Busy => return,
             else => return err,
@@ -361,4 +367,31 @@ fn testResponse(peer: u8, request: ptah.Request, value: u8) void {
     api_phase += 1;
     api_retry_at = 0;
     if (testRequest() == null) std.log.warn("PTAH API PASS node={}", .{index});
+}
+
+var monitor_samples: monitor.Table(replicas) = .{};
+var monitor_sampler: monitor.Sampler = .{};
+
+pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u8) void {
+    var sample = monitor_sampler.sample(runtime, now, frequency, .{
+        .vcpus = vcpus,
+        .kv_heap_bytes = heap.buffer.len,
+        .kv_heap_used_bytes = heap.end_index,
+        .state_volume_bytes = protocol_size + kv_size,
+        .applied_operation = state.operation(),
+    }) orelse return;
+    sample.setDesired(managed_set, desired_assignment);
+    monitor_samples.record(index, sample, now);
+    for (0..replicas) |peer| {
+        if (peer != index) wire_send(@intCast(peer), 3, std.mem.asBytes(&sample));
+    }
+}
+
+pub fn receiveReport(peer: u8, bytes: []const u8, now: u64) void {
+    const sample = monitor.Report.decode(bytes) orelse return;
+    monitor_samples.record(peer, sample, now);
+}
+
+pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
+    try monitor_samples.writeJson(now, writer);
 }

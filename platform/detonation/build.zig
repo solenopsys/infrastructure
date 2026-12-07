@@ -72,6 +72,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "rutineset", .module = runtime },
                 .{ .name = "quic-routine", .module = transport.module("quic-routine") },
+                .{ .name = "quic-codec", .module = transport.module("quic-codec") },
                 .{ .name = "wt-core", .module = wt.module("wt-core") },
                 .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
                 .{ .name = "cluster-guest", .module = cluster },
@@ -159,6 +160,39 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
         test_ptah.addFileArg(image);
         test_ptah.addArg("--ptah");
         b.step("qemu-ptah-test", "Verify Ptah node APIs over WT with replicated assignments").dependOn(&test_ptah.step);
+        const serve = b.addSystemCommand(&.{"python3"});
+        serve.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+        serve.addFileInput(b.path("tools/qemu_wt_forward.py"));
+        serve.addFileArg(image);
+        serve.addArg("--serve");
+        serve.addArg(b.option([]const u8, "management-dir", "Persistent QEMU management state directory") orelse ".zig-cache/management");
+        serve.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+        b.step("qemu-management", "Run the local WT management endpoint and keep the guest disks").dependOn(&serve.step);
+        if (b.option(bool, "management-test", "Build the host NRPC integration test") orelse false) {
+            const host = b.graph.host;
+            const transport = b.lazyDependency("quic_transport", .{
+                .target = host,
+                .optimize = .ReleaseSafe,
+                .@"host-sockets" = true,
+            }) orelse return;
+            const client = b.addExecutable(.{
+                .name = "cluster-snapshot-test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/cluster_snapshot.zig"),
+                    .target = host,
+                    .optimize = .ReleaseSafe,
+                    .imports = &.{.{ .name = "quic-transport", .module = transport.module("quic-transport") }},
+                }),
+            });
+            const test_api = b.addSystemCommand(&.{"python3"});
+            test_api.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+            test_api.addFileInput(b.path("tools/qemu_wt_forward.py"));
+            test_api.addFileArg(image);
+            test_api.addArg("--management");
+            test_api.addFileArg(client.getEmittedBin());
+            test_api.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+            b.step("qemu-management-test", "Read cluster state over host NRPC and detect stale reports").dependOn(&test_api.step);
+        }
         return;
     }
     b.step("boot-disk", "Build the Detonation disk with separately packed services").dependOn(&install.step);

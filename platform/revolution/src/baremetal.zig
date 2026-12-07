@@ -1140,7 +1140,7 @@ fn runQuicMesh(config: *[48]u8, handoff: ?*const disk_boot.Handoff) noreturn {
                     const ptr: [*]u8 = @ptrFromInt(boot.cluster_heap.address);
                     break :blk ptr[0..boot.cluster_heap.size];
                 } else null;
-                boot_rutines.quic_mesh.init(&network_bus, config, disk_driver, disk_offset, heap) catch |err| {
+                boot_rutines.quic_mesh.init(&network_bus, config, disk_driver, disk_offset, heap, hal.core_count, readCounter) catch |err| {
                     printGuestError(err);
                     hal.systemOff();
                 };
@@ -1320,7 +1320,9 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
                 if (runDiskOwner(handoff)) {
                     if (@hasDecl(boot_rutines, "quic_mesh") and boot_rutines.quic_mesh.enabled) {
                         if (handoff.network_driver.address != 0 and (eqlBytes(handoff.node_config[0..8], "QMSH0001") or
-                            eqlBytes(handoff.node_config[0..8], "PTAH0001")))
+                            eqlBytes(handoff.node_config[0..8], "PTAH0001") or
+                            eqlBytes(handoff.node_config[0..8], "MGMT0001") or
+                            eqlBytes(handoff.node_config[0..8], "MGMTEST1")))
                             runQuicMesh(&handoff.node_config, handoff);
                     }
                 } else hal.print("[microcore] BUDDY DISK BOOT FAIL\r\n");

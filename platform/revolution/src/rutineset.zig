@@ -83,6 +83,31 @@ pub const Runtime = struct {
     sets: []const RutineSet = &.{},
     running: [ipc.mailbox_count]bool = @splat(false),
     user_data: *anyopaque = undefined,
+    counter: ?*const fn () u64 = null,
+    handler_ticks: [ipc.mailbox_count]u64 = @splat(0),
+    handled: [ipc.mailbox_count]u64 = @splat(0),
+
+    pub const SetStats = struct {
+        id: SetId,
+        routine_count: u16,
+        running: bool,
+        handler_ticks: u64,
+        handled: u64,
+    };
+
+    pub fn snapshot(self: *const Runtime, output: []SetStats) []SetStats {
+        const count = @min(self.sets.len, output.len);
+        for (self.sets[0..count], output[0..count], 0..) |set, *row, index| {
+            row.* = .{
+                .id = set.id,
+                .routine_count = @intCast(set.routines.len),
+                .running = self.running[index],
+                .handler_ticks = self.handler_ticks[index],
+                .handled = self.handled[index],
+            };
+        }
+        return output[0..count];
+    }
 
     pub fn init(self: *Runtime, sets: []const RutineSet, isolation: Isolation, user_data: *anyopaque) Error!void {
         // This executor still needs a user-mode context path, even on an MMU-capable host.
@@ -131,7 +156,11 @@ pub const Runtime = struct {
             for (set.routines) |*routine| {
                 if (!self.bus.submissions.hasRoom()) return;
                 const message = ipc.receive(&self.bus, routine.endpoint) orelse continue;
-                try routine.handle(.{ .runtime = self, .routine = routine }, message);
+                const before = if (self.counter) |counter| counter() else 0;
+                const result = routine.handle(.{ .runtime = self, .routine = routine }, message);
+                if (self.counter) |counter| self.handler_ticks[index] +%= counter() -% before;
+                self.handled[index] +%= 1;
+                try result;
             }
         }
     }
