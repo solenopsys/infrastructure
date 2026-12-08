@@ -270,11 +270,30 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     const install_tcp_stack = b.addInstallFile(tcp_stack_block, "blocks/tcp-stack.mcb");
+    _ = b.addModule("tcp-service", .{
+        .root_source_file = b.path("programs/tcp_stack.zig"),
+        .imports = &.{
+            .{ .name = "net_abi", .module = qemu_net_module },
+            .{ .name = "ipc_abi", .module = qemu_ipc_module },
+        },
+    });
+    const http_service = b.addModule("http-service", .{
+        .root_source_file = b.path("src/http_service.zig"),
+        .imports = &.{
+            .{ .name = "net_abi", .module = qemu_net_module },
+            .{ .name = "ipc_abi", .module = qemu_ipc_module },
+        },
+    });
     const http_server_block = native_block.add(b, .{
         .name = "http-server",
         .source = b.path("programs/http_server.zig"),
         .target = qemu_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "http-service", .module = http_service },
+            .{ .name = "ipc_abi", .module = qemu_ipc_module },
+            .{ .name = "net_abi", .module = qemu_net_module },
+        },
     });
     const install_http_server = b.addInstallFile(http_server_block, "blocks/http-server.mcb");
     const router_block = native_block.add(b, .{

@@ -14,6 +14,7 @@ pub const Gateway = struct {
     protocol: quic.State,
     key: [64]u8,
     snapshot: *const fn (*std.Io.Writer) anyerror!void,
+    hw: *const fn (*std.Io.Writer) anyerror!void,
     mosaic: Request,
     configuration: Request,
     rx: [max_datagram]u8 = undefined,
@@ -91,7 +92,10 @@ pub const Gateway = struct {
             (try self.mosaic(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "config"))
             (try self.configuration(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
-        else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
+        else if (std.mem.eql(u8, env.to.service, "hw") and std.mem.eql(u8, env.method, "get")) blk: {
+            self.hw(&writer) catch break :blk "unavailable";
+            break :blk "";
+        } else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
             self.snapshot(&writer) catch break :blk "response_too_large";
             break :blk "";
         } else "unknown_method";

@@ -16,13 +16,20 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 
-def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False, config_test=False):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
-        reservation.bind(("", 0))
-        port = reservation.getsockname()[1]
+def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False, config_test=False, standalone=False, hw_test=False, http_port=None, expected_page=None, persistent=False):
+    if http_port is None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("", 0))
+            port = reservation.getsockname()[1]
+        network = f"socket,id=net0,mcast=239.44.0.2:{port},localaddr=127.0.0.1"
+    else:
+        network = f"user,id=net0,hostfwd=tcp:127.0.0.1:{http_port}-:80"
 
+    node_count = 1 if standalone else 3
     tokens = {}
     guests = {}
     readers = []
@@ -37,10 +44,10 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
     def start(index, generation):
         config = directory / f"node-{index}.bin"
         disk = directory / f"node-{index}.raw"
-        if generation == 0 and (not serve or not disk.exists()):
+        if generation == 0 and (not (serve or persistent) or not disk.exists()):
             shutil.copyfile(template, disk)
         seed = os.urandom(32)
-        mode = b"MGMT0001" if serve or mosaic or config_test else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
+        mode = b"NODEHTTP" if http_port is not None else b"NODE0001" if standalone else b"MGMT0001" if serve or mosaic or config_test else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
         config.write_bytes(mode + seed + time.time_ns().to_bytes(8, "little"))
         tokens[index] = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
         subprocess.run(["mcopy", "-o", "-i", disk, config, "::/NODECFG.BIN"], check=True)
@@ -49,7 +56,7 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
             "-smp", "4", "-m", "256M", "-nographic", "-monitor", "none",
             "-bios", "/usr/share/AAVMF/AAVMF_CODE.fd",
             "-global", "virtio-mmio.force-legacy=off",
-            "-netdev", f"socket,id=net0,mcast=239.44.0.2:{port},localaddr=127.0.0.1",
+            "-netdev", network,
             "-device", f"virtio-net-device,netdev=net0,mac=52:54:00:44:54:{index + 1:02x}",
             "-drive", f"file={disk},format=raw,if=none,id=disk0,cache=writeback",
             "-device", "virtio-blk-device,drive=disk0,bootindex=1",
@@ -90,8 +97,48 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
         return None
 
     try:
-        for index in range(3):
+        for index in range(node_count):
             start(index, 0)
+        if http_port is not None:
+            url = f"http://127.0.0.1:{http_port}/hw"
+
+            def http_ready(generation):
+                return any(index == 0 and boot == generation and "HW HTTP READY" in line
+                           for index, boot, line in lines)
+
+            def page():
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    assert response.status == 200 and response.headers.get_content_type() == "text/html"
+                    return response.read()
+
+            wait_for(lambda: http_ready(0), "guest HTTP listener")
+            html = page()
+            if expected_page is not None:
+                assert html == expected_page.read_bytes()
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    assert response.read() == html
+                try:
+                    urllib.request.urlopen(url + "/missing", timeout=10).close()
+                except urllib.error.HTTPError as error:
+                    assert error.code == 404
+                    error.close()
+                else:
+                    raise AssertionError("unknown path must return 404")
+                _, process = guests.pop(0)
+                process.kill()
+                process.wait(timeout=5)
+                start(0, 1)
+                wait_for(lambda: http_ready(1), "guest HTTP listener after reboot")
+                assert page() == html
+                print("QEMU HW HTTP PASS: direct guest HTTP, exact Buddy HTML and disk reboot", flush=True)
+                return
+
+            print(f"Detonation guest serving {url}", flush=True)
+            while True:
+                _, _, line = output.get()
+                if line is None:
+                    raise RuntimeError("HTTP guest exited")
+                print(line, flush=True)
         if serve or management:
             from qemu_wt_forward import Forward
             client, fixtures = management if management else (None, serve)
@@ -100,7 +147,7 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
             ca.write_text("\n".join(line.strip()[2:] for line in pem.splitlines() if line.strip()) + "\n")
         if serve:
             wait_for(lambda: all(any(i == node and "KV REPLICA READY" in line for i, _, line in lines)
-                                 for node in range(3)), "three management nodes")
+                                 for node in range(node_count)), "management nodes")
             with Forward(port) as proxy:
                 profile = directory / "management.json"
                 fd = os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -122,6 +169,49 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                                 raise RuntimeError("management gateway exited")
                 except KeyboardInterrupt:
                     return
+        if hw_test:
+            def ready(generation):
+                return any(index == 0 and boot == generation and "KV REPLICA READY" in line
+                           for index, boot, line in lines)
+
+            wait_for(lambda: ready(0), "single Detonation node")
+            with Forward(port) as proxy:
+                def call(service, method, *args):
+                    for _ in range(8):
+                        result = subprocess.run(
+                            [client, str(proxy.port), ca, service, method, json.dumps(args)],
+                            capture_output=True, text=True, timeout=16,
+                            env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0]},
+                        )
+                        if result.returncode == 0:
+                            response = json.loads(result.stdout)
+                            if response != {"error": "unavailable"}:
+                                return response
+                        time.sleep(0.4)
+                    raise RuntimeError(f"{service}.{method} unavailable: {result.stderr}")
+
+                page = call("hw", "get")
+                block = base64.b64decode(page["data"], validate=True)
+                assert len(block) == 4096 and hashlib.sha256(block).hexdigest() == page["hash"]
+                assert page["content_type"].startswith("text/html")
+                assert b"<title>HW</title>" in block[:page["length"]]
+                assert b"Hello from Detonation!" in block[:page["length"]]
+                assert not any(block[page["length"]:])
+
+                assert call("config", "set", "/hw/verified", True)["revision"] > 0
+                snapshot = call("cluster", "snapshot")
+                assert len(snapshot["nodes"]) == 1 and snapshot["totals"]["fresh_nodes"] == 1
+                assert snapshot["totals"]["running_sets"] >= 4
+
+                _, process = guests.pop(0)
+                process.kill()
+                process.wait(timeout=5)
+                start(0, 1)
+                wait_for(lambda: ready(1), "single Detonation node restarted")
+                assert call("hw", "get") == page
+                assert call("config", "get", "/hw") == {"verified": True}
+                print("QEMU HW PASS: one Detonation node, verified HTML block and persisted VSR config", flush=True)
+            return
         if config_test:
             def ready(generation):
                 return all(any(index == node and boot == generation and "KV REPLICA READY" in line
@@ -326,11 +416,35 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[2] == "--http-test":
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            http_port = reservation.getsockname()[1]
+        with tempfile.TemporaryDirectory(prefix="detonation-http-") as directory:
+            verify(Path(sys.argv[1]), Path(directory), standalone=True, http_port=http_port, expected_page=Path(sys.argv[3]))
+        raise SystemExit(0)
+    if len(sys.argv) == 5 and sys.argv[2] == "--serve-http":
+        directory = Path(sys.argv[3]).resolve()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        http_port = int(sys.argv[4])
+        if not 1 <= http_port <= 65535:
+            raise SystemExit("invalid HTTP port")
+        with (directory / "management.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"node directory is already in use: {directory}") from None
+            try:
+                verify(Path(sys.argv[1]), directory, standalone=True, http_port=http_port, persistent=True)
+            except KeyboardInterrupt:
+                pass
+        raise SystemExit(0)
     ptah = len(sys.argv) == 3 and sys.argv[2] == "--ptah"
     mosaic = len(sys.argv) == 5 and sys.argv[2] == "--mosaic"
     config_test = len(sys.argv) == 5 and sys.argv[2] == "--config"
-    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] in ("--management", "--mosaic", "--config") else None
-    if len(sys.argv) == 5 and sys.argv[2] == "--serve":
+    hw_test = len(sys.argv) == 5 and sys.argv[2] == "--hw"
+    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] in ("--management", "--mosaic", "--config", "--hw") else None
+    if len(sys.argv) == 5 and sys.argv[2] in ("--serve", "--serve-node"):
         os.umask(0o077)
         directory = Path(sys.argv[3]).resolve()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -340,11 +454,11 @@ if __name__ == "__main__":
             except BlockingIOError:
                 raise SystemExit(f"management directory is already in use: {directory}") from None
             try:
-                verify(Path(sys.argv[1]), directory, serve=Path(sys.argv[4]))
+                verify(Path(sys.argv[1]), directory, serve=Path(sys.argv[4]), standalone=sys.argv[2] == "--serve-node")
             finally:
                 (directory / "management.json").unlink(missing_ok=True)
         raise SystemExit(0)
     if len(sys.argv) != 2 and not ptah and management is None:
-        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --config CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES]")
+        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --config CLIENT TLS_FIXTURES | --hw CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES | --serve-node DIRECTORY TLS_FIXTURES]")
     with tempfile.TemporaryDirectory(prefix="detonation-kv-") as directory:
-        verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic, config_test=config_test)
+        verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic, config_test=config_test, standalone=hw_test, hw_test=hw_test)

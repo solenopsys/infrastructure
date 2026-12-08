@@ -118,11 +118,11 @@ pub fn Table(comptime capacity: usize) type {
             if (index < capacity) self.entries[index] = .{ .report = report, .received_ns = now };
         }
 
-        pub fn writeJson(self: *const @This(), now: u64, writer: *std.Io.Writer) !void {
+        pub fn writeJson(self: *const @This(), now: u64, count: usize, writer: *std.Io.Writer) !void {
             var sets: [capacity][max_sets]SetView = undefined;
             var nodes: [capacity]NodeView = undefined;
             var totals: Totals = .{};
-            for (&nodes, self.entries, &sets, 0..) |*node, entry, *rows, index| {
+            for (nodes[0..count], self.entries[0..count], sets[0..count], 0..) |*node, entry, *rows, index| {
                 node.* = .{ .node_id = @intCast(index), .freshness = "unknown" };
                 if (entry) |sample| {
                     const report = &sample.report;
@@ -160,7 +160,7 @@ pub fn Table(comptime capacity: usize) type {
                     }
                 }
             }
-            try std.json.Stringify.value(.{ .version = @as(u8, 1), .totals = totals, .nodes = nodes }, .{}, writer);
+            try std.json.Stringify.value(.{ .version = @as(u8, 1), .totals = totals, .nodes = nodes[0..count] }, .{}, writer);
         }
     };
 }

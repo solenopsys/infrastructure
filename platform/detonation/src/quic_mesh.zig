@@ -1,10 +1,13 @@
-//! Three-guest verification scenario. The network boundary is UDP datagrams
+//! Detonation WT ingress and peer mesh. The network boundary is UDP datagrams
 //! in shared blocks. QUIC state and TLS remain inside each peer routine.
 const std = @import("std");
 const rt = @import("rutineset");
 const net = @import("net_abi");
+const ipc = @import("ipc_abi");
 const quic = @import("quic-routine");
 const wt = @import("wt-core");
+const hw_http = @import("hw_http_state.zig");
+const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
 const cluster = @import("cluster-guest");
 const SectorDevice = @import("revolution-abi").storage.SectorDevice;
@@ -17,7 +20,8 @@ pub fn accepts(config: *const [48]u8) bool {
     const mode = config[0..8];
     if (std.mem.eql(u8, mode, "QMSH0001")) return true;
     return cluster.enabled and (std.mem.eql(u8, mode, "PTAH0001") or
-        std.mem.eql(u8, mode, "MGMT0001") or std.mem.eql(u8, mode, "MGMTEST1"));
+        std.mem.eql(u8, mode, "MGMT0001") or std.mem.eql(u8, mode, "MGMTEST1") or
+        std.mem.eql(u8, mode, "NODE0001") or std.mem.eql(u8, mode, "NODEHTTP"));
 }
 
 const port: u16 = 4433;
@@ -32,6 +36,9 @@ const gates_rx_block = 50;
 const gates_tx_block = 51;
 var gate: gates.Gateway = undefined;
 var gate_enabled = false;
+var http_enabled = false;
+var http_ready = false;
+var http_state: hw_http.State = undefined;
 var cpu_count: u8 = 0;
 var gate_routines: [1]rt.Routine = undefined;
 const max_datagram = 1472;
@@ -46,6 +53,7 @@ var memory: [12 * 1024 * 1024]u8 = undefined;
 var arena: std.heap.FixedBufferAllocator = undefined;
 var runtime: rt.Runtime = .{};
 var local: u8 = 0;
+var member_count: u8 = net.mesh_nodes;
 var peers: [net.mesh_nodes]Peer = undefined;
 var next_poll: i64 = 0;
 var routines: [net.mesh_nodes]rt.Routine = undefined;
@@ -328,7 +336,7 @@ fn connect(peer: *Peer, client: *quic.Connection, allocator: std.mem.Allocator) 
 }
 
 fn sendWire(index: u8, channel: u2, bytes: []const u8) void {
-    if (index < net.mesh_nodes and index + 1 != local)
+    if (index < member_count and index + 1 != local)
         peers[index].application.transfer(replicaContext(), index + 1, .outbound, channel, bytes);
 }
 
@@ -346,7 +354,7 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
         };
         return;
     }
-    if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes)
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + @as(rt.Endpoint, member_count))
         return error.InvalidConfiguration;
     const id: u8 = @intCast(message.source - udp_endpoint);
     if (id == local) return error.InvalidConfiguration;
@@ -375,9 +383,14 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
 pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
     cpu_count = vcpus;
     const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
-    gate_enabled = cluster.enabled and (test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
+    http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
+    const standalone_wt = cluster.enabled and std.mem.eql(u8, config[0..8], "NODE0001");
+    const standalone = standalone_wt or http_enabled;
+    gate_enabled = cluster.enabled and (standalone_wt or test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
+    member_count = if (standalone) 1 else net.mesh_nodes;
     bus = network;
     local = net.meshNode(bus.local_mac) orelse return error.InvalidGuestAddress;
+    if (local > member_count) return error.InvalidGuestAddress;
     if (bus.ticks_per_second == 0) return error.InvalidGuestClock;
     const key = if (gate_enabled) blk: {
         var hash: [32]u8 = undefined;
@@ -395,14 +408,16 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
     arena = .init(&memory);
     const allocator = arena.allocator();
 
-    // Existing TLS fixture, used only by this scenario. Enforce the pin.
-    try credentials.load();
-    const certificate = credentials.entries[0].cert;
-    std.crypto.hash.sha2.Sha256.hash(certificate.cert_chain_der[0], &pins[0], .{});
+    const certificate = if (member_count > 1 or gate_enabled) blk: {
+        try credentials.load();
+        const cert = credentials.entries[0].cert;
+        std.crypto.hash.sha2.Sha256.hash(cert.cert_chain_der[0], &pins[0], .{});
+        break :blk cert;
+    } else null;
     routines[0] = .{ .endpoint = udp_endpoint, .handle = udpCompletion };
 
     var index: usize = 1;
-    for (1..net.mesh_nodes + 1) |id| {
+    for (1..@as(usize, member_count) + 1) |id| {
         const remote: u8 = @intCast(id);
         if (remote == local) continue;
         const peer = &peers[remote - 1];
@@ -427,8 +442,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
             random.fill(&retry_key);
             random.fill(&reset_key);
             server.* = .init(allocator, .{
-                .cert_chain_der = certificate.cert_chain_der,
-                .private_key_bytes = certificate.private_key_bytes,
+                .cert_chain_der = certificate.?.cert_chain_der,
+                .private_key_bytes = certificate.?.private_key_bytes,
                 .alpn = &alpn,
             }, connection_config, retry_key, reset_key);
             server.max_connections = 1;
@@ -437,7 +452,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
         routines[index] = .{ .endpoint = peer.endpoint(), .handle = Peer.handle, .user_data = peer };
         index += 1;
     }
-    sets[0] = .{ .id = 1, .routines = &routines, .autostart = true };
+    sets[0] = .{ .id = 1, .routines = routines[0..index], .autostart = true };
     if (cluster.enabled) {
         sets[1] = .{ .id = 2, .routines = &replica_routines, .autostart = true };
         sets[2] = .{ .id = ptah_endpoint, .routines = &.{.{ .endpoint = ptah_endpoint, .handle = cluster.handlePtah, .manages_sets = true }}, .autostart = true };
@@ -450,8 +465,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
         random.fill(&retry_key);
         random.fill(&reset_key);
         server.* = .init(allocator, .{
-            .cert_chain_der = certificate.cert_chain_der,
-            .private_key_bytes = certificate.private_key_bytes,
+            .cert_chain_der = certificate.?.cert_chain_der,
+            .private_key_bytes = certificate.?.private_key_bytes,
             .alpn = &gates.alpn,
         }, .{
             .disable_pmtud = true,
@@ -473,6 +488,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
             },
             .key = key,
             .snapshot = gatewaySnapshot,
+            .hw = gatewayHw,
             .mosaic = gatewayMosaic,
             .configuration = gatewayConfig,
         };
@@ -480,7 +496,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
         sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
     }
     const count = if (cluster.enabled and !gate_enabled) sets.len - 1 else sets.len;
-    try runtime.init(sets[0..count], .trusted, network);
+    const user_data: *anyopaque = if (http_enabled) &http_state else network;
+    try runtime.init(sets[0..count], .trusted, user_data);
     try runtime.installImages(images);
     runtime.counter = counter;
     const udp = udpContext();
@@ -488,7 +505,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
         try udp.registerBlock(gates_rx_block, &gate.rx);
         try udp.registerBlock(gates_tx_block, &gate.tx);
     }
-    for (1..net.mesh_nodes + 1) |id| {
+    for (1..@as(usize, member_count) + 1) |id| {
         if (id == local) continue;
         const peer = &peers[id - 1];
         try udp.registerBlock(peer.rxBlock(), &peer.receive_buffer);
@@ -506,6 +523,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
         random.fill(&nonce);
         try cluster.init(.{
             .index = local - 1,
+            .count = member_count,
             .nonce = std.mem.readInt(u128, &nonce, .little) | 1,
             .epoch = @intCast(epoch),
             .now = @intCast(wt_monotonic_ns()),
@@ -515,6 +533,11 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
             .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),
             .kv_test = std.mem.eql(u8, config[0..8], "QMSH0001"),
         });
+        if (http_enabled) {
+            http_state.bus = network;
+            http_state.length = try cluster.readHw(&http_state.data);
+            try runtime.start(hw_http.endpoint);
+        }
     }
 }
 
@@ -524,6 +547,45 @@ fn udpContext() rt.Context {
 
 pub fn tick() !bool {
     const context = udpContext();
+    if (http_enabled) {
+        ipc.dispatch(&bus.router, ipc.queue_capacity);
+        if (!tcp.poll(bus)) return error.TcpInit;
+        if (bus.tcp_state != 0 and !http_ready) {
+            std.log.warn("HW HTTP READY port=80", .{});
+            http_ready = true;
+        }
+    } else {
+        receiveDatagrams(context);
+    }
+
+    var complete = true;
+    const now = wt_monotonic_ns();
+    const poll = now >= next_poll;
+    if (poll) next_poll = now + std.time.ns_per_ms;
+    for (1..@as(usize, member_count) + 1) |id| {
+        if (id == local) continue;
+        const peer = &peers[id - 1];
+        complete = complete and peer.read == payload.len;
+        if (!poll or peer.tx_in_use) continue;
+        peer.tx_in_use = try scheduleTransmit(context, peer.endpoint(), peer.txBlock());
+    }
+    if (cluster.enabled and poll) {
+        try scheduleTick(context, replica_endpoint);
+        try scheduleTick(context, ptah_endpoint);
+        if (gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null)
+            try scheduleTick(context, mosaic_endpoint);
+    }
+    if (poll and http_enabled) try schedule(context, hw_http.endpoint, hw_http.tick);
+    if (poll and gate_enabled and !gate.tx_busy)
+        gate.tx_busy = try scheduleTransmit(context, gates_endpoint, gates_tx_block);
+    // The UDP routine receives completions from all peers. Drain more than
+    // one round so a burst of completions can catch up with ingress.
+    for (0..net.mesh_nodes) |_| try runtime.tick();
+    if (cluster.enabled) cluster.reportNode(&runtime, @intCast(now), bus.ticks_per_second, cpu_count);
+    return complete and !cluster.enabled;
+}
+
+fn receiveDatagrams(context: rt.Context) void {
     while (bus.rx.pop()) |frame| {
         const datagram = parseFrame(frame) orelse continue;
         if (datagram.source == management_peer) {
@@ -549,35 +611,14 @@ pub fn tick() !bool {
         }) catch continue;
         peer.rx_in_use = true;
     }
-
-    var complete = true;
-    const now = wt_monotonic_ns();
-    const poll = now >= next_poll;
-    if (poll) next_poll = now + std.time.ns_per_ms;
-    for (1..net.mesh_nodes + 1) |id| {
-        if (id == local) continue;
-        const peer = &peers[id - 1];
-        complete = complete and peer.read == payload.len;
-        if (!poll or peer.tx_in_use) continue;
-        peer.tx_in_use = try scheduleTransmit(context, peer.endpoint(), peer.txBlock());
-    }
-    if (cluster.enabled and poll) {
-        try scheduleTick(context, replica_endpoint);
-        try scheduleTick(context, ptah_endpoint);
-        if (gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null)
-            try scheduleTick(context, mosaic_endpoint);
-    }
-    if (poll and gate_enabled and !gate.tx_busy)
-        gate.tx_busy = try scheduleTransmit(context, gates_endpoint, gates_tx_block);
-    // The UDP routine receives completions from all peers. Drain more than
-    // one round so a burst of completions can catch up with ingress.
-    for (0..net.mesh_nodes) |_| try runtime.tick();
-    if (cluster.enabled) cluster.reportNode(&runtime, @intCast(now), bus.ticks_per_second, cpu_count);
-    return complete and !cluster.enabled;
 }
 
 fn scheduleTick(context: rt.Context, endpoint: rt.Endpoint) !void {
-    context.send(.{ .target = endpoint, .kind = @backingInt(ClusterKind.tick) }) catch |err| switch (err) {
+    try schedule(context, endpoint, @backingInt(ClusterKind.tick));
+}
+
+fn schedule(context: rt.Context, endpoint: rt.Endpoint, kind: u16) !void {
+    context.send(.{ .target = endpoint, .kind = kind }) catch |err| switch (err) {
         error.QueueFull => {}, // The next poll retries without advancing the service.
         else => return err,
     };
@@ -601,10 +642,11 @@ fn scheduleTransmit(context: rt.Context, endpoint: rt.Endpoint, block: u32) !boo
 }
 
 pub fn report() void {
+    if (http_enabled) return;
     std.log.warn("QUIC mesh {}: frames rx={} tx={} dropped={} delivered={}", .{
         local, bus.received, bus.transmitted, bus.dropped, runtime.bus.delivered,
     });
-    for (1..net.mesh_nodes + 1) |id| {
+    for (1..@as(usize, member_count) + 1) |id| {
         if (id == local) continue;
         const peer = &peers[id - 1];
         const connection = switch (peer.protocol.role) {
@@ -613,6 +655,10 @@ pub fn report() void {
         };
         std.log.warn("QUIC mesh peer {}: {s} read={}", .{ id, @tagName(connection.state), peer.read });
     }
+}
+
+fn gatewayHw(writer: *std.Io.Writer) anyerror!void {
+    if (cluster.enabled) try cluster.writeHw(writer);
 }
 
 fn gatewaySnapshot(writer: *std.Io.Writer) anyerror!void {
@@ -633,7 +679,7 @@ fn udpCompletion(context: rt.Context, message: rt.Message) rt.Error!void {
         }
         return;
     }
-    if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes or
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + @as(rt.Endpoint, member_count) or
         message.flags & rt.delivery_error != 0 or message.status != 0) return error.InvalidConfiguration;
     const peer = &peers[message.source - udp_endpoint - 1];
     switch (message.kind) {
@@ -659,7 +705,7 @@ fn parseFrame(frame: []const u8) ?struct { source: u8, bytes: []const u8 } {
         !std.mem.eql(u8, frame[30..34], &ip(local))) return null;
     const external = gate_enabled and frame[11] == management_peer and std.mem.eql(u8, frame[6..11], &net.mesh_mac_prefix);
     const source = if (external) management_peer else net.meshNode(frame[6..12].*) orelse return null;
-    if (source == local or !std.mem.eql(u8, frame[26..30], &ip(source))) return null;
+    if ((!external and source > member_count) or source == local or !std.mem.eql(u8, frame[26..30], &ip(source))) return null;
     const ip_len = std.mem.readInt(u16, frame[16..18], .big);
     const udp_len = std.mem.readInt(u16, frame[38..40], .big);
     if (udp_len < 8 or udp_len > max_datagram + 8 or ip_len != udp_len + 20 or
@@ -732,7 +778,7 @@ fn mosaicHandler(context: rt.Context, message: rt.Message) rt.Error!void {
         mosaic_rpc.output_len = writer.buffered().len;
         return;
     }
-    if (message.source <= udp_endpoint or message.source > udp_endpoint + net.mesh_nodes or
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + @as(rt.Endpoint, member_count) or
         message.kind != @backingInt(ClusterKind.to_replica) or message.aux != 3)
         return error.InvalidConfiguration;
     const bytes = context.block(message) orelse return error.InvalidConfiguration;

@@ -129,3 +129,26 @@ VSR. Чтение проходит через барьер VSR. Это дере�
 ```sh
 zig build qemu-config-test -Dvsr-kv=true -Dmanagement-test=true
 ```
+
+## Один узел QEMU и страница HW
+
+Из `platform/detonation`:
+
+```sh
+zig build qemu-node -Dvsr-kv=true -Dhttp-port=8080 -Dnode-dir=zig-out/node
+```
+
+Открой `http://127.0.0.1:8080/hw`. QEMU пробрасывает TCP на гостевой порт 80.
+Revolution загружает узел Detonation с диска Buddy. Detonation запускает
+нативную рутину HW, которая читает HTML из блока Buddy и обслуживает
+HTTP внутри гостя. Конфигурация узла сохраняется на его диске.
+
+`qemu-node-wt` запускает тот же одноузловой режим с WT/NRPC. В Organic
+страница доступна через `nrpc.call` с `service: "hw"`, `method: "get"`,
+`args: []` и токеном из `management.json`. Ответ содержит блок Buddy
+размером 4096 байт в Base64, его SHA-256 и длину HTML.
+
+```sh
+zig build qemu-http-hw-test -Dvsr-kv=true
+zig build qemu-hw-test -Dvsr-kv=true -Dmanagement-test=true
+```

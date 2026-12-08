@@ -1,22 +1,23 @@
-//! Fixed three-node acceptance workload for VSR, QUIC and Behemoth KV.
+//! Local Detonation node with VSR, Behemoth, Ptah and Mosaic.
 const std = @import("std");
 const vsr = @import("vsr");
 const kv = @import("replicated_kv.zig");
 const Configuration = @import("config_api.zig").Controller;
 const Mosaic = @import("mosaic_controller.zig").Controller;
+const hw = @import("hw.zig");
 const monitor = @import("monitor.zig");
 const ptah = @import("ptah.zig");
 const rt = @import("rutineset");
 const SectorDevice = @import("revolution-abi").storage.SectorDevice;
 
 pub const enabled = true;
-pub const replicas = 3;
+pub const max_replicas = 3;
 pub const managed_set = ptah.set_id;
 pub const wire_limit = vsr.constants.message_size_max;
 pub const WireSend = *const fn (index: u8, channel: u2, bytes: []const u8) void;
 
 const embedded = vsr.embedded;
-const cluster_id = 0x4445544f4e4154494f4e;
+const cluster_id: u128 = 0x4445544f4e4154494f4e;
 const client_prefix: u128 = 0x44545600000000000000000000000000;
 const client_mask: u128 = 0xffff_ff00_0000_0000_0000_0000_0000_00ff;
 const control = 0;
@@ -38,6 +39,7 @@ var node: embedded.Node = undefined;
 var pool: vsr.message_pool.MessagePool = undefined;
 var client: embedded.Client = undefined;
 var index: u8 = undefined;
+var replica_count: u8 = undefined;
 var wire_send: WireSend = undefined;
 var clock_ns: u64 = 0;
 var wall_ns: u64 = 0;
@@ -72,6 +74,7 @@ const Region = struct {
 
 pub fn init(options: struct {
     index: u8,
+    count: u8,
     nonce: u128,
     epoch: u64,
     now: u64,
@@ -81,7 +84,11 @@ pub fn init(options: struct {
     api_test: bool,
     kv_test: bool,
 }) !void {
+    if ((options.count != 1 and options.count != max_replicas) or options.index >= options.count)
+        return error.InvalidClusterMembership;
     index = options.index;
+    replica_count = options.count;
+    const identity = if (replica_count == 1) cluster_id ^ 1 else cluster_id;
     wire_send = options.send;
     testing_ptah = options.api_test;
     testing_kv = options.kv_test;
@@ -94,7 +101,9 @@ pub fn init(options: struct {
         if (byte != 0) break false;
     } else true;
     reopened = !fresh;
-    if (!fresh and (!std.mem.eql(u8, header[0..8], disk_magic) or header[8] != index))
+    const recorded_count = if (header[9] == 0) max_replicas else header[9];
+    if (!fresh and (!std.mem.eql(u8, header[0..8], disk_magic) or
+        header[8] != index or recorded_count != replica_count))
         return error.UnexpectedReplicaDisk;
 
     const time: vsr.stdx.Time = .{
@@ -113,7 +122,7 @@ pub fn init(options: struct {
     configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
         .index = index,
-        .count = replicas,
+        .count = replica_count,
         .store = .{ .device = device, .base = mosaic_base, .size = data_size - mosaic_base },
         .metadata = &state,
         .allocator = allocator,
@@ -121,8 +130,8 @@ pub fn init(options: struct {
         .submit = submitMosaic,
     };
     try node.open(allocator, .{
-        .cluster = cluster_id,
-        .count = replicas,
+        .cluster = identity,
+        .count = replica_count,
         .index = index,
         .nonce = options.nonce,
         .format = fresh,
@@ -134,19 +143,21 @@ pub fn init(options: struct {
     if (fresh) {
         @memcpy(header[0..8], disk_magic);
         header[8] = index;
+        header[9] = replica_count;
         try device.write(device.context, 0, &header);
         try device.flush(device.context);
     }
     {
         pool = try vsr.message_pool.MessagePool.init(allocator, .client);
         client = try embedded.Client.init(allocator, time, &pool, .{
-            .cluster = cluster_id,
+            .cluster = identity,
             .id = client_prefix | (options.nonce & ~client_mask) | index,
-            .replica_count = replicas,
+            .replica_count = replica_count,
             .aof_recovery = false,
             .message_bus_options = .{ .context = @constCast(&{}), .send = onSend },
         });
     }
+    try hw.install(mosaic.store);
     std.log.warn("KV REPLICA READY index={} reopened={} op={}", .{ index, !fresh, state.operation() });
 }
 
@@ -160,7 +171,7 @@ fn realtime(_: *anyopaque) vsr.stdx.InstantUnix {
 fn onSend(_: *anyopaque, destination: embedded.Transport.Destination, bytes: []const u8) void {
     const remote = switch (destination) {
         .replica => |peer| peer,
-        .client => |id| if (id & (client_mask & ~@as(u128, 0xff)) == client_prefix and @as(u8, @truncate(id)) < replicas) @as(u8, @truncate(id)) else return,
+        .client => |id| if (id & (client_mask & ~@as(u128, 0xff)) == client_prefix and @as(u8, @truncate(id)) < replica_count) @as(u8, @truncate(id)) else return,
     };
     const to_client = destination == .client;
     if (remote != index) {
@@ -404,7 +415,7 @@ fn testResponse(peer: u8, request: ptah.Request, value: u8) void {
     if (testRequest() == null) std.log.warn("PTAH API PASS node={}", .{index});
 }
 
-var monitor_samples: monitor.Table(replicas) = .{};
+var monitor_samples: monitor.Table(max_replicas) = .{};
 var monitor_sampler: monitor.Sampler = .{};
 
 pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u8) void {
@@ -418,7 +429,7 @@ pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u
     sample.setDesired(managed_set, desired_assignment);
     monitor_samples.record(index, sample, now);
     const packet = .{@as(u8, 0)} ++ std.mem.asBytes(&sample).*;
-    for (0..replicas) |peer| {
+    for (0..replica_count) |peer| {
         if (peer != index) wire_send(@intCast(peer), 3, &packet);
     }
 }
@@ -430,7 +441,7 @@ pub fn receiveControl(peer: u8, bytes: []const u8, now: u64) void {
 }
 
 pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
-    try monitor_samples.writeJson(now, writer);
+    try monitor_samples.writeJson(now, replica_count, writer);
 }
 
 fn submitMosaic(id: u64, command: []const u8) bool {
@@ -472,4 +483,12 @@ fn onConfigReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.consta
 
 pub fn configRequest(id: u64, method: []const u8, body: []const u8, now: u64, writer: *std.Io.Writer) !?[]const u8 {
     return configuration.request(id, method, body, now, writer);
+}
+
+pub fn writeHw(writer: *std.Io.Writer) !void {
+    try hw.write(mosaic.store, writer);
+}
+
+pub fn readHw(bytes: *@import("block-store").Block) !usize {
+    return hw.read(mosaic.store, bytes);
 }

@@ -432,9 +432,13 @@ fn pumpConnection(bus: *net.NetworkBus, connection: *Connection, index: usize) v
 export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
     if (capacity < @sizeOf(net.NetworkBus)) return 0;
     const bus: *net.NetworkBus = @ptrCast(@alignCast(memory));
+    return @intFromBool(poll(bus));
+}
+
+pub fn poll(bus: *net.NetworkBus) bool {
     if (!tcp_registered) {
-        if (!ipc.register(&bus.router, ipc.Program.tcp)) return 0;
-        for (&tcp_data, 0..) |*data, i| if (!ipc.registerBlock(&bus.router, rxBlock(i), ipc.Program.tcp, data, data.len)) return 0;
+        if (!ipc.register(&bus.router, ipc.Program.tcp)) return false;
+        for (&tcp_data, 0..) |*data, i| if (!ipc.registerBlock(&bus.router, rxBlock(i), ipc.Program.tcp, data, data.len)) return false;
         tcp_registered = true;
     }
     acceptAppMessages(bus);
@@ -448,7 +452,7 @@ export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
     }
     transmit_cursor = (transmit_cursor + 1) % net.max_connections;
     bus.tcp_state = if (listen_port != 0) 1 else 0;
-    return 1;
+    return true;
 }
 
 fn testPacket(bus: *net.NetworkBus, flags: u8, sequence: u32, acknowledgement: u32, window: u16) !void {

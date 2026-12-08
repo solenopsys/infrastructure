@@ -75,6 +75,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quic-codec", .module = transport.module("quic-codec") },
                 .{ .name = "wt-core", .module = wt.module("wt-core") },
                 .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
+                .{ .name = "tcp-service", .module = revolution.module("tcp-service") },
+                .{ .name = "ipc_abi", .module = runtime.import_table.get("ipc_abi").? },
                 .{ .name = "revolution-abi", .module = shared },
                 .{ .name = "cluster-guest", .module = cluster },
             },
@@ -132,6 +134,12 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
         const worker = nativeProgram(b, revolution, kernel, "ptah-worker", "src/native_service_entry.zig", imports, options);
         pack.addPrefixedFileArg("40:40:4=", worker);
         pack.addPrefixedFileArg("40:41:4=", worker);
+        const http = nativeProgram(b, revolution, kernel, "hw-http", "src/hw_http.zig", &.{
+            .{ .name = "rutineset", .module = revolution.module("rutineset") },
+            .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
+            .{ .name = "http-service", .module = revolution.module("http-service") },
+        }, null);
+        pack.addPrefixedFileArg("42:42:0=", http);
     } else inline for (services, 0..) |service, index| {
         const options = b.addOptions();
         options.addOption(usize, "index", index);
@@ -163,6 +171,26 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
         serve.addArg(b.option([]const u8, "management-dir", "Persistent QEMU management state directory") orelse ".zig-cache/management");
         serve.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
         b.step("qemu-management", "Run the local WT management endpoint and keep the guest disks").dependOn(&serve.step);
+        const node_dir = b.option([]const u8, "node-dir", "Persistent QEMU single-node state directory") orelse ".zig-cache/node";
+        const http_port = b.option(u16, "http-port", "Loopback port for the node's HTTP service") orelse 8080;
+        const serve_node = b.addSystemCommand(&.{"python3"});
+        serve_node.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+        serve_node.addFileArg(image);
+        serve_node.addArgs(&.{ "--serve-http", node_dir, b.fmt("{d}", .{http_port}) });
+        b.step("qemu-node", "Run one Detonation node serving HW over HTTP").dependOn(&serve_node.step);
+        const test_http = b.addSystemCommand(&.{"python3"});
+        test_http.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+        test_http.addFileArg(image);
+        test_http.addArg("--http-test");
+        test_http.addFileArg(b.path("src/hw.html"));
+        b.step("qemu-http-hw-test", "Read HW directly over HTTP from one Detonation guest").dependOn(&test_http.step);
+        const serve_wt = b.addSystemCommand(&.{"python3"});
+        serve_wt.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+        serve_wt.addFileInput(b.path("tools/qemu_wt_forward.py"));
+        serve_wt.addFileArg(image);
+        serve_wt.addArgs(&.{ "--serve-node", node_dir });
+        serve_wt.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+        b.step("qemu-node-wt", "Run one Detonation node with its WT API").dependOn(&serve_wt.step);
         if (b.option(bool, "management-test", "Build the host NRPC integration test") orelse false) {
             const host = b.graph.host;
             const transport = b.lazyDependency("quic_transport", .{
@@ -183,6 +211,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
                 .{ "--management", "qemu-management-test", "Read cluster state over host NRPC and detect stale reports" },
                 .{ "--mosaic", "qemu-mosaic-test", "Verify WT block operations, replication and failover" },
                 .{ "--config", "qemu-config-test", "Verify WT settings and recovery on the original disks" },
+                .{ "--hw", "qemu-hw-test", "Verify the HW page and persistent KV on one Detonation guest" },
             };
             inline for (integration_tests) |entry| {
                 const integration = b.addSystemCommand(&.{"python3"});
