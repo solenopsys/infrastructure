@@ -95,6 +95,14 @@ pub fn asStatus(result: Error!void) Status {
 /// Source-level disk service used by cooperative storage clients. Offsets and
 /// lengths are bytes; the implementation defines the required sector alignment.
 pub const storage = struct {
+    pub const BlockLayout = struct { buddy_offset: u64, legacy_base: u64, legacy_size: u64 };
+
+    pub const BlockStore = struct {
+        context: *anyopaque,
+        get: *const fn (*anyopaque, [32]u8, *[4096]u8) anyerror!void,
+        put: *const fn (*anyopaque, [32]u8, *const [4096]u8) anyerror!void,
+    };
+
     pub const SectorDevice = struct {
         context: *anyopaque,
         read: *const fn (*anyopaque, u64, []u8) anyerror!void,

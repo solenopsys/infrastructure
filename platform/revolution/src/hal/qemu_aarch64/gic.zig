@@ -37,6 +37,11 @@ pub fn initCpuInterface() void {
         : .{ .memory = true });
 }
 
+pub fn enableVirtualTimer() void {
+    gicd_isenabler0.* = 1 << 27; // QEMU virt's EL1 virtual timer PPI.
+    asm volatile ("dsb sy" ::: .{ .memory = true });
+}
+
 pub fn sendWakeIpi(target_core: u8) void {
     // Call only after publishing the queue slot; DSB orders the SGI after it.
     const bit: u5 = @intCast(16 + @as(u16, target_core));

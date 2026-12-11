@@ -63,6 +63,34 @@ pub const Context = struct {
         return ipc.getBlock(&self.runtime.bus, message.block_id, self.routine.endpoint, message.offset, message.length);
     }
 
+    pub fn unregisterBlock(self: Context, id: ipc.BlockId) Error!void {
+        if (self.native != null) return error.Unsupported;
+        if (!ipc.unregisterBlock(&self.runtime.bus, id, self.routine.endpoint)) return error.InvalidConfiguration;
+    }
+
+    /// Drive one dependency while a trusted, linked routine holds a stack.
+    /// Replies for other requests remain queued, and the caller is never reentered.
+    pub fn exchange(self: Context, request: Message, reply_kind: u16, budget: usize) Error!Message {
+        if (self.native != null or request.target == self.routine.endpoint) return error.Unsupported;
+        const owner = self.runtime;
+        const peer = owner.findRoutine(request.target) orelse return error.InvalidConfiguration;
+        if (peer.native_entry == null) return error.InvalidConfiguration;
+        try self.send(request);
+        for (0..budget) |_| {
+            ipc.dispatch(&owner.bus, ipc.queue_capacity);
+            if (ipc.receiveReply(&owner.bus, self.routine.endpoint, request.target, request.request_id, reply_kind)) |reply|
+                return reply;
+            if (owner.bus.submissions.hasRoom()) {
+                if (ipc.receive(&owner.bus, request.target)) |message| {
+                    peer.handle(.{ .runtime = owner, .routine = peer }, message) catch
+                        @panic("Owner dependency failed while handling a shared block");
+                }
+            }
+        }
+        // The device may still own a DMA buffer borrowed from the caller.
+        @panic("Owner dependency did not return its shared block");
+    }
+
     pub fn start(self: Context, id: SetId) Error!void {
         if (self.native) |call| return abi.asError(call.operations.lifecycle(call.token, .start, id));
         if (!self.routine.manages_sets) return error.AccessDenied;

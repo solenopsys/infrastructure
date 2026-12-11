@@ -6,6 +6,9 @@ const uart_flags: *volatile u32 = @ptrFromInt(uart_base + 0x18);
 
 extern fn uart_lock() callconv(.{ .aarch64_aapcs = .{} }) void;
 extern fn uart_unlock() callconv(.{ .aarch64_aapcs = .{} }) void;
+extern var uart_lock_word: u32;
+extern var __stack_bottom: [512]u64;
+export const revolution_boot_stack_bytes: u32 = @import("boot_stack_options").bytes;
 extern fn psci_cpu_on(target_mpidr: u64, entrypoint: u64) callconv(.{ .aarch64_aapcs = .{} }) i64;
 extern fn psci_system_off() callconv(.{ .aarch64_aapcs = .{} }) void;
 extern const secondary_entry: u8;
@@ -37,12 +40,37 @@ pub fn cpuRelax() void {
     asm volatile ("yield");
 }
 
-pub fn print(bytes: []const u8) void {
-    uart_lock();
+fn writeSerial(bytes: []const u8) void {
     for (bytes) |byte| {
         while ((uart_flags.* & (1 << 5)) != 0) {}
         uart_data.* = byte;
     }
+}
+
+pub fn checkBootStack() void {
+    var cpu: u64 = undefined;
+    asm volatile ("mrs %[cpu], mpidr_el1"
+        : [cpu] "=r" (cpu),
+    );
+    if (cpu & 0xff != 0) return;
+    const guard: *volatile [512]u64 = &__stack_bottom;
+    var word: usize = 0;
+    while (word < guard.len) : (word += 8) {
+        if (guard[word] != 0x5555555555555555) {
+            writeSerial("[microcore] panic: boot CPU stack guard corrupted\r\n");
+            systemOff();
+        }
+    }
+}
+
+pub fn print(bytes: []const u8) void {
+    checkBootStack();
+    if (@atomicLoad(u32, &uart_lock_word, .monotonic) > 1) {
+        writeSerial("[microcore] panic: corrupt UART lock\r\n");
+        systemOff();
+    }
+    uart_lock();
+    writeSerial(bytes);
     uart_unlock();
 }
 
@@ -97,6 +125,25 @@ pub fn unmaskInterrupts() void {
 
 pub fn waitForInterruptMasked() void {
     asm volatile ("wfi" ::: .{ .memory = true });
+}
+
+pub const enableVirtualTimer = gic.enableVirtualTimer;
+
+pub fn waitForTimer(ticks: u64) void {
+    // Keep the timer pending across WFI even if it expires before WFI executes.
+    maskInterrupts();
+    asm volatile (
+        \\msr cntv_tval_el0, %[ticks]
+        \\msr cntv_ctl_el0, %[enable]
+        \\isb
+        \\wfi
+        \\msr cntv_ctl_el0, xzr
+        \\isb
+        :
+        : [ticks] "r" (ticks),
+          [enable] "r" (@as(u64, 1)),
+        : .{ .memory = true });
+    unmaskInterrupts();
 }
 
 pub fn systemOff() noreturn {

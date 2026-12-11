@@ -111,12 +111,13 @@ def main():
     parser.add_argument("--data-mib", type=int)
     parser.add_argument("--heap-mib", type=int, default=0)
     parser.add_argument("--probe-storage", action="store_true")
+    parser.add_argument("--probe-buddy", action="store_true")
     args = parser.parse_args()
-    if not 0 <= args.heap_mib <= 255 or (args.heap_mib and not args.network_driver):
-        parser.error("--heap-mib must be 0–255 and requires --network-driver")
-    if args.probe_storage and not args.disk_driver:
-        parser.error("--probe-storage requires --disk-driver")
-    options = (args.heap_mib << 8) | int(args.probe_storage)
+    if not 0 <= args.heap_mib <= 255 or (args.heap_mib and not (args.network_driver or args.probe_buddy)):
+        parser.error("--heap-mib must be 0–255 and requires --network-driver or --probe-buddy")
+    if (args.probe_storage or args.probe_buddy) and not args.disk_driver:
+        parser.error("storage probes require --disk-driver")
+    options = (args.heap_mib << 8) | int(args.probe_storage) | (int(args.probe_buddy) << 1)
 
     with tempfile.TemporaryDirectory(prefix="revolution-boot-") as workspace:
         directory = Path(workspace)
