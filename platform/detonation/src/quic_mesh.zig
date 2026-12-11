@@ -10,7 +10,9 @@ const hw_http = @import("hw_http_state.zig");
 const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
 const cluster = @import("cluster-guest");
-const SectorDevice = @import("revolution-abi").storage.SectorDevice;
+const storage = @import("revolution-abi").storage;
+const SectorDevice = storage.SectorDevice;
+pub const block_layout: storage.BlockLayout = if (cluster.enabled) cluster.block_layout else undefined;
 
 pub const enabled = true;
 pub const needs_disk = cluster.enabled;
@@ -380,7 +382,7 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
     }
 }
 
-pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
+pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, blocks: ?storage.BlockStore, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
     cpu_count = vcpus;
     const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
     http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
@@ -400,7 +402,14 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
         sha.final(&hash);
         break :blk std.fmt.bytesToHex(hash, .lower);
     } else undefined;
-    random = .init(config[8..40].*);
+    // The management seed survives a service restart. QUIC randomness and
+    // the VSR replica nonce must still change for every boot.
+    var boot_seed: [32]u8 = undefined;
+    var boot_hash = std.crypto.hash.sha2.Sha256.init(.{});
+    boot_hash.update("detonation-boot/v1");
+    boot_hash.update(config[8..48]);
+    boot_hash.final(&boot_seed);
+    random = .init(boot_seed);
     @memset(config[8..40], 0);
     const epoch = std.mem.readInt(i64, config[40..48], .little);
     epoch_seconds = if (cluster.enabled) @divTrunc(epoch, std.time.ns_per_s) else epoch;
@@ -528,6 +537,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, he
             .epoch = @intCast(epoch),
             .now = @intCast(wt_monotonic_ns()),
             .device = device orelse return error.MissingStorage,
+            .blocks = blocks orelse return error.MissingBuddy,
             .memory = heap orelse return error.MissingClusterMemory,
             .send = sendWire,
             .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),

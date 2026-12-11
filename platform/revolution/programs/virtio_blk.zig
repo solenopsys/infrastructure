@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const storage = @import("storage_abi");
 const ipc = @import("ipc_abi");
+const abi = @import("revolution-abi");
 
 const queue_size: usize = 8;
 const block_sectors: u64 = storage.block_size / 512;
@@ -202,7 +203,7 @@ fn replyRouter(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message, status:
     });
 }
 
-fn prepareRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message) bool {
+fn prepareRequest(message: ipc.Message, data: ?[*]u8) bool {
     if (message.kind == ipc.Kind.disk_flush) {
         if (!flush_supported or message.block_id != 0 or message.length != 0 or
             message.offset != 0 or message.aux != 0) return false;
@@ -214,7 +215,7 @@ fn prepareRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message
     const is_read = message.kind == ipc.Kind.disk_read;
     if ((!is_read and message.kind != ipc.Kind.disk_write) or message.length == 0 or
         message.length > 1024 * 1024 or message.length % 512 != 0) return false;
-    const data = ipc.getBlock(&bus.router, message.block_id, ipc.Program.disk, message.offset, message.length) orelse return false;
+    const data_ptr = data orelse return false;
     const sector = message.aux;
     const sectors: u64 = message.length / 512;
     const capacity: u64 = @as(u64, readReg(0x100)) | (@as(u64, readReg(0x104)) << 32);
@@ -222,7 +223,7 @@ fn prepareRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message
 
     request_header = .{ .kind = if (is_read) request_read else request_write, .sector = sector };
     descriptors[1] = .{
-        .address = @intFromPtr(data.ptr),
+        .address = @intFromPtr(data_ptr),
         .length = message.length,
         .flags = descriptor_next | if (is_read) descriptor_write else 0,
         .next = 2,
@@ -232,7 +233,16 @@ fn prepareRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message
 }
 
 fn submitRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message) bool {
-    if (!prepareRouterRequest(bus, message)) return false;
+    const data = if (message.block_id != 0)
+        ipc.getBlock(&bus.router, message.block_id, ipc.Program.disk, message.offset, message.length)
+    else
+        null;
+    if (!prepareRequest(message, if (data) |bytes| bytes.ptr else null)) return false;
+    submitPrepared(message);
+    return true;
+}
+
+fn submitPrepared(message: ipc.Message) void {
     request_status = 0xff;
     descriptors[0] = .{ .address = @intFromPtr(&request_header), .length = @sizeOf(RequestHeader), .flags = descriptor_next, .next = 1 };
     available.ring[available.index % queue_size] = 0;
@@ -242,7 +252,6 @@ fn submitRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message)
     writeReg(0x050, 0);
     router_request = message;
     router_request_in_flight = true;
-    return true;
 }
 
 fn runRouter(bus: *storage.BuddyBlocksSystemBus) usize {
@@ -261,8 +270,60 @@ fn runRouter(bus: *storage.BuddyBlocksSystemBus) usize {
     return 1;
 }
 
+var native_ready = false;
+
+fn nativeReply(call: *const abi.rutine.Call, request: ipc.Message, status: u32, sectors: u64) usize {
+    const response: ipc.Message = .{
+        .target = request.source,
+        .kind = ipc.Kind.disk_complete,
+        .request_id = request.request_id,
+        .block_id = request.block_id,
+        .status = status,
+        .aux = @truncate(sectors),
+        .connection_id = @truncate(sectors >> 32),
+    };
+    return @intFromBool(call.operations.send(call.token, &response) == .ok);
+}
+
+fn nativePoll(call: *const abi.rutine.Call) usize {
+    const poll: ipc.Message = .{ .target = call.endpoint, .kind = ipc.Kind.disk_poll };
+    return @intFromBool(call.operations.send(call.token, &poll) == .ok);
+}
+
+fn handleNative(call: *const abi.rutine.Call) usize {
+    if (!call.valid() or call.endpoint != ipc.Program.disk) return 0;
+    const message = call.message;
+    if (message.flags & ipc.delivery_error != 0) return 1;
+    if (!native_ready) {
+        native_ready = initializeDevice() == 0;
+        if (!native_ready) return nativeReply(call, message, 1, 0);
+    }
+    if (message.kind == ipc.Kind.disk_poll) {
+        if (message.source != call.endpoint) return 1;
+        const pending = router_request orelse return 1;
+        const used_index = @as(*volatile u16, @ptrCast(&used.index)).*;
+        if (last_used == used_index) return nativePoll(call);
+        deviceReadBarrier();
+        last_used +%= 1;
+        router_request = null;
+        router_request_in_flight = false;
+        return nativeReply(call, pending, request_status, 0);
+    }
+    if (message.kind == ipc.Kind.disk_capacity) {
+        const capacity = @as(u64, readReg(0x100)) | (@as(u64, readReg(0x104)) << 32);
+        return nativeReply(call, message, 0, capacity);
+    }
+    if (router_request_in_flight) return nativeReply(call, message, 1, 0);
+    const data = if (message.block_id != 0) call.operations.block(call.token, &message) else null;
+    if (!prepareRequest(message, data)) return nativeReply(call, message, 1, 0);
+    if (nativePoll(call) == 0) return 0;
+    submitPrepared(message);
+    return 1;
+}
+
 /// Cooperative virtio-blk driver for 4 KiB legacy reads, routed I/O up to 1 MiB, and flush.
 export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
+    if (capacity == @sizeOf(abi.rutine.Call)) return handleNative(@ptrCast(@alignCast(memory)));
     if (capacity >= @sizeOf(storage.BuddyBlocksSystemBus)) {
         const router_bus: *storage.BuddyBlocksSystemBus = @ptrCast(@alignCast(memory));
         if (!router_initialized) {

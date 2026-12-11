@@ -18,7 +18,8 @@ pub const Record = extern struct {
 
 pub const Options = packed struct(u32) {
     probe_storage: bool = false,
-    reserved_low: u7 = 0,
+    probe_buddy: bool = false,
+    reserved_low: u6 = 0,
     application_heap_mib: u8 = 0,
     reserved_high: u16 = 0,
 };

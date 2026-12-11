@@ -317,17 +317,44 @@ fn runDiskBoot(handoff: *disk_boot.Handoff) !void {
         false;
     const image_check = @hasDecl(boot_rutines, "verifyBootImages") and handoff.network_driver.address == 0;
     var context: disk_boot.OwnerContext = undefined;
-    if (!runDiskOwner(handoff, &context, network or image_check)) return error.OwnerBootFailed;
+    if (!runDiskOwner(handoff, &context, network or image_check or handoff.options.probe_buddy)) return error.OwnerBootFailed;
+    if (handoff.options.probe_buddy) {
+        const driver = loadBlockSized(handoff.disk_driver.address, handoff.disk_driver.size) orelse return error.DiskDriver;
+        if (handoff.application_heap.address == 0) return error.MissingBuddyHeap;
+        const heap: [*]u8 = @ptrFromInt(handoff.application_heap.address);
+        const result = try @import("buddy_boot_check.zig").check(.{
+            .entry = driver,
+            .member = .{ .endpoint = abi.ipc.Program.disk, .flags = .{ .autostart = true } },
+        }, handoff.scratch_lba, heap[0..handoff.application_heap.size]);
+        hal.print(result);
+        return;
+    }
     var disk: Disk = undefined;
     const needs_disk = if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled)
         network and boot_rutines.network_app.needs_disk
     else
         false;
-    const device = if (needs_disk or handoff.options.probe_storage)
-        try openBootDisk(handoff, &disk)
-    else
-        null;
-    if (handoff.options.probe_storage) hal.print(try @import("boot_storage_check.zig").check(device.?));
+    if (handoff.options.probe_storage) {
+        const device = try openBootDisk(handoff, &disk);
+        hal.print(try @import("boot_storage_check.zig").check(device));
+    }
+    var storage_owner: @import("owner_storage.zig").Storage = undefined;
+    var network_heap: ?[]u8 = null;
+    const device = if (needs_disk) blk: {
+        const driver = loadBlockSized(handoff.disk_driver.address, handoff.disk_driver.size) orelse return error.DiskDriver;
+        const storage_bytes = 8 * 1024 * 1024;
+        if (handoff.application_heap.address == 0 or handoff.application_heap.size <= storage_bytes)
+            return error.MissingBuddyHeap;
+        const heap: [*]u8 = @ptrFromInt(handoff.application_heap.address);
+        const layout = if (@hasDecl(boot_rutines, "network_app") and
+            @hasDecl(boot_rutines.network_app, "block_layout")) boot_rutines.network_app.block_layout else unreachable;
+        try storage_owner.init(.{
+            .entry = driver,
+            .member = .{ .endpoint = abi.ipc.Program.disk, .flags = .{ .autostart = true } },
+        }, handoff.scratch_lba, layout, heap[0..storage_bytes]);
+        network_heap = heap[storage_bytes..handoff.application_heap.size];
+        break :blk storage_owner.device();
+    } else null;
     const images = context.routines[0..context.count];
     if (@hasDecl(boot_rutines, "verifyBootImages")) {
         if (image_check) {
@@ -337,7 +364,7 @@ fn runDiskBoot(handoff: *disk_boot.Handoff) !void {
     }
     printNumber("[microcore] BUDDY DISK BOOT PASS routines=", images.len, "\r\n");
     if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled) {
-        if (network) runNetworkApplication(&handoff.application_config, handoff, images, device);
+        if (network) runNetworkApplication(&handoff.application_config, handoff, images, device, if (needs_disk) storage_owner.blocks() else null, network_heap);
     }
 }
 
@@ -1149,7 +1176,7 @@ fn runStoragePrograms() noreturn {
     }
 }
 
-fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, images: []const disk_boot.RoutineImage, device: ?SectorDevice) noreturn {
+fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, images: []const disk_boot.RoutineImage, device: ?SectorDevice, blocks: ?abi.storage.BlockStore, heap: ?[]u8) noreturn {
     hal.print("[microcore] network application boot\r\n");
     const driver = (if (handoff) |boot| loadBlockSized(boot.network_driver.address, boot.network_driver.size) else loadBlock(driver_block_address)) orelse {
         hal.print("[microcore] network application: driver missing\r\n");
@@ -1159,9 +1186,14 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
     var initialized = false;
     var passed = false;
     var next_report: u64 = 0;
+    const counter_frequency = readCounterFrequency();
+    const poll_interval_ticks = counter_frequency / 100; // 10 ms
+    if (builtin.cpu.arch == .aarch64) hal.enableVirtualTimer();
     while (true) {
+        if (builtin.cpu.arch == .aarch64) hal.checkBootStack();
+        const frames_before = network_bus.received +% network_bus.transmitted;
         network_bus.clock_ticks = readCounter();
-        network_bus.ticks_per_second = readCounterFrequency();
+        network_bus.ticks_per_second = counter_frequency;
         _ = driver(bus_bytes, @sizeOf(NetworkBus));
         if (network_bus.driver_failed) {
             hal.print("[microcore] network application: driver failure\r\n");
@@ -1170,12 +1202,7 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
         if (network_bus.link_ready) {
             if (!initialized) {
                 hal.print("[microcore] network application driver ready\r\n");
-                const heap = if (handoff) |boot| blk: {
-                    if (boot.application_heap.address == 0) break :blk null;
-                    const ptr: [*]u8 = @ptrFromInt(boot.application_heap.address);
-                    break :blk ptr[0..boot.application_heap.size];
-                } else null;
-                boot_rutines.network_app.init(&network_bus, config, device, heap, hal.core_count, readCounter, images) catch |err| {
+                boot_rutines.network_app.init(&network_bus, config, device, blocks, heap, hal.core_count, readCounter, images) catch |err| {
                     printGuestError(err);
                     hal.systemOff();
                 };
@@ -1195,7 +1222,13 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
                 passed = true;
             }
         }
-        hal.cpuRelax();
+        // Virtio and protocol timers are polled here. Sleep between polls when
+        // there were no frames moving through the driver.
+        if (builtin.cpu.arch == .aarch64) {
+            if (frames_before == network_bus.received +% network_bus.transmitted and
+                network_bus.tx.head == network_bus.tx.tail)
+                hal.waitForTimer(poll_interval_ticks);
+        } else hal.cpuRelax();
     }
 }
 
@@ -1364,7 +1397,7 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
         if (@hasDecl(boot_rutines, "network_app") and boot_rutines.network_app.enabled) {
             const config: *[48]u8 = @ptrFromInt(0x4e00_0000);
             if (!boot_rutines.network_app.needs_disk and boot_rutines.network_app.accepts(config))
-                runNetworkApplication(config, null, &.{}, null);
+                runNetworkApplication(config, null, &.{}, null, null, null);
         }
 
         if (boot_rutines.enabled) {

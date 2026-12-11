@@ -40,11 +40,26 @@ secondary_entry:
     b       setup_cpu
 
 setup_cpu:
-    // Reserve enough private stack for the native runtime VM on each CPU.
+    // CPU 0 has a configurable stack. Secondary stacks start beyond
+    // its maximum extent and retain 256 KiB per CPU.
     adrp    x1, __stack_bottom
     add     x1, x1, :lo12:__stack_bottom
     add     x1, x1, x19, lsl #18
-    add     x1, x1, #262144
+    cbnz    x19, 7f
+    mov     x2, x1
+    add     x3, x2, #4096
+    mov     x4, #0x5555555555555555
+8:
+    str     x4, [x2], #8
+    cmp     x2, x3
+    b.lo    8b
+    adrp    x2, revolution_boot_stack_bytes
+    ldr     w2, [x2, :lo12:revolution_boot_stack_bytes]
+    add     x1, x1, x2
+    b       9f
+7:
+    add     x1, x1, #524288
+9:
 
     mrs     x0, CurrentEL
     cmp     x0, #0x8
@@ -208,5 +223,5 @@ idle_mask:
     .skip 4
 .align 16
 __stack_bottom:
-    .skip 1048576
+    .skip 1310720
 .global __stack_bottom

@@ -1,0 +1,128 @@
+//! One Owner runs the physical disk and Buddy endpoints for a boot disk.
+const std = @import("std");
+const abi = @import("revolution-abi");
+const ipc = @import("ipc_abi");
+const rt = @import("rutineset");
+const Buddy = @import("buddy_service.zig").Service;
+const Legacy = @import("block-store").Store;
+
+const client: ipc.ProgramId = 0xfffe;
+const client_block: ipc.BlockId = 1;
+const sector_size = 512;
+
+pub const Storage = struct {
+    owner: rt.Runtime = .{},
+    buddy: Buddy,
+    base_lba: u32,
+    request_id: u32 = 0,
+    buffer: []u8,
+    legacy: Legacy = undefined,
+    allocator: std.heap.FixedBufferAllocator = undefined,
+
+    pub fn init(self: *Storage, driver: rt.NativeImage, base_lba: u32, layout: abi.storage.BlockLayout, memory: []u8) !void {
+        if (layout.buddy_offset % sector_size != 0) return error.UnalignedBuddyExtent;
+        const buddy_lba = std.math.cast(u32, @as(u64, base_lba) + layout.buddy_offset / sector_size) orelse return error.DiskRange;
+        self.* = .{
+            .buddy = .{ .allocator = undefined, .base_lba = buddy_lba },
+            .base_lba = base_lba,
+            .buffer = memory[0 .. 4096 + 32],
+        };
+        self.allocator = .init(memory[self.buffer.len..]);
+        self.buddy.allocator = self.allocator.allocator();
+        try self.owner.init(&.{.{
+            .id = ipc.Program.buddy,
+            .autostart = true,
+            .routines = &.{self.buddy.routine()},
+        }}, .trusted, self);
+        try self.owner.installImages(&.{driver});
+        if (!ipc.register(&self.owner.bus, client)) return error.DiskRegistration;
+        const capacity = try self.request(ipc.Program.disk, ipc.Kind.disk_capacity, ipc.Kind.disk_complete, 0, null);
+        if (capacity.status != 0) return error.DiskOperation;
+        const sector_count = (@as(u64, capacity.connection_id) << 32) | capacity.aux;
+        if (sector_count < @as(u64, buddy_lba) + 1024 * 1024 / sector_size) return error.BuddyExtentTooSmall;
+        self.legacy = .{ .device = self.device(), .base = layout.legacy_base, .size = layout.legacy_size };
+    }
+
+    pub fn device(self: *Storage) abi.storage.SectorDevice {
+        return .{ .context = self, .read = read, .write = write, .flush = flush };
+    }
+
+    pub fn blocks(self: *Storage) abi.storage.BlockStore {
+        return .{ .context = self, .get = get, .put = put };
+    }
+
+    fn get(context: *anyopaque, hash: [32]u8, bytes: *[4096]u8) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        self.buffer[0..32].* = hash;
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_get, ipc.Kind.buddy_complete, 0, self.buffer);
+        if (reply.status == ipc.Kind.buddy_not_found and self.legacy.size != 0) {
+            try self.legacy.get(hash, bytes);
+            return;
+        }
+        if (reply.status != 0) return error.BuddyRead;
+        @memcpy(bytes, self.buffer[32..]);
+    }
+
+    fn put(context: *anyopaque, hash: [32]u8, bytes: *const [4096]u8) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        if (!LegacyFormat.valid(hash, bytes)) return error.InvalidHash;
+        @memcpy(self.buffer[32..], bytes);
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_put, ipc.Kind.buddy_complete, 0, self.buffer);
+        if (reply.status != 0 or !std.mem.eql(u8, self.buffer[0..32], &hash)) return error.BuddyWrite;
+    }
+
+    const LegacyFormat = @import("block-store");
+
+    fn read(context: *anyopaque, offset: u64, bytes: []u8) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        try self.sectors(ipc.Kind.disk_read, offset, bytes);
+    }
+
+    fn write(context: *anyopaque, offset: u64, bytes: []const u8) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        try self.sectors(ipc.Kind.disk_write, offset, @constCast(bytes));
+    }
+
+    fn flush(context: *anyopaque) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        const reply = try self.request(ipc.Program.disk, ipc.Kind.disk_flush, ipc.Kind.disk_complete, 0, null);
+        if (reply.status != 0) return error.DiskOperation;
+    }
+
+    fn sectors(self: *Storage, kind: u16, offset: u64, bytes: []u8) !void {
+        if (offset % sector_size != 0 or bytes.len % sector_size != 0) return error.UnalignedDiskRequest;
+        var remaining = bytes;
+        var lba = @as(u64, self.base_lba) + offset / sector_size;
+        while (remaining.len != 0) {
+            const count = @min(remaining.len, 1024 * 1024);
+            const reply = try self.request(ipc.Program.disk, kind, ipc.Kind.disk_complete, std.math.cast(u32, lba) orelse return error.DiskRange, remaining[0..count]);
+            if (reply.status != 0) return error.DiskOperation;
+            lba += count / sector_size;
+            remaining = remaining[count..];
+        }
+    }
+
+    fn request(self: *Storage, target: ipc.ProgramId, kind: u16, completion: u16, aux: u32, bytes: ?[]u8) !ipc.Message {
+        if (bytes) |buffer| {
+            if (!ipc.registerBlock(&self.owner.bus, client_block, client, buffer.ptr, @intCast(buffer.len))) return error.DiskBuffer;
+        }
+        defer if (bytes != null) {
+            if (!ipc.unregisterBlock(&self.owner.bus, client_block, client)) @panic("storage routine did not return shared block");
+        };
+        self.request_id +%= 1;
+        if (!ipc.send(&self.owner.bus, .{
+            .source = client,
+            .target = target,
+            .kind = kind,
+            .request_id = self.request_id,
+            .block_id = if (bytes != null) client_block else 0,
+            .length = if (bytes) |buffer| @intCast(buffer.len) else 0,
+            .aux = aux,
+        })) return error.DiskQueue;
+        for (0..4_000_000) |_| {
+            self.owner.tick() catch @panic("storage Owner failed with a command in flight");
+            if (ipc.receiveReply(&self.owner.bus, client, target, self.request_id, completion)) |reply| return reply;
+        }
+        @panic("storage Owner timed out with a command in flight");
+    }
+};

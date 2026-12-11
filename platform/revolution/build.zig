@@ -123,12 +123,19 @@ pub fn build(b: *std.Build) void {
         .target = qemu_target,
         .optimize = .ReleaseSmall,
     }));
+    if (baremetal_arch == .aarch64) {
+        const stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)") orelse 512;
+        if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
+        const stack_options = b.addOptions();
+        stack_options.addOption(u32, "bytes", stack_kib * 1024);
+        hal_module.addOptions("boot_stack_options", stack_options);
+    }
     qemu_module.addImport("boot_rutines", b.createModule(.{
         .root_source_file = b.path("src/no_boot_rutines.zig"),
         .target = qemu_target,
         .optimize = .ReleaseSmall,
     }));
-    _ = b.addModule("rutineset", .{
+    const owner_runtime = b.addModule("rutineset", .{
         .root_source_file = b.path("src/rutineset.zig"),
         .imports = &.{
             .{ .name = "ipc_abi", .module = qemu_ipc_module },
@@ -152,10 +159,17 @@ pub fn build(b: *std.Build) void {
         },
     });
     qemu_module.addImport("disk-client", disk_client);
-    _ = b.addModule("block-store", .{
+    qemu_module.addImport("rutineset", owner_runtime);
+    qemu_module.addImport("buddy-store", b.createModule(.{
+        .root_source_file = buddy.path("src/store.zig"),
+        .target = qemu_target,
+        .optimize = .ReleaseSmall,
+    }));
+    const sector_store = b.addModule("block-store", .{
         .root_source_file = buddy.path("src/revolution/sector_store.zig"),
         .imports = &.{.{ .name = "revolution-abi", .module = abi }},
     });
+    qemu_module.addImport("block-store", sector_store);
     const qemu_sql_abi_module = b.createModule(.{
         .root_source_file = sql.path("common/abi.zig"),
         .target = qemu_target,
@@ -246,7 +260,6 @@ pub fn build(b: *std.Build) void {
     const install_hw_block = b.addInstallFile(hw_block, "blocks/hw.mcb");
     const hw_block_step = b.step("hw-block", "Compile and package hw as a Microcore native block");
     hw_block_step.dependOn(&install_hw_block.step);
-    if (baremetal_arch == .aarch64) addDiskBoot(b, qemu_target, qemu_kernel.getEmittedBin(), hw_block);
 
     const virtio_driver_block = native_block.add(b, .{
         .name = "virtio-net",
@@ -483,6 +496,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     b.addNamedLazyPath("virtio_blk_mcb", virtio_blk_driver_block);
+    if (baremetal_arch == .aarch64) addDiskBoot(b, qemu_target, qemu_kernel.getEmittedBin(), hw_block, virtio_blk_driver_block);
     const install_virtio_blk = b.addInstallFile(virtio_blk_driver_block, "blocks/virtio-blk.mcb");
     const disk_reader_block = native_block.add(b, .{
         .name = "disk-read-probe",
@@ -687,7 +701,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Build.LazyPath, hw: std.Build.LazyPath) void {
+fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Build.LazyPath, hw: std.Build.LazyPath, disk_driver: std.Build.LazyPath) void {
     const buddy = b.dependency("buddy", .{});
     const host = b.graph.host;
     const writer = b.addLibrary(.{
@@ -759,6 +773,27 @@ fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Buil
         verify.addFileArg(.{ .cwd_relative = path });
     }
     b.step("qemu-boot-disk-test", "Cold boot twice from the same Buddy program disk").dependOn(&verify.step);
+
+    const pack_buddy = b.addSystemCommand(&.{"python3"});
+    pack_buddy.addFileArg(b.path("tools/make_boot_disk.py"));
+    pack_buddy.addFileArg(writer.getEmittedBin());
+    pack_buddy.addFileArg(efi.getEmittedBin());
+    pack_buddy.addFileArg(kernel);
+    pack_buddy.addFileArg(owner);
+    const buddy_disk = pack_buddy.addOutputFileArg("revolution-buddy.img");
+    pack_buddy.addFileArg(probe);
+    pack_buddy.addArg("--disk-driver");
+    pack_buddy.addFileArg(disk_driver);
+    pack_buddy.addArgs(&.{ "--data-mib", "8", "--heap-mib", "6", "--probe-buddy" });
+    const verify_buddy = b.addSystemCommand(&.{"python3"});
+    verify_buddy.addFileArg(b.path("tools/qemu_boot_disk_test.py"));
+    verify_buddy.addFileArg(buddy_disk);
+    verify_buddy.addArg("--buddy-store");
+    if (firmware) |path| {
+        verify_buddy.addArg("--firmware");
+        verify_buddy.addFileArg(.{ .cwd_relative = path });
+    }
+    b.step("qemu-buddy-store-test", "Verify Buddy through Owner and virtio-blk over two cold boots").dependOn(&verify_buddy.step);
 
     const lifecycle_probe = native_block.add(b, .{
         .name = "native-set-probe",

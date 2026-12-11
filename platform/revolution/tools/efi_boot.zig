@@ -111,16 +111,18 @@ fn start() !noreturn {
         };
         @memcpy(destination[0..record.size], block[0..record.size]);
     }
-    const application_heap = if (handoff.network_driver.address != 0) blk: {
+    if (handoff.network_driver.address != 0) {
         const node_config = try root.open(std.unicode.utf8ToUtf16LeStringLiteral("NODECFG.BIN"), .read, .{});
         defer node_config.close() catch {};
         try (FileSource{ .file = node_config }).readAt(0, &handoff.application_config);
+    }
+    const application_heap = blk: {
         const heap_size = @as(usize, manifest.options.application_heap_mib) * boot.mib;
         if (heap_size == 0) break :blk null;
         const pages_for_heap = try services.allocatePages(.any, .loader_data, heap_size / page_size);
         handoff.application_heap = .{ .address = @intFromPtr(pages_for_heap.ptr), .size = heap_size };
         break :blk pages_for_heap;
-    } else null;
+    };
     errdefer if (application_heap) |allocated| services.freePages(allocated) catch {};
     log("Revolution: Buddy manifest, kernel and MCB blocks verified\r\n");
     for (0..2) |_| {
@@ -178,8 +180,8 @@ fn validate(manifest: boot.Manifest) !void {
         }
     }
     if (routines == 0) return error.EmptyRoutineSet;
-    if (manifest.options.probe_storage and !disk_driver) return error.InvalidDiskDriver;
-    if (manifest.options.application_heap_mib != 0 and !network_driver) return error.InvalidNetworkDriver;
+    if ((manifest.options.probe_storage or manifest.options.probe_buddy) and !disk_driver) return error.InvalidDiskDriver;
+    if (manifest.options.application_heap_mib != 0 and !network_driver and !manifest.options.probe_buddy) return error.InvalidNetworkDriver;
 }
 
 fn jump(entry: u64) noreturn {

@@ -41,7 +41,7 @@ const Operation = struct {
 pub const Controller = struct {
     index: u8,
     count: u8,
-    store: block_store.Store,
+    store: @import("revolution-abi").storage.BlockStore,
     metadata: *kv.State,
     allocator: std.mem.Allocator,
     send: *const fn (u8, u2, []const u8) void,
@@ -136,7 +136,7 @@ pub const Controller = struct {
                 if (!active.have_bytes and now >= active.retry_at) {
                     active.retry_at = now + retry_ns;
                     if (active.nodes & bit(self.index) != 0) {
-                        if (self.store.get(active.hash, &active.bytes)) |_| {
+                        if (self.store.get(self.store.context, active.hash, &active.bytes)) |_| {
                             active.have_bytes = true;
                         } else |_| {}
                     }
@@ -160,7 +160,7 @@ pub const Controller = struct {
                     active.retry_at = now + retry_ns;
                     const missing = active.nodes & ~active.acked;
                     if (missing & bit(self.index) != 0) {
-                        if (self.store.put(active.hash, &active.bytes)) |_| {
+                        if (self.store.put(self.store.context, active.hash, &active.bytes)) |_| {
                             active.acked |= bit(self.index);
                         } else |_| {}
                     }
@@ -235,12 +235,12 @@ pub const Controller = struct {
         if (packet.len != head + if (kind == .store or kind == .data) @sizeOf(Block) else @as(usize, 0)) return;
         switch (kind) {
             .store => {
-                self.store.put(hash, packet[head..][0..@sizeOf(Block)]) catch return;
+                self.store.put(self.store.context, hash, packet[head..][0..@sizeOf(Block)]) catch return;
                 self.sendPacket(peer, .ack, id, hash, null);
             },
             .fetch => {
                 var block: Block = undefined;
-                self.store.get(hash, &block) catch return;
+                self.store.get(self.store.context, hash, &block) catch return;
                 self.sendPacket(peer, .data, id, hash, &block);
             },
             .ack, .data => {

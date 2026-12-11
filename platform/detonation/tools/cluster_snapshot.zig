@@ -6,7 +6,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len != 3 and args.len != 6) return error.Usage;
     const response = try rpc.client.call(allocator, .{
-        .address = "127.0.0.1",
+        .address = init.environ_map.get("DETONATION_TEST_ADDRESS") orelse "127.0.0.1",
         .port = try std.fmt.parseInt(u16, args[1], 10),
         .server_name = "localhost",
         .ca_file = args[2],

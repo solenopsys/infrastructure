@@ -37,11 +37,20 @@ pub const Kind = struct {
     pub const buddy_freed: u16 = 0x304;
     pub const buddy_resize: u16 = 0x305;
     pub const buddy_resized: u16 = 0x306;
+    /// A shared block holds the 32-byte digest followed by the payload.
+    pub const buddy_put: u16 = 0x307;
+    pub const buddy_get: u16 = 0x308;
+    pub const buddy_complete: u16 = 0x309;
+    pub const buddy_not_found: u32 = 0x100;
     pub const disk_read: u16 = 0x401;
     pub const disk_write: u16 = 0x402;
     pub const disk_complete: u16 = 0x403;
     /// Persist preceding writes. The request carries no shared block or data.
     pub const disk_flush: u16 = 0x404;
+    /// Reply carries the sector count in aux (low) and connection_id (high).
+    pub const disk_capacity: u16 = 0x405;
+    /// Internal continuation sent by the disk routine to its own mailbox.
+    pub const disk_poll: u16 = 0x406;
     pub const sql_frontend_parse: u16 = 0x5001;
     pub const sql_frontend_complete: u16 = 0x5081;
     pub const sql_planner_plan: u16 = 0x5101;

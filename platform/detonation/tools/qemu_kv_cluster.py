@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -20,13 +21,33 @@ import urllib.error
 import urllib.request
 
 
-def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False, config_test=False, standalone=False, hw_test=False, http_port=None, expected_page=None, persistent=False):
+class GuestPanic(RuntimeError):
+    pass
+
+
+def verify(template, directory, ptah=False, management=None, serve=False, mosaic=False,
+           config_test=False, standalone=False, hw_test=False, http_port=None,
+           expected_page=None, persistent=False):
+    ram_mib = int(os.environ.get("DETONATION_QEMU_RAM_MIB", "256"))
+    disk_mib = int(os.environ.get("DETONATION_QEMU_DISK_MIB", "512"))
+    if disk_mib < 161 or disk_mib > 2 * 1024 * 1024:
+        raise ValueError("Cluster disks require 161 MiB to 2 TiB")
+    idle_seconds = int(os.environ.get("DETONATION_QEMU_IDLE_SECONDS", "0"))
+    idle_budget = os.environ.get("DETONATION_QEMU_IDLE_MAX_PERCENT")
+    idle_max_percent = float(idle_budget) if idle_budget is not None else None
+    if ram_mib <= 0 or idle_seconds < 0:
+        raise ValueError("QEMU RAM must be positive and the idle sample duration must be nonnegative")
+    if serve and not 256 <= ram_mib <= 512:
+        raise ValueError("Persistent QEMU nodes require 256–512 MiB of RAM each")
+    if idle_max_percent is not None and (not 0 < idle_max_percent <= 100 or idle_seconds == 0):
+        raise ValueError("The idle CPU budget requires a positive sample duration and a percentage in (0, 100]")
     if http_port is None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
             reservation.bind(("", 0))
             port = reservation.getsockname()[1]
         network = f"socket,id=net0,mcast=239.44.0.2:{port},localaddr=127.0.0.1"
     else:
+        port = 0
         network = f"user,id=net0,hostfwd=tcp:127.0.0.1:{http_port}-:80"
 
     node_count = 1 if standalone else 3
@@ -35,25 +56,51 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
     readers = []
     lines = []
     output = queue.Queue()
+    guest_panics = queue.SimpleQueue()
 
     def read(index, generation, process):
         for line in process.stdout:
-            output.put((index, generation, line.rstrip()))
+            line = line.rstrip()
+            if "[microcore] panic:" in line:
+                guest_panics.put((index, generation, line))
+            output.put((index, generation, line))
         output.put((index, generation, None))
+
+    def check_guest_panics():
+        while True:
+            try:
+                index, generation, line = guest_panics.get_nowait()
+            except queue.Empty:
+                return
+            if index in guests and guests[index][0] == generation:
+                raise GuestPanic(f"node {index}.{generation} {line}")
 
     def start(index, generation):
         config = directory / f"node-{index}.bin"
         disk = directory / f"node-{index}.raw"
-        if generation == 0 and (not (serve or persistent) or not disk.exists()):
-            shutil.copyfile(template, disk)
+        if generation == 0:
+            if not (serve or persistent) or not disk.exists():
+                shutil.copyfile(template, disk)
+            if disk.stat().st_size < disk_mib * 1024 * 1024:
+                with disk.open("r+b") as stream:
+                    stream.truncate(disk_mib * 1024 * 1024)
         seed = os.urandom(32)
         mode = b"NODEHTTP" if http_port is not None else b"NODE0001" if standalone else b"MGMT0001" if serve or mosaic or config_test else b"MGMTEST1" if management else b"PTAH0001" if ptah else b"QMSH0001"
-        config.write_bytes(mode + seed + time.time_ns().to_bytes(8, "little"))
+        if (serve or persistent) and config.exists():
+            previous = config.read_bytes()
+            if len(previous) != 48 or previous[:8] != mode:
+                raise RuntimeError(f"Invalid persisted node configuration: {config}")
+            seed = previous[8:40]
+        node_config = mode + seed + time.time_ns().to_bytes(8, "little")
         tokens[index] = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
-        subprocess.run(["mcopy", "-o", "-i", disk, config, "::/NODECFG.BIN"], check=True)
+        with tempfile.TemporaryDirectory(prefix=".node-config-", dir=directory) as staging:
+            next_config = Path(staging) / config.name
+            next_config.write_bytes(node_config)
+            subprocess.run(["mcopy", "-o", "-i", disk, next_config, "::/NODECFG.BIN"], check=True)
+            next_config.replace(config)
         command = [
             "qemu-system-aarch64", "-machine", "virt,gic-version=2", "-cpu", "cortex-a53",
-            "-smp", "4", "-m", "256M", "-nographic", "-monitor", "none",
+            "-smp", "4", "-m", f"{ram_mib}M", "-nographic", "-monitor", "none",
             "-bios", "/usr/share/AAVMF/AAVMF_CODE.fd",
             "-global", "virtio-mmio.force-legacy=off",
             "-netdev", network,
@@ -83,7 +130,9 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
             lines.append((index, generation, line))
             print(f"node {index}.{generation} {line}", flush=True)
             if "[microcore] panic:" in line:
-                raise RuntimeError(f"guest {index} panicked")
+                raise GuestPanic(f"node {index}.{generation} {line}")
+            if "Revolution disk boot failed:" in line:
+                raise RuntimeError(f"guest {index} could not boot with {ram_mib} MiB: {line}")
 
     def applied(nodes, value, generation=0, operation=None):
         return all(any(i == index and g == generation and f"KV APPLIED index={index} value={value}" in line
@@ -96,7 +145,37 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                 return tuple(map(int, match.groups()))
         return None
 
+    def report_idle_cpu():
+        def cpu_ticks(process):
+            fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+
+        time.sleep(3)
+        clock_ticks_per_second = os.sysconf("SC_CLK_TCK")
+        start_time = time.monotonic()
+        before = {index: cpu_ticks(process) for index, (_, process) in guests.items()}
+        time.sleep(idle_seconds)
+        after = {index: cpu_ticks(process) for index, (_, process) in guests.items()}
+        elapsed = time.monotonic() - start_time
+        usage = {index: 100 * (after[index] - ticks) / clock_ticks_per_second / elapsed
+                 for index, ticks in before.items()}
+        report = ", ".join(f"node {index}={percent:.2f}%" for index, percent in usage.items())
+        print(f"QEMU IDLE {ram_mib} MiB per VM, {elapsed:.1f}s, 100% = one host CPU: {report}", flush=True)
+        if idle_max_percent is not None and max(usage.values()) > idle_max_percent:
+            raise RuntimeError(f"QEMU idle CPU exceeded {idle_max_percent:g}% on at least one VM")
+
     try:
+        if serve:
+            disks = [directory / f"node-{index}.raw" for index in range(3)]
+            existing = [disk for disk in disks if disk.exists()]
+            if existing and len(existing) != len(disks):
+                raise RuntimeError("Persistent disk set is incomplete")
+            if not existing:
+                with tempfile.TemporaryDirectory(prefix=".initializing-", dir=directory) as staging:
+                    for disk in disks:
+                        shutil.copyfile(template, Path(staging) / disk.name)
+                    for disk in disks:
+                        (Path(staging) / disk.name).replace(disk)
         for index in range(node_count):
             start(index, 0)
         if http_port is not None:
@@ -148,25 +227,25 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
         if serve:
             wait_for(lambda: all(any(i == node and "KV REPLICA READY" in line for i, _, line in lines)
                                  for node in range(node_count)), "management nodes")
-            with Forward(port) as proxy:
+            listen_address = os.environ.get("DETONATION_QEMU_MANAGEMENT_ADDRESS", "127.0.0.1")
+            with Forward(port, listen_address=listen_address, listen_port=int(os.environ.get("DETONATION_QEMU_MANAGEMENT_PORT", "0"))) as proxy:
                 profile = directory / "management.json"
                 fd = os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
                     with os.fdopen(fd, "w", closefd=False) as output_file:
-                        json.dump({"address": "127.0.0.1", "port": proxy.port,
+                        json.dump({"address": listen_address, "port": proxy.port,
                                    "alpn": "solenopsys-rpc/1", "server_name": "localhost",
                                    "ca_file": str(ca.resolve()), "auth": tokens[0]}, output_file)
                 finally:
                     os.close(fd)
-                print(f"WT management endpoint on 127.0.0.1:{proxy.port}, profile {profile}", flush=True)
+                print(f"WT management endpoint on {listen_address}:{proxy.port}, profile {profile}", flush=True)
                 try:
                     while True:
                         i, _, line = output.get()
                         if line is None:
                             print(f"node {i} exited", flush=True)
-                            if i == 0:
-                                raise RuntimeError("management gateway exited")
+                            raise RuntimeError(f"persistent node {i} exited")
                 except KeyboardInterrupt:
                     return
         if hw_test:
@@ -221,11 +300,13 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
             with Forward(port) as proxy:
                 def call(method, *args, auth=None):
                     for _ in range(8):
+                        check_guest_panics()
                         result = subprocess.run(
                             [client, str(proxy.port), ca, "config", method, json.dumps(args)],
                             capture_output=True, text=True, timeout=16,
                             env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0] if auth is None else auth},
                         )
+                        check_guest_panics()
                         if result.returncode == 0:
                             response = json.loads(result.stdout)
                             if response != {"error": "unavailable"}:
@@ -267,20 +348,28 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                 process.wait(timeout=5)
 
             with Forward(port) as proxy:
-                def call(method, *args):
+                def call(method, *args, auth=None):
                     for _ in range(8):
+                        check_guest_panics()
                         result = subprocess.run(
                             [client, str(proxy.port), ca, "mosaic", method, json.dumps(args)],
                             capture_output=True, text=True, timeout=16,
-                            env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0]},
+                            env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0] if auth is None else auth},
                         )
+                        check_guest_panics()
                         if result.returncode == 0:
                             return json.loads(result.stdout)
                         time.sleep(0.4)
+                    while not output.empty():
+                        index, generation, line = output.get_nowait()
+                        if line is not None:
+                            print(f"node {index}.{generation} {line}", flush=True)
                     raise RuntimeError(f"Mosaic {method}: {result.stderr}")
 
                 wait_for(lambda: all(any(index == node and "KV REPLICA READY" in line
                                          for index, _, line in lines) for node in range(3)), "Mosaic nodes")
+                if idle_seconds:
+                    report_idle_cpu()
                 for marker in range(256):
                     block = bytes([marker]) * 4096
                     digest = hashlib.sha256(block).digest()
@@ -288,11 +377,13 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                         break
                 block_hash = digest.hex()
                 encoded = base64.b64encode(block).decode()
+                assert call("put", encoded, "2", auth="bad") == {"error": "unauthorized"}
                 assert call("get", block_hash) == {"error": "not_found"}
                 assert call("put", encoded, "4") == {"error": "invalid_arguments"}
                 result = call("put", encoded, "2")
                 assert result["hash"] == block_hash and result["replicas"] == 2 and result["nodes"] == [1, 2], result
                 assert call("put", encoded, "1") == {"error": "replica_conflict"}
+                assert call("get", block_hash, auth="bad") == {"error": "unauthorized"}
                 assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
                 stop(2)
                 time.sleep(5)
@@ -323,7 +414,15 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                 result = call("repair", block_hash)
                 assert result["nodes"] == [0, 2] and result["replicas"] == 2, result
                 assert call("stat", block_hash)["nodes"] == [0, 2]
-                print("QEMU MOSAIC PASS: WT put/get/stat/repair, VSR placement, failover and replica disk restart", flush=True)
+                for index in tuple(guests):
+                    stop(index)
+                for index in range(3):
+                    start(index, 2)
+                wait_for(lambda: all(any(i == node and g == 2 and "KV REPLICA READY" in line
+                                         for i, g, line in lines) for node in range(3)), "full Mosaic disk restart")
+                assert call("stat", block_hash)["nodes"] == [0, 2]
+                assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
+                print("QEMU MOSAIC PASS: authenticated block operations, failover, repair and full cluster disk restart", flush=True)
             return
         if management:
             wait_for(lambda: any("PTAH DEPLOY COMMITTED node=2" in line for _, _, line in lines), "Ptah deploy")
@@ -408,9 +507,16 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
     finally:
         for _, process in guests.values():
             if process.poll() is None:
-                process.kill()
+                if serve:
+                    process.terminate()
+                else:
+                    process.kill()
         for _, process in guests.values():
-            process.wait(timeout=5)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         for thread in readers:
             thread.join()
 
@@ -440,11 +546,16 @@ if __name__ == "__main__":
                 pass
         raise SystemExit(0)
     ptah = len(sys.argv) == 3 and sys.argv[2] == "--ptah"
-    mosaic = len(sys.argv) == 5 and sys.argv[2] == "--mosaic"
+    expect_stack_guard = len(sys.argv) == 5 and sys.argv[2] == "--mosaic-stack-guard"
+    mosaic = expect_stack_guard or (len(sys.argv) == 5 and sys.argv[2] == "--mosaic")
     config_test = len(sys.argv) == 5 and sys.argv[2] == "--config"
     hw_test = len(sys.argv) == 5 and sys.argv[2] == "--hw"
-    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and sys.argv[2] in ("--management", "--mosaic", "--config", "--hw") else None
+    management = tuple(map(Path, sys.argv[3:])) if len(sys.argv) == 5 and (mosaic or config_test or sys.argv[2] in ("--management", "--hw")) else None
     if len(sys.argv) == 5 and sys.argv[2] in ("--serve", "--serve-node"):
+        def stop_service(_signal, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, stop_service)
         os.umask(0o077)
         directory = Path(sys.argv[3]).resolve()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -455,10 +566,21 @@ if __name__ == "__main__":
                 raise SystemExit(f"management directory is already in use: {directory}") from None
             try:
                 verify(Path(sys.argv[1]), directory, serve=Path(sys.argv[4]), standalone=sys.argv[2] == "--serve-node")
+            except KeyboardInterrupt:
+                pass
             finally:
                 (directory / "management.json").unlink(missing_ok=True)
         raise SystemExit(0)
     if len(sys.argv) != 2 and not ptah and management is None:
-        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --config CLIENT TLS_FIXTURES | --hw CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES | --serve-node DIRECTORY TLS_FIXTURES]")
+        raise SystemExit("usage: qemu_kv_cluster.py DISK [--ptah | --management CLIENT TLS_FIXTURES | --mosaic CLIENT TLS_FIXTURES | --mosaic-stack-guard CLIENT TLS_FIXTURES | --config CLIENT TLS_FIXTURES | --hw CLIENT TLS_FIXTURES | --serve DIRECTORY TLS_FIXTURES | --serve-node DIRECTORY TLS_FIXTURES]")
     with tempfile.TemporaryDirectory(prefix="detonation-kv-") as directory:
-        verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic, config_test=config_test, standalone=hw_test, hw_test=hw_test)
+        try:
+            verify(Path(sys.argv[1]), Path(directory), ptah, management, mosaic=mosaic,
+                   config_test=config_test, standalone=hw_test, hw_test=hw_test)
+        except GuestPanic as error:
+            if not expect_stack_guard or not str(error).endswith("panic: boot CPU stack guard corrupted"):
+                raise
+            print(f"QEMU STACK GUARD PASS: {error}", flush=True)
+        else:
+            if expect_stack_guard:
+                raise RuntimeError("Mosaic completed without tripping the undersized boot CPU stack guard")

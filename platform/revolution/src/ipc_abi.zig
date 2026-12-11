@@ -129,6 +129,28 @@ pub fn receive(bus: *RouterBus, program_id: ProgramId) ?Message {
     return null;
 }
 
+pub fn receiveReply(bus: *RouterBus, endpoint: ProgramId, peer: ProgramId, request_id: u32, kind: u16) ?Message {
+    for (&bus.mailboxes) |*mailbox| {
+        if (!mailbox.registered or mailbox.program_id != endpoint) continue;
+        const inbox = &mailbox.inbox;
+        var cursor = inbox.head;
+        while (cursor != inbox.tail) : (cursor = (cursor + 1) % queue_capacity) {
+            const reply = inbox.messages[cursor];
+            if (reply.source != peer or reply.request_id != request_id or
+                (reply.flags & delivery_error == 0 and reply.kind != kind)) continue;
+            while (cursor != inbox.head) {
+                const previous = (cursor + queue_capacity - 1) % queue_capacity;
+                inbox.messages[cursor] = inbox.messages[previous];
+                cursor = previous;
+            }
+            _ = inbox.pop();
+            return reply;
+        }
+        return null;
+    }
+    return null;
+}
+
 /// Route a bounded number of descriptors per cooperative scheduler tick.
 pub fn dispatch(bus: *RouterBus, budget: usize) void {
     // Visit accepted descriptors once. Restore blocked commands at the front

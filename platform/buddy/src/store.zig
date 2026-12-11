@@ -1,7 +1,15 @@
 const std = @import("std");
 const fmt = @import("format.zig");
 const alloc_mod = @import("allocator.zig");
-const IoUring = std.os.linux.IoUring;
+const has_file_io = @import("builtin").os.tag == .linux;
+const IoUring = if (has_file_io) std.os.linux.IoUring else void;
+
+pub const BlockDevice = struct {
+    context: *anyopaque,
+    read: *const fn (*anyopaque, u64, []u8) anyerror!void,
+    write: *const fn (*anyopaque, u64, []const u8) anyerror!void,
+    flush: *const fn (*anyopaque) anyerror!void,
+};
 
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
@@ -72,7 +80,8 @@ const MetadataPageLoad = struct { offset: u64, kind: fmt.PageKind };
 pub const Store = struct {
     allocator: std.mem.Allocator,
     fd: c_int,
-    ring: IoUring,
+    ring: IoUring = undefined,
+    device: ?BlockDevice = null,
     buddy: alloc_mod.BuddyBlocks,
     header: fmt.ContainerHeader,
     index: std.AutoHashMap([32]u8, fmt.DataRef),
@@ -121,64 +130,89 @@ pub const Store = struct {
         const end = try fileSize(fd);
         if (end == 0) {
             if (ftruncate(fd, @intCast(initial)) != 0) return error.ResizeFailed;
-            var buddy = try alloc_mod.BuddyBlocks.init(allocator, initial);
-            errdefer buddy.deinit();
-            try buddy.reserve(0, 0);
-            var store = Store{
-                .allocator = allocator,
-                .fd = fd,
-                .ring = ring,
-                .buddy = buddy,
-                .header = .{ .magic_bytes = .{ 'B', 'U', 'D', 'D', 'Y', 'B', 'L', 'K' }, .version = fmt.format_version, .header_bytes = 64, .flags = 0, .root_ref = 0, .managed_bytes = initial, .generation = 1, .checksum = 0, .reserved = @splat(0) },
-                .index = std.AutoHashMap([32]u8, fmt.DataRef).init(allocator),
-                .branch_cache = std.AutoHashMap(u64, fmt.BranchPage).init(allocator),
-                .leaf_cache = std.AutoHashMap(u64, fmt.LeafPage).init(allocator),
-                .leaf_hashes = std.AutoHashMap(u64, [32]u8).init(allocator),
-                .reserved_metadata_pages = std.AutoHashMap(u64, void).init(allocator),
-                .pending_page_slots = std.AutoHashMap(u64, usize).init(allocator),
-            };
-            errdefer store.index.deinit();
-            errdefer store.branch_cache.deinit();
-            errdefer store.leaf_cache.deinit();
-            errdefer store.leaf_hashes.deinit();
-            errdefer store.reserved_metadata_pages.deinit();
-            errdefer store.pending_page_slots.deinit();
-            try store.writeHeader();
-            return store;
+            return openStorage(allocator, fd, ring, null, initial, null, profile_startup);
         }
         var header: fmt.ContainerHeader = undefined;
         try ringReadExact(&ring, fd, std.mem.asBytes(&header), 0);
-        if (!std.mem.eql(u8, &header.magic_bytes, fmt.magic) or header.version != fmt.format_version) return error.InvalidFormat;
-        if (header.managed_bytes % fmt.macro_size != 0 or end < header.managed_bytes) return error.InvalidFormat;
+        return openStorage(allocator, fd, ring, null, end, header, profile_startup);
+    }
+
+    /// Opens a dedicated extent. An all-zero first page denotes a fresh store.
+    /// Device callbacks operate on complete aligned pages and payload blocks.
+    pub fn openDevice(allocator: std.mem.Allocator, device: BlockDevice, size: u64) !Store {
+        const managed_bytes = size - size % fmt.macro_size;
+        if (managed_bytes == 0) return error.InvalidManagedSize;
+        var page: [fmt.page_size]u8 = undefined;
+        try device.read(device.context, 0, &page);
+        const header = if (std.mem.allEqual(u8, &page, 0)) null else blk: {
+            var header: fmt.ContainerHeader = undefined;
+            @memcpy(std.mem.asBytes(&header), page[0..@sizeOf(fmt.ContainerHeader)]);
+            break :blk header;
+        };
+        var store = try openStorage(allocator, -1, undefined, device, managed_bytes, header, false);
+        errdefer store.deinit();
+        if (store.header.managed_bytes < managed_bytes) {
+            try store.growBytes(managed_bytes);
+            try store.flush();
+        }
+        return store;
+    }
+
+    fn openStorage(allocator: std.mem.Allocator, fd: c_int, ring: IoUring, device: ?BlockDevice, size: u64, previous: ?fmt.ContainerHeader, profile_startup: bool) !Store {
+        const header = previous orelse fmt.ContainerHeader{
+            .magic_bytes = fmt.magic.*,
+            .version = fmt.format_version,
+            .header_bytes = @sizeOf(fmt.ContainerHeader),
+            .flags = 0,
+            .root_ref = 0,
+            .managed_bytes = size,
+            .generation = 1,
+            .checksum = 0,
+            .reserved = @splat(0),
+        };
+        if (!std.mem.eql(u8, &header.magic_bytes, fmt.magic) or header.version != fmt.format_version or
+            header.managed_bytes % fmt.macro_size != 0 or header.managed_bytes > size) return error.InvalidFormat;
         var buddy = try alloc_mod.BuddyBlocks.init(allocator, header.managed_bytes);
-        errdefer buddy.deinit();
-        try buddy.reserve(0, 0);
+        buddy.reserve(0, 0) catch |err| {
+            buddy.deinit();
+            return err;
+        };
         var store = Store{
             .allocator = allocator,
             .fd = fd,
             .ring = ring,
+            .device = device,
             .buddy = buddy,
             .header = header,
-            .index = std.AutoHashMap([32]u8, fmt.DataRef).init(allocator),
-            .branch_cache = std.AutoHashMap(u64, fmt.BranchPage).init(allocator),
-            .leaf_cache = std.AutoHashMap(u64, fmt.LeafPage).init(allocator),
-            .leaf_hashes = std.AutoHashMap(u64, [32]u8).init(allocator),
-            .reserved_metadata_pages = std.AutoHashMap(u64, void).init(allocator),
-            .pending_page_slots = std.AutoHashMap(u64, usize).init(allocator),
+            .index = .init(allocator),
+            .branch_cache = .init(allocator),
+            .leaf_cache = .init(allocator),
+            .leaf_hashes = .init(allocator),
+            .reserved_metadata_pages = .init(allocator),
+            .pending_page_slots = .init(allocator),
         };
-        errdefer store.index.deinit();
-        errdefer store.branch_cache.deinit();
-        errdefer store.leaf_cache.deinit();
-        errdefer store.leaf_hashes.deinit();
-        errdefer store.reserved_metadata_pages.deinit();
-        errdefer store.pending_page_slots.deinit();
+        errdefer store.deinitMemory();
         store.profiling = profile_startup;
-        try store.rebuildIndex();
+        if (previous != null) {
+            try store.rebuildIndex();
+        } else if (device != null) {
+            try store.flush();
+        } else {
+            try store.writeHeader();
+        }
         store.profiling = false;
         return store;
     }
 
     pub fn deinit(self: *Store) void {
+        self.deinitMemory();
+        if (has_file_io and self.device == null) {
+            self.ring.deinit();
+            _ = close(self.fd);
+        }
+    }
+
+    fn deinitMemory(self: *Store) void {
         self.index.deinit();
         self.branch_cache.deinit();
         self.leaf_cache.deinit();
@@ -188,12 +222,12 @@ pub const Store = struct {
         self.pending_pages.deinit(self.allocator);
         self.pending_page_slots.deinit();
         self.buddy.deinit();
-        self.ring.deinit();
-        _ = close(self.fd);
     }
 
     pub fn flush(self: *Store) !void {
         try self.writeHeader();
+        if (self.device) |device| return device.flush(device.context);
+        if (!has_file_io) return error.Unsupported;
         _ = try self.ring.fsync(0, self.fd, 0);
         const submitted = try self.ring.submit_and_wait(1);
         if (submitted != 1) return error.RingSubmitFailed;
@@ -205,8 +239,13 @@ pub const Store = struct {
         if (megabytes == 0) return error.InvalidGrowth;
         const added = std.math.mul(u64, megabytes, 1024 * 1024) catch return error.SizeOverflow;
         const target = std.math.add(u64, self.header.managed_bytes, added) catch return error.SizeOverflow;
+        if (!has_file_io or self.device != null) return error.Unsupported;
         if (ftruncate(self.fd, @intCast(target)) != 0) return error.ResizeFailed;
-        try self.buddy.grow(added);
+        try self.growBytes(target);
+    }
+
+    fn growBytes(self: *Store, target: u64) !void {
+        try self.buddy.grow(target - self.header.managed_bytes);
         self.header.managed_bytes = target;
         self.header.generation +%= 1;
         try self.writeHeader();
@@ -260,6 +299,10 @@ pub const Store = struct {
     /// payload bytes are submitted directly from those slices, without staging copies.
     pub fn putMany(self: *Store, payloads: []const []const u8, digests: [][32]u8) !void {
         if (payloads.len != digests.len) return error.LengthMismatch;
+        if (!has_file_io or self.device != null) {
+            for (payloads, digests) |payload, *digest| digest.* = try self.put(payload);
+            return;
+        }
         var first: usize = 0;
         while (first < payloads.len) {
             const end = @min(first + 250, payloads.len);
@@ -312,6 +355,12 @@ pub const Store = struct {
     /// Reads and verifies blocks directly into caller-owned output slices in ring batches.
     pub fn getMany(self: *Store, digests: []const [32]u8, outputs: []const []u8) !void {
         if (digests.len != outputs.len) return error.LengthMismatch;
+        if (!has_file_io or self.device != null) {
+            for (digests, outputs) |digest, out| {
+                if (!try self.getInto(digest, out)) return error.NotFound;
+            }
+            return;
+        }
         var first: usize = 0;
         while (first < digests.len) {
             const end = @min(first + 128, digests.len);
@@ -576,18 +625,25 @@ pub const Store = struct {
             defer self.allocator.free(bytes);
             var cursor: usize = 0;
             const read_started = self.profileStart();
-            for (entries.items[first..end]) |entry| {
-                const payload = bytes[cursor .. cursor + entry.len];
-                const sqe = try self.ring.read(0, self.fd, .{ .buffer = payload }, entry.data_ref.offset());
-                sqe.user_data = entry.len;
-                cursor += entry.len;
-            }
-            const submitted = try self.ring.submit_and_wait(@intCast(batch_count));
-            if (submitted != batch_count) return error.RingSubmitFailed;
-            for (0..batch_count) |_| {
-                const cqe = try self.ring.copy_cqe();
-                if (cqe.res < 0 or cqe.res == 0 or @as(usize, @intCast(cqe.res)) != cqe.user_data)
-                    return error.ReadFailed;
+            if (!has_file_io or self.device != null) {
+                for (entries.items[first..end]) |entry| {
+                    try self.readExact(bytes[cursor .. cursor + entry.len], entry.data_ref.offset());
+                    cursor += entry.len;
+                }
+            } else {
+                for (entries.items[first..end]) |entry| {
+                    const payload = bytes[cursor .. cursor + entry.len];
+                    const sqe = try self.ring.read(0, self.fd, .{ .buffer = payload }, entry.data_ref.offset());
+                    sqe.user_data = entry.len;
+                    cursor += entry.len;
+                }
+                const submitted = try self.ring.submit_and_wait(@intCast(batch_count));
+                if (submitted != batch_count) return error.RingSubmitFailed;
+                for (0..batch_count) |_| {
+                    const cqe = try self.ring.copy_cqe();
+                    if (cqe.res < 0 or cqe.res == 0 or @as(usize, @intCast(cqe.res)) != cqe.user_data)
+                        return error.ReadFailed;
+                }
             }
             if (self.profiling) {
                 self.profile.payload_read_ns += self.profileElapsed(read_started);
@@ -641,16 +697,22 @@ pub const Store = struct {
         const buffer = try self.allocator.alloc(u8, load_count * fmt.page_size);
         defer self.allocator.free(buffer);
         const started = self.profileStart();
-        for (loads[0..load_count], 0..) |load, i| {
-            const page_bytes = buffer[i * fmt.page_size ..][0..fmt.page_size];
-            const sqe = try self.ring.read(0, self.fd, .{ .buffer = page_bytes }, load.offset);
-            sqe.user_data = fmt.page_size;
-        }
-        const submitted = try self.ring.submit_and_wait(@intCast(load_count));
-        if (submitted != load_count) return error.RingSubmitFailed;
-        for (0..load_count) |_| {
-            const cqe = try self.ring.copy_cqe();
-            if (cqe.res < 0 or cqe.res != fmt.page_size) return error.ReadFailed;
+        if (!has_file_io or self.device != null) {
+            for (loads[0..load_count], 0..) |load, i| {
+                try self.readExact(buffer[i * fmt.page_size ..][0..fmt.page_size], load.offset);
+            }
+        } else {
+            for (loads[0..load_count], 0..) |load, i| {
+                const page_bytes = buffer[i * fmt.page_size ..][0..fmt.page_size];
+                const sqe = try self.ring.read(0, self.fd, .{ .buffer = page_bytes }, load.offset);
+                sqe.user_data = fmt.page_size;
+            }
+            const submitted = try self.ring.submit_and_wait(@intCast(load_count));
+            if (submitted != load_count) return error.RingSubmitFailed;
+            for (0..load_count) |_| {
+                const cqe = try self.ring.copy_cqe();
+                if (cqe.res < 0 or cqe.res != fmt.page_size) return error.ReadFailed;
+            }
         }
         if (self.profiling) {
             self.profile.tree_read_ns += self.profileElapsed(started);
@@ -800,7 +862,11 @@ pub const Store = struct {
     }
     fn writeHeader(self: *Store) !void {
         const started = self.profileStart();
-        if (self.batch_mode) {
+        if (self.device) |device| {
+            var page: [fmt.page_size]u8 = @splat(0);
+            @memcpy(page[0..@sizeOf(fmt.ContainerHeader)], std.mem.asBytes(&self.header));
+            try device.write(device.context, 0, &page);
+        } else if (self.batch_mode) {
             self.pending_header = true;
         } else {
             try self.writeExact(std.mem.asBytes(&self.header), 0);
@@ -869,19 +935,23 @@ pub const Store = struct {
     }
 
     fn profileStart(self: *const Store) i64 {
-        return if (self.profiling) nowNs() else 0;
+        return if (has_file_io and self.profiling) nowNs() else 0;
     }
 
     fn readExact(self: *Store, out: []u8, offset: u64) !void {
+        if (self.device) |device| return device.read(device.context, offset, out);
+        if (!has_file_io) return error.Unsupported;
         try ringReadExact(&self.ring, self.fd, out, offset);
     }
 
     fn writeExact(self: *Store, bytes: []const u8, offset: u64) !void {
+        if (self.device) |device| return device.write(device.context, offset, bytes);
+        if (!has_file_io) return error.Unsupported;
         try ringWriteExact(&self.ring, self.fd, bytes, offset);
     }
 
     fn profileElapsed(self: *const Store, started: i64) u64 {
-        return if (self.profiling) @intCast(nowNs() - started) else 0;
+        return if (has_file_io and self.profiling) @intCast(nowNs() - started) else 0;
     }
 
     fn profileHash(self: *Store, started: i64) void {

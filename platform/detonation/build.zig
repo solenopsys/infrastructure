@@ -4,6 +4,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const revolution = b.dependency("revolution", .{});
+    const boot_stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)");
+    if (boot_stack_kib) |stack_kib| {
+        if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
+        const stack_options = b.addOptions();
+        stack_options.addOption(u32, "bytes", stack_kib * 1024);
+        revolution.module("qemu_kernel").import_table.get("hal").?.addOptions("boot_stack_options", stack_options);
+    }
     const shared = revolution.module("revolution-abi");
     const with_kv = b.option(bool, "vsr-kv", "Build the VSR and Behemoth integration") orelse false;
     if (with_kv) {
@@ -23,7 +30,7 @@ pub fn build(b: *std.Build) void {
         }) });
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
     }
-    addDiskBoot(b, revolution, false);
+    addDiskBoot(b, revolution, false, false);
     const runtime = revolution.module("rutineset");
     const app = b.addModule("detonation", .{
         .root_source_file = b.path("src/root.zig"),
@@ -48,7 +55,7 @@ pub fn build(b: *std.Build) void {
         const cluster = if (with_kv) blk: {
             const vsr = b.lazyDependency("vsr", options) orelse return;
             const behemoth = b.lazyDependency("behemoth", options) orelse return;
-            addDiskBoot(b, revolution, true);
+            addDiskBoot(b, revolution, true, boot_stack_kib == 256);
             break :blk b.createModule(.{
                 .root_source_file = b.path("src/cluster_guest.zig"),
                 .target = options.target,
@@ -104,7 +111,7 @@ pub fn build(b: *std.Build) void {
     b.step("qemu-test", "Boot Detonation RutineSets on Revolution").dependOn(&qemu.step);
 }
 
-fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) void {
+fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, small_stack: bool) void {
     const kernel = revolution.module("qemu_kernel");
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "rutineset", .module = revolution.module("rutineset") },
@@ -207,21 +214,34 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool) 
                     .imports = &.{.{ .name = "quic-transport", .module = transport.module("quic-transport") }},
                 }),
             });
+            const install_client = b.addInstallArtifact(client, .{});
+            b.step("qemu-management-client", "Install the host NRPC client used by cluster checks").dependOn(&install_client.step);
+            const persistent_test = b.addSystemCommand(&.{"python3"});
+            persistent_test.addFileArg(b.path("tools/qemu_persistent_test.py"));
+            persistent_test.addFileInput(b.path("tools/qemu_kv_cluster.py"));
+            persistent_test.addFileInput(b.path("tools/qemu_wt_forward.py"));
+            persistent_test.addFileArg(image);
+            persistent_test.addFileArg(client.getEmittedBin());
+            persistent_test.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+            b.step("qemu-persistent-test", "Verify blocks after a restart of the persistent cluster launcher").dependOn(&persistent_test.step);
             const integration_tests = .{
                 .{ "--management", "qemu-management-test", "Read cluster state over host NRPC and detect stale reports" },
-                .{ "--mosaic", "qemu-mosaic-test", "Verify WT block operations, replication and failover" },
+                .{ "--mosaic", "qemu-mosaic-test", "Verify authenticated WT block operations, failover and full disk restart" },
                 .{ "--config", "qemu-config-test", "Verify WT settings and recovery on the original disks" },
                 .{ "--hw", "qemu-hw-test", "Verify the HW page and persistent KV on one Detonation guest" },
+                .{ "--mosaic-stack-guard", "qemu-stack-guard-test", "Verify the 256 KiB CPU0 stack guard during Mosaic writes" },
             };
             inline for (integration_tests) |entry| {
-                const integration = b.addSystemCommand(&.{"python3"});
-                integration.addFileArg(b.path("tools/qemu_kv_cluster.py"));
-                integration.addFileInput(b.path("tools/qemu_wt_forward.py"));
-                integration.addFileArg(image);
-                integration.addArg(entry[0]);
-                integration.addFileArg(client.getEmittedBin());
-                integration.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
-                b.step(entry[1], entry[2]).dependOn(&integration.step);
+                if (!std.mem.eql(u8, entry[0], "--mosaic-stack-guard") or small_stack) {
+                    const integration = b.addSystemCommand(&.{"python3"});
+                    integration.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+                    integration.addFileInput(b.path("tools/qemu_wt_forward.py"));
+                    integration.addFileArg(image);
+                    integration.addArg(entry[0]);
+                    integration.addFileArg(client.getEmittedBin());
+                    integration.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+                    b.step(entry[1], entry[2]).dependOn(&integration.step);
+                }
             }
         }
         return;

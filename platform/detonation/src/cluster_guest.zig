@@ -8,7 +8,8 @@ const hw = @import("hw.zig");
 const monitor = @import("monitor.zig");
 const ptah = @import("ptah.zig");
 const rt = @import("rutineset");
-const SectorDevice = @import("revolution-abi").storage.SectorDevice;
+const storage = @import("revolution-abi").storage;
+const SectorDevice = storage.SectorDevice;
 
 pub const enabled = true;
 pub const max_replicas = 3;
@@ -26,6 +27,11 @@ const protocol_size = 64 * 1024 * 1024;
 const kv_size = 16 * 1024 * 1024;
 const mosaic_base = header_size + protocol_size + kv_size;
 const data_size = 96 * 1024 * 1024;
+pub const block_layout: storage.BlockLayout = .{
+    .buddy_offset = data_size,
+    .legacy_base = mosaic_base,
+    .legacy_size = data_size - mosaic_base,
+};
 const disk_magic = "DTVSR001";
 const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
 
@@ -79,6 +85,7 @@ pub fn init(options: struct {
     epoch: u64,
     now: u64,
     device: SectorDevice,
+    blocks: storage.BlockStore,
     memory: []u8,
     send: WireSend,
     api_test: bool,
@@ -123,7 +130,7 @@ pub fn init(options: struct {
     mosaic = .{
         .index = index,
         .count = replica_count,
-        .store = .{ .device = device, .base = mosaic_base, .size = data_size - mosaic_base },
+        .store = options.blocks,
         .metadata = &state,
         .allocator = allocator,
         .send = wire_send,

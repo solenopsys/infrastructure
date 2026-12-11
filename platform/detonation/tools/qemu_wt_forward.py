@@ -25,9 +25,11 @@ def wrap(data: bytes, node: int) -> bytes:
 
 
 class Forward:
-    def __init__(self, ethernet_port: int, node=1):
+    def __init__(self, ethernet_port: int, node=1, *, listen_address="127.0.0.1", listen_port=0):
         self.ethernet_port = ethernet_port
         self.node = node
+        self.listen_port = listen_port
+        self.listen_address = listen_address
         self.ethernet = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.closed = threading.Event()
@@ -39,7 +41,7 @@ class Forward:
         self.ethernet.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
                                  socket.inet_aton(GROUP) + socket.inet_aton("127.0.0.1"))
         self.ethernet.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
-        self.udp.bind(("127.0.0.1", 0))
+        self.udp.bind((self.listen_address, self.listen_port))
         self.port = self.udp.getsockname()[1]
         self.thread.start()
         return self
