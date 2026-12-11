@@ -55,7 +55,7 @@ pub fn checkBootStack() void {
     if (cpu & 0xff != 0) return;
     const guard: *volatile [512]u64 = &__stack_bottom;
     var word: usize = 0;
-    while (word < guard.len) : (word += 8) {
+    while (word < guard.len) : (word += 1) {
         if (guard[word] != 0x5555555555555555) {
             writeSerial("[microcore] panic: boot CPU stack guard corrupted\r\n");
             systemOff();

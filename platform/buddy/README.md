@@ -65,8 +65,8 @@ insertion. File I/O is buffered; cache dropping is best-effort.
 
 - Metadata pages pack up to 240 branch nodes or 340 leaves. Allocation reuses
   slots in the active page; empty pages are returned to the buddy allocator.
-- A payload is limited to 1 MiB. The current file wrapper grows in whole MiB
-  increments; direct block-device I/O is not implemented yet.
+- A payload is limited to 1 MiB. The file wrapper grows in whole MiB
+  increments. The Revolution device backend opens a dedicated aligned extent.
 - Full SHA-256 values are rebuilt in RAM by hashing payloads on open. They are
   not stored on disk. Startup checks that each payload hash routes back to its
   leaf, but a changed payload whose new hash follows the same route cannot be
