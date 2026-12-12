@@ -38,11 +38,13 @@ pub const BuddyBlocks = struct {
         while (class <= 8 and self.free_by_class[class].items.len == 0) : (class += 1) {}
         if (class > 8) return error.OutOfSpace;
 
+        // Reserve list space before removing the parent block.
+        for (self.free_by_class[target..class]) |*list| try list.ensureUnusedCapacity(self.allocator, 1);
         const offset = self.free_by_class[class].pop().?;
         while (class > target) {
             class -= 1;
-            const child_size = try fmt.classSize(@intCast(class));
-            try self.free_by_class[class].append(self.allocator, offset + child_size);
+            const child_size = fmt.classSize(@intCast(class)) catch unreachable;
+            self.free_by_class[class].appendAssumeCapacity(offset + child_size);
         }
         return offset;
     }

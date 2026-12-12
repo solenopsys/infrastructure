@@ -12,6 +12,32 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
+
+
+def has_buddy_block(image_file, base, digest, payload):
+    roots = []
+    for slot in (0, 1):
+        image_file.seek(base + slot * 512)
+        header = image_file.read(64)
+        magic, version, root, generation, checksum = struct.unpack("<8sH6xQ8xQI20x", header)
+        if magic == b"BUDDYBLK" and version == 2 and checksum == zlib.crc32(header[:40] + b"\0" * 4 + header[44:]):
+            roots.append((generation, root))
+    root = max(roots)[1] if roots else 0
+    for _ in range(257):
+        if root == 0:
+            return False
+        slot = root & 0x1ff
+        image_file.seek(base + (root & ~0xfff))
+        page = image_file.read(4096)
+        if root & (1 << 9):
+            data, = struct.unpack_from("<Q", page, 16 + slot * 8)
+            image_file.seek(base + (data & ~0xfff))
+            return image_file.read(len(payload)) == payload
+        bit = page[16 + 2 * 240 * 8 + slot]
+        side = (digest[bit // 8] >> (7 - bit % 8)) & 1
+        root, = struct.unpack_from("<Q", page, 16 + (side * 240 + slot) * 8)
+    raise AssertionError("Buddy tree does not terminate")
 
 
 @contextmanager
@@ -88,9 +114,7 @@ def main(image, client, fixtures):
         populated = []
         for disk in directory.glob("node-*.raw"):
             with disk.open("rb") as image_file:
-                image_file.seek(buddy_extent)
-                magic, root = struct.unpack("<8s8xQ", image_file.read(24))
-                if magic == b"BUDDYBLK" and root != 0:
+                if has_buddy_block(image_file, buddy_extent, bytes.fromhex(digest), block):
                     populated.append(disk)
         assert len(populated) == 2, "Expected two replicas in the native Buddy extents"
         with cluster(command, directory, 512, port) as second:

@@ -88,7 +88,9 @@ pub const Store = struct {
     branch_cache: std.AutoHashMap(u64, fmt.BranchPage),
     leaf_cache: std.AutoHashMap(u64, fmt.LeafPage),
     leaf_hashes: std.AutoHashMap(u64, [32]u8),
-    reserved_metadata_pages: std.AutoHashMap(u64, void),
+    reserved_metadata_pages: std.AutoHashMap(u64, u16),
+    root_slot: u1 = 0,
+    needs_reopen: bool = false,
     active_leaf_page: u64 = 0,
     active_branch_page: u64 = 0,
     profiling: bool = false,
@@ -137,23 +139,20 @@ pub const Store = struct {
         return openStorage(allocator, fd, ring, null, end, header, profile_startup);
     }
 
-    /// Opens a dedicated extent. An all-zero first page denotes a fresh store.
-    /// Device callbacks operate on complete aligned pages and payload blocks.
+    /// Opens a dedicated extent. The device must support sector reads and writes,
+    /// isolate writes to the addressed sectors, and honor flush ordering.
     pub fn openDevice(allocator: std.mem.Allocator, device: BlockDevice, size: u64) !Store {
         const managed_bytes = size - size % fmt.macro_size;
         if (managed_bytes == 0) return error.InvalidManagedSize;
         var page: [fmt.page_size]u8 = undefined;
         try device.read(device.context, 0, &page);
-        const header = if (std.mem.allEqual(u8, &page, 0)) null else blk: {
-            var header: fmt.ContainerHeader = undefined;
-            @memcpy(std.mem.asBytes(&header), page[0..@sizeOf(fmt.ContainerHeader)]);
-            break :blk header;
-        };
-        var store = try openStorage(allocator, -1, undefined, device, managed_bytes, header, false);
+        const root = try fmt.deviceRoot(&page, managed_bytes);
+        var store = try openStorage(allocator, -1, undefined, device, managed_bytes, if (root) |r| r.header else null, false);
         errdefer store.deinit();
+        store.root_slot = if (root) |r| r.slot else 0;
         if (store.header.managed_bytes < managed_bytes) {
-            try store.growBytes(managed_bytes);
-            try store.flush();
+            try store.buddy.grow(managed_bytes - store.header.managed_bytes);
+            store.header.managed_bytes = managed_bytes;
         }
         return store;
     }
@@ -166,11 +165,11 @@ pub const Store = struct {
             .flags = 0,
             .root_ref = 0,
             .managed_bytes = size,
-            .generation = 1,
+            .generation = if (device == null) 1 else 0,
             .checksum = 0,
             .reserved = @splat(0),
         };
-        if (!std.mem.eql(u8, &header.magic_bytes, fmt.magic) or header.version != fmt.format_version or
+        if (!std.mem.eql(u8, &header.magic_bytes, fmt.magic) or (device == null and header.version != fmt.format_version) or
             header.managed_bytes % fmt.macro_size != 0 or header.managed_bytes > size) return error.InvalidFormat;
         var buddy = try alloc_mod.BuddyBlocks.init(allocator, header.managed_bytes);
         buddy.reserve(0, 0) catch |err| {
@@ -195,9 +194,7 @@ pub const Store = struct {
         store.profiling = profile_startup;
         if (previous != null) {
             try store.rebuildIndex();
-        } else if (device != null) {
-            try store.flush();
-        } else {
+        } else if (device == null) {
             try store.writeHeader();
         }
         store.profiling = false;
@@ -225,8 +222,9 @@ pub const Store = struct {
     }
 
     pub fn flush(self: *Store) !void {
-        try self.writeHeader();
+        if (self.needs_reopen) return error.NeedsReopen;
         if (self.device) |device| return device.flush(device.context);
+        try self.writeHeader();
         if (!has_file_io) return error.Unsupported;
         _ = try self.ring.fsync(0, self.fd, 0);
         const submitted = try self.ring.submit_and_wait(1);
@@ -252,6 +250,7 @@ pub const Store = struct {
     }
 
     pub fn put(self: *Store, payload: []const u8) ![32]u8 {
+        if (self.needs_reopen) return error.NeedsReopen;
         const class = try fmt.classForLength(payload.len);
         const hash_started = self.profileStart();
         const digest = fmt.hash(payload);
@@ -261,6 +260,10 @@ pub const Store = struct {
             const bytes = try self.readPayload(existing, @intCast(block_size));
             defer self.allocator.free(bytes);
             if (!std.mem.eql(u8, &fmt.hash(bytes), &digest)) return error.IntegrityError;
+            return digest;
+        }
+        if (self.device != null) {
+            try self.putDevice(payload, class, digest);
             return digest;
         }
         const offset = try self.allocateBlock(class);
@@ -321,6 +324,7 @@ pub const Store = struct {
     }
 
     pub fn get(self: *Store, digest: [32]u8) !?[]u8 {
+        if (self.needs_reopen) return error.NeedsReopen;
         const ref = self.index.get(digest) orelse return null;
         const size = try fmt.classSize(ref.size_class);
         const bytes = try self.readPayload(ref, @intCast(size));
@@ -336,6 +340,7 @@ pub const Store = struct {
 
     /// Reads into caller-owned memory, without allocating or copying a result buffer.
     pub fn getInto(self: *Store, digest: [32]u8, out: []u8) !bool {
+        if (self.needs_reopen) return error.NeedsReopen;
         const ref = self.index.get(digest) orelse return false;
         const size = try fmt.classSize(ref.size_class);
         if (out.len != size) return error.InvalidOutputLength;
@@ -396,6 +401,7 @@ pub const Store = struct {
     }
 
     pub fn delete(self: *Store, digest: [32]u8) !bool {
+        if (self.needs_reopen) return error.NeedsReopen;
         const ref = self.index.get(digest) orelse return false;
         if (self.header.root_ref == 0) return false;
         const found = self.findLeaf(digest) catch return false;
@@ -403,6 +409,10 @@ pub const Store = struct {
         const payload = try self.readPayload(ref, len);
         defer self.allocator.free(payload);
         if (!std.mem.eql(u8, &fmt.hash(payload), &digest)) return error.IntegrityError;
+        if (self.device != null) {
+            try self.deleteDevice(&found, ref, digest);
+            return true;
+        }
         try self.removeLeafFromTree(found.leaf, digest);
         _ = self.index.remove(digest);
         _ = self.leaf_hashes.remove(found.leaf.raw());
@@ -435,6 +445,7 @@ pub const Store = struct {
         var path: [256]PathEntry = undefined;
         var path_len: usize = 0;
         while (current.pageKind() == .branch) {
+            if (path_len == path.len) return error.CorruptTree;
             const branch = try self.readBranchPtr(current);
             const bit = branch.bit_index[current.slot];
             const child_side = fmt.bitAt(digest, bit);
@@ -508,12 +519,180 @@ pub const Store = struct {
         } else self.header.root_ref = 0;
     }
 
+    const DeviceMutation = struct {
+        const Page = struct { offset: u64, nodes: u16 };
+        pages: [3]Page = undefined,
+        page_count: usize = 0,
+        payload: ?fmt.DataRef = null,
+
+        fn allocatePage(self: *DeviceMutation, store: *Store, kind: fmt.PageKind) !fmt.NodeRef {
+            const offset = try store.allocateBlock(0);
+            self.pages[self.page_count] = .{ .offset = offset, .nodes = 0 };
+            self.page_count += 1;
+            return fmt.NodeRef.init(offset / fmt.page_size, 0, kind);
+        }
+
+        fn countNodes(self: *DeviceMutation, nodes: u16) void {
+            self.pages[self.page_count - 1].nodes = nodes;
+        }
+
+        fn discard(self: *const DeviceMutation, store: *Store) void {
+            if (store.needs_reopen) return;
+            for (self.pages[0..self.page_count]) |page| {
+                store.buddy.release(page.offset, 0) catch {
+                    store.needs_reopen = true;
+                };
+            }
+            if (self.payload) |ref| store.buddy.release(ref.offset(), ref.size_class) catch {
+                store.needs_reopen = true;
+            };
+        }
+    };
+
+    fn putDevice(self: *Store, payload: []const u8, class: u4, digest: [32]u8) !void {
+        var mutation: DeviceMutation = .{};
+        errdefer mutation.discard(self);
+        try self.index.ensureUnusedCapacity(1);
+        try self.leaf_hashes.ensureUnusedCapacity(1);
+
+        const offset = try self.allocateBlock(class);
+        const data = try fmt.DataRef.init(offset, class);
+        mutation.payload = data;
+        try self.writePayload(payload, offset);
+
+        const leaf_ref = try mutation.allocatePage(self, .leaf);
+        var leaf = std.mem.zeroes(fmt.LeafPage);
+        leaf.header.kind = @backingInt(fmt.PageKind.leaf);
+        leaf.header.entry_count = 1;
+        leaf.data[0] = data.raw();
+        leaf.payload_len[0] = @intCast(payload.len);
+        try self.writeExact(std.mem.asBytes(&leaf), leaf_ref.pageOffset());
+        mutation.countNodes(1);
+
+        var root = leaf_ref.raw();
+        var found: Found = undefined;
+        var ancestors: []const PathEntry = &.{};
+        if (self.header.root_ref != 0) {
+            found = try self.findLeaf(digest);
+            const candidate_hash = try self.hashAtLeaf(found.leaf);
+            var differing: usize = 0;
+            while (differing < 256 and fmt.bitAt(candidate_hash, @intCast(differing)) == fmt.bitAt(digest, @intCast(differing))) : (differing += 1) {}
+            if (differing == 256) return error.DuplicateHash;
+            var subtree = self.header.root_ref;
+            var shared: usize = 0;
+            for (found.path[0..found.path_len]) |entry| {
+                if (entry.bit_index >= differing) break;
+                subtree = entry.next_raw;
+                shared += 1;
+            }
+            ancestors = found.path[0..shared];
+            const bit: u8 = @intCast(differing);
+            const children = if (fmt.bitAt(digest, bit) == 0) [2]u64{ root, subtree } else [2]u64{ subtree, root };
+            root = try self.copyDevicePath(&mutation, ancestors, root, .{ .children = children, .bit = bit });
+        }
+        try self.publishDeviceRoot(&mutation, root);
+        self.index.putAssumeCapacity(digest, data);
+        self.leaf_hashes.putAssumeCapacity(leaf_ref.raw(), digest);
+        for (ancestors) |entry| try self.retireDeviceNode(entry.ref);
+        self.needs_reopen = false;
+    }
+
+    fn deleteDevice(self: *Store, found: *const Found, data: fmt.DataRef, digest: [32]u8) !void {
+        var mutation: DeviceMutation = .{};
+        errdefer mutation.discard(self);
+        const path = found.path[0..found.path_len];
+        const root = if (found.parent) |parent| blk: {
+            const page = try self.readBranchPtr(parent);
+            const sibling = if (found.side == 0) page.child1[parent.slot] else page.child0[parent.slot];
+            break :blk try self.copyDevicePath(&mutation, path[0 .. path.len - 1], sibling, null);
+        } else 0;
+        try self.publishDeviceRoot(&mutation, root);
+        _ = self.index.remove(digest);
+        _ = self.leaf_hashes.remove(found.leaf.raw());
+        try self.retireDeviceNode(found.leaf);
+        for (path) |entry| try self.retireDeviceNode(entry.ref);
+        try self.buddy.release(data.offset(), data.size_class);
+        self.needs_reopen = false;
+    }
+
+    const Branch = struct { children: [2]u64, bit: u8 };
+
+    // Copy only the ancestors whose child changes. Pack the new nodes into
+    // fresh pages so a torn write cannot damage a previously reachable node.
+    fn copyDevicePath(self: *Store, mutation: *DeviceMutation, path: []const PathEntry, child: u64, inserted: ?Branch) !u64 {
+        var root = child;
+        var remaining = path.len;
+        var next = inserted;
+        while (next != null or remaining != 0) {
+            const ref = try mutation.allocatePage(self, .branch);
+            var page = std.mem.zeroes(fmt.BranchPage);
+            while (page.header.entry_count < page.child0.len) {
+                const branch = next orelse blk: {
+                    if (remaining == 0) break;
+                    remaining -= 1;
+                    const entry = path[remaining];
+                    const old = try self.readBranchPtr(entry.ref);
+                    const children = if (entry.side == 0)
+                        [2]u64{ root, old.child1[entry.ref.slot] }
+                    else
+                        [2]u64{ old.child0[entry.ref.slot], root };
+                    break :blk Branch{ .children = children, .bit = entry.bit_index };
+                };
+                next = null;
+                const slot = page.header.entry_count;
+                page.child0[slot] = branch.children[0];
+                page.child1[slot] = branch.children[1];
+                page.bit_index[slot] = branch.bit;
+                page.header.entry_count += 1;
+                root = (try fmt.NodeRef.init(ref.page, slot, .branch)).raw();
+            }
+            try self.writeExact(std.mem.asBytes(&page), ref.pageOffset());
+            mutation.countNodes(page.header.entry_count);
+        }
+        return root;
+    }
+
+    fn publishDeviceRoot(self: *Store, mutation: *const DeviceMutation, root: u64) !void {
+        try self.reserved_metadata_pages.ensureUnusedCapacity(@intCast(mutation.page_count));
+        var header = self.header;
+        header.version = fmt.device_version;
+        header.root_ref = root;
+        header.generation = try std.math.add(u64, header.generation, 1);
+        header.seal();
+        const device = self.device.?;
+        try device.flush(device.context);
+        const slot = self.root_slot ^ 1;
+        var sector: [fmt.root_slot_size]u8 = @splat(0);
+        @memcpy(sector[0..@sizeOf(fmt.ContainerHeader)], std.mem.asBytes(&header));
+        // A failed write or flush can leave either root committed. Reopen
+        // before reusing any allocations once publication has been attempted.
+        self.needs_reopen = true;
+        try device.write(device.context, @as(u64, slot) * fmt.root_slot_size, &sector);
+        try device.flush(device.context);
+        self.header = header;
+        self.root_slot = slot;
+        for (mutation.pages[0..mutation.page_count]) |page| {
+            self.reserved_metadata_pages.putAssumeCapacityNoClobber(page.offset, page.nodes);
+        }
+    }
+
+    fn retireDeviceNode(self: *Store, ref: fmt.NodeRef) !void {
+        const offset = ref.pageOffset();
+        const live = self.reserved_metadata_pages.getPtr(offset) orelse return error.CorruptTree;
+        live.* -= 1;
+        if (live.* != 0) return;
+        _ = self.reserved_metadata_pages.remove(offset);
+        _ = self.branch_cache.remove(offset);
+        _ = self.leaf_cache.remove(offset);
+        try self.buddy.release(offset, 0);
+    }
+
     fn readBranch(self: *Store, ref: fmt.NodeRef) !fmt.BranchPage {
         return (try self.readBranchPtr(ref)).*;
     }
 
     fn readBranchPtr(self: *Store, ref: fmt.NodeRef) !*const fmt.BranchPage {
-        if (ref.slot >= 240) return error.CorruptTree;
+        if (ref.slot >= 240 or !self.validNode(ref)) return error.CorruptTree;
         if (self.branch_cache.getPtr(ref.pageOffset())) |page| {
             if (page.header.kind != @backingInt(fmt.PageKind.branch)) return error.CorruptTree;
             return page;
@@ -524,6 +703,7 @@ pub const Store = struct {
         self.profileTreeRead(started);
         if (self.profiling) self.profile_details.startup_branch_page_reads += 1;
         if (page.header.kind != @backingInt(fmt.PageKind.branch)) return error.CorruptTree;
+        if (self.device != null and self.branch_cache.count() >= 64) self.branch_cache.clearRetainingCapacity();
         try self.cacheBranch(ref, page);
         return self.branch_cache.getPtr(ref.pageOffset()).?;
     }
@@ -533,7 +713,7 @@ pub const Store = struct {
     }
 
     fn readLeafPtr(self: *Store, ref: fmt.NodeRef) !*const fmt.LeafPage {
-        if (ref.slot >= 340) return error.CorruptTree;
+        if (ref.slot >= 340 or !self.validNode(ref)) return error.CorruptTree;
         if (self.leaf_cache.getPtr(ref.pageOffset())) |page| {
             if (page.header.kind != @backingInt(fmt.PageKind.leaf)) return error.CorruptTree;
             return page;
@@ -544,6 +724,7 @@ pub const Store = struct {
         self.profileTreeRead(started);
         if (self.profiling) self.profile_details.startup_leaf_page_reads += 1;
         if (page.header.kind != @backingInt(fmt.PageKind.leaf)) return error.CorruptTree;
+        if (self.device != null and self.leaf_cache.count() >= 32) self.leaf_cache.clearRetainingCapacity();
         try self.leaf_cache.put(ref.pageOffset(), page);
         return self.leaf_cache.getPtr(ref.pageOffset()).?;
     }
@@ -571,6 +752,7 @@ pub const Store = struct {
 
     fn rebuildIndex(self: *Store) !void {
         if (self.header.root_ref == 0) return;
+        if (self.device != null) return self.rebuildDeviceIndex();
         var stack = std.ArrayList(fmt.NodeRef).empty;
         defer stack.deinit(self.allocator);
         var entries = std.ArrayList(StartupEntry).empty;
@@ -671,6 +853,42 @@ pub const Store = struct {
         }
     }
 
+    fn rebuildDeviceIndex(self: *Store) !void {
+        const Pending = struct { ref: fmt.NodeRef, min_bit: u16 };
+        var stack: [257]Pending = undefined;
+        stack[0] = .{ .ref = fmt.NodeRef.fromRaw(self.header.root_ref), .min_bit = 0 };
+        var len: usize = 1;
+        while (len != 0) {
+            len -= 1;
+            const entry = stack[len];
+            const ref = entry.ref;
+            if (!self.validNode(ref)) return error.CorruptTree;
+            try self.reserveMetadataPage(ref.pageOffset());
+            if (ref.pageKind() == .branch) {
+                const page = try self.readBranchPtr(ref);
+                const bit = page.bit_index[ref.slot];
+                if (bit < entry.min_bit or len + 2 > stack.len) return error.CorruptTree;
+                stack[len] = .{ .ref = fmt.NodeRef.fromRaw(page.child0[ref.slot]), .min_bit = @as(u16, bit) + 1 };
+                stack[len + 1] = .{ .ref = fmt.NodeRef.fromRaw(page.child1[ref.slot]), .min_bit = @as(u16, bit) + 1 };
+                len += 2;
+            } else {
+                const page = try self.readLeafPtr(ref);
+                const data = fmt.DataRef.fromRaw(page.data[ref.slot]);
+                const size = try fmt.classSize(data.size_class);
+                if (data.page == 0 or data.flags != 0 or page.payload_len[ref.slot] != size) return error.CorruptTree;
+                try self.buddy.reserve(data.offset(), data.size_class);
+                const digest = blk: {
+                    const payload = try self.readPayload(data, @intCast(size));
+                    defer self.allocator.free(payload);
+                    break :blk fmt.hash(payload);
+                };
+                if ((try self.findLeaf(digest)).leaf.raw() != ref.raw()) return error.IntegrityError;
+                try self.index.put(digest, data);
+                try self.leaf_hashes.put(ref.raw(), digest);
+            }
+        }
+    }
+
     fn prefetchMetadataPages(self: *Store, refs: []const fmt.NodeRef) !void {
         var loads: [128]MetadataPageLoad = undefined;
         var load_count: usize = 0;
@@ -740,7 +958,16 @@ pub const Store = struct {
 
     fn reserveMetadataPage(self: *Store, offset: u64) !void {
         const result = try self.reserved_metadata_pages.getOrPut(offset);
-        if (!result.found_existing) try self.buddy.reserve(offset, 0);
+        if (!result.found_existing) {
+            try self.buddy.reserve(offset, 0);
+            result.value_ptr.* = 0;
+        }
+        if (result.value_ptr.* == 340) return error.CorruptTree;
+        result.value_ptr.* += 1;
+    }
+
+    fn validNode(self: *const Store, ref: fmt.NodeRef) bool {
+        return ref.page != 0 and ref.reserved == 0 and ref.pageOffset() < self.header.managed_bytes;
     }
 
     fn allocNode(self: *Store, kind: fmt.PageKind) !fmt.NodeRef {
@@ -862,11 +1089,8 @@ pub const Store = struct {
     }
     fn writeHeader(self: *Store) !void {
         const started = self.profileStart();
-        if (self.device) |device| {
-            var page: [fmt.page_size]u8 = @splat(0);
-            @memcpy(page[0..@sizeOf(fmt.ContainerHeader)], std.mem.asBytes(&self.header));
-            try device.write(device.context, 0, &page);
-        } else if (self.batch_mode) {
+        std.debug.assert(self.device == null);
+        if (self.batch_mode) {
             self.pending_header = true;
         } else {
             try self.writeExact(std.mem.asBytes(&self.header), 0);
@@ -1039,6 +1263,273 @@ fn writeExact(fd: c_int, bytes: []const u8, offset: u64) !void {
         const n = pwrite(fd, bytes.ptr + done, bytes.len - done, @intCast(offset + done));
         if (n <= 0) return error.WriteFailed;
         done += @intCast(n);
+    }
+}
+
+const CrashDevice = struct {
+    const Cut = struct {
+        step: usize,
+        persisted: union(enum) {
+            write: struct { offset: usize = 0, len: usize },
+            flush: bool,
+        },
+    };
+
+    durable: []u8,
+    buffered: []u8,
+    step: usize = 0,
+    cut: ?Cut = null,
+
+    fn interface(self: *CrashDevice) BlockDevice {
+        return .{ .context = self, .read = read, .write = write, .flush = flush };
+    }
+
+    fn read(ctx: *anyopaque, offset: u64, out: []u8) !void {
+        const self: *CrashDevice = @ptrCast(@alignCast(ctx));
+        @memcpy(out, self.buffered[@intCast(offset)..][0..out.len]);
+    }
+
+    fn write(ctx: *anyopaque, offset: u64, bytes: []const u8) !void {
+        const self: *CrashDevice = @ptrCast(@alignCast(ctx));
+        const start: usize = @intCast(offset);
+        self.step += 1;
+        if (self.cut) |cut| if (self.step == cut.step) {
+            const fragment = switch (cut.persisted) {
+                .write => |fragment| fragment,
+                .flush => return error.ExpectedFlush,
+            };
+            @memcpy(self.durable[start + fragment.offset ..][0..fragment.len], bytes[fragment.offset..][0..fragment.len]);
+            return error.PowerCut;
+        };
+        @memcpy(self.buffered[start..][0..bytes.len], bytes);
+    }
+
+    fn flush(ctx: *anyopaque) !void {
+        const self: *CrashDevice = @ptrCast(@alignCast(ctx));
+        self.step += 1;
+        if (self.cut) |cut| if (self.step == cut.step) {
+            const completed = switch (cut.persisted) {
+                .flush => |completed| completed,
+                .write => return error.ExpectedWrite,
+            };
+            if (completed) @memcpy(self.durable, self.buffered);
+            return error.PowerCut;
+        };
+        @memcpy(self.durable, self.buffered);
+    }
+
+    fn restart(self: *CrashDevice, cut: ?Cut) !Store {
+        @memcpy(self.buffered, self.durable);
+        self.step = 0;
+        self.cut = cut;
+        return Store.openDevice(std.testing.allocator, self.interface(), self.durable.len);
+    }
+
+    fn expectBlock(store: *Store, digest: [32]u8, expected: []const u8) !void {
+        const block = (try store.get(digest)) orelse return error.MissingBlock;
+        defer std.testing.allocator.free(block);
+        try std.testing.expectEqualSlices(u8, expected, block);
+    }
+};
+
+test "device publish recovers cuts during data, path and root writes" {
+    const allocator = std.testing.allocator;
+    const durable = try allocator.alloc(u8, fmt.macro_size);
+    defer allocator.free(durable);
+    const buffered = try allocator.alloc(u8, durable.len);
+    defer allocator.free(buffered);
+    const baseline = try allocator.alloc(u8, durable.len);
+    defer allocator.free(baseline);
+    @memset(durable, 0);
+    var disk: CrashDevice = .{ .durable = durable, .buffered = buffered };
+    const a: [fmt.page_size]u8 = @splat(0);
+    const hash_a = fmt.hash(&a);
+    var b: [fmt.page_size]u8 = @splat(1);
+    while (fmt.bitAt(fmt.hash(&b), 0) == fmt.bitAt(hash_a, 0)) @memset(&b, b[0] + 1);
+    const hash_b = fmt.hash(&b);
+    var c: [4 * fmt.page_size]u8 = @splat(b[0] + 1);
+    while (fmt.bitAt(fmt.hash(&c), 0) != fmt.bitAt(hash_a, 0)) @memset(&c, c[0] + 1);
+    const hash_c = fmt.hash(&c);
+    var free_before: [fmt.class_count]usize = undefined;
+
+    // Interrupted first publication leaves an empty extent that can be retried.
+    {
+        var store = try disk.restart(.{ .step = 4, .persisted = .{ .write = .{ .len = 28 } } });
+        defer store.deinit();
+        try std.testing.expectError(error.PowerCut, store.put(&a));
+    }
+    {
+        var store = try disk.restart(null);
+        defer store.deinit();
+        try std.testing.expect(!store.has(hash_a));
+        _ = try store.put(&a);
+        _ = try store.put(&b);
+        for (&free_before, 0..) |*count, class| count.* = store.buddy.freeCount(@intCast(class));
+    }
+    @memcpy(baseline, durable);
+    var committed_slot_offset: usize = undefined;
+    var committed_header: [@sizeOf(fmt.ContainerHeader)]u8 = undefined;
+    {
+        var store = try disk.restart(null);
+        defer store.deinit();
+        _ = try store.put(&c);
+        committed_slot_offset = @as(usize, store.root_slot) * fmt.root_slot_size;
+        committed_header = std.mem.asBytes(&store.header).*;
+    }
+
+    // Payload, leaf, copied branch page, first flush, alternate root, final flush.
+    const cuts = [_]CrashDevice.Cut{
+        .{ .step = 1, .persisted = .{ .write = .{ .len = 0 } } },
+        .{ .step = 1, .persisted = .{ .write = .{ .len = 1 } } },
+        .{ .step = 1, .persisted = .{ .write = .{ .len = 512 } } },
+        .{ .step = 1, .persisted = .{ .write = .{ .offset = 4096, .len = 4096 } } },
+        .{ .step = 1, .persisted = .{ .write = .{ .len = c.len - 1 } } },
+        .{ .step = 1, .persisted = .{ .write = .{ .len = c.len } } },
+        .{ .step = 2, .persisted = .{ .write = .{ .len = 16 } } },
+        .{ .step = 2, .persisted = .{ .write = .{ .offset = 512, .len = 512 } } },
+        .{ .step = 2, .persisted = .{ .write = .{ .len = fmt.page_size - 1 } } },
+        .{ .step = 3, .persisted = .{ .write = .{ .len = 24 } } },
+        .{ .step = 3, .persisted = .{ .write = .{ .offset = 512, .len = fmt.page_size - 512 } } },
+        .{ .step = 3, .persisted = .{ .write = .{ .len = fmt.page_size - 1 } } },
+        .{ .step = 4, .persisted = .{ .flush = false } },
+        .{ .step = 4, .persisted = .{ .flush = true } },
+        .{ .step = 5, .persisted = .{ .write = .{ .offset = 16, .len = 8 } } },
+        .{ .step = 5, .persisted = .{ .write = .{ .offset = 40, .len = fmt.root_slot_size - 40 } } },
+        .{ .step = 5, .persisted = .{ .write = .{ .len = fmt.root_slot_size } } },
+        .{ .step = 6, .persisted = .{ .flush = false } },
+        .{ .step = 6, .persisted = .{ .flush = true } },
+    };
+    for (0..cuts.len + committed_header.len + 1) |i| {
+        // Besides the representative cases above, tear at each byte boundary
+        // in the header, including the middle of the root, generation and CRC.
+        const cut: CrashDevice.Cut = if (i < cuts.len) cuts[i] else .{ .step = 5, .persisted = .{ .write = .{ .len = i - cuts.len } } };
+        @memcpy(durable, baseline);
+        {
+            var store = try disk.restart(cut);
+            defer store.deinit();
+            try std.testing.expectError(error.PowerCut, store.put(&c));
+            if (cut.step >= 5) try std.testing.expectError(error.NeedsReopen, store.put(&a));
+        }
+        // A write may report failure after all significant header bytes made it
+        // to disk. Those bytes must resolve to the complete new tree.
+        const persisted_header = durable[committed_slot_offset..][0..committed_header.len];
+        const committed = std.mem.eql(u8, persisted_header, &committed_header);
+        var store = try disk.restart(null);
+        defer store.deinit();
+        try std.testing.expectEqual(committed, store.has(hash_c));
+        try CrashDevice.expectBlock(&store, hash_a, &a);
+        try CrashDevice.expectBlock(&store, hash_b, &b);
+        if (committed) {
+            try CrashDevice.expectBlock(&store, hash_c, &c);
+        } else {
+            for (free_before, 0..) |count, class| {
+                try std.testing.expectEqual(count, store.buddy.freeCount(@intCast(class)));
+            }
+        }
+        _ = try store.put(&c);
+        try std.testing.expect(try store.delete(hash_a));
+    }
+    var reopened = try disk.restart(null);
+    defer reopened.deinit();
+    try std.testing.expect(!reopened.has(hash_a));
+    try CrashDevice.expectBlock(&reopened, hash_b, &b);
+    try CrashDevice.expectBlock(&reopened, hash_c, &c);
+}
+
+test "device publish upgrades a v1 root after an interrupted first commit" {
+    const allocator = std.testing.allocator;
+    const durable = try allocator.alloc(u8, fmt.macro_size);
+    defer allocator.free(durable);
+    const buffered = try allocator.alloc(u8, durable.len);
+    defer allocator.free(buffered);
+    @memset(durable, 0);
+    var disk: CrashDevice = .{ .durable = durable, .buffered = buffered };
+    const a: [fmt.page_size]u8 = @splat(10);
+    const b: [fmt.page_size]u8 = @splat(20);
+    const hash_a = fmt.hash(&a);
+    const hash_b = fmt.hash(&b);
+
+    var header = std.mem.zeroes(fmt.ContainerHeader);
+    header.magic_bytes = fmt.magic.*;
+    header.version = fmt.format_version;
+    header.header_bytes = @sizeOf(fmt.ContainerHeader);
+    header.managed_bytes = durable.len;
+    header.generation = 37;
+    header.root_ref = (try fmt.NodeRef.init(1, 0, .leaf)).raw();
+    @memcpy(durable[0..@sizeOf(fmt.ContainerHeader)], std.mem.asBytes(&header));
+
+    var leaf = std.mem.zeroes(fmt.LeafPage);
+    leaf.header.kind = @backingInt(fmt.PageKind.leaf);
+    leaf.header.entry_count = 1;
+    leaf.data[0] = (try fmt.DataRef.init(2 * fmt.page_size, 0)).raw();
+    leaf.payload_len[0] = a.len;
+    @memcpy(durable[fmt.page_size..][0..fmt.page_size], std.mem.asBytes(&leaf));
+    @memcpy(durable[2 * fmt.page_size ..][0..fmt.page_size], &a);
+
+    {
+        var store = try disk.restart(.{ .step = 5, .persisted = .{ .write = .{ .len = 28 } } });
+        defer store.deinit();
+        try std.testing.expect(store.has(hash_a));
+        try std.testing.expectError(error.PowerCut, store.put(&b));
+    }
+    {
+        var store = try disk.restart(null);
+        defer store.deinit();
+        try std.testing.expectEqual(fmt.format_version, store.header.version);
+        try std.testing.expect(store.has(hash_a));
+        try std.testing.expect(!store.has(hash_b));
+        _ = try store.put(&b);
+    }
+    var store = try disk.restart(null);
+    defer store.deinit();
+    try std.testing.expectEqual(fmt.device_version, store.header.version);
+    try std.testing.expectEqual(@as(u64, 38), store.header.generation);
+    try std.testing.expect(store.has(hash_a));
+    try std.testing.expect(store.has(hash_b));
+}
+
+test "device publish only frees a deleted block after the root is committed" {
+    const allocator = std.testing.allocator;
+    const durable = try allocator.alloc(u8, fmt.macro_size);
+    defer allocator.free(durable);
+    const buffered = try allocator.alloc(u8, durable.len);
+    defer allocator.free(buffered);
+    const baseline = try allocator.alloc(u8, durable.len);
+    defer allocator.free(baseline);
+    @memset(durable, 0);
+    var disk: CrashDevice = .{ .durable = durable, .buffered = buffered };
+    const payload: [fmt.page_size]u8 = @splat(123);
+    const hash = fmt.hash(&payload);
+    {
+        var store = try disk.restart(null);
+        defer store.deinit();
+        _ = try store.put(&payload);
+    }
+    @memcpy(baseline, durable);
+    const cases = [_]struct { cut: CrashDevice.Cut, committed: bool }{
+        .{ .cut = .{ .step = 1, .persisted = .{ .flush = false } }, .committed = false },
+        .{ .cut = .{ .step = 2, .persisted = .{ .write = .{ .len = 28 } } }, .committed = false },
+        .{ .cut = .{ .step = 2, .persisted = .{ .write = .{ .len = fmt.root_slot_size } } }, .committed = true },
+        .{ .cut = .{ .step = 3, .persisted = .{ .flush = false } }, .committed = false },
+        .{ .cut = .{ .step = 3, .persisted = .{ .flush = true } }, .committed = true },
+    };
+    for (cases) |case| {
+        @memcpy(durable, baseline);
+        {
+            var store = try disk.restart(case.cut);
+            defer store.deinit();
+            try std.testing.expectError(error.PowerCut, store.delete(hash));
+        }
+        var store = try disk.restart(null);
+        defer store.deinit();
+        if (!case.committed) {
+            try CrashDevice.expectBlock(&store, hash, &payload);
+            try std.testing.expect(try store.delete(hash));
+        }
+        try std.testing.expectEqual(@as(?usize, null), store.outputLength(hash));
+        // In a one-MiB extent, only the header page should remain allocated.
+        for (0..8) |class| try std.testing.expectEqual(@as(usize, 1), store.buddy.freeCount(@intCast(class)));
+        try std.testing.expectEqual(@as(usize, 0), store.buddy.freeCount(8));
     }
 }
 

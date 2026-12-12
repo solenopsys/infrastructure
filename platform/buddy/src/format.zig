@@ -6,6 +6,8 @@ pub const class_count: usize = 9;
 pub const hash_len: usize = 32;
 pub const magic = "BUDDYBLK";
 pub const format_version: u16 = 1;
+pub const device_version: u16 = 2;
+pub const root_slot_size = 512;
 pub const null_ref: u64 = 0;
 
 pub const PageKind = enum(u8) {
@@ -82,7 +84,48 @@ pub const ContainerHeader = extern struct {
     generation: u64,
     checksum: u32,
     reserved: [20]u8,
+
+    pub fn seal(self: *ContainerHeader) void {
+        self.checksum = 0;
+        self.checksum = std.hash.Crc32.hash(std.mem.asBytes(self));
+    }
+
+    fn valid(self: ContainerHeader, version: u16) bool {
+        if (!std.mem.eql(u8, &self.magic_bytes, magic) or self.version != version or
+            self.header_bytes != @sizeOf(ContainerHeader) or self.managed_bytes < macro_size or
+            self.managed_bytes % macro_size != 0) return false;
+        if (version == format_version) return true;
+        var sealed = self;
+        sealed.seal();
+        return self.checksum == sealed.checksum;
+    }
 };
+
+pub const DeviceRoot = struct {
+    header: ContainerHeader,
+    slot: u1,
+};
+
+pub fn deviceRoot(page: *const [page_size]u8, size: u64) !?DeviceRoot {
+    var a: ContainerHeader = undefined;
+    var b: ContainerHeader = undefined;
+    @memcpy(std.mem.asBytes(&a), page[0..@sizeOf(ContainerHeader)]);
+    @memcpy(std.mem.asBytes(&b), page[root_slot_size..][0..@sizeOf(ContainerHeader)]);
+    const a_valid = a.valid(device_version);
+    const b_valid = b.valid(device_version);
+    const root: DeviceRoot = if (b_valid and (!a_valid or b.generation > a.generation))
+        .{ .header = b, .slot = 1 }
+    else if (a_valid or a.valid(format_version))
+        .{ .header = a, .slot = 0 }
+    else {
+        // The first commit uses slot 1. If it tore, slot 0 is still empty.
+        if (std.mem.allEqual(u8, page[0..root_slot_size], 0) and
+            std.mem.allEqual(u8, page[2 * root_slot_size ..], 0)) return null;
+        return error.InvalidFormat;
+    };
+    if (root.header.managed_bytes > size) return error.InvalidManagedSize;
+    return root;
+}
 
 pub const PageHeader = extern struct {
     checksum: u32,

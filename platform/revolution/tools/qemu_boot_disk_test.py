@@ -6,6 +6,7 @@ import select
 from pathlib import Path
 import shutil
 import struct
+import zlib
 import subprocess
 import tempfile
 import time
@@ -37,9 +38,8 @@ def verify_buddy_extent(image):
     base = 64 * 1024 ** 2
     marker = b"Revolution Owner Buddy persistence"
     with image.open("rb") as disk:
-        disk.seek(base)
-        magic, root, managed = struct.unpack("<8s8xQQ", disk.read(32))
-        if magic != b"BUDDYBLK" or managed != image.stat().st_size - base or not root & (1 << 9):
+        root, managed = read_buddy_root(disk, base)
+        if managed != image.stat().st_size - base or not root & (1 << 9):
             raise RuntimeError("Buddy did not open the full extent with a leaf root")
         disk.seek(base + (root & ~0xfff) + 16 + (root & 0x1ff) * 8)
         data_ref, = struct.unpack("<Q", disk.read(8))
@@ -49,6 +49,24 @@ def verify_buddy_extent(image):
         disk.seek(payload_offset)
         if disk.read(len(marker)) != marker:
             raise RuntimeError("Buddy leaf points at the wrong payload")
+
+
+def read_buddy_root(disk, base):
+    candidates = []
+    for slot in (0, 1):
+        disk.seek(base + slot * 512)
+        header = disk.read(64)
+        magic, version, length, _, root, managed, generation, checksum = struct.unpack("<8sHHIQQQI20x", header)
+        if magic != b"BUDDYBLK" or length != len(header):
+            continue
+        if version == 2 and checksum == zlib.crc32(header[:40] + b"\0" * 4 + header[44:]):
+            candidates.append((generation, root, managed))
+        elif version == 1 and slot == 0:
+            candidates.append((0, root, managed))
+    if not candidates:
+        return 0, 0
+    _, root, managed = max(candidates)
+    return root, managed
 
 
 def verify(args, image):

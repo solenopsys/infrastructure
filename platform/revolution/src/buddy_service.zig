@@ -63,7 +63,6 @@ pub const Service = struct {
         switch (message.kind) {
             ipc.Kind.buddy_put => {
                 const hash = try store.put(payload);
-                try store.flush();
                 digest.* = hash;
             },
             ipc.Kind.buddy_get => {

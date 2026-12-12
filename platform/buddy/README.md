@@ -61,10 +61,27 @@ blocks / 4 MiB before hashing and validating them. Add `--profile` to split
 startup time into metadata reads, payload reads, SHA-256, routing, and hashmap
 insertion. File I/O is buffered; cache dropping is best-effort.
 
+## Commit on Revolution
+
+The sector backend writes new payloads and copies the changed path into free
+pages. It flushes those writes, then publishes the new tree root in the
+alternate sector and flushes again before acknowledging the operation.
+There is no journal to replay. On open, Buddy selects the newest root with
+a valid CRC and reserves only what is reachable from that tree. An interrupted
+write can leave bytes on disk, but unreferenced space is free again.
+
+The two root slots use separate 512-byte writes in the first page. The device
+must honor flushes and preserve sectors outside the requested write. Existing
+version 1 extents can be opened. Their first successful mutation commits a
+version 2 root. A failed root write or final flush requires reopening the store
+before serving more requests because either generation may have committed.
+
 ## MVP limits
 
-- Metadata pages pack up to 240 branch nodes or 340 leaves. Allocation reuses
-  slots in the active page; empty pages are returned to the buddy allocator.
+- The file backend packs up to 240 branch nodes or 340 leaves per metadata
+  page. The sector backend writes a new leaf page per insert and packs
+  copied branch nodes into new pages. It releases a page when the last
+  reachable node on it is replaced or deleted.
 - A payload is limited to 1 MiB. The file wrapper grows in whole MiB
   increments. The Revolution device backend opens a dedicated aligned extent.
 - Full SHA-256 values are rebuilt in RAM by hashing payloads on open. They are
@@ -72,8 +89,9 @@ insertion. File I/O is buffered; cache dropping is best-effort.
   leaf, but a changed payload whose new hash follows the same route cannot be
   distinguished from the original after restart. The on-disk format needs a
   persisted integrity value or a stronger recovery rule to remove that gap.
-- Page/header checksums, crash atomicity, journaling, and concurrent access are
-  not implemented. `putMany` and `getMany` batch work on one ring; individual
+- The file backend uses the version 1 layout without crash atomicity.
+  Metadata pages do not have checksums. Concurrent access is unsupported.
+  On files, `putMany` and `getMany` batch work on one ring. Individual
   `put`/`getInto` calls still wait for their own I/O completion. File I/O uses
   buffered `io_uring`, not `O_DIRECT`; payloads are passed directly from/to
   caller-owned memory without an application staging copy.
