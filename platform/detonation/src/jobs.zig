@@ -1,6 +1,7 @@
 //! Ptah jobs are deterministic. Only locally approved kernels may run.
 const std = @import("std");
-const hs = @import("rutineset").hash_set;
+const rt = @import("rutineset");
+const hs = rt.hash_set;
 const Page = hs.Page;
 const Hash = hs.Hash;
 const monitor = @import("monitor.zig");
@@ -22,9 +23,25 @@ fn resolve(code: *const Page) !hs.Apply {
 }
 
 pub const Worker = struct {
+    // This trusted pool is local to the Ptah executor. It is not the whole
+    // node's physical memory. One cooperative Reactor services one job at a time.
+    owners: ?rt.domains.Tree = null,
     executor: hs.Executor = undefined,
     graph: Page align(2) = undefined,
     pub fn run(self: *Worker, store: Store, task: Task) !Hash {
+        const grant: rt.domains.Grant = .{
+            .cpus = 1,
+            .first_page = @intFromPtr(&self.executor) / 4096,
+            .pages = @sizeOf(hs.Executor) / 4096,
+        };
+        if (self.owners == null) {
+            var pool = grant;
+            pool.rights = rt.domains.Grant.spawn;
+            self.owners = try rt.domains.Tree.init(pool);
+        }
+        const tree = &self.owners.?;
+        const child = try tree.create(rt.domains.root, grant);
+        defer tree.destroy(rt.domains.root, child) catch unreachable;
         try hs.read(store, task.program, &self.graph);
         if (!std.mem.eql(u8, self.graph[0..4], "DAG1"))
             return self.executor.executeLoaded(store, &self.graph, task.input, resolve);
@@ -139,4 +156,60 @@ test "placement respects freshness and data locality" {
     try std.testing.expect(choose(&table, monitor.stale_ns, 7, 5) == 2);
     try std.testing.expect(choose(&table, monitor.stale_ns, 3, 5) == 1);
     try std.testing.expect(choose(&table, monitor.stale_ns, 1, 5) == null);
+}
+
+test "Ptah rejects malformed or corrupt programs and returns workspace on every exit" {
+    const Memory = struct {
+        pages: [4]Page = @splat(@splat(0)),
+        corrupt: bool = false,
+        writes: usize = 0,
+
+        fn get(ctx: *anyopaque, hash: Hash, out: *Page) !void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            for (&m.pages) |*p| {
+                if (!std.mem.eql(u8, &hs.digest(p), &hash)) continue;
+                out.* = p.*;
+                if (m.corrupt) out[0] ^= 1;
+                return;
+            }
+            return error.NotFound;
+        }
+        fn put(ctx: *anyopaque, hash: Hash, data: *const Page) !void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqualSlices(u8, &hs.digest(data), &hash);
+            m.writes += 1;
+        }
+    };
+    var m: Memory = .{};
+    const store: Store = .{ .context = &m, .get = Memory.get, .put = Memory.put };
+    var worker: Worker = .{};
+    const p = &m.pages[0];
+    p[0..4].* = "RST1".*;
+    p[4] = 9;
+    m.pages[1][0..4].* = "XOR1".*;
+    m.pages[2] = @splat(9);
+    m.pages[3] = @splat(7);
+    p[8..40].* = hs.digest(&m.pages[1]);
+    p[40..72].* = hs.digest(&m.pages[2]);
+    var task = Task{ .program = hs.digest(p), .input = hs.digest(&m.pages[3]) };
+    try std.testing.expectError(error.InvalidManifest, worker.run(store, task));
+    p[4] = 1;
+    task.program = hs.digest(p);
+    m.corrupt = true;
+    try std.testing.expectError(error.CorruptBlock, worker.run(store, task));
+    m.corrupt = false;
+    m.pages[1][0] = 0;
+    try std.testing.expectError(error.NotFound, worker.run(store, task));
+    p[8..40].* = hs.digest(&m.pages[1]);
+    task.program = hs.digest(p);
+    try std.testing.expectError(error.UnknownCode, worker.run(store, task));
+    try std.testing.expectEqual(0, m.writes);
+    m.pages[1][0] = 'X';
+    p[8..40].* = hs.digest(&m.pages[1]);
+    task.program = hs.digest(p);
+    const result = try worker.run(store, task);
+    const expected: Page = @splat(14);
+    try std.testing.expectEqualSlices(u8, &hs.digest(&expected), &result);
+    try std.testing.expectEqual(1, m.writes);
+    try std.testing.expectEqual(1, worker.owners.?.availableCpus(rt.domains.root));
 }
