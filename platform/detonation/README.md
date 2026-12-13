@@ -73,6 +73,24 @@ zig build qemu-management-test -Dvsr-kv=true -Dmanagement-test=true
 с неверным токеном, отчёты трёх узлов, работающий набор Ptah и отметку
 `stale` после остановки одного узла.
 
+## Проверка через Organic CLI
+
+Из корня инфраструктуры с инициализированным подмодулем `libs/zRun`:
+
+```sh
+(cd libs/zRun && zig build -Doptimize=small)
+(cd tools/organic && zig build -Doptimize=small)
+(cd platform/detonation && zig build boot-kv-disk -Dvsr-kv=true)
+python3 platform/detonation/tools/qemu_organic_test.py
+```
+
+Тест создаёт временные диски и команду zRun для встроенного плагина
+`nrpc.call` в Organic. Проверяются три свежих отчёта, отказ при неверном
+токене, запись блока 4096 байт на два узла, размещение и чтение до и после
+перезапуска. Пока шлюз закрывает предыдущее соединение, новое подключение
+может получить QUIC CONNECTION_REFUSED. Тест повторяет такие подключения
+с паузой. Проверка работает через loopback и не требует публичного адреса.
+
 ## Блоки Mosaic
 
 Клиент Organic использует тот же WT-адрес, CA и токен, что и для

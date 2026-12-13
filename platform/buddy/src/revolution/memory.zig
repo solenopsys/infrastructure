@@ -11,9 +11,10 @@ const error_invalid_size: u32 = 1;
 const error_out_of_memory: u32 = 2;
 const error_invalid_free: u32 = 3;
 
-// A node is 0 when free, 1 when split and 2 when fully allocated.
+// A full subtree still contains independent allocations.
+const Node = enum(u8) { free, split, allocated, full };
 var pool: [pool_size]u8 align(4096) = undefined;
-var tree: [tree_node_count]u8 = @splat(0);
+var tree: [tree_node_count]Node = @splat(.free);
 var initialized = false;
 var next_block_id: wire.BlockId = 0x1000;
 
@@ -25,39 +26,43 @@ fn classForSize(size: u32) ?u4 {
     return if (bytes == size) class else null;
 }
 
+fn refresh(node: usize) void {
+    const left = tree[node * 2 + 1];
+    const right = tree[node * 2 + 2];
+    tree[node] = if (left == .free and right == .free)
+        .free
+    else if ((left == .allocated or left == .full) and (right == .allocated or right == .full))
+        .full
+    else
+        .split;
+}
+
 fn allocateNode(node: usize, order: u4, target: u4, first_page: usize) ?usize {
-    if (tree[node] == 2) return null;
+    if (tree[node] == .allocated or tree[node] == .full) return null;
     if (order == target) {
-        tree[node] = 2;
+        if (tree[node] != .free) return null;
+        tree[node] = .allocated;
         return first_page;
     }
-    if (tree[node] == 0) {
-        tree[node] = 1;
-        tree[node * 2 + 1] = 0;
-        tree[node * 2 + 2] = 0;
+    const left = node * 2 + 1;
+    if (tree[node] == .free) {
+        tree[left] = .free;
+        tree[left + 1] = .free;
     }
     const half_pages = @as(usize, 1) << (order - 1);
-    const left = node * 2 + 1;
-    if (allocateNode(left, order - 1, target, first_page)) |page| {
-        tree[node] = if (tree[left] == 2 and tree[left + 1] == 2) 2 else 1;
-        return page;
-    }
-    const right = left + 1;
-    if (allocateNode(right, order - 1, target, first_page + half_pages)) |page| {
-        tree[node] = if (tree[left] == 2 and tree[right] == 2) 2 else 1;
-        return page;
-    }
-    tree[node] = if (tree[left] == 0 and tree[right] == 0) 0 else if (tree[left] == 2 and tree[right] == 2) 2 else 1;
-    return null;
+    const page = allocateNode(left, order - 1, target, first_page) orelse
+        allocateNode(left + 1, order - 1, target, first_page + half_pages);
+    refresh(node);
+    return page;
 }
 
 fn releaseNode(node: usize, order: u4, target: u4, first_page: usize, requested_page: usize) bool {
     if (order == target) {
-        if (tree[node] != 2 or first_page != requested_page) return false;
-        tree[node] = 0;
+        if (tree[node] != .allocated or first_page != requested_page) return false;
+        tree[node] = .free;
         return true;
     }
-    if (tree[node] != 1) return false;
+    if (tree[node] != .split and tree[node] != .full) return false;
     const half_pages = @as(usize, 1) << (order - 1);
     const left = node * 2 + 1;
     const released = if (requested_page < first_page + half_pages)
@@ -65,18 +70,13 @@ fn releaseNode(node: usize, order: u4, target: u4, first_page: usize, requested_
     else
         releaseNode(left + 1, order - 1, target, first_page + half_pages, requested_page);
     if (!released) return false;
-    const right = left + 1;
-    if (tree[left] == 0 and tree[right] == 0) {
-        tree[node] = 0;
-    } else if (tree[left] == 2 and tree[right] == 2) {
-        tree[node] = 2;
-    }
+    refresh(node);
     return true;
 }
 
 fn growNode(node: usize, order: u4, current: u4, target: u4, first_page: usize, requested_page: usize, apply: bool) bool {
-    if (order == current) return tree[node] == 2 and requested_page == first_page;
-    if (tree[node] != 1) return false;
+    if (order == current) return tree[node] == .allocated and requested_page == first_page;
+    if (tree[node] != .split and tree[node] != .full) return false;
     const half_pages = @as(usize, 1) << (order - 1);
     const left = node * 2 + 1;
     const changed = if (requested_page < first_page + half_pages)
@@ -86,33 +86,33 @@ fn growNode(node: usize, order: u4, current: u4, target: u4, first_page: usize, 
     if (!changed) return false;
     if (order <= target) {
         // Keep the virtual base stable: only absorb a free right-hand buddy.
-        if (requested_page != first_page or tree[left + 1] != 0) return false;
+        if (requested_page != first_page or tree[left + 1] != .free) return false;
         if (apply) {
-            if (tree[left] != 2) return false;
-            tree[node] = 2;
+            if (tree[left] != .allocated) return false;
+            tree[node] = .allocated;
         }
-    }
+    } else if (apply) refresh(node);
     return true;
 }
 
 fn setAllocatedPrefix(node: usize, order: u4, target: u4) void {
     if (order == target) {
-        tree[node] = 2;
+        tree[node] = .allocated;
         return;
     }
-    tree[node] = 1;
+    tree[node] = .split;
     const left = node * 2 + 1;
     setAllocatedPrefix(left, order - 1, target);
-    tree[left + 1] = 0;
+    tree[left + 1] = .free;
 }
 
 fn shrinkNode(node: usize, order: u4, current: u4, target: u4, first_page: usize, requested_page: usize) bool {
     if (order == current) {
-        if (tree[node] != 2 or first_page != requested_page) return false;
+        if (tree[node] != .allocated or first_page != requested_page) return false;
         setAllocatedPrefix(node, current, target);
         return true;
     }
-    if (tree[node] != 1) return false;
+    if (tree[node] != .split and tree[node] != .full) return false;
     const half_pages = @as(usize, 1) << (order - 1);
     const left = node * 2 + 1;
     const changed = if (requested_page < first_page + half_pages)
@@ -120,11 +120,7 @@ fn shrinkNode(node: usize, order: u4, current: u4, target: u4, first_page: usize
     else
         shrinkNode(left + 1, order - 1, current, target, first_page + half_pages, requested_page);
     if (!changed) return false;
-    if (tree[left] == 0 and tree[left + 1] == 0) {
-        tree[node] = 0;
-    } else if (tree[left] == 2 and tree[left + 1] == 2) {
-        tree[node] = 2;
-    }
+    refresh(node);
     return true;
 }
 
@@ -272,7 +268,7 @@ export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
     const bus: *storage.BuddyBlocksSystemBus = @ptrCast(@alignCast(memory));
     if (bus.magic != storage.buddy_system_magic) return 0;
     if (!initialized) {
-        @memset(&tree, 0);
+        @memset(&tree, .free);
         initialized = true;
     }
     if (!ipc.register(&bus.router, wire.Program.buddy_memory)) return 0;
@@ -283,4 +279,27 @@ export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
         else => {},
     };
     return 0;
+}
+
+test "larger allocation skips a partially occupied buddy pair" {
+    const expect = @import("std").testing.expect;
+    @memset(&tree, .free);
+    try expect(allocateNode(0, 11, 0, 0) == 0);
+    try expect(allocateNode(0, 11, 1, 0) == 2);
+    try expect(releaseNode(0, 11, 0, 0, 0));
+    try expect(releaseNode(0, 11, 1, 0, 2));
+    try expect(tree[0] == .free);
+}
+
+test "full split subtree keeps independent allocations" {
+    const expect = @import("std").testing.expect;
+    @memset(&tree, .free);
+    for (0..8) |i| try expect(allocateNode(0, 11, 8, 0) == i * 256);
+    try expect(allocateNode(0, 11, 0, 0) == null);
+    try expect(!releaseNode(0, 11, 9, 0, 0));
+    try expect(shrinkNode(0, 11, 8, 0, 0, 0));
+    try expect(growNode(0, 11, 0, 8, 0, 0, false));
+    try expect(growNode(0, 11, 0, 8, 0, 0, true));
+    for (0..8) |i| try expect(releaseNode(0, 11, 8, 0, i * 256));
+    try expect(tree[0] == .free);
 }

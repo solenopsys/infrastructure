@@ -17,6 +17,7 @@ pub const Gateway = struct {
     hw: *const fn (*std.Io.Writer) anyerror!void,
     mosaic: Request,
     configuration: Request,
+    ptah: Request,
     rx: [max_datagram]u8 = undefined,
     tx: [max_datagram]u8 = undefined,
     rx_busy: bool = false,
@@ -88,6 +89,8 @@ pub const Gateway = struct {
         var writer = std.Io.Writer.fixed(&payload);
         const code: []const u8 = if (env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))
             "unauthorized"
+        else if (std.mem.eql(u8, env.to.service, "ptah"))
+            (try self.ptah(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "mosaic"))
             (try self.mosaic(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "config"))

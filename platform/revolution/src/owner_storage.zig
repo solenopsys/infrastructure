@@ -15,7 +15,6 @@ pub const Storage = struct {
     buddy: Buddy,
     base_lba: u32,
     request_id: u32 = 0,
-    buffer: []u8,
     legacy: Legacy = undefined,
     allocator: std.heap.FixedBufferAllocator = undefined,
 
@@ -23,11 +22,10 @@ pub const Storage = struct {
         if (layout.buddy_offset % sector_size != 0) return error.UnalignedBuddyExtent;
         const buddy_lba = std.math.cast(u32, @as(u64, base_lba) + layout.buddy_offset / sector_size) orelse return error.DiskRange;
         self.* = .{
-            .buddy = .{ .allocator = undefined, .base_lba = buddy_lba },
+            .buddy = .{ .allocator = undefined, .base_lba = buddy_lba, .page_client = client },
             .base_lba = base_lba,
-            .buffer = memory[0 .. 4096 + 32],
         };
-        self.allocator = .init(memory[self.buffer.len..]);
+        self.allocator = .init(memory);
         self.buddy.allocator = self.allocator.allocator();
         try self.owner.init(&.{.{
             .id = ipc.Program.buddy,
@@ -53,22 +51,22 @@ pub const Storage = struct {
 
     fn get(context: *anyopaque, hash: [32]u8, bytes: *[4096]u8) !void {
         const self: *Storage = @ptrCast(@alignCast(context));
-        self.buffer[0..32].* = hash;
-        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_get, ipc.Kind.buddy_complete, 0, self.buffer);
-        if (reply.status == ipc.Kind.buddy_not_found and self.legacy.size != 0) {
+        self.buddy.page_hash = hash;
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_get, ipc.Kind.buddy_complete, 0, bytes);
+        if (reply.status == ipc.Kind.buddy_not_found) {
+            if (self.legacy.size == 0) return error.NotFound;
             try self.legacy.get(hash, bytes);
             return;
         }
         if (reply.status != 0) return error.BuddyRead;
-        @memcpy(bytes, self.buffer[32..]);
     }
 
     fn put(context: *anyopaque, hash: [32]u8, bytes: *const [4096]u8) !void {
         const self: *Storage = @ptrCast(@alignCast(context));
         if (!LegacyFormat.valid(hash, bytes)) return error.InvalidHash;
-        @memcpy(self.buffer[32..], bytes);
-        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_put, ipc.Kind.buddy_complete, 0, self.buffer);
-        if (reply.status != 0 or !std.mem.eql(u8, self.buffer[0..32], &hash)) return error.BuddyWrite;
+        // The synchronous write path only reads the registered page.
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_put, ipc.Kind.buddy_complete, 0, @constCast(bytes));
+        if (reply.status != 0 or !std.mem.eql(u8, &self.buddy.page_hash, &hash)) return error.BuddyWrite;
     }
 
     const LegacyFormat = @import("block-store");

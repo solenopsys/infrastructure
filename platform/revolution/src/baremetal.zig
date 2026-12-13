@@ -1,3 +1,4 @@
+const domain_check = @import("domain_check.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("hal");
@@ -1411,6 +1412,12 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
             hal.systemOff();
         }
 
+        if (builtin.cpu.arch == .aarch64) {
+            hal.pages.check(@import("rutineset").domains) catch |err| @panic(@errorName(err));
+            hal.print("[revolution] EL0 MAP READ WRITE REVOKE PASS\r\n");
+            domain_check.check() catch |err| @panic(@errorName(err));
+            hal.print("[revolution] OWNER INTERCORE PASS 256\r\n");
+        }
         var all_requests_ok = demo_regions_ready;
         var cooperative_secondary = makeLocalCore(1);
         var request_index: u64 = 0;
@@ -1530,12 +1537,13 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
         }
     } else {
         while (true) {
+            if (builtin.cpu.arch == .aarch64 and core_id == 1) domain_check.serve();
             const responses_before = core.responses_sent;
             core.step();
             if (core.responses_sent != responses_before) hal.sendWakeIpi(0);
-            if (core.pending_len == 0 and requests[core_id].isEmpty()) {
+            if (core.pending_len == 0 and requests[core_id].isEmpty() and !(builtin.cpu.arch == .aarch64 and core_id == 1 and domain_check.pending())) {
                 hal.maskInterrupts();
-                if (core.pending_len == 0 and requests[core_id].isEmpty()) {
+                if (core.pending_len == 0 and requests[core_id].isEmpty() and !(builtin.cpu.arch == .aarch64 and core_id == 1 and domain_check.pending())) {
                     hal.markIdle(@intCast(core_id));
                     hal.waitForInterruptMasked();
                     hal.clearIdle(@intCast(core_id));

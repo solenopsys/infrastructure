@@ -314,6 +314,7 @@ fn readAssignment(key: AssignmentKey) !bool {
 }
 
 pub fn receiveApi(peer: u8, bytes: []const u8) void {
+    if (std.mem.startsWith(u8, bytes, "JOB1")) return receiveJob(peer, bytes);
     const decoded = ptah.decode(bytes) catch return;
     if (decoded.kind == .request) {
         if (queued_api == null and pending_api == null)
@@ -330,6 +331,13 @@ fn sendApi(peer: u8, kind: @import("quic-codec").envelope.Kind, request: ptah.Re
 }
 
 pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (incoming_job) |j| {
+        if (mosaic.pending_page == null or clock_ns >= j.retry) {
+            incoming_job = null;
+            mosaic.pending_page = null;
+            returnJob(j);
+        }
+    }
     if (ptah_agent.observe(message)) return;
     if (seen_assignment != state.operation()) {
         const key = assignmentKey(index);
@@ -435,15 +443,18 @@ pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u
     }) orelse return;
     sample.setDesired(managed_set, desired_assignment);
     monitor_samples.record(index, sample, now);
-    const packet = .{@as(u8, 0)} ++ std.mem.asBytes(&sample).*;
+    // Bootstrap advertises only members of this provisioned VSR group.
+    // Peer identity comes from the mesh, never from the reported node alone.
+    const packet = .{ @as(u8, 0), @as(u8, 1), index, replica_count } ++ std.mem.toBytes(cluster_id) ++ std.mem.asBytes(&sample).*;
     for (0..replica_count) |peer| {
         if (peer != index) wire_send(@intCast(peer), 3, &packet);
     }
 }
 
 pub fn receiveControl(peer: u8, bytes: []const u8, now: u64) void {
-    if (bytes.len == 0 or bytes[0] != 0) return;
-    const sample = monitor.Report.decode(bytes[1..]) orelse return;
+    if (peer >= replica_count or peer == index or bytes.len < 20 or bytes[0] != 0 or bytes[1] != 1 or
+        bytes[2] != peer or bytes[3] != replica_count or std.mem.readInt(u128, bytes[4..20], .little) != cluster_id) return;
+    const sample = monitor.Report.decode(bytes[20..]) orelse return;
     monitor_samples.record(peer, sample, now);
 }
 
@@ -498,4 +509,144 @@ pub fn writeHw(writer: *std.Io.Writer) !void {
 
 pub fn readHw(bytes: *@import("block-store").Block) !usize {
     return hw.read(mosaic.store, bytes);
+}
+
+const jobs = @import("jobs.zig");
+const hs = rt.hash_set;
+var worker: jobs.Worker = .{};
+const Assignment = struct { peer: u8, id: u64, task: jobs.Task, retry: u64 = 0, remaining: u8 = 64 };
+const JobStore = struct {
+    missing: ?hs.Hash = null,
+    fn get(ctx: *anyopaque, hash: hs.Hash, out: *hs.Page) !void {
+        const self: *JobStore = @ptrCast(@alignCast(ctx));
+        mosaic.store.get(mosaic.store.context, hash, out) catch |err| {
+            if (err == error.NotFound) self.missing = hash;
+            return err;
+        };
+    }
+    fn put(_: *anyopaque, hash: hs.Hash, data: *const hs.Page) !void {
+        return mosaic.store.put(mosaic.store.context, hash, data);
+    }
+};
+var incoming_job: ?Assignment = null;
+const Job = struct {
+    id: u64,
+    task: jobs.Task,
+    candidates: u8,
+    locations: u8,
+    peer: ?u8 = null,
+    sent: u64 = 0,
+    result: ?hs.Hash = null,
+    page: hs.Page = undefined,
+};
+var active_job: ?Job = null;
+fn receiveJob(peer: u8, packet: []const u8) void {
+    if (peer >= replica_count or peer == index or packet.len < 13) return;
+    const id = std.mem.readInt(u64, packet[5..13], .little);
+    if (packet[4] == 1) {
+        if (packet.len != 77 or incoming_job != null) return;
+        incoming_job = .{ .id = id, .peer = peer, .task = .{ .program = packet[13..45].*, .input = packet[45..77].* } };
+        return;
+    }
+    const j = if (active_job) |*v| v else return;
+    if (j.id != id or j.peer != peer or j.result != null) return;
+    if (packet[4] == 3 and packet.len == 13) {
+        j.peer = null;
+        return;
+    }
+    if (packet[4] != 2 or packet.len != 45 + 4096) return;
+    const h = hs.digest(packet[45..][0..4096]);
+    if (!std.mem.eql(u8, &h, packet[13..45])) return;
+    j.page = packet[45..][0..4096].*;
+    j.result = h;
+}
+fn returnJob(j: Assignment) void {
+    var packet: [45 + 4096]u8 = undefined;
+    packet[0..4].* = "JOB1".*;
+    std.mem.writeInt(u64, packet[5..13], j.id, .little);
+    var store: JobStore = .{};
+    const h = worker.run(.{ .context = &store, .get = JobStore.get, .put = JobStore.put }, j.task) catch {
+        if (store.missing) |missing| {
+            if (j.remaining > 0) {
+                if (mosaic.fetchDependency(j.id, missing)) |_| {
+                    var queued = j;
+                    queued.remaining -= 1;
+                    queued.retry = clock_ns + 300 * std.time.ns_per_ms;
+                    incoming_job = queued;
+                    return;
+                } else |_| {}
+            }
+        }
+        if (j.peer == index) {
+            if (active_job) |*job| if (job.id == j.id) {
+                job.peer = null;
+            };
+            return;
+        }
+        packet[4] = 3;
+        wire_send(j.peer, 2, packet[0..13]);
+        return;
+    };
+    if (j.peer == index) {
+        if (active_job) |*job| if (job.id == j.id and job.peer == index) {
+            job.result = h;
+            job.page = worker.executor.data;
+        };
+        return;
+    }
+    packet[4] = 2;
+    packet[13..45].* = h;
+    packet[45..].* = worker.executor.data;
+    wire_send(j.peer, 2, &packet);
+}
+pub fn jobRequest(id: u64, method: []const u8, body: []const u8, now: u64, writer: *std.Io.Writer) !?[]const u8 {
+    if (!std.mem.eql(u8, method, "run")) return "unknown_method";
+    if (active_job == null or active_job.?.id != id) {
+        const args = std.json.parseFromSlice([2][]const u8, allocator, body, .{}) catch return "invalid_arguments";
+        defer args.deinit();
+        var task: jobs.Task = undefined;
+        for (args.value, [_]*hs.Hash{ &task.program, &task.input }) |s, h| {
+            if (s.len != 64) return "invalid_arguments";
+            _ = std.fmt.hexToBytes(h, s) catch return "invalid_arguments";
+        }
+        const locations = try mosaic.locations(task.input);
+        if (locations == 0) return "not_found";
+        const programs = try mosaic.locations(task.program);
+        if (programs == 0) return "not_found";
+        active_job = .{ .id = id, .task = task, .candidates = locations | programs, .locations = locations };
+    }
+    const j = &active_job.?;
+    if (j.result == null and j.peer != null and now -| j.sent >= 2 * std.time.ns_per_s) j.peer = null;
+    if (j.peer == null) {
+        const selected = jobs.choose(&monitor_samples, now, j.candidates, j.locations) orelse return "unavailable";
+        j.peer = selected;
+        j.candidates &= ~(@as(u8, 1) << @intCast(selected));
+        j.sent = now;
+        if (selected == index) {
+            if (incoming_job != null) {
+                j.peer = null;
+                return null;
+            }
+            incoming_job = .{ .id = id, .peer = index, .task = j.task };
+        } else {
+            var packet: [77]u8 = undefined;
+            packet[0..5].* = "JOB1\x01".*;
+            std.mem.writeInt(u64, packet[5..13], id, .little);
+            packet[13..45].* = j.task.program;
+            packet[45..77].* = j.task.input;
+            wire_send(selected, 2, &packet);
+        }
+    }
+    const hash = j.result orelse return null;
+    var sink: [512]u8 = undefined;
+    var out = std.Io.Writer.fixed(&sink);
+    var reachable: u8 = 0;
+    for (monitor_samples.entries, 0..) |entry, i| if (entry) |sample| {
+        if (now -| sample.received_ns < monitor.stale_ns) reachable |= @as(u8, 1) << @intCast(i);
+    };
+    const code = try mosaic.publishPage(id, &j.page, now, reachable, &out) orelse return null;
+    if (code.len != 0) return code;
+    const hex = std.fmt.bytesToHex(hash, .lower);
+    try std.json.Stringify.value(.{ .hash = hex[0..], .node = j.peer.? }, .{}, writer);
+    return "";
 }

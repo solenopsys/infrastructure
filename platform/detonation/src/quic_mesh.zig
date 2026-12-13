@@ -500,6 +500,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .hw = gatewayHw,
             .mosaic = gatewayMosaic,
             .configuration = gatewayConfig,
+            .ptah = gatewayPtah,
         };
         gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gates.Gateway.handle, .user_data = &gate };
         sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
@@ -748,6 +749,10 @@ fn sendFrame(remote: u8, data: []const u8) void {
     std.mem.writeInt(u16, frame[38..40], @intCast(data.len + 8), .big);
     @memcpy(frame[header_len..][0..data.len], data);
     _ = bus.tx.push(frame[0 .. header_len + data.len]);
+}
+
+fn gatewayPtah(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    return cluster.jobRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
 fn gatewayConfig(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {

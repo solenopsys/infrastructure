@@ -1,3 +1,4 @@
+pub const pages = @import("pages.zig");
 pub const mmu = @import("mmu").WithoutAddressSpaces(.virtual_machine);
 
 const uart_base: usize = 0x0900_0000;

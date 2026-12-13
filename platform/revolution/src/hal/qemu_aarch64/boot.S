@@ -118,7 +118,7 @@ vectors:
     VECTOR irq_entry
     VECTOR exception_unhandled
     VECTOR exception_unhandled
-    VECTOR exception_unhandled
+    VECTOR user_probe_return
     VECTOR exception_unhandled
     VECTOR exception_unhandled
     VECTOR exception_unhandled
@@ -127,6 +127,42 @@ vectors:
     VECTOR exception_unhandled
     VECTOR exception_unhandled
 
+// The only EL0 entry here is a fixed, stackless load/store probe.
+// Keep the privileged return PC and interrupt state on the EL1 stack.
+.global user_probe
+user_probe:
+    mrs x9, daif
+    msr daifset, #0xf
+    stp x30, x9, [sp, #-16]!
+    mov x9, #0x3c0
+    msr spsr_el1, x9
+    mov x9, #0x80000000
+    add x9, x9, #4096
+    msr elr_el1, x9
+    eret
+user_probe_return:
+    mrs x0, esr_el1
+    lsr x0, x0, #26
+    mov x9, #0x3c5
+    msr spsr_el1, x9
+    adr x9, 1f
+    msr elr_el1, x9
+    eret
+1:
+    ldp x30, x9, [sp], #16
+    msr daif, x9
+    ret
+
+.balign 4096
+.global user_probe_code
+user_probe_code:
+    mov x1, #0x80000000
+    cbz x0, 1f
+    strb w0, [x1]
+    svc #0
+1:  ldrb w0, [x1]
+    svc #0
+.balign 4096
 exception_unhandled:
     b       exception_unhandled
 

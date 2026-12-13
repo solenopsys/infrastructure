@@ -44,7 +44,16 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "rutineset", .module = runtime }},
     }) });
     tests.root_module.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }));
-    b.step("test", "Test the local Detonation services").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Test the local Detonation services");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const jobs_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/jobs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "rutineset", .module = runtime }, .{ .name = "revolution-abi", .module = shared } },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(jobs_tests).step);
 
     const mesh_enabled = b.option(bool, "quic-mesh", "Include the three-guest QUIC scenario") orelse false;
     if (mesh_enabled or with_kv) {

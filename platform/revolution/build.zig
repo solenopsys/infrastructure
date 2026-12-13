@@ -389,6 +389,10 @@ pub fn build(b: *std.Build) void {
     });
     verify_qemu.addArg("-kernel");
     verify_qemu.addFileArg(qemu_kernel.getEmittedBin());
+    if (baremetal_arch == .aarch64) {
+        verify_qemu.expectStdOutMatch("EL0 MAP READ WRITE REVOKE PASS");
+        verify_qemu.expectStdOutMatch("OWNER INTERCORE PASS 256");
+    }
     verify_qemu.expectStdOutMatch("Hello from native hw!");
     verify_qemu.expectStdOutMatch("QEMU MVP PASS requests=1000 handlers=sum,checksum,copy");
     verify_qemu.expectStdOutMatch("NATIVE PROGRAM PASS memory=64");
@@ -505,6 +509,20 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     const install_disk_reader = b.addInstallFile(disk_reader_block, "blocks/disk-read-probe.mcb");
+    const storage_test_abi = b.createModule(.{ .root_source_file = b.path("src/storage_abi.zig"), .target = target, .optimize = optimize });
+    storage_test_abi.addImport("ipc_abi", tcp_test_ipc);
+    const buddy_memory_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = buddy.path("src/revolution/memory.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ipc_abi", .module = tcp_test_ipc },
+            .{ .name = "storage_abi", .module = storage_test_abi },
+            .{ .name = "revolution-abi", .module = abi },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(buddy_memory_tests).step);
+
     const buddy_memory_block = native_block.add(b, .{
         .name = "buddy-memory",
         .source = buddy.path("src/revolution/memory.zig"),

@@ -1,3 +1,8 @@
+pub const hash_set = @import("hash_set.zig");
+pub const domains = @import("domains.zig");
+test {
+    _ = domains;
+}
 const ipc = @import("ipc_abi");
 
 pub const Message = ipc.Message;

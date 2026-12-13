@@ -348,11 +348,11 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                 process.wait(timeout=5)
 
             with Forward(port) as proxy:
-                def call(method, *args, auth=None):
+                def call(method, *args, auth=None, service="mosaic"):
                     for _ in range(8):
                         check_guest_panics()
                         result = subprocess.run(
-                            [client, str(proxy.port), ca, "mosaic", method, json.dumps(args)],
+                            [client, str(proxy.port), ca, service, method, json.dumps(args)],
                             capture_output=True, text=True, timeout=16,
                             env={**os.environ, "DETONATION_TEST_TOKEN": tokens[0] if auth is None else auth},
                         )
@@ -385,8 +385,39 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                 assert call("put", encoded, "1") == {"error": "replica_conflict"}
                 assert call("get", block_hash, auth="bad") == {"error": "unauthorized"}
                 assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
+                if not expect_stack_guard:
+                    def publish(page):
+                        digest = hashlib.sha256(page).hexdigest()
+                        saved = call("put", base64.b64encode(page).decode(), "3")
+                        assert saved.get("hash") == digest, saved
+                        return bytes.fromhex(digest)
+
+                    # Ensure the worker must fetch exactly this dependency from node 0.
+                    key_byte = next(v for v in range(73, 256) if hashlib.sha256(bytes([v])*4096).digest()[0] % 3 == 0)
+                    single = call("put", base64.b64encode(bytes([key_byte])*4096).decode(), "1")
+                    assert single["nodes"] == [0], single
+                    key = bytes.fromhex(single["hash"])
+                    increment = publish(bytes([47]) * 4096)
+                    xor = publish(b"XOR1".ljust(4096, b"\0"))
+                    add = publish(b"ADD1".ljust(4096, b"\0"))
+                    program = publish((b"RST1" + bytes([2, 0, 0, 0]) + xor + key + add + increment).ljust(4096, b"\0"))
+                    assert call("run", program.hex(), block_hash, auth="bad", service="ptah") == {"error": "unauthorized"}
+                    answer = call("run", program.hex(), block_hash, service="ptah")
+                    expected = bytes(((marker ^ key_byte) + 47 & 255,)) * 4096
+                    result_hash = hashlib.sha256(expected).hexdigest()
+                    assert answer.get("node") in (1, 2) and answer["hash"] == result_hash, answer
+                    assert call("get", result_hash)["data"] == base64.b64encode(expected).decode()
+                    print("QEMU PTAH HASH TASK PASS", answer, flush=True)
+                    graph = publish((b"DAG1" + bytes([2, 0, 0, 0]) +
+                                     program + bytes(34) + program + bytes(32) + bytes([1, 0])).ljust(4096, b"\0"))
                 stop(2)
                 time.sleep(5)
+                if not expect_stack_guard:
+                    answer = call("run", graph.hex(), block_hash, service="ptah")
+                    final = bytes((((expected[0] ^ key_byte) + 47) & 255,)) * 4096
+                    assert answer.get("node") == 1 and answer["hash"] == hashlib.sha256(final).hexdigest(), answer
+                    assert call("get", answer["hash"])["data"] == base64.b64encode(final).decode()
+                    print("QEMU PTAH DAG PASS", answer, flush=True)
                 result = call("stat", block_hash)
                 assert result["degraded"] and result["reachable_replicas"] == 1, result
                 assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
@@ -422,6 +453,8 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
                                          for i, g, line in lines) for node in range(3)), "full Mosaic disk restart")
                 assert call("stat", block_hash)["nodes"] == [0, 2]
                 assert call("get", block_hash) == {"hash": block_hash, "data": encoded}
+                if not expect_stack_guard:
+                    assert call("get", answer["hash"])["data"] == base64.b64encode(final).decode()
                 print("QEMU MOSAIC PASS: authenticated block operations, failover, repair and full cluster disk restart", flush=True)
             return
         if management:

@@ -41,6 +41,9 @@ pub const Kind = struct {
     pub const buddy_put: u16 = 0x307;
     pub const buddy_get: u16 = 0x308;
     pub const buddy_complete: u16 = 0x309;
+    /// Synchronous trusted Owner channel. Only the page travels as a block.
+    pub const buddy_page_get: u16 = 0x30a;
+    pub const buddy_page_put: u16 = 0x30b;
     pub const buddy_not_found: u32 = 0x100;
     pub const disk_read: u16 = 0x401;
     pub const disk_write: u16 = 0x402;

@@ -10,7 +10,7 @@ const Decoder = std.base64.standard.Decoder;
 const Key = [kv.mosaic_key_prefix.len + @sizeOf(Hash)]u8;
 const Method = enum { put, get, stat, repair };
 const Stage = enum { lookup, fetch, store, publish };
-const Kind = enum(u8) { store = 1, ack, fetch, data };
+const Kind = enum(u8) { store = 1, ack, fetch, data, fetch_dependency, dependency };
 const retry_ns = 300 * std.time.ns_per_ms;
 const timeout_ns = 8 * std.time.ns_per_s;
 
@@ -48,6 +48,18 @@ pub const Controller = struct {
     submit: *const fn (u64, []const u8) bool,
     active: ?Operation = null,
 
+    // Independent of the gateway request: a worker may need a code/config
+    // page while the gateway is publishing or fetching a different block.
+    pending_page: ?struct { id: u64, hash: Hash, nodes: u8 } = null,
+    pub fn fetchDependency(self: *Controller, id: u64, hash: Hash) !void {
+        const nodes = try self.locations(hash) & ~bit(self.index);
+        if (nodes == 0) return error.NotFound;
+        self.pending_page = .{ .id = id, .hash = hash, .nodes = nodes };
+        for (0..self.count) |i| if (nodes & bit(@intCast(i)) != 0) {
+            self.sendPacket(@intCast(i), .fetch_dependency, id, hash, null);
+        };
+    }
+
     pub fn committed(self: *Controller, id: u64, operation: u64) void {
         if (self.active) |*active| {
             if (active.id == id and active.submitted) active.commit = operation;
@@ -64,6 +76,27 @@ pub const Controller = struct {
         const result = try self.progress(&self.active.?, now, reachable, writer);
         if (result != null) self.active = null;
         return result;
+    }
+
+    /// Publish a local result using the same replica acknowledgements and
+    /// VSR commit as a client put, without a JSON/base64 round trip.
+    pub fn publishPage(self: *Controller, id: u64, page: *const Block, now: u64, reachable: u8, writer: *std.Io.Writer) !?[]const u8 {
+        if (self.active == null or self.active.?.id != id) {
+            const hash = block_store.digest(page);
+            const copies = @popCount(try self.locations(hash));
+            self.active = .{ .method = .put, .id = id, .hash = hash, .bytes = page.*, .have_bytes = true, .desired = if (copies == 0) @min(self.count, 2) else copies, .deadline = now + timeout_ns };
+        }
+        const result = try self.progress(&self.active.?, now, reachable, writer);
+        if (result != null) self.active = null;
+        return result;
+    }
+
+    pub fn locations(self: *Controller, hash: Hash) !u8 {
+        const key = kv.mosaic_key_prefix.* ++ hash;
+        const value = (try self.metadata.get(self.allocator, &key)) orelse return 0;
+        defer self.allocator.free(value);
+        if (value.len != 2) return error.InvalidMetadata;
+        return value[1];
     }
 
     fn parse(self: *Controller, id: u64, method: Method, body: []const u8, now: u64) !Operation {
@@ -232,16 +265,24 @@ pub const Controller = struct {
         const kind = std.enums.fromInt(Kind, packet[0]) orelse return;
         const id = std.mem.readInt(u64, packet[1..9], .little);
         const hash = packet[9..][0..@sizeOf(Hash)].*;
-        if (packet.len != head + if (kind == .store or kind == .data) @sizeOf(Block) else @as(usize, 0)) return;
+        if (packet.len != head + if (kind == .store or kind == .data or kind == .dependency) @sizeOf(Block) else @as(usize, 0)) return;
         switch (kind) {
             .store => {
                 self.store.put(self.store.context, hash, packet[head..][0..@sizeOf(Block)]) catch return;
                 self.sendPacket(peer, .ack, id, hash, null);
             },
-            .fetch => {
+            .dependency => {
+                const wanted = self.pending_page orelse return;
+                if (wanted.id != id or wanted.nodes & bit(peer) == 0 or !std.mem.eql(u8, &hash, &wanted.hash)) return;
+                const page = packet[head..][0..@sizeOf(Block)];
+                if (!block_store.valid(hash, page)) return;
+                self.store.put(self.store.context, hash, page) catch return;
+                self.pending_page = null;
+            },
+            .fetch, .fetch_dependency => {
                 var block: Block = undefined;
                 self.store.get(self.store.context, hash, &block) catch return;
-                self.sendPacket(peer, .data, id, hash, &block);
+                self.sendPacket(peer, if (kind == .fetch) .data else .dependency, id, hash, &block);
             },
             .ack, .data => {
                 const active = if (self.active) |*operation| operation else return;
