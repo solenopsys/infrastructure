@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const Hash = blocks.Hash;
 const Store = blocks.Store;
 
-pub const Job = struct { target: directory.Route, root: Hash };
+pub const Job = struct { target: directory.Route, root: Hash, group: ?u64 = null };
 
 pub fn plan(
     store: *Store,
@@ -34,6 +34,38 @@ pub fn plan(
     var planner: Planner = .{ .allocator = allocator, .shard_count = shard_count };
     _ = try tree.scan(store, root, range, &planner, Planner.collect);
     return planner.jobs.items;
+}
+
+/// Expand complete tree levels until independent subtrees can occupy the
+/// requested workers. Only the query owns this frontier. No snapshot changes.
+pub fn adapt(store: *Store, temp: Allocator, initial: []const Job, workers: u32, range: tree.Range, column: bool) Error![]Job {
+    if (workers == 0) return error.InvalidQuery;
+    const Frontier = struct {
+        jobs: std.ArrayList(Job) = .empty,
+        temp: Allocator,
+        parent: directory.Route = undefined,
+        fn add(ptr: ?*anyopaque, root: Hash, group: ?u64) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            try self.jobs.append(self.temp, .{ .root = root, .target = self.parent, .group = group });
+        }
+    };
+    var current = try temp.dupe(Job, initial);
+    while (current.len > 0 and current.len < workers) {
+        var next = Frontier{ .temp = temp };
+        var changed = false;
+        for (current) |job| {
+            next.parent = job.target;
+            if (job.group == null and try tree.splitPage(store, job.root, range, column, &next, Frontier.add)) {
+                changed = true;
+            } else try next.jobs.append(temp, job);
+        }
+        if (!changed) break;
+        current = next.jobs.items;
+    }
+    // Adjacent ranges stay together, including ties in first/last-by queries.
+    const count = @min(workers, current.len);
+    for (current, 0..) |*job, i| job.target.shard = @intCast(@as(u128, i) * count / current.len);
+    return current;
 }
 
 /// Dispatches jobs to local workers with one worker per active shard, bounded
@@ -133,3 +165,19 @@ const SerializedBacking = struct {
         return error.StorageFailure;
     }
 };
+
+test "adaptive planning handles empty work and does not rewrite input routes" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectError(error.InvalidQuery, adapt(&store, a, &.{}, 0, .{}, false));
+    try t.expectEqual(0, (try adapt(&store, a, &.{}, 8, .{}, true)).len);
+    const jobs = [_]Job{ .{ .target = .{ .partition = 1, .shard = 9 }, .root = @splat(1) }, .{ .target = .{ .partition = 2, .shard = 9 }, .root = @splat(2) } };
+    const out = try adapt(&store, a, &jobs, 2, .{}, false);
+    try t.expectEqual(9, jobs[1].target.shard);
+    try t.expectEqual(1, out[1].target.shard);
+    try t.expectEqual(jobs[1].root, out[1].root);
+}

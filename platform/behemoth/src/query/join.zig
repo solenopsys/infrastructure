@@ -1,3 +1,4 @@
+const records = @import("records.zig");
 const std = @import("std");
 const IndexedTable = @import("../table/indexed.zig").IndexedTable;
 const indexing = @import("../table/index.zig");
@@ -14,6 +15,8 @@ pub const Query = struct {
     left_fields: []const u32,
     /// Empty string selects the right primary index.
     right_index: []const u8 = "",
+    /// Applied before deciding if the left row has any matches.
+    right_where: []const records.Predicate = &.{},
     right_select: ?[]const u32 = null,
     offset: usize = 0,
     limit: ?usize = null,
@@ -60,6 +63,11 @@ pub fn run(left: IndexedTable, right: IndexedTable, query: Query, context: ?*any
         if (col.json_path.len == 0 and from.kind != to.kind) return error.InvalidQuery;
     }
     const right_projected = try schema.selectFields(temp, right_layout, query.right_select);
+    var binder: records.Binder = .{ .temp = temp, .layout = right_layout };
+    const filters = try binder.bindPredicates(query.right_where);
+    const selected = try temp.alloc(usize, right_projected.len + binder.fields.items.len);
+    @memcpy(selected[0..right_projected.len], right_projected);
+    for (selected[right_projected.len..], binder.fields.items) |*pos, field| pos.* = right_layout.find(field).?;
     var scratch = std.heap.ArenaAllocator.init(read.allocator);
     defer scratch.deinit();
     var join: Join = .{
@@ -70,8 +78,10 @@ pub fn run(left: IndexedTable, right: IndexedTable, query: Query, context: ?*any
         .storage = read,
         .scratch = &scratch,
         .left_len = left_projected.len,
-        .right_selected = right_projected,
-        .right_values = try temp.alloc(schema.Value, right_projected.len),
+        .right_selected = selected,
+        .right_len = right_projected.len,
+        .filters = filters,
+        .right_values = try temp.alloc(schema.Value, selected.len),
         .context = context,
         .visitor = visitor,
     };
@@ -90,6 +100,8 @@ const Join = struct {
     storage: *blocks.Store,
     scratch: *std.heap.ArenaAllocator,
     left_len: usize,
+    right_len: usize,
+    filters: []const records.BoundPredicate,
     right_selected: []const usize,
     right_values: []schema.Value,
     context: ?*anyopaque,
@@ -125,14 +137,21 @@ const Join = struct {
 
     fn visitRight(ptr: ?*anyopaque, _: KV.Route, _: []const u8, value: []const u8) Error!bool {
         const self: *Join = @ptrCast(@alignCast(ptr.?));
-        self.matched_left = true;
-        self.stats.right_rows += 1;
-        if (self.query.kind == .semi or self.query.kind == .anti) return false;
+        const exists_only = self.query.kind == .semi or self.query.kind == .anti;
         if (value.len != 8) return error.BadFormat;
         const id = try format.read(u64, value);
         defer _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        if (!try self.points.read(self.scratch.allocator(), id, self.right_selected, self.right_values)) return error.BadFormat;
-        return self.emit(id, self.right_values);
+        if (!exists_only or self.filters.len > 0) {
+            const temp = self.scratch.allocator();
+            if (!try self.points.read(temp, id, self.right_selected, self.right_values)) return error.BadFormat;
+            for (self.filters) |filter| {
+                if (!try records.matchesCell(temp, filter.condition, self.right_values[self.right_len + filter.position])) return true;
+            }
+        }
+        self.matched_left = true;
+        self.stats.right_rows += 1;
+        if (exists_only) return false;
+        return self.emit(id, self.right_values[0..self.right_len]);
     }
 
     fn emit(self: *Join, id: ?u64, values: ?[]const schema.Value) Error!bool {
@@ -146,3 +165,25 @@ const Join = struct {
         return !self.stopped;
     }
 };
+
+test "unmatched left row is paged once, and limit stops further probes" {
+    const t = std.testing;
+    const Sink = struct {
+        fn visit(_: ?*anyopaque, id: u64, left: []const schema.Value, rid: ?u64, right: ?[]const schema.Value) Error!bool {
+            if (id != 4 or left.len != 0 or rid != null or right != null) return error.BadFormat;
+            return true;
+        }
+    };
+    var state: Join = undefined;
+    state.query = .{ .left_fields = &.{1}, .kind = .left, .offset = 1, .limit = 1 };
+    state.stats = .{};
+    state.skipped = 0;
+    state.left_id = 4;
+    state.left_values = &.{};
+    state.context = null;
+    state.visitor = Sink.visit;
+    try t.expect(try state.emit(null, null));
+    try t.expect(!try state.emit(null, null));
+    try t.expectEqual(1, state.stats.returned);
+    try t.expect(state.stopped);
+}

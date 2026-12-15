@@ -1,3 +1,4 @@
+const BoundsInfo = @import("../entities/bounds.zig").Bounds;
 const std = @import("std");
 const blocks = @import("../storage/blocks.zig");
 const schema = @import("../entities/schema.zig");
@@ -32,6 +33,7 @@ pub const Query = struct {
 };
 
 pub const ScanStats = struct {
+    groups_pruned: usize = 0,
     partitions: usize = 0,
     rows_examined: usize = 0,
     rows_returned: usize = 0,
@@ -40,6 +42,10 @@ pub const ScanStats = struct {
 pub const Visitor = *const fn (?*anyopaque, Route, u64, []const Value) Error!bool;
 
 pub fn scan(source: *Store, state: State, query: Query, context: ?*anyopaque, visitor: Visitor) Error!ScanStats {
+    return scanJob(source, state, query, context, visitor, null);
+}
+
+pub fn scanJob(source: *Store, state: State, query: Query, context: ?*anyopaque, visitor: Visitor, job: ?@import("shards.zig").Job) Error!ScanStats {
     var file = source.fileSession();
     defer if (file) |*session| session.deinit();
     const storage = if (file) |*session| session else source;
@@ -67,7 +73,9 @@ pub fn scan(source: *Store, state: State, query: Query, context: ?*anyopaque, vi
         .context = context,
         .visitor = visitor,
     };
-    _ = try tree.scan(storage, state.directory, bounds.partitions.view(), &cursor, Cursor.visitPartition);
+    if (job) |j| {
+        if (j.group) |g| try cursor.runGroup(j.target, g, j.root) else _ = try cursor.runPartition(j.target, j.root);
+    } else _ = try tree.scan(storage, state.directory, bounds.partitions.view(), &cursor, Cursor.visitPartition);
     return cursor.stats;
 }
 
@@ -191,6 +199,20 @@ pub const Filter = struct {
         return .{ .index = index, .field = field, .op = condition.op, .operand = condition.operand };
     }
 
+    fn possible(self: Filter, bounds: ?BoundsInfo) bool {
+        const b = bounds orelse return true;
+        const v = BoundsInfo.key(self.operand) orelse return true;
+        return switch (self.op) {
+            .eq => b.min <= v and v <= b.max,
+            .ne => b.min != v or b.max != v,
+            .lt => b.min < v,
+            .le => b.min <= v,
+            .gt => b.max > v,
+            .ge => b.max >= v,
+            .is_null, .is_not_null => true,
+        };
+    }
+
     fn matches(self: Filter, value: Value) bool {
         switch (self.op) {
             .is_null => return value == .null_value,
@@ -259,6 +281,11 @@ pub const Cursor = struct {
         };
     }
 
+    pub fn runGroup(self: *Cursor, route: Route, group: u64, hash: Hash) Error!void {
+        self.active = route;
+        _ = try visitGroup(self, &directory.keyFor(group), &hash);
+    }
+
     fn visitGroup(context: ?*anyopaque, key: []const u8, value: []const u8) Error!bool {
         const self: *Cursor = @ptrCast(@alignCast(context.?));
         const group_id = try directory.readKey(key);
@@ -280,6 +307,12 @@ pub const Cursor = struct {
         );
         defer reader.close();
 
+        for (self.filters) |f| {
+            if (!f.possible(reader.bounds[f.index])) {
+                self.stats.groups_pruned += 1;
+                return true;
+            }
+        }
         var iterator = reader.iterator(@intCast(start));
         rows: while (iterator.next()) |position| {
             if (position.slot >= end) break;
@@ -326,4 +359,21 @@ pub fn numericIndex(layout: schema.Layout, id: u32) Error!usize {
         .int, .uint, .float => index,
         else => error.InvalidQuery,
     };
+}
+
+test "group pruning is conservative for all comparison boundaries" {
+    const t = std.testing;
+    const field = schema.Field{ .id = 1, .kind = .uint, .name = "ts" };
+    const b = BoundsInfo{ .min = 10, .max = 20 };
+    for ([_]Predicate.Op{ .eq, .ne, .lt, .le, .gt, .ge }) |op| {
+        for (8..23) |operand| {
+            const f = Filter{ .index = 0, .field = field, .op = op, .operand = .{ .uint = operand } };
+            try t.expect(f.possible(null));
+            var found = false;
+            for (10..21) |candidate| if (f.matches(.{ .uint = candidate })) {
+                found = true;
+            };
+            try t.expectEqual(found, f.possible(b));
+        }
+    }
 }

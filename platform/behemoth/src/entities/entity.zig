@@ -366,3 +366,11 @@ fn intKey(id: u64) [8]u8 {
     std.mem.writeInt(u64, &key, id, .big);
     return key;
 }
+
+test "snapshot kind and optional root round trip without treating a zero hash as absence" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const snapshot = Snapshot{ .kind = .kv, .definition = null, .root = @splat(0) };
+    const restored = try Snapshot.load(&store, try snapshot.save(&store));
+    try std.testing.expectEqual(snapshot, restored);
+}

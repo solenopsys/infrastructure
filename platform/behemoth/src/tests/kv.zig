@@ -114,3 +114,88 @@ test "sharded KV looks up a large binary key and overflow value" {
     try testing.expectEqual(@as(usize, 1), count.keys);
     try testing.expectEqual(@as(usize, 1), count.workers);
 }
+
+test "14 one-time token survives unrelated cleanup, stale consumers cannot commit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = db.Store.init(a);
+    defer store.deinit();
+    var cat = try db.Catalog.create(&store, null);
+    const scope = db.Scope{ .tenant = "A", .module = "oauth", .store = "states" };
+    var tx = try cat.begin(scope);
+    defer tx.deinit();
+    var kv = try tx.createKV("tokens", .{ .split_keys = &.{ "magic/", "oauth/" }, .shards = 3 });
+    try db.Expiring.put(&kv, "oauth/1", "expired", 10);
+    try db.Expiring.put(&kv, "oauth/2", "active", 11);
+    try db.Expiring.put(&kv, "oauth/3", "", 9);
+    try db.Expiring.put(&kv, "magic/1", "other", 9);
+    try t.expect(try db.Expiring.get(kv, a, "oauth/1", 10) == null);
+    try t.expectEqual(1, try db.Expiring.purge(&kv, .{ .prefix = "oauth/" }, 10, 1));
+    try t.expectEqual(1, try db.Expiring.purge(&kv, .{ .prefix = "oauth/" }, 10, 5));
+    const other = (try db.Expiring.get(kv, a, "magic/1", 8)).?;
+    defer a.free(other);
+    try t.expectEqualStrings("other", other);
+    try tx.stageKV("tokens", kv);
+    _ = try tx.commit();
+    var stale = try cat.begin(scope);
+    defer stale.deinit();
+    var copy = try stale.kv("tokens");
+    try t.expect(try copy.delete("oauth/2"));
+    try stale.stageKV("tokens", copy);
+    const got = (try db.Expiring.consume(&cat, scope, "tokens", a, "oauth/2", 10)).?;
+    defer a.free(got);
+    try t.expectEqualStrings("active", got);
+    try t.expectError(error.Conflict, stale.commit());
+    try t.expect(try db.Expiring.consume(&cat, scope, "tokens", a, "oauth/2", 10) == null);
+    try t.expect(try db.Expiring.consume(&cat, scope, "tokens", a, "magic/1", 10) == null);
+}
+
+test "15 repeated and shared chunks retain order and survive replacement and removal" {
+    const t = std.testing;
+    var store = db.Store.init(t.allocator);
+    defer store.deinit();
+    var kv = try db.KV.create(&store, .{ .split_keys = &.{ "f", "r" }, .shards = 3 });
+    const Sink = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn add(ptr: ?*anyopaque, data: []const u8) db.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            try self.bytes.appendSlice(t.allocator, data);
+        }
+    };
+    var sink = Sink{};
+    defer sink.bytes.deinit(t.allocator);
+    try db.ChunkFiles.replace(&kv, "file", &.{ "X", "Y", "X" });
+    try db.ChunkFiles.replace(&kv, "second", &.{"X"});
+    const old = kv.snapshot;
+    try t.expect(try db.ChunkFiles.remove(&kv, "file"));
+    try t.expect(!try db.ChunkFiles.remove(&kv, "file"));
+    try db.ChunkFiles.read(kv, "second", &sink, Sink.add);
+    try t.expectEqualStrings("X", sink.bytes.items);
+    sink.bytes.clearRetainingCapacity();
+    try db.ChunkFiles.read(try db.KV.open(&store, old), "file", &sink, Sink.add);
+    try t.expectEqualStrings("XYX", sink.bytes.items);
+    try db.ChunkFiles.replace(&kv, "second", &.{});
+    try t.expectEqual(0, try kv.deleteRange(.{ .prefix = "c" }));
+    try t.expectEqual(0, try kv.deleteRange(.{ .prefix = "r" }));
+}
+
+test "adaptive binary KV ranges span independent leaf blocks in one partition" {
+    const t = std.testing;
+    var store = db.Store.init(t.allocator);
+    defer store.deinit();
+    var kv = try db.KV.create(&store, .{});
+    var keys: [2048][2]u8 = undefined;
+    var rows: [2048]db.KV.Input = undefined;
+    for (&keys, &rows, 0..) |*key, *row, index| {
+        std.mem.writeInt(u16, key, @intCast(index), .big);
+        row.* = .{ .key = key, .value = "test" };
+    }
+    try kv.putBatch(&rows);
+    const root = kv.snapshot;
+    const all = try kv.countAdaptive(t.io, 7, .all);
+    try t.expectEqual(7, all.workers);
+    try t.expectEqual(2048, all.keys);
+    const limited = try kv.countAdaptive(t.io, 8, .{ .range = .{ .start = &keys[203], .end = &keys[1017], .reverse = true } });
+    try t.expectEqual(814, limited.keys);
+    try t.expectEqual(root, kv.snapshot);
+}

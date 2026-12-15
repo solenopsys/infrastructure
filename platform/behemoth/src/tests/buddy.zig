@@ -279,3 +279,119 @@ test "indexed column table, schema and unique keys reopen from the same Buddy ca
     try std.testing.expect(stats.used_index);
     try std.testing.expectEqual(@as(usize, 1), stats.rows_returned);
 }
+
+test "Buddy recovers archived event ids, token consumption and request receipts across restarts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, "/proc/self/fd/{d}/archive.buddy", .{tmp.dir.handle});
+    buf[name.len] = 0;
+    const path = buf[0..name.len :0];
+    const head = db.CatalogHead{ .io = t.io, .dir = tmp.dir };
+    const source = db.Scope{ .tenant = "one", .module = "test", .store = "hot" };
+    const target = db.Scope{ .tenant = "one", .module = "test", .store = "cold" };
+    const move = db.Archive{ .entity = "events", .target_store = "cold", .receipts = "moves", .operation_id = "first", .timestamp = 2, .id = 1, .limit = 2 };
+    const fields = [_]db.Field{ .{ .id = 1, .name = "id", .kind = .int }, .{ .id = 2, .name = "ts", .kind = .int } };
+    for (0..3) |phase| {
+        var file = try buddy.Store.openFile(a, path, 16);
+        defer file.deinit();
+        var store = db.Store.initBacked(a, adapter.backing(&file));
+        defer store.deinit();
+        var cat = if (phase == 0) try db.Catalog.create(&store, head) else try db.Catalog.open(&store, head);
+        if (phase == 0) {
+            for ([_]db.Scope{ source, target }, 0..) |scope, index| {
+                var tx = try cat.begin(scope);
+                defer tx.deinit();
+                var events = try tx.createIndexedTable("events", .{ .table = .{ .partition_width = 1, .layout = if (index == 0) .row else .column }, .primary_key = &.{.{ .field = 1 }} }, &fields);
+                if (index == 0) {
+                    _ = try tx.createKV("moves", .{});
+                    var tokens = try tx.createKV("tokens", .{});
+                    try db.Expiring.put(&tokens, "key", "payload", 11);
+                    try tx.stageKV("tokens", tokens);
+                    try events.putBatch(&.{
+                        .{ .values = &.{ .{ .int = 1 }, .{ .int = 9 } } }, .{ .values = &.{ .{ .int = 2 }, .{ .int = 8 } } }, .{ .values = &.{ .{ .int = 3 }, .{ .int = 8 } } },
+                    });
+                    try tx.stageIndexedTable("events", events);
+                }
+                _ = try tx.commit();
+            }
+            const before = cat.snapshot;
+            const saved = store.backing.?;
+            store.backing.?.flush = struct {
+                fn fail(_: *anyopaque) db.Error!void {
+                    return error.StorageFailure;
+                }
+            }.fail;
+            try t.expectError(error.StorageFailure, move.run(&cat, source));
+            store.backing = saved;
+            try t.expectEqual(before, (try head.read()).?);
+        } else if (phase == 1) {
+            const token = (try db.Expiring.consume(&cat, source, "tokens", a, "key", 10)).?;
+            defer a.free(token);
+            try t.expectEqualStrings("payload", token);
+            try t.expectEqual(2, try move.run(&cat, source));
+        } else {
+            const root = cat.snapshot;
+            try t.expectEqual(2, try move.run(&cat, source));
+            try t.expect(try db.Expiring.consume(&cat, source, "tokens", a, "key", 10) == null);
+            try t.expectEqual(root, cat.snapshot);
+            const source_events = try (try cat.view(source)).indexedTable("events");
+            try t.expect((try source_events.lookupId(&.{.{ .int = 1 }})) != null);
+            const report = db.Report{ .nodes = &.{
+                .{ .scan = .{ .name = "events", .where = &.{.{ .field = 2, .op = .eq, .value = .{ .int = 8 } }} } },
+                .{ .aggregate = .{ .input = 0, .query = .{ .measures = &.{ .{ .operation = .count }, .{ .operation = .sum, .column = .{ .field = 1 } } } } } },
+            } };
+            var result = try report.run(try cat.view(target), a);
+            defer result.deinit();
+            try t.expectEqual(2, result.groups[0].measures[0].count);
+            try t.expectEqual(5, result.groups[0].measures[1].sum.int);
+            const archived = try (try cat.view(target)).indexedTable("events");
+            var parallel = try db.GroupQuery.runParallel(archived, a, t.io, 2, report.nodes[1].aggregate.query);
+            defer parallel.deinit();
+            try t.expectEqual(2, parallel.scan.workers);
+            try t.expectEqual(5, parallel.groups[0].measures[1].sum.int);
+        }
+    }
+}
+
+test "streaming column scan reads over 100 windows using a bounded allocator" {
+    const t = std.testing;
+    const a = t.allocator;
+    var path = "/tmp/behemoth-window-XXXXXX".* ++ [_:0]u8{0};
+    const fd = mkstemp(&path);
+    try t.expect(fd >= 0);
+    _ = close(fd);
+    defer _ = unlink(&path);
+    var file = try buddy.Store.openFile(a, &path, 64);
+    defer file.deinit();
+    const rows = 2048;
+    var root: db.Hash = undefined;
+    {
+        var store = db.Store.initBacked(a, adapter.backing(&file));
+        defer store.deinit();
+        var table = try db.Table.create(&store, .{ .layout = .column, .partition_width = 1 << 24 }, &.{.{ .id = 1, .name = "ts", .kind = .uint }});
+        const entries = try a.alloc(db.Table.Input, rows);
+        defer a.free(entries);
+        const values = try a.alloc(db.Value, rows);
+        defer a.free(values);
+        for (entries, values, 0..) |*row, *v, index| {
+            v.* = .{ .uint = index };
+            row.* = .{ .id = index * 1024, .values = @as(*[1]db.Value, v) };
+        }
+        try table.putBatch(entries);
+        root = table.snapshot;
+    }
+    // Every group has its own manifest and column block of at least 4 KiB.
+    var memory: [128 * 1024]u8 = undefined;
+    try t.expect(rows * 2 * db.min_block_size > memory.len * 100);
+    var fixed = std.heap.FixedBufferAllocator.init(&memory);
+    var store = db.Store.initBacked(fixed.allocator(), adapter.backing(&file));
+    defer store.deinit();
+    const table = try db.Table.open(&store, root);
+    const total = try table.summarize(.{}, &.{}, 1);
+    try t.expectEqual(rows, total.count);
+    try t.expectEqual(rows * (rows - 1) / 2, total.sum.?.uint);
+    try t.expectEqual(0, store.stats().blocks);
+}

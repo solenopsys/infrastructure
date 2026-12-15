@@ -230,7 +230,12 @@ pub const Table = struct {
         where: []const Predicate,
         field: ?u32,
     ) Error!ParallelSummary {
-        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field);
+        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, false);
+    }
+
+    /// Plan over independent block subtrees irrespective of the stored shard count.
+    pub fn summarizeAdaptive(self: Table, io: std.Io, max_workers: u32, ids: Range, where: []const Predicate, field: ?u32) Error!ParallelSummary {
+        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, true);
     }
 };
 
@@ -285,4 +290,16 @@ fn writeColumns(comptime RowType: type, store: *Store, definition: Hash, fields:
         start = end;
     }
     return tree.setBatch(store, temp, root, changes.items);
+}
+
+test "empty adaptive scan preserves snapshot and validates selected field" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    const table = try Table.create(&store, .{ .partition_width = 5, .shards = 1 }, &.{.{ .id = 1, .name = "amount", .kind = .int }});
+    try t.expectError(error.UnknownField, table.summarizeAdaptive(t.io, 4, .{}, &.{}, 42));
+    const out = try table.summarizeAdaptive(t.io, 4, .{}, &.{}, 1);
+    try t.expectEqual(0, out.workers);
+    try t.expectEqual(0, out.summary.count);
+    try t.expect(out.summary.sum == null);
 }

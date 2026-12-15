@@ -328,3 +328,12 @@ pub fn storeRow(store: *blocks.Store, temp: Allocator, hash: blocks.Hash, layout
     @memcpy(entry[32..], reference);
     return entry;
 }
+
+test "schema values retain binary and signed numeric representation" {
+    var raw: [8]u8 = undefined;
+    const negative = Value{ .int = std.math.minInt(i64) };
+    writeFixed(negative, &raw);
+    try std.testing.expect(negative.eql(try decode(.int, &raw)));
+    try std.testing.expectError(error.BadFormat, decode(.int, raw[0..7]));
+    try std.testing.expect(!(Value{ .text = "x" }).eql(.{ .bytes = "x" }));
+}

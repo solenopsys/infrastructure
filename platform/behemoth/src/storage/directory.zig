@@ -26,3 +26,13 @@ pub fn readHash(bytes: []const u8) Error!Hash {
     if (bytes.len != @sizeOf(Hash)) return error.BadFormat;
     return bytes[0..@sizeOf(Hash)].*;
 }
+
+test "directory keys are ordered and reject incorrect lengths" {
+    const t = std.testing;
+    const a = keyFor(255);
+    const b = keyFor(256);
+    try t.expectEqual(.lt, std.mem.order(u8, &a, &b));
+    try t.expectEqual(256, try readKey(&b));
+    try t.expectError(error.BadFormat, readKey(b[0..7]));
+    try t.expectError(error.BadFormat, readHash(&a));
+}

@@ -160,3 +160,13 @@ fn appendText(temp: Allocator, out: *format.Bytes, text: []const u8) Error!void 
     try format.append(u32, out, temp, try format.length(text.len));
     try out.appendSlice(temp, text);
 }
+
+test "JSON index extraction handles missing paths and preserves numeric values" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const col = Column{ .field = 1, .json_path = "a.b" };
+    try t.expectEqual(.null_value, try col.cell(arena.allocator(), .{ .text = "{}" }));
+    try t.expectEqual(3, (try col.cell(arena.allocator(), .{ .text = "{\"a\":{\"b\":3}}" })).int);
+    try t.expectError(error.InvalidValue, col.cell(arena.allocator(), .{ .text = "{" }));
+}

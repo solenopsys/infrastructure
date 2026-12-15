@@ -1,3 +1,4 @@
+const zones = @import("bounds.zig");
 const std = @import("std");
 const blocks = @import("../storage/blocks.zig");
 const format = @import("../storage/format.zig");
@@ -91,6 +92,7 @@ pub const Reader = struct {
     fields: []const schema.Field,
     occupancy: Occupancy,
     refs: []const ?Hash,
+    bounds: []const ?zones.Bounds,
     opened: []?OpenedColumn,
     row_count: usize,
 
@@ -107,10 +109,20 @@ pub const Reader = struct {
         const refs = try temp.alloc(?Hash, fields.len);
         const same_definition = std.mem.eql(u8, &stored_definition, &definition);
         const old = if (same_definition) null else try schema.load(store, temp, stored_definition);
-        if (data.remaining.len != (if (old) |layout| layout.fields.len else fields.len) * @sizeOf(Hash)) return error.BadFormat;
+        const nfields = if (old) |layout| layout.fields.len else fields.len;
+        const hashes = try data.take(nfields * @sizeOf(Hash));
+        const bounds = try temp.alloc(?zones.Bounds, fields.len);
+        @memset(bounds, null);
+        const has_bounds = data.remaining.len > 0;
+        if (has_bounds) {
+            if (!std.mem.eql(u8, try data.take(zones.magic.len), zones.magic) or data.remaining.len != nfields * zones.width) return error.BadFormat;
+        }
         for (fields, refs, 0..) |field, *ref, i| {
             const index = if (old) |layout| layout.find(field.id) else i;
-            ref.* = if (index) |n| data.remaining[n * 32 ..][0..32].* else null;
+            ref.* = if (index) |n| hashes[n * 32 ..][0..32].* else null;
+            if (has_bounds) if (index) |n| {
+                bounds[i] = try zones.Bounds.decode(data.remaining[n * zones.width ..][0..zones.width]);
+            };
         }
         const opened = try temp.alloc(?OpenedColumn, fields.len);
         @memset(opened, null);
@@ -121,6 +133,7 @@ pub const Reader = struct {
             .fields = fields,
             .occupancy = occupancy,
             .refs = refs,
+            .bounds = bounds,
             .opened = opened,
             .row_count = count,
         };
@@ -186,6 +199,7 @@ pub fn putBatch(
     var manifest: format.Bytes = .empty;
     try manifest.appendSlice(temp, &definition);
     for (new_mask.words) |word| try format.append(u64, &manifest, temp, word);
+    const ranges = try temp.alloc([zones.width]u8, fields.len);
     var field_buffer = std.heap.ArenaAllocator.init(store.allocator);
     defer field_buffer.deinit();
     for (fields, 0..) |field, field_index| {
@@ -208,8 +222,51 @@ pub fn putBatch(
             }
             used += 1;
         }
+        zones.Bounds.encode(&ranges[field_index], values[0..used]);
         const hash = try column.saveColumn(store, store.allocator, field.kind, values[0..used]);
         try manifest.appendSlice(temp, &hash);
     }
+    try manifest.appendSlice(temp, zones.magic);
+    try manifest.appendSlice(temp, std.mem.sliceAsBytes(ranges));
     return try store.putObject(.partition_column_group, manifest.items);
+}
+
+test "legacy manifest without bounds remains readable across schema extension" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var temp = std.heap.ArenaAllocator.init(t.allocator);
+    defer temp.deinit();
+    const a = temp.allocator();
+    const fields = [_]schema.Field{ .{ .id = 5, .name = "ts", .kind = .int }, .{ .id = 6, .name = "later", .kind = .uint, .nullable = true } };
+    const def = try schema.save(&store, a, fields[0..1], null);
+    const new_def = try schema.save(&store, a, &fields, def);
+    const hash = try column.saveColumn(&store, t.allocator, .int, &.{.{ .int = -99 }});
+    var bytes: format.Bytes = .empty;
+    try bytes.appendSlice(a, &def);
+    var mask = Occupancy{};
+    mask.set(1023);
+    for (mask.words) |word| try format.append(u64, &bytes, a, word);
+    try bytes.appendSlice(a, &hash);
+    const original = try store.putObject(.partition_column_group, bytes.items);
+    var reader = try Reader.open(&store, a, original, new_def, &fields);
+    defer reader.close();
+    try t.expect(reader.bounds[0] == null);
+    try t.expectEqual(-99, (try reader.get(0, 0)).int);
+    try t.expectEqual(.null_value, try reader.get(1, 0));
+    try bytes.appendSlice(a, "BHZ1");
+    try t.expectError(error.BadFormat, Reader.open(&store, a, try store.putObject(.partition_column_group, bytes.items), new_def, &fields));
+}
+
+test "sparse column iteration retains dense position across bitmap words" {
+    const t = std.testing;
+    var mask = Occupancy{};
+    for ([_]Slot{ 0, 63, 64, 65, 1023 }) |slot| mask.set(slot);
+    mask.clear(64);
+    var it = Iterator.init(mask, 64);
+    const first = it.next().?;
+    try t.expectEqual(65, first.slot);
+    try t.expectEqual(2, first.index);
+    try t.expectEqual(1023, it.next().?.slot);
+    try t.expect(it.next() == null);
 }

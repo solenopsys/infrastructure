@@ -62,3 +62,18 @@ fn equal(a: ?Hash, b: ?Hash) bool {
     }
     return b == null;
 }
+
+test "catalog head compares expected generation before replacing durable root" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{ .iterate = true });
+    defer dir.cleanup();
+    const head = Head{ .dir = dir.dir, .io = t.io };
+    try t.expect(try head.read() == null);
+    const a: Hash = @splat(1);
+    const b: Hash = @splat(2);
+    try head.publish(null, a);
+    try t.expectError(error.Conflict, head.publish(null, b));
+    try t.expectEqual(a, (try head.read()).?);
+    try head.publish(a, b);
+    try t.expectEqual(b, (try head.read()).?);
+}

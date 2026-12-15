@@ -84,6 +84,18 @@ pub const KV = struct {
         try self.putBatch(&.{.{ .key = key, .value = value }});
     }
 
+    /// Compare against this snapshot. Null denotes absence, including for
+    /// insert-if-absent. Concurrent writers must also commit a catalog transaction.
+    pub fn compareExchange(self: *KV, key: []const u8, expected: ?[]const u8, replacement: ?[]const u8) Error!bool {
+        const a = self.store.allocator;
+        const current = try self.get(a, key);
+        defer if (current) |bytes| a.free(bytes);
+        if ((current == null) != (expected == null)) return false;
+        if (current) |bytes| if (!std.mem.eql(u8, bytes, expected.?)) return false;
+        if (replacement) |value| try self.put(key, value) else if (current != null) _ = try self.delete(key);
+        return true;
+    }
+
     /// Upserts an unordered batch. Each key may appear once in the batch.
     pub fn putBatch(self: *KV, entries: []const Input) Error!void {
         return self.changeBatch(Input, entries);
@@ -242,6 +254,14 @@ pub const KV = struct {
     /// Counts matching keys on local shard workers. Writes to this Store stay
     /// outside the query lifetime.
     pub fn countParallel(self: KV, io: std.Io, max_workers: u32, selection: Selection) Error!Stats {
+        return self.countKeys(io, max_workers, selection, false);
+    }
+
+    pub fn countAdaptive(self: KV, io: std.Io, max_workers: u32, selection: Selection) Error!Stats {
+        return self.countKeys(io, max_workers, selection, true);
+    }
+
+    fn countKeys(self: KV, io: std.Io, max_workers: u32, selection: Selection, adaptive: bool) Error!Stats {
         if (max_workers == 0) return error.InvalidQuery;
         var file = self.store.fileSession();
         defer if (file) |*session| session.deinit();
@@ -251,13 +271,14 @@ pub const KV = struct {
         const temp = arena.allocator();
         const keys = try select(temp, selection);
         const bounds = Bounds.init(self.partitioning, keys) orelse return .{};
-        const jobs = try shards.plan(storage, temp, self.state.root, self.state.shards, bounds.view());
+        const initial = try shards.plan(storage, temp, self.state.root, self.state.shards, bounds.view());
+        const jobs = if (adaptive) try shards.adapt(storage, temp, initial, max_workers, keys, false) else initial;
         const counts = try temp.alloc(usize, jobs.len);
         const work: Counter = .{ .keys = keys, .counts = counts };
         const workers = try shards.execute(self.store, temp, io, max_workers, jobs, work, Counter.run);
         var total: usize = 0;
         for (counts) |count| total += count;
-        return .{ .partitions = jobs.len, .keys = total, .workers = workers };
+        return .{ .partitions = initial.len, .keys = total, .workers = workers };
     }
 };
 
@@ -355,3 +376,18 @@ const Counter = struct {
         work.counts[index] = try tree.countRange(store, job.root, work.keys);
     }
 };
+
+test "compare exchange distinguishes empty, absent and binary values" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var kv = try KV.create(&store, .{});
+    try t.expect(try kv.compareExchange("k", null, ""));
+    const before = kv.snapshot;
+    try t.expect(!try kv.compareExchange("k", null, "wrong"));
+    try t.expectEqual(before, kv.snapshot);
+    try t.expect(try kv.compareExchange("k", "", "a\x00b"));
+    try t.expect(!try kv.compareExchange("k", "a", null));
+    try t.expect(try kv.compareExchange("k", "a\x00b", null));
+    try t.expect(try kv.get(t.allocator, "k") == null);
+}

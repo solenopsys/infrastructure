@@ -28,3 +28,17 @@ pub fn putUnique(index: *KV, allocator: std.mem.Allocator, fields: []const tuple
     }
     try index.put(encoded, primary_key);
 }
+
+test "nonunique suffix keeps identical fields adjacent and separates primary keys" {
+    const t = std.testing;
+    const fields = [_]tuple.Part{.{ .text = "a\x00b" }};
+    const prefix = try key(t.allocator, .unique, &fields, "1");
+    defer t.allocator.free(prefix);
+    const first = try key(t.allocator, .non_unique, &fields, "1");
+    defer t.allocator.free(first);
+    const second = try key(t.allocator, .non_unique, &fields, "2");
+    defer t.allocator.free(second);
+    try t.expect(std.mem.startsWith(u8, first, prefix));
+    try t.expect(std.mem.startsWith(u8, second, prefix));
+    try t.expectEqual(.lt, std.mem.order(u8, first, second));
+}

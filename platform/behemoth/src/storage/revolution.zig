@@ -120,3 +120,18 @@ pub const Volume = struct {
         self.device.flush(self.device.context) catch return error.StorageFailure;
     }
 };
+
+test "volume accepts only checksummed heads with an aligned tail" {
+    const t = std.testing;
+    var bytes: [page]u8 = @splat(0);
+    @memcpy(bytes[0..8], Volume.magic);
+    std.mem.writeInt(u64, bytes[8..16], 1, .little);
+    std.mem.writeInt(u64, bytes[24..32], 2 * page, .little);
+    Sha256.hash(bytes[0..64], bytes[64..96], .{});
+    try t.expectEqual(1, Volume.decode(&bytes).?.generation);
+    bytes[32] ^= 1;
+    try t.expect(Volume.decode(&bytes) == null);
+    bytes[24] += 1;
+    Sha256.hash(bytes[0..64], bytes[64..96], .{});
+    try t.expect(Volume.decode(&bytes) == null);
+}

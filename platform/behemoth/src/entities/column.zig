@@ -169,3 +169,9 @@ pub fn change(
     }
     return try store.putObject(.column_group, manifest.items);
 }
+
+test "column slot rank counts occupied positions strictly below the slot" {
+    const mask = bit(0) | bit(1) | bit(63);
+    try std.testing.expectEqual(0, rank(mask, 0));
+    try std.testing.expectEqual(2, rank(mask, 63));
+}

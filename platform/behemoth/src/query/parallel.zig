@@ -24,6 +24,7 @@ pub fn summarize(
     ids: partitions.Range,
     where: []const query.Predicate,
     field: ?u32,
+    adaptive: bool,
 ) Error!Summary {
     if (max_workers == 0) return error.InvalidQuery;
     var file = source.fileSession();
@@ -40,7 +41,10 @@ pub fn summarize(
     } else 0;
     const filters = try query.Filter.bindAll(temp, layout, where);
     const bounds = partitions.Bounds.init(ids, state.partition_width) orelse return .{};
-    const jobs = try shards.plan(storage, temp, state.directory, state.shards, bounds.partitions.view());
+    const initial = try shards.plan(storage, temp, state.directory, state.shards, bounds.partitions.view());
+    const column = state.layout == .column;
+    const group_bounds = partitions.Bounds.init(ids, @import("../entities/column_group.zig").size) orelse return .{};
+    const jobs = if (adaptive) try shards.adapt(storage, temp, initial, max_workers, if (column) group_bounds.partitions.view() else bounds.rows.view(), column) else initial;
     const results = try temp.alloc(Partial, jobs.len);
     const context: Work = .{
         .state = state,
@@ -54,10 +58,11 @@ pub fn summarize(
     var result: Summary = .{ .workers = workers };
     for (results) |partial| {
         result.summary.merge(partial.summary);
-        result.stats.partitions += partial.stats.partitions;
+        result.stats.groups_pruned += partial.stats.groups_pruned;
         result.stats.rows_examined += partial.stats.rows_examined;
         result.stats.rows_returned += partial.stats.rows_returned;
     }
+    result.stats.partitions = initial.len;
     return result;
 }
 
@@ -89,8 +94,15 @@ const Work = struct {
             .context = &result.summary,
             .visitor = query.Summary.visit,
         };
-        _ = try cursor.runPartition(job.target, job.root);
+        if (job.group) |g| try cursor.runGroup(job.target, g, job.root) else _ = try cursor.runPartition(job.target, job.root);
         result.stats = cursor.stats;
         work.results[index] = result;
     }
 };
+
+test "parallel work rejects zero worker budget before loading any blocks" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const state = State{ .layout = .column, .definition = @splat(0), .directory = null, .partition_width = 1, .shards = 1 };
+    try std.testing.expectError(error.InvalidQuery, summarize(&store, state, std.testing.io, 0, .{}, &.{}, null, true));
+}

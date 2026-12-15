@@ -209,3 +209,11 @@ const Visibility = struct {
         return true;
     }
 };
+
+test "order candidates break equal timestamps by stable id" {
+    const a = Candidate{ .id = "a", .updated_at = 10, .bytes = &.{} };
+    var b = Candidate{ .id = "b", .updated_at = 10, .bytes = &.{} };
+    try std.testing.expect(Candidate.before({}, a, b));
+    b.updated_at = 11;
+    try std.testing.expect(Candidate.before({}, b, a));
+}

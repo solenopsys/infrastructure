@@ -47,3 +47,11 @@ pub fn tag(comptime T: type, value: u8) Error!T {
     }
     return error.BadFormat;
 }
+
+test "truncated reads leave the cursor untouched and trailing bytes are rejected" {
+    var r = Reader{ .remaining = "\x01\x02" };
+    try std.testing.expectError(error.BadFormat, r.int(u32));
+    try std.testing.expectError(error.BadFormat, r.done());
+    try std.testing.expectEqual(513, try r.int(u16));
+    try r.done();
+}

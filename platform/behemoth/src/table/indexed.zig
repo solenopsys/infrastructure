@@ -45,6 +45,7 @@ pub const IndexedTable = struct {
     pub const IndexDefinition = indexing.Definition;
     pub const IndexConfig = indexing.Config;
     pub const Query = query.Query;
+    pub const Filter = query.Filter;
     pub const Predicate = query.Predicate;
     pub const ScanStats = query.Stats;
     pub const Visitor = Table.Visitor;
@@ -56,7 +57,10 @@ pub const IndexedTable = struct {
         indexes: []const IndexConfig = &.{},
     };
     pub const Conflict = enum { update, ignore, fail };
+    pub const MergeRule = @import("merge.zig").Rule;
     pub const Input = struct {
+        /// Omitted fields retain their previous values on conflict.
+        rules: []const MergeRule = &.{},
         values: []const Value,
         on_conflict: Conflict = .update,
         conflict_index: ?[]const u8 = null,
@@ -208,6 +212,31 @@ pub const IndexedTable = struct {
         return query.scan(self, request, context, visitor);
     }
 
+    /// Patch the first ordered match on a private snapshot. Publish via the
+    /// enclosing catalog transaction before exposing the returned row.
+    pub fn patchFirst(self: *IndexedTable, allocator: Allocator, request: Query, cells: []const Cell) Error!?Row {
+        if (request.distinct or request.total_count or request.offset != 0 or request.limit != null or cells.len == 0) return error.InvalidQuery;
+        const First = struct {
+            id: ?u64 = null,
+            fn visit(raw: ?*anyopaque, _: Table.Route, id: u64, _: []const Value) Error!bool {
+                const first: *@This() = @ptrCast(@alignCast(raw.?));
+                first.id = id;
+                return false;
+            }
+        };
+        var found = First{};
+        var q = request;
+        q.limit = 1;
+        q.select = &.{};
+        _ = try self.scan(q, &found, First.visit);
+        const key = RowKey{ .internal = found.id orelse return null };
+        var updated = self.*;
+        try updated.applyBatch(&.{.{ .patch = .{ .key = key, .cells = cells } }}, null);
+        const result = (try updated.get(allocator, key, request.select)) orelse return error.BadFormat;
+        self.* = updated;
+        return result;
+    }
+
     pub fn deleteWhere(self: *IndexedTable, request: Query) Error!usize {
         return self.writeWhere(request, null);
     }
@@ -346,6 +375,11 @@ pub const IndexedTable = struct {
                 .patch => |patch| try resolveRowKey(state, layout, temp, storage, primary, patch.key, original_next),
                 .put => |input| blk: {
                     try schema.validate(layout, input.values);
+                    if (input.rules.len > 0 and (input.merge != null or input.on_conflict != .update)) return error.InvalidQuery;
+                    for (input.rules, 0..) |rule, j| {
+                        if (layout.find(rule.field) == null) return error.UnknownField;
+                        for (input.rules[0..j]) |other| if (other.field == rule.field) return error.InvalidQuery;
+                    }
                     const index = if (input.conflict_index) |name|
                         findUnique(state.indexes, name) orelse return error.InvalidQuery
                     else if (primary_index != null) @as(usize, 0) else break :blk null;
@@ -397,6 +431,14 @@ pub const IndexedTable = struct {
                     .put => |input| if (input.merge) |merge| {
                         const updated = try temp.dupe(Value, prior);
                         try merge.apply(merge.context, prior, input.values, updated);
+                        try schema.validate(layout, updated);
+                        values = updated;
+                    } else if (input.rules.len > 0) {
+                        const updated = try temp.dupe(Value, prior);
+                        for (input.rules) |rule| {
+                            const pos = layout.find(rule.field).?;
+                            updated[pos] = try rule.evaluate(prior[pos], input.values[pos]);
+                        }
                         try schema.validate(layout, updated);
                         values = updated;
                     },
@@ -578,3 +620,14 @@ const Backfill = struct {
         self.keys = .empty;
     }
 };
+
+test "patchFirst rejects ambiguous pagination and missing cells before touching the table" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var table = try IndexedTable.create(&store, .{ .table = .{ .partition_width = 1 } }, &.{.{ .id = 1, .name = "n", .kind = .int }});
+    const patch = [_]IndexedTable.Cell{.{ .field = 1, .value = .{ .int = 1 } }};
+    try t.expectError(error.InvalidQuery, table.patchFirst(t.allocator, .{ .offset = 1 }, &patch));
+    try t.expectError(error.InvalidQuery, table.patchFirst(t.allocator, .{}, &.{}));
+    try t.expect(try table.patchFirst(t.allocator, .{}, &patch) == null);
+}

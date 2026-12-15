@@ -250,3 +250,15 @@ pub const Store = struct {
         return self.readRef(allocator, try self.payload(kind, address));
     }
 };
+
+test "borrowed lease remains available after release and absent hash is explicit" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    const h = try store.put(.leaf, "hello");
+    const ref = try store.lease(h);
+    try t.expect(ref.owned == null);
+    ref.release(t.allocator);
+    try t.expectEqualStrings("hello", (try store.view(h)).payload);
+    try t.expectError(error.MissingBlock, store.lease(@splat(0)));
+}

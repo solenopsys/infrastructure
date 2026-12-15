@@ -80,3 +80,14 @@ fn appendString(bytes: *format.Bytes, allocator: Allocator, value: []const u8) E
     try bytes.appendSlice(allocator, rest);
     try bytes.appendSlice(allocator, &.{ 0, 0 });
 }
+
+test "descending tuple encoding reverses signed order" {
+    const t = std.testing;
+    var a: format.Bytes = .empty;
+    defer a.deinit(t.allocator);
+    var b: format.Bytes = .empty;
+    defer b.deinit(t.allocator);
+    try appendPart(&a, t.allocator, .{ .signed = -1 }, true);
+    try appendPart(&b, t.allocator, .{ .signed = 0 }, true);
+    try t.expectEqual(.gt, std.mem.order(u8, a.items, b.items));
+}

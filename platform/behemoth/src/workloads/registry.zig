@@ -52,3 +52,17 @@ const Replacement = struct {
         return true;
     }
 };
+
+test "replacement only drops missing module keys" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var replacement = Replacement{ .allocator = arena.allocator() };
+    try replacement.new_keys.put(arena.allocator(), "kept", {});
+    const route = KV.Route{ .partition = 0, .shard = 0 };
+    _ = try Replacement.dropMissing(&replacement, route, "kept", "v");
+    _ = try Replacement.dropMissing(&replacement, route, "expired", "v");
+    try t.expectEqual(1, replacement.changes.items.len);
+    try t.expectEqualStrings("expired", replacement.changes.items[0].key);
+    try t.expect(replacement.changes.items[0].value == null);
+}

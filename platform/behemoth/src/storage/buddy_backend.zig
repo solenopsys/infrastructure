@@ -37,3 +37,20 @@ fn flush(context: *anyopaque) db.Error!void {
     const store: *buddy.Store = @ptrCast(@alignCast(context));
     store.flush() catch return error.StorageFailure;
 }
+
+test "Buddy backing distinguishes a missing address and verifies the requested hash" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const name = try std.fmt.bufPrint(buf[0 .. buf.len - 1], "/proc/self/fd/{d}/adapter.buddy", .{tmp.dir.handle});
+    buf[name.len] = 0;
+    const path = buf[0..name.len :0];
+    var file = try buddy.Store.openFile(t.allocator, path, 16);
+    defer file.deinit();
+    const api = backing(&file);
+    const absent: db.Hash = @splat(0);
+    try t.expect(try api.read(api.context, t.allocator, absent) == null);
+    const block: [4096]u8 = @splat(1);
+    try t.expectError(error.BadFormat, api.write_many(api.context, &.{&block}, &.{absent}));
+}

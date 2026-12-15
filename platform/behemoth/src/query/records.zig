@@ -26,7 +26,69 @@ pub const Predicate = struct {
     }
 };
 
+/// Boolean expression over predicates. Null checks are explicit. NOT negates
+/// the boolean result, including a failed comparison against an absent field.
+pub const Filter = union(enum) {
+    predicate: Predicate,
+    all: []const Filter,
+    any: []const Filter,
+    negate: *const Filter,
+};
+
+const Condition = union(enum) {
+    predicate: BoundPredicate,
+    all: []const Condition,
+    any: []const Condition,
+    negate: *const Condition,
+
+    fn bind(binder: *Binder, node: Filter, depth: usize) Error!Condition {
+        if (depth == 64) return error.InvalidQuery;
+        switch (node) {
+            .predicate => |p| return .{ .predicate = (try binder.bindPredicates(&.{p}))[0] },
+            .negate => |child| {
+                const result = try binder.temp.create(Condition);
+                result.* = try bind(binder, child.*, depth + 1);
+                return .{ .negate = result };
+            },
+            .all, .any => {
+                const children = if (node == .all) node.all else node.any;
+                const result = try binder.temp.alloc(Condition, children.len);
+                for (children, result) |child, *out| out.* = try bind(binder, child, depth + 1);
+                return if (node == .all) .{ .all = result } else .{ .any = result };
+            },
+        }
+    }
+    fn evaluate(self: Condition, temp: Allocator, row: []const Value) Error!bool {
+        switch (self) {
+            .predicate => |b| return matchesCell(temp, b.condition, row[b.position]),
+            .negate => |child| return !try child.evaluate(temp, row),
+            .all => |children| {
+                for (children) |child| if (!try child.evaluate(temp, row)) return false;
+                return true;
+            },
+            .any => |children| {
+                for (children) |child| if (try child.evaluate(temp, row)) return true;
+                return false;
+            },
+        }
+    }
+};
+
+test "nested conditions short circuit and recursive object graphs are bounded" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var binder = Binder{ .temp = arena.allocator(), .layout = .{ .fields = &.{}, .offsets = &.{}, .row_header = 0, .previous = null } };
+    var loop: Filter = undefined;
+    loop = .{ .negate = &loop };
+    try t.expectError(error.InvalidQuery, Condition.bind(&binder, loop, 0));
+    const truth = Condition{ .all = &.{} };
+    const invalid = Condition{ .predicate = .{ .position = 0, .condition = .{ .field = 1, .op = .is_null } } };
+    try t.expect(try (Condition{ .any = &.{ truth, invalid } }).evaluate(t.allocator, &.{}));
+}
+
 pub const Query = struct {
+    filter: ?Filter = null,
     ids: Table.Range = .{},
     where: []const Predicate = &.{},
     /// At least one listed conjunction must match, in addition to where.
@@ -40,9 +102,11 @@ pub const Query = struct {
 };
 
 pub const Stats = struct {
+    workers: usize = 0,
     used_index: bool = false,
     index_partitions: usize = 0,
     table_partitions: usize = 0,
+    groups_pruned: usize = 0,
     index_entries: usize = 0,
     rows_examined: usize = 0,
     rows_returned: usize = 0,
@@ -51,7 +115,7 @@ pub const Stats = struct {
     sort_buffer_peak: usize = 0,
 };
 
-const Binder = struct {
+pub const Binder = struct {
     temp: Allocator,
     layout: schema.Layout,
     fields: std.ArrayList(u32) = .empty,
@@ -74,7 +138,7 @@ const Binder = struct {
         return pos;
     }
 
-    fn bindPredicates(self: *Binder, conditions: []const Predicate) Error![]BoundPredicate {
+    pub fn bindPredicates(self: *Binder, conditions: []const Predicate) Error![]BoundPredicate {
         const filters = try self.temp.alloc(BoundPredicate, conditions.len);
         for (filters, conditions) |*out, condition| {
             const pos = try self.bindColumn(condition.column());
@@ -93,7 +157,7 @@ const Binder = struct {
     }
 };
 
-const BoundPredicate = struct { condition: Predicate, position: usize };
+pub const BoundPredicate = struct { condition: Predicate, position: usize };
 const BoundOrder = struct { column: indexing.Column, position: usize };
 
 const Plan = struct {
@@ -258,6 +322,10 @@ fn tightenEnd(range: *KV.Range, end: []const u8) void {
 }
 
 pub fn scan(table: indexed.IndexedTable, request: Query, context: ?*anyopaque, visitor: Table.Visitor) Error!Stats {
+    return scanJob(table, request, context, visitor, null);
+}
+
+pub fn scanJob(table: indexed.IndexedTable, request: Query, context: ?*anyopaque, visitor: Table.Visitor, job: ?@import("shards.zig").Job) Error!Stats {
     var file = table.store.fileSession();
     defer if (file) |*session| session.deinit();
     const storage = if (file) |*session| session else table.store;
@@ -270,6 +338,7 @@ pub fn scan(table: indexed.IndexedTable, request: Query, context: ?*anyopaque, v
     const selected = try schema.selectFields(temp, layout, request.select);
     const projection = try temp.alloc(usize, selected.len);
     for (selected, projection) |pos, *target| target.* = try binder.bind(layout.fields[pos].id);
+    const filter = if (request.filter) |node| try Condition.bind(&binder, node, 0) else null;
     const all = try binder.bindPredicates(request.where);
     const any = try temp.alloc([]BoundPredicate, request.any_of.len);
     for (any, request.any_of) |*out, conditions| out.* = try binder.bindPredicates(conditions);
@@ -278,6 +347,7 @@ pub fn scan(table: indexed.IndexedTable, request: Query, context: ?*anyopaque, v
 
     var plan: ?Plan = null;
     for (state.indexes) |idx| {
+        if (job != null) break;
         const candidate = (try indexPlan(temp, idx, request)) orelse continue;
         if (plan == null or candidate.score > plan.?.score) plan = candidate;
     }
@@ -293,6 +363,7 @@ pub fn scan(table: indexed.IndexedTable, request: Query, context: ?*anyopaque, v
         .temp = temp,
         .scratch = &row_scratch,
         .request = request,
+        .filter = filter,
         .all = all,
         .any = any,
         .sort = request.order_by.len != 0 and (plan == null or !plan.?.ordered),
@@ -318,7 +389,23 @@ pub fn scan(table: indexed.IndexedTable, request: Query, context: ?*anyopaque, v
         }
         cursor.stats.table_partitions = cursor.visited.count();
     } else {
-        const result = try state.rows.scan(.{ .ids = request.ids, .select = binder.fields.items }, &cursor, Cursor.visitRow);
+        // Only push conjunctions with identical comparison semantics.
+        var pushed: std.ArrayList(Table.Predicate) = .empty;
+        if (state.rows.state.layout == .column) for (request.where) |p| {
+            if (p.json_path.len != 0 or (p.value != .int and p.value != .uint)) continue;
+            const op: Table.Predicate.Op = switch (p.op) {
+                .eq => .eq,
+                .ne => .ne,
+                .lt => .lt,
+                .le => .le,
+                .gt => .gt,
+                .ge => .ge,
+                else => continue,
+            };
+            try pushed.append(temp, .{ .field = p.field, .operand = p.value, .op = op });
+        };
+        const result = try @import("scan.zig").scanJob(state.rows.store, state.rows.state, .{ .ids = request.ids, .select = binder.fields.items, .where = pushed.items }, &cursor, Cursor.visitRow, job);
+        cursor.stats.groups_pruned = result.groups_pruned;
         cursor.stats.table_partitions = result.partitions;
     }
     if (cursor.sort) try cursor.finishSorted();
@@ -362,6 +449,7 @@ const Cursor = struct {
     temp: Allocator,
     scratch: *std.heap.ArenaAllocator,
     request: Query,
+    filter: ?Condition,
     all: []const BoundPredicate,
     any: []const []BoundPredicate,
     sort: bool,
@@ -402,6 +490,7 @@ const Cursor = struct {
         const temp = self.scratch.allocator();
         self.stats.rows_examined += 1;
         if (!try matchesAll(temp, self.all, row)) return true;
+        if (self.filter) |condition| if (!try condition.evaluate(temp, row)) return true;
         if (self.any.len != 0) {
             for (self.any) |group| {
                 if (try matchesAll(temp, group, row)) break;

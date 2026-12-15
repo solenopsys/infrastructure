@@ -46,6 +46,17 @@ pub fn build(b: *std.Build) void {
     const run_records = b.addRunArtifact(b.addExecutable(.{ .name = "bench-records", .root_module = records_benchmark }));
     b.step("bench-records", "Load one million indexed records in each format and run a page and grouped query").dependOn(&run_records.step);
 
+    if (b.option([]const u8, "revolution-abi-dir", "Path to Revolution ABI for disk volume tests")) |directory| {
+        const abi = b.createModule(.{ .root_source_file = .{ .cwd_relative = b.pathResolve(&.{ directory, "root.zig" }) } });
+        const volume = b.createModule(.{
+            .root_source_file = b.path("src/storage/revolution.zig"),
+            .target = module.resolved_target.?,
+            .optimize = module.optimize.?,
+            .imports = &.{ .{ .name = "behemoth", .module = module }, .{ .name = "revolution-abi", .module = abi } },
+        });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = volume })).step);
+    }
+
     if (b.option([]const u8, "buddy-dir", "Path to the Buddy project for file-backed tests")) |directory| {
         const buddy = b.createModule(.{
             .root_source_file = .{ .cwd_relative = b.pathResolve(&.{ directory, "src/root.zig" }) },
@@ -55,11 +66,15 @@ pub fn build(b: *std.Build) void {
         });
         const adapter = b.addModule("behemoth_buddy", .{
             .root_source_file = b.path("src/storage/buddy_backend.zig"),
+            .target = module.resolved_target.?,
+            .optimize = module.optimize.?,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "behemoth", .module = module },
                 .{ .name = "buddy", .module = buddy },
             },
         });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = adapter })).step);
         const integration = b.createModule(.{
             .root_source_file = b.path("src/tests/buddy.zig"),
             .target = module.resolved_target.?,

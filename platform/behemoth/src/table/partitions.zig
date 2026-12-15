@@ -90,3 +90,13 @@ pub const Bounds = struct {
         };
     }
 };
+
+test "half open ranges stop at a partition boundary and support maximum key" {
+    const t = @import("std").testing;
+    const range = Bounds.init(.{ .start = 9, .end = 20 }, 10).?;
+    try t.expectEqual(0, try directory.readKey(range.partitions.view().start.?));
+    try t.expectEqual(2, try directory.readKey(range.partitions.view().end.?));
+    try t.expect(Bounds.init(.{ .start = 3, .end = 3 }, 10) == null);
+    const last = Bounds.init(.{ .start = @import("std").math.maxInt(u64) }, 1).?;
+    try t.expect(last.partitions.end == null);
+}

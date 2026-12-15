@@ -111,3 +111,15 @@ pub const State = struct {
         return .{ .partitioning = partitioning, .shards = shards, .root = root };
     }
 };
+
+test "ordered split points assign exact key to right side and exclusive end to left" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    try t.expectError(error.InvalidPartitioning, Partitioning.save(&store, &.{ "z", "z" }));
+    const p = try Partitioning.load(&store, try Partitioning.save(&store, &.{ "b", "d" }));
+    try t.expectEqual(0, p.partition("a"));
+    try t.expectEqual(1, p.partition("b"));
+    try t.expectEqual(2, p.upperPartition("d"));
+    try t.expectEqual(3, p.upperPartition("e"));
+}

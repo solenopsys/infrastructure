@@ -428,3 +428,54 @@ fn mergeBatch(store: *Store, temp: Allocator, page: Page, edits: []const Edit) E
     }
     return writePages(store, temp, .branch, entries.items);
 }
+
+/// Visit one level only, without loading any descendant blocks. Returns
+/// false for an indivisible data leaf. In a column directory the leaf
+/// entries point to independent groups and can be split one step further.
+pub fn splitPage(store: *Store, root: Hash, range: Range, column_directory: bool, context: ?*anyopaque, visitor: *const fn (?*anyopaque, Hash, ?u64) Error!void) Error!bool {
+    const page_ref = try store.lease(root);
+    defer page_ref.release(store.allocator);
+    const page = try Page.parse(page_ref.view);
+    if (page.kind == .leaf and !column_directory) return false;
+    const start = if (range.start) |key| try page.lowerBound(store, key) else 0;
+    for (start..page.count) |i| {
+        const entry = try page.entry(i);
+        const at_end = if (range.end) |end| try compare(store, entry.key, end) != .lt else false;
+        if (page.kind == .leaf) {
+            if (at_end) break;
+            const key = try store.readRef(store.allocator, entry.key);
+            defer if (entry.key[0] == 1) store.allocator.free(key);
+            if (key.len != 8) return error.BadFormat;
+            try visitor(context, try address(entry.value), std.mem.readInt(u64, key[0..8], .big));
+        } else {
+            try visitor(context, try address(entry.value), null);
+            if (at_end) break;
+        }
+    }
+    return true;
+}
+
+test "split treats a row leaf as indivisible and column refs as separate assignments" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    const dir = @import("directory.zig");
+    const key = dir.keyFor(7);
+    const hash: Hash = @splat(8);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const root = (try set(&store, arena.allocator(), null, &key, &hash)).?;
+    const Sink = struct {
+        fn accept(ctx: ?*anyopaque, ref: Hash, id: ?u64) Error!void {
+            const seen: *usize = @ptrCast(@alignCast(ctx.?));
+            if (id != 7 or ref[0] != 8) return error.BadFormat;
+            seen.* += 1;
+        }
+    };
+    var seen: usize = 0;
+    try t.expect(!try splitPage(&store, root, .{}, false, &seen, Sink.accept));
+    try t.expect(try splitPage(&store, root, .{ .end = &key }, true, &seen, Sink.accept));
+    try t.expectEqual(0, seen);
+    try t.expect(try splitPage(&store, root, .{ .start = &key }, true, &seen, Sink.accept));
+    try t.expectEqual(1, seen);
+}

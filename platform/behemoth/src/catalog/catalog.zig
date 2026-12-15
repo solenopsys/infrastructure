@@ -181,6 +181,21 @@ pub const Transaction = struct {
         return self.stage(name, .{ .kind = .indexed_table, .root = entity.snapshot });
     }
 
+    /// Archive only into an existing sibling in this tenant and module.
+    pub fn stageSiblingTable(self: *Transaction, source: Scope, target_store: []const u8, name: []const u8, entity: IndexedTable) Error!void {
+        try self.requireOpen();
+        const temp = self.arena.allocator();
+        const expected = try tuple.encode(temp, &(try source.fields()));
+        if (!std.mem.eql(u8, self.prefix, expected)) return error.InvalidName;
+        var target = source;
+        target.store = target_store;
+        const original = self.prefix;
+        self.prefix = try tuple.encode(temp, &(try target.fields()));
+        defer self.prefix = original;
+        _ = try expectKind(try self.lookup(name), .indexed_table);
+        try self.stageIndexedTable(name, entity);
+    }
+
     pub fn createKV(self: *Transaction, name: []const u8, options: KV.Options) Error!KV {
         if (try self.lookup(name) != null) return error.EntityExists;
         const entity = try KV.create(self.catalog.store, options);
@@ -340,4 +355,20 @@ fn loadRoot(store: *Store, snapshot: Hash) Error!?Hash {
     if (bytes.len == 0) return null;
     if (bytes.len != @sizeOf(Hash)) return error.BadFormat;
     return bytes[0..@sizeOf(Hash)].*;
+}
+
+test "sibling staging rejects forged source and preserves transaction prefix" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var catalog = try Catalog.create(&store, null);
+    const here = Scope{ .tenant = "A", .module = "logs", .store = "hot" };
+    var tx = try catalog.begin(here);
+    defer tx.deinit();
+    const local = try tx.createIndexedTable("items", .{ .table = .{ .partition_width = 2 } }, &.{.{ .id = 1, .name = "time", .kind = .int }});
+    var forged = here;
+    forged.tenant = "B";
+    try t.expectError(error.InvalidName, tx.stageSiblingTable(forged, "cold", "items", local));
+    try t.expectError(error.MissingEntity, tx.stageSiblingTable(here, "cold", "items", local));
+    try t.expectEqual(local.snapshot, (try tx.indexedTable("items")).snapshot);
 }
