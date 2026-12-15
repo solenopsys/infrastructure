@@ -47,6 +47,33 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test the local Detonation services");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    const engine = b.lazyDependency("behemoth", .{ .target = target, .optimize = optimize }) orelse return;
+    const bh = b.addModule("behemoth-rutines", .{
+        .root_source_file = b.path("../../rutines/behemoth/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "rutineset", .module = runtime },
+            .{ .name = "behemoth", .module = engine.module("behemoth") },
+        },
+    });
+    const linked = b.addModule("detonation-linked", .{
+        .root_source_file = b.path("src/linked.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "rutineset", .module = runtime },
+            .{ .name = "quic-test", .module = b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }) },
+            .{ .name = "behemoth-rutines", .module = bh },
+            .{ .name = "behemoth", .module = engine.module("behemoth") },
+        },
+    });
+    const bh_step = b.step("test-behemoth", "Test linked Behemoth shards on Revolution");
+    for ([_]*std.Build.Module{ bh, linked }) |mod| {
+        bh_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+    }
+    test_step.dependOn(bh_step);
+
     const jobs_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/jobs.zig"),
         .target = target,

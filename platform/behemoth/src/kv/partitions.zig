@@ -52,6 +52,11 @@ pub const Partitioning = struct {
         return std.mem.readInt(u32, self.offsets[index * 4 ..][0..4], .little);
     }
 
+    /// Divide whole partitions into two contiguous ranges. The cut belongs to the right.
+    pub fn middleCut(self: Partitioning) ?[]const u8 {
+        return if (self.count == 0) null else self.splitKey(self.count / 2);
+    }
+
     fn splitKey(self: Partitioning, index: usize) []const u8 {
         return self.cuts[self.offset(index)..self.offset(index + 1)];
     }
@@ -118,6 +123,9 @@ test "ordered split points assign exact key to right side and exclusive end to l
     defer store.deinit();
     try t.expectError(error.InvalidPartitioning, Partitioning.save(&store, &.{ "z", "z" }));
     const p = try Partitioning.load(&store, try Partitioning.save(&store, &.{ "b", "d" }));
+    try t.expectEqualStrings("d", p.middleCut().?);
+    const single = try Partitioning.load(&store, try Partitioning.save(&store, &.{}));
+    try t.expect(single.middleCut() == null);
     try t.expectEqual(0, p.partition("a"));
     try t.expectEqual(1, p.partition("b"));
     try t.expectEqual(2, p.upperPartition("d"));
