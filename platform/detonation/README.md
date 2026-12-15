@@ -4,78 +4,42 @@ A single-node prototype of services built on Revolution, including bootstrap, mo
 
 Run `zig build test` for host tests or `zig build qemu-test` for the QEMU integration test. The latter requires `qemu-system-aarch64`.
 
-## Кластерный API наблюдения
+## Cluster monitoring API
 
-Ручной запуск из `platform/detonation`:
+Run manually from `platform/detonation`:
 
 ```sh
 DETONATION_QEMU_RAM_MIB=256 DETONATION_QEMU_MANAGEMENT_PORT=4434 \
   zig build qemu-management -Dvsr-kv=true -Dmanagement-dir="$HOME/.local/state/detonation"
 ```
 
-Постоянный стенд принимает от 256 до 512 МиБ на ВМ, по умолчанию 256 МиБ.
-WT слушает только loopback. Если порт не задан, стенд выбирает свободный порт.
-Для локальной проверки другого адреса можно задать
-`DETONATION_QEMU_MANAGEMENT_ADDRESS=127.0.0.2`. Текущий шлюз использует
-тестовый сертификат и поддерживает одного клиента, поэтому внешний доступ
-требует отдельной доработки.
-`management.json` содержит порт, ALPN, путь к CA и токен для поля
-`auth` в вызове NRPC. Файл доступен текущему пользователю и удаляется при
-остановке стенда. Для повторного запуска укажите тот же каталог. Три
-диска `node-*.raw` и конфигурации `node-*.bin` сохраняются, токен остаётся
-прежним. Второй запуск с тем же каталогом отклоняется, пока первый активен.
+The persistent test environment accepts 256 to 512 MiB per VM, defaulting to 256 MiB. WT listens on loopback only. If no port is specified, the environment selects a free port. To test another local address, set `DETONATION_QEMU_MANAGEMENT_ADDRESS=127.0.0.2`. The current gateway uses a test certificate and supports one client, so external access requires additional work.
+
+`management.json` contains the port, ALPN, CA path, and token for the `auth` field in an NRPC call. The file is accessible to the current user and is removed when the environment stops. To restart, specify the same directory. The three `node-*.raw` disks and `node-*.bin` configurations are retained, and the token remains unchanged. A second launch using the same directory is rejected while the first is active.
 
 ```sh
 zig build qemu-persistent-test -Dvsr-kv=true -Dmanagement-test=true
 ```
 
-Тест поднимает кластер с 256 МиБ на ВМ, записывает блок с двумя
-репликами, останавливает стенд и запускает его с 512 МиБ на тех же дисках.
-Затем он сверяет токен, SHA-256 и содержимое блока.
+The test starts a cluster with 256 MiB per VM, writes a block with two replicas, stops the environment, and restarts it with 512 MiB using the same disks. It then checks the token, SHA-256, and block contents.
 
-Шаблон `zig-out/detonation-kv.img` занимает 160 МиБ. При первом запуске
-из него создаются три постоянных файла `node-*.raw`, по одному на узел.
-Лаунчер увеличивает их до 512 МиБ по умолчанию, создавая разреженный
-хвост. Другой размер можно задать через `DETONATION_QEMU_DISK_MIB`.
-При перезапуске существующие файлы только увеличиваются. Первые 160 МиБ
-содержат загрузочный раздел, служебные области и прежнюю область Mosaic.
-Buddy открывает всё пространство после первых 160 МиБ, округляя его вниз
-до целого МиБ. Блоки из прежней области можно прочитать по их хешам.
+The `zig-out/detonation-kv.img` template is 160 MiB. On the first launch, three persistent `node-*.raw` files are created from it, one per node. By default, the launcher expands them to 512 MiB with a sparse tail. Set a different size with `DETONATION_QEMU_DISK_MIB`. On restart, existing files are only expanded. The first 160 MiB contain the boot partition, service areas, and the old Mosaic area. Buddy opens all space after the first 160 MiB, rounded down to a whole MiB. Blocks in the old area can be read by their hashes.
 
-`Gates` принимает NRPC поверх WT/QUIC на порту 4434 с ALPN
-`solenopsys-rpc/1`. Первый метод `cluster.snapshot` доступен только для
-чтения. Он возвращает JSON в существующем `Envelope/Frame`, так что клиент
-Organic может обратиться к нему через `nrpc.call` с `service: "cluster"`,
-`method: "snapshot"`, `args: []` и `auth`.
+`Gates` accepts NRPC over WT/QUIC on port 4434 with ALPN `solenopsys-rpc/1`. The first method, `cluster.snapshot`, is read-only. It returns JSON in the existing `Envelope/Frame`, so an Organic client can call it through `nrpc.call` with `service: "cluster"`, `method: "snapshot"`, `args: []`, and `auth`.
 
-Каждый узел примерно раз в секунду передаёт другим узлам снимок через WT.
-Monitor возвращает зарегистрированные `RutineSet`, их наблюдаемое состояние,
-желаемое состояние набора Ptah, число vCPU, размер и занятость арены KV,
-размер области состояния, номер операции и счётчики выполнения обработчиков.
-`handler_ns` измеряет время внутри обработчика за `sample_interval_ns`.
-Оно включает ожидание I/O внутри вызова. Эта величина не измеряет загрузку
-всех vCPU гостя. Поля арены и области состояния описывают выделенные ресурсы
-KV, а не весь RAM и диск узла.
+Each node sends a snapshot to the other nodes over WT approximately once per second. Monitor returns registered `RutineSet` instances, their observed state, the desired state of the Ptah set, the vCPU count, KV arena size and usage, state area size, operation number, and handler execution counters. `handler_ns` measures time inside the handler during `sample_interval_ns`, including time spent waiting for I/O within the call. It does not measure utilization across all guest vCPUs. The arena and state area fields describe resources allocated to KV, not the node's entire RAM and disk.
 
-Отчёты хранятся в памяти каждого Monitor. Возраст вычисляется по часам
-получателя. Через четыре секунды без отчёта запись получает `stale` и
-сохраняет последнее известное состояние. Узел без отчёта получает `unknown`.
-Сводка `totals` учитывает только узлы со свежим отчётом. Метрики не участвуют
-в кворуме VSR.
+Reports are stored in each Monitor's memory. Age is calculated using the recipient's clock. After four seconds without a report, an entry is marked `stale` and retains its last known state. A node without a report is marked `unknown`. The `totals` summary includes only nodes with fresh reports. Metrics do not participate in the VSR quorum.
 
 ```sh
 zig build qemu-management-test -Dvsr-kv=true -Dmanagement-test=true
 ```
 
-Проверка использует хостовый NRPC-клиент того же протокола, что Organic,
-и прокси UDP с привязкой к loopback для виртуального Ethernet QEMU.
-Тестовый сертификат подходит только стенду. Тест штатно проверяет отказ
-с неверным токеном, отчёты трёх узлов, работающий набор Ptah и отметку
-`stale` после остановки одного узла.
+The check uses a host NRPC client using the same protocol as Organic and a loopback-bound UDP proxy for QEMU virtual Ethernet. The test certificate is suitable only for this environment. The test checks rejection of an invalid token, reports from three nodes, a running Ptah set, and the `stale` status after one node stops.
 
-## Проверка через Organic CLI
+## Testing through the Organic CLI
 
-Из корня инфраструктуры с инициализированным подмодулем `libs/zRun`:
+From the infrastructure root with the `libs/zRun` submodule initialized:
 
 ```sh
 (cd libs/zRun && zig build -Doptimize=small)
@@ -84,76 +48,40 @@ zig build qemu-management-test -Dvsr-kv=true -Dmanagement-test=true
 python3 platform/detonation/tools/qemu_organic_test.py
 ```
 
-Тест создаёт временные диски и команду zRun для встроенного плагина
-`nrpc.call` в Organic. Проверяются три свежих отчёта, отказ при неверном
-токене, запись блока 4096 байт на два узла, размещение и чтение до и после
-перезапуска. Пока шлюз закрывает предыдущее соединение, новое подключение
-может получить QUIC CONNECTION_REFUSED. Тест повторяет такие подключения
-с паузой. Проверка работает через loopback и не требует публичного адреса.
+The test creates temporary disks and a zRun command for Organic's built-in `nrpc.call` plugin. It checks three fresh reports, rejection of an invalid token, writing a 4096-byte block to two nodes, placement, and reading before and after a restart. While the gateway closes the previous connection, a new connection may receive QUIC CONNECTION_REFUSED. The test retries such connections after a delay. It runs over loopback and does not require a public address.
 
-## Блоки Mosaic
+## Mosaic blocks
 
-Клиент Organic использует тот же WT-адрес, CA и токен, что и для
-`cluster.snapshot`. В `nrpc.call` передаются `service: "mosaic"` и
-массив строк `args`. Для ожидания ответа при недоступной реплике
-можно задать Organic `NRPC_TIMEOUT_MS=12000`.
+The Organic client uses the same WT address, CA, and token as for `cluster.snapshot`. Pass `service: "mosaic"` and an array of strings in `args` to `nrpc.call`. To wait for a response when a replica is unavailable, set `NRPC_TIMEOUT_MS=12000` for Organic.
 
-| Метод | Аргументы | Результат |
+| Method | Arguments | Result |
 | --- | --- | --- |
-| `put` | Блок ровно 4096 байт в стандартном Base64 и число реплик строкой от `"1"` до `"3"` | SHA-256, заданное число реплик и список узлов |
-| `get` | SHA-256 блока в hex | SHA-256 и исходный блок в поле `data` в Base64 |
-| `stat` | SHA-256 блока в hex | Подтверждённое размещение, число узлов со свежим отчётом Monitor и признак `degraded` |
-| `repair` | SHA-256 блока в hex | Восстанавливает заданное число копий из целой реплики и при наличии свободного доступного узла обновляет размещение |
+| `put` | A block of exactly 4096 bytes in standard Base64 and a replica count as a string from `"1"` to `"3"` | SHA-256, requested replica count, and list of nodes |
+| `get` | Block SHA-256 in hex | SHA-256 and the original block in Base64 in the `data` field |
+| `stat` | Block SHA-256 in hex | Confirmed placement, number of nodes with a fresh Monitor report, and the `degraded` flag |
+| `repair` | Block SHA-256 in hex | Restores the requested number of copies from an intact replica and updates placement if a free, available node exists |
 
-Mosaic запускается на каждом узле как `RutineSet` 25. Входящие сообщения
-между узлами идут через кольцо команд и разделяемые блоки Revolution.
-Локальные блоки хранит рутина Buddy в Revolution. Команды Buddy и секторные
-команды VSR и Behemoth проходят через один Owner к одной рутине VirtIO.
-Buddy хранит блоки в своём формате с распределителем и деревом SHA-256.
-Узел подтверждает копию после проверки SHA-256 и сброса данных на диск. VSR публикует размещение в хеш-дереве Behemoth по ключу
-`mosaic/<raw SHA-256>`, когда все требуемые узлы подтвердили запись.
-Повторный `put` идемпотентен при том же числе реплик. Запрос с другим
-числом возвращает `replica_conflict`. Чтение проверяет хеш полученных
-данных и может перейти к другой записанной копии.
+Mosaic runs on each node as `RutineSet` 25. Incoming messages between nodes pass through the command ring and Revolution shared blocks. The Buddy routine in Revolution stores local blocks. Buddy commands and VSR and Behemoth sector commands pass through one Owner to one VirtIO routine. Buddy stores blocks in its own format with an allocator and SHA-256 tree. A node acknowledges a copy after checking SHA-256 and flushing the data to disk. VSR publishes placement in the Behemoth hash tree under `mosaic/<raw SHA-256>` when all required nodes have acknowledged the write. Repeating `put` with the same replica count is idempotent. A request with a different count returns `replica_conflict`. Reads verify the hash of the received data and can fall back to another recorded copy.
 
-`repair` запускается по запросу. Для замены узла нужны целая копия,
-достаточное число доступных узлов и кворум VSR. `stat` использует
-свежесть отчётов Monitor для оценки доступности. Проверку данных
-выполняют `get` и `repair`. Старые и незарегистрированные копии
-остаются в дисковой области до появления сборки мусора.
+`repair` runs on request. Replacing a node requires an intact copy, enough available nodes, and a VSR quorum. `stat` uses the freshness of Monitor reports to estimate availability. `get` and `repair` verify the data. Old and unregistered copies remain in the disk area until garbage collection is implemented.
 
 ```sh
 zig build qemu-mosaic-test -Dvsr-kv=true -Dmanagement-test=true
 ```
 
-Тест проверяет отказ в чтении и записи с неверным токеном, чтение при
-отказе узла и восстановление реплик. После остановки всего кластера
-он запускает три узла на исходных дисках и сверяет размещение, SHA-256
-и содержимое ранее записанного блока.
+The test checks that reads and writes are rejected with an invalid token, reading after a node failure, and replica repair. After stopping the entire cluster, it starts three nodes on the original disks and checks the placement, SHA-256, and contents of the previously written block.
 
-Обычная сборка использует стек CPU0 размером 512 КиБ. Негативный тест
-запускает тот же сценарий с 256 КиБ и засчитывает только диагностику
-повреждения контрольной области стека.
+The normal build uses a 512 KiB CPU0 stack. The negative test runs the same scenario with 256 KiB and passes only if it detects corruption of the stack guard area.
 
 ```sh
 zig build qemu-stack-guard-test -Dvsr-kv=true -Dmanagement-test=true -Dqemu-boot-stack-kib=256
 ```
 
-### Память ВМ и CPU в покое
+### VM memory and idle CPU
 
-По умолчанию стенд выделяет каждой AArch64-ВМ 256 МиБ RAM и 4 vCPU.
-`DETONATION_QEMU_RAM_MIB` позволяет проверить меньший объём на том же образе.
-На текущем образе с AAVMF кластер прошёл Mosaic-тест при 193 МиБ на ВМ,
-включая запись, отказ узла и полный перезапуск. При 192 МиБ UEFI вернула
-`OutOfResources`. Для текущего образа зарезервировано 64 МиБ. Из них
-8 МиБ отведено Buddy, остальные 56 МиБ получает VSR и KV.
+By default, the environment allocates 256 MiB of RAM and 4 vCPUs to each AArch64 VM. `DETONATION_QEMU_RAM_MIB` allows testing a smaller amount with the same image. With the current image and AAVMF, the cluster passed the Mosaic test at 193 MiB per VM, including writing, node failure, and a full restart. At 192 MiB, UEFI returned `OutOfResources`. The current image reserves 64 MiB: 8 MiB for Buddy and the remaining 56 MiB for VSR and KV.
 
-Для измерения CPU на Linux установите `DETONATION_QEMU_IDLE_SECONDS` перед
-запуском Mosaic-теста. Он измеряет время CPU всех потоков каждого процесса
-QEMU после готовности трёх узлов и перед первым клиентским запросом.
-За 100% принимается одно ядро хоста. В бюджет входят фоновые сообщения кластера.
-При заданном пороге тест завершится ошибкой, если среднее хотя бы одной ВМ
-за окно превысит порог.
+To measure CPU usage on Linux, set `DETONATION_QEMU_IDLE_SECONDS` before running the Mosaic test. It measures CPU time across all threads of each QEMU process after all three nodes are ready and before the first client request. One host core represents 100%. The budget includes background cluster messages. If a threshold is set, the test fails if the average for any VM over the window exceeds it.
 
 ```sh
 DETONATION_QEMU_RAM_MIB=256 DETONATION_QEMU_IDLE_SECONDS=60 \
@@ -161,76 +89,44 @@ DETONATION_QEMU_IDLE_MAX_PERCENT=1 \
 zig build qemu-mosaic-test -Dvsr-kv=true -Dmanagement-test=true
 ```
 
-Сетевой цикл Revolution на AArch64 ждёт виртуальный таймер между опросами
-без трафика. Интервал опроса в покое составляет 10 мс. На x86-64 с QEMU TCG
-до изменения расход был около 100% ядра на ВМ. После изменения он составил
-5,75–5,95% за 40 секунд при 256 МиБ и 5,90–6,03% за 60 секунд при 193 МиБ.
-Проверка порога 1% остаётся частью приёмки на целевом хосте.
+The Revolution network loop on AArch64 waits for a virtual timer between polls when there is no traffic. The idle polling interval is 10 ms. On x86-64 with QEMU TCG, usage before the change was approximately 100% of a core per VM. After the change it was 5.75–5.95% over 40 seconds at 256 MiB and 5.90–6.03% over 60 seconds at 193 MiB. Checking the 1% threshold remains part of acceptance on the target host.
 
-## Граф конфигурации Detonation
+## Detonation configuration graph
 
-Именованный ключ `config/root/<object>` указывает на SHA-256
-корневого узла. У каждого поля объекта и элемента массива есть
-отдельный узел по ключу `config/node/<raw SHA-256>`. Объект
-содержит имена полей и ссылки, массив содержит ссылки по порядку,
-а скаляр хранит JSON-значение. Одинаковые значения могут ссылаться
-на один ключ. Порядок полей исходного JSON не меняет хеш объекта.
+The named key `config/root/<object>` points to the SHA-256 of the root node. Each object field and array element has a separate node under the key `config/node/<raw SHA-256>`. An object contains field names and references, an array contains ordered references, and a scalar stores a JSON value. Identical values can refer to the same key. The order of fields in the original JSON does not change the object hash.
 
-Ptah хранит назначение под `config/root/ptah/<node>`, где последний
-байт обозначает индекс узла. Поля `node`, `rutineSet` и `running`
-читаются по отдельным ссылкам. Одна команда VSR публикует все узлы
-и корневую ссылку в одном снимке Behemoth. При чтении старого диска
-Ptah принимает прежнюю запись назначения, пока у неё нет корня графа.
+Ptah stores an assignment under `config/root/ptah/<node>`, where the final byte indicates the node index. The `node`, `rutineSet`, and `running` fields are read through separate references. One VSR command publishes all nodes and the root reference in a single Behemoth snapshot. When reading an old disk, Ptah accepts the previous assignment record until it has a graph root.
 
-### Дерево настроек через Organic
+### Settings tree through Organic
 
-В `nrpc.call` передаются `service: "config"`, `method`, `args` и токен
-`auth` из того же профиля Gates. Путь задаётся как JSON Pointer.
-Пустой путь `""` указывает на корень, а `~1` и `~0` обозначают
-символы `/` и `~` в имени поля.
+Pass `service: "config"`, `method`, `args`, and the `auth` token from the same Gates profile to `nrpc.call`. The path is a JSON Pointer. An empty path `""` refers to the root, while `~1` and `~0` represent `/` and `~` in a field name.
 
-| Метод | Пример `args` | Ответ |
+| Method | Example `args` | Response |
 | --- | --- | --- |
 | `get` | `["/services/api/port"]` | `8443` |
-| `get` | `["/services/api"]` | Поддерево сервиса |
-| `get` | `[""]` | Всё дерево настроек |
-| `set` | `["/services/api/port", 8443]` | `{"revision": 7}` после коммита VSR |
+| `get` | `["/services/api"]` | Service subtree |
+| `get` | `[""]` | Entire settings tree |
+| `set` | `["/services/api/port", 8443]` | `{"revision": 7}` after the VSR commit |
 
-`set` заменяет значение по пути, создаёт недостающие объекты
-и сохраняет соседние поля. Можно заменить элемент существующего
-массива по индексу. `null` сохраняется как обычное значение.
-Чтение отсутствующего пути возвращает `not_found`.
-Некорректный путь возвращает `invalid_arguments`. Если запись
-требует пройти через скаляр, выйти за границы массива или превысить
-лимит дерева, API возвращает `update_rejected`.
+`set` replaces the value at the path, creates missing objects, and preserves sibling fields. An element of an existing array can be replaced by index. `null` is stored as an ordinary value. Reading a missing path returns `not_found`. An invalid path returns `invalid_arguments`. If a write requires traversing a scalar, going beyond array bounds, or exceeding the tree limit, the API returns `update_rejected`.
 
-Изменения оцениваются относительно текущего дерева в порядке журнала
-VSR. Чтение проходит через барьер VSR. Это дерево настроек
-`config/root/settings`. Служебные назначения Ptah хранятся под
-отдельными корнями. Текущий лимит дерева — 128 значений и 12 КиБ
-компактного JSON.
+Changes are evaluated against the current tree in VSR log order. Reads pass through a VSR barrier. This is the `config/root/settings` settings tree. Ptah's internal assignments are stored under separate roots. The current tree limit is 128 values and 12 KiB of compact JSON.
 
 ```sh
 zig build qemu-config-test -Dvsr-kv=true -Dmanagement-test=true
 ```
 
-## Один узел QEMU и страница HW
+## Single QEMU node and HW page
 
-Из `platform/detonation`:
+From `platform/detonation`:
 
 ```sh
 zig build qemu-node -Dvsr-kv=true -Dhttp-port=8080 -Dnode-dir=zig-out/node
 ```
 
-Открой `http://127.0.0.1:8080/hw`. QEMU пробрасывает TCP на гостевой порт 80.
-Revolution загружает узел Detonation с диска Buddy. Detonation запускает
-нативную рутину HW, которая читает HTML из блока Buddy и обслуживает
-HTTP внутри гостя. Конфигурация узла сохраняется на его диске.
+Open `http://127.0.0.1:8080/hw`. QEMU forwards TCP to guest port 80. Revolution boots the Detonation node from a Buddy disk. Detonation starts a native HW routine that reads HTML from a Buddy block and serves HTTP inside the guest. The node configuration is persisted on its disk.
 
-`qemu-node-wt` запускает тот же одноузловой режим с WT/NRPC. В Organic
-страница доступна через `nrpc.call` с `service: "hw"`, `method: "get"`,
-`args: []` и токеном из `management.json`. Ответ содержит блок Buddy
-размером 4096 байт в Base64, его SHA-256 и длину HTML.
+`qemu-node-wt` starts the same single-node mode with WT/NRPC. In Organic, the page is available through `nrpc.call` with `service: "hw"`, `method: "get"`, `args: []`, and the token from `management.json`. The response contains the 4096-byte Buddy block in Base64, its SHA-256, and the HTML length.
 
 ```sh
 zig build qemu-http-hw-test -Dvsr-kv=true

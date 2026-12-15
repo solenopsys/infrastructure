@@ -1,9 +1,9 @@
 import hardware.Capabilities
 
-/- Минимальное описание оборудования одного узла. -/
+/- Minimal description of a single node’s hardware. -/
 namespace Revolution
 
--- Целевые 64-битные ISA; поддержка конкретной платформы проверяется отдельно.
+-- Target 64-bit ISAs; support for a specific platform is checked separately.
 inductive Architecture where
   | x86_64
   | arm64
@@ -20,7 +20,7 @@ structure Processor where
   cores : List Core
   deriving Repr
 
--- Отдельные структуры можно расширять свойствами и операциями каждого устройства.
+-- Individual structures can be extended with properties and operations for each device.
 structure Disk where
   capacityGiB : Nat
   deriving Repr
@@ -33,7 +33,7 @@ structure GPU where
   memoryGiB : Nat
   deriving Repr
 
--- Протоколы работы устройств пока не моделируются.
+-- Device protocols are not yet modeled.
 inductive DeviceKind where
   | disk (device : Disk)
   | networkCard (device : NetworkCard)

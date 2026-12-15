@@ -1,6 +1,6 @@
 import software.Detonation
 
--- Локальная сеть описывает подключённые узлы, независимо от кластеров.
+-- A local network describes connected nodes independently of clusters.
 namespace LocalNetwork
 
 structure Network where

@@ -1,4 +1,4 @@
-/- Устройства пользователя, на которых может отображаться интерфейс. -/
+/- User devices on which the interface can be displayed. -/
 namespace ClientHardware
 
 inductive Device where
