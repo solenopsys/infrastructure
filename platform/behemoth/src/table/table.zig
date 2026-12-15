@@ -230,12 +230,16 @@ pub const Table = struct {
         where: []const Predicate,
         field: ?u32,
     ) Error!ParallelSummary {
-        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, false);
+        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, .fixed);
     }
 
     /// Plan over independent block subtrees irrespective of the stored shard count.
     pub fn summarizeAdaptive(self: Table, io: std.Io, max_workers: u32, ids: Range, where: []const Predicate, field: ?u32) Error!ParallelSummary {
-        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, true);
+        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, .levels);
+    }
+
+    pub fn summarizeWeighted(self: Table, io: std.Io, max_workers: u32, ids: Range, where: []const Predicate, field: ?u32) Error!ParallelSummary {
+        return parallel.summarize(self.store, self.state, io, max_workers, ids, where, field, .weighted);
     }
 };
 

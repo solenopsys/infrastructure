@@ -35,6 +35,10 @@ pub const Filter = union(enum) {
     negate: *const Filter,
 };
 
+pub fn validateFilter(binder: *Binder, filter: Filter) Error!void {
+    _ = try Condition.bind(binder, filter, 0);
+}
+
 const Condition = union(enum) {
     predicate: BoundPredicate,
     all: []const Condition,

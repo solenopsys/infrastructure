@@ -182,11 +182,25 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     try std.testing.expect(harness.registered);
     const first = try harness.put('a');
     try harness.waitApplied(first);
+    const docs = @import("service_data.zig");
+    var buf: [4096]u8 = undefined;
+    const query = docs.Query{ .op = .insert, .key = "a", .operationId = "1", .entity = "events", .value = .{ .object = .{} } };
+    const root = docs.prefix ++ "test/events";
+    const create = try docs.packet(&buf, root, query);
+    const original_op = try harness.request(create);
+    try harness.waitApplied(original_op);
+    const added = try harness.request(&.{ @backingInt(kv.Command.order), 1, 0, 'a', '1' });
+    try harness.waitApplied(added);
     const primary = harness.nodes[0].replica.replica.primary_index(harness.nodes[0].replica.replica.view);
     harness.stop(primary);
     const second = try harness.put('b');
     try std.testing.expect(second > first);
     try harness.waitApplied(second);
+    // Retry after losing the original reply and electing another leader.
+    const replay = try harness.request(create);
+    try harness.waitApplied(replay);
+    const changed = try harness.request(&.{ @backingInt(kv.Command.order), 1, 0, 'z', '2' });
+    try harness.waitApplied(changed);
     const read = try harness.request(&.{ @backingInt(kv.Command.get), 1, 0, 'k' });
     try std.testing.expect(read > second);
     try harness.waitApplied(read);
@@ -197,9 +211,30 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
         defer allocator.free(value);
         try std.testing.expectEqualStrings("b", value);
     }
+    const db = @import("behemoth");
+    const expected = (try harness.nodes[0].kv_state.catalog()).?.snapshot;
+    for (&harness.nodes) |*node| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var output = std.Io.Writer.fixed(&buf);
+        try docs.result(&node.kv_state, root, query, arena.allocator(), &output);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena.allocator(), "{{\"key\":\"a\",\"revision\":\"{d}\",\"value\":{{}}}}", .{original_op}), output.buffered());
+        var conflict = query;
+        conflict.key = "z";
+        try std.testing.expectError(error.Conflict, docs.result(&node.kv_state, root, conflict, arena.allocator(), &output));
+        const cat = (try node.kv_state.catalog()).?;
+        try std.testing.expectEqual(expected, cat.snapshot);
+        var page = try db.Orders.listVisible(try cat.view(kv.scope), allocator, .{ .tags = &.{"team"} });
+        defer page.deinit();
+        try std.testing.expectEqual(2, page.total_count);
+        try std.testing.expectEqual(changed, page.items[0].updated_at);
+        try std.testing.expectEqualStrings("z", page.items[0].id);
+        try std.testing.expectEqual(added, page.items[1].updated_at);
+    }
     // Open the application from persisted blocks and its published head, with no replica context.
     harness.stop(primary);
     try harness.start(primary, false);
+    try std.testing.expectEqual(expected, (try harness.nodes[primary].kv_state.catalog()).?.snapshot);
     const recovered = (try harness.nodes[primary].kv_state.get(allocator, "k")) orelse return error.MissingValue;
     defer allocator.free(recovered);
     try std.testing.expectEqualStrings("b", recovered);
@@ -226,4 +261,9 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     const disk_config = (try harness.nodes[primary].kv_state.configuration(key)).?;
     try std.testing.expectEqual(original.hash, disk_config.hash);
     try std.testing.expect(try kv.config.readBool(disk_config.kv, allocator, enabled));
+}
+
+test {
+    _ = @import("script_service.zig");
+    _ = @import("service_vm.zig");
 }

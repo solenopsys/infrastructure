@@ -18,6 +18,7 @@ pub const Gateway = struct {
     mosaic: Request,
     configuration: Request,
     ptah: Request,
+    script: *const fn (u64, []const u8, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8,
     rx: [max_datagram]u8 = undefined,
     tx: [max_datagram]u8 = undefined,
     rx_busy: bool = false,
@@ -101,7 +102,7 @@ pub const Gateway = struct {
         } else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
             self.snapshot(&writer) catch break :blk "response_too_large";
             break :blk "";
-        } else "unknown_method";
+        } else (try self.script(self.connection_tag.?, env.to.service, env.method, request.message.payload, &writer)) orelse return false;
         const response: codec.envelope.Envelope = .{
             .kind = if (code.len == 0) .response else .@"error",
             .request_id = env.request_id,

@@ -23,6 +23,35 @@ pub const Volume = struct {
     tail: u64 = 2 * page,
     entries: std.AutoHashMapUnmanaged(db.Hash, Entry) = .empty,
 
+    uncertain: bool = false,
+
+    /// One volume owner serializes publications. Reopen after an ambiguous write.
+    pub fn addressStats(self: *const Volume) struct { count: usize, capacity: usize, slot_bytes: usize } {
+        return .{ .count = self.entries.count(), .capacity = self.entries.capacity(), .slot_bytes = @as(usize, self.entries.capacity()) * (@sizeOf(db.Hash) + @sizeOf(Entry)) };
+    }
+
+    pub fn catalogHead(self: *Volume) db.CatalogHead {
+        return .fromDevice(.{ .context = self, .read = readHead, .publish = publishHead });
+    }
+
+    fn readHead(ptr: *anyopaque) db.Error!?db.Hash {
+        const self: *Volume = @ptrCast(@alignCast(ptr));
+        if (self.uncertain) return error.CommitUncertain;
+        return if (self.head.generation == 0) null else self.head.root;
+    }
+
+    fn publishHead(ptr: *anyopaque, base: ?db.Hash, root: db.Hash) db.Error!void {
+        const self: *Volume = @ptrCast(@alignCast(ptr));
+        const current = try readHead(ptr);
+        if (!std.meta.eql(current, base)) return error.Conflict;
+        if (!self.entries.contains(root) or self.head.generation == std.math.maxInt(u64)) return error.StorageFailure;
+        try flush(ptr);
+        self.publish(root, self.head.generation + 1) catch {
+            self.uncertain = true;
+            return error.CommitUncertain;
+        };
+    }
+
     pub fn recover(self: *Volume) !void {
         if (self.size < 4 * page or self.base % page != 0 or self.size % page != 0) return error.InvalidKVVolume;
         var dirty = false;
@@ -45,6 +74,7 @@ pub const Volume = struct {
             const size = std.mem.readInt(u32, header[32..36], .little);
             if (size < page or size > 1024 * 1024 or !std.math.isPowerOfTwo(size) or
                 self.head.tail - offset < page + size) return error.CorruptKVBlock;
+            if (self.entries.contains(header[0..32].*)) return error.CorruptKVBlock;
             try self.entries.putNoClobber(self.allocator, header[0..32].*, .{ .offset = offset + page, .size = size });
             offset += page + size;
         }
@@ -134,4 +164,102 @@ test "volume accepts only checksummed heads with an aligned tail" {
     bytes[24] += 1;
     Sha256.hash(bytes[0..64], bytes[64..96], .{});
     try t.expect(Volume.decode(&bytes) == null);
+}
+
+const TestDisk = struct {
+    data: []u8,
+    dirty: bool = false,
+    fault: enum { none, before, torn, after } = .none,
+
+    fn read(ptr: *anyopaque, at: u64, out: []u8) !void {
+        const self: *TestDisk = @ptrCast(@alignCast(ptr));
+        @memcpy(out, self.data[@intCast(at)..][0..out.len]);
+    }
+    fn write(ptr: *anyopaque, at: u64, bytes: []const u8) !void {
+        const self: *TestDisk = @ptrCast(@alignCast(ptr));
+        if (at < 2 * page) {
+            if (self.dirty) return error.OutOfOrder;
+            if (self.fault == .torn) {
+                @memcpy(self.data[@intCast(at)..][0..32], bytes[0..32]);
+                return error.Interrupted;
+            }
+        } else self.dirty = true;
+        @memcpy(self.data[@intCast(at)..][0..bytes.len], bytes);
+        if (at < 2 * page and self.fault == .after) return error.Interrupted;
+    }
+    fn flush(ptr: *anyopaque) !void {
+        const self: *TestDisk = @ptrCast(@alignCast(ptr));
+        if (self.fault == .before) return error.Interrupted;
+        self.dirty = false;
+    }
+    fn volume(self: *TestDisk) Volume {
+        return .{ .base = 0, .size = self.data.len, .allocator = std.testing.allocator, .device = .{ .context = self, .read = read, .write = write, .flush = flush } };
+    }
+};
+
+test "catalog publishes flushed blocks, rejects stale writers and recovers an indexed command exactly once" {
+    const t = std.testing;
+    const scope = db.Scope{ .tenant = "t", .module = "m", .store = "s" };
+    const bytes = try t.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer t.allocator.free(bytes);
+    for ([_]@FieldType(TestDisk, "fault"){ .none, .before, .torn, .after }) |fault| {
+        @memset(bytes, 0);
+        var disk = TestDisk{ .data = bytes };
+        var count: usize = 0;
+        var initial_bytes: usize = 0;
+        {
+            var volume = disk.volume();
+            defer volume.deinit();
+            try volume.recover();
+            var store = db.Store.initBacked(t.allocator, volume.backing());
+            defer store.deinit();
+            var cat = try db.Catalog.create(&store, volume.catalogHead());
+            var stale = try db.Catalog.open(&store, volume.catalogHead());
+            var tx = try cat.begin(scope);
+            defer tx.deinit();
+            try db.Orders.install(&tx, .{});
+            _ = try tx.createKV("ops", .{});
+            _ = try tx.commit();
+            var other = try stale.begin(scope);
+            defer other.deinit();
+            try t.expectError(error.Conflict, other.commit());
+            count = volume.entries.count();
+            initial_bytes = volume.addressStats().slot_bytes;
+            var update = try cat.begin(scope);
+            defer update.deinit();
+            try db.Orders.putBatch(&update, &.{.{ .id = "one", .updated_at = 1, .status = "open" }});
+            try db.Orders.grantBatch(&update, &.{.{ .tag = "a", .order_id = "one" }});
+            var ops = try update.kv("ops");
+            try ops.put("op-1", "one");
+            try update.stageKV("ops", ops);
+            disk.fault = fault;
+            switch (fault) {
+                .before => try t.expectError(error.StorageFailure, update.commit()),
+                .torn, .after => {
+                    try t.expectError(error.CommitUncertain, update.commit());
+                    try t.expectError(error.CommitUncertain, cat.view(scope));
+                },
+                .none => {
+                    _ = try update.commit();
+                },
+            }
+        }
+        var recovered = disk.volume();
+        defer recovered.deinit();
+        try recovered.recover();
+        var store = db.Store.initBacked(t.allocator, recovered.backing());
+        defer store.deinit();
+        const catalog = try db.Catalog.open(&store, recovered.catalogHead());
+        const view = try catalog.view(scope);
+        const committed = fault == .none or fault == .after;
+        const receipt = try (try view.kv("ops")).get(t.allocator, "op-1");
+        defer if (receipt) |v| t.allocator.free(v);
+        try t.expectEqual(committed, receipt != null);
+        var result = try db.Orders.listVisible(view, t.allocator, .{ .tags = &.{"a"} });
+        defer result.deinit();
+        try t.expectEqual(@as(usize, @intFromBool(committed)), result.total_count);
+        try t.expectEqual(committed, recovered.entries.count() > count);
+        try t.expect(recovered.addressStats().slot_bytes >= initial_bytes);
+        try t.expect(recovered.addressStats().slot_bytes >= recovered.addressStats().count * 48);
+    }
 }

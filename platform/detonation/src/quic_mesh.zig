@@ -501,13 +501,22 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .mosaic = gatewayMosaic,
             .configuration = gatewayConfig,
             .ptah = gatewayPtah,
+            .script = gatewayScripts,
         };
-        gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gates.Gateway.handle, .user_data = &gate };
+        gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate };
         sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
     }
     const count = if (cluster.enabled and !gate_enabled) sets.len - 1 else sets.len;
     const user_data: *anyopaque = if (http_enabled) &http_state else network;
     try runtime.init(sets[0..count], .trusted, user_data);
+    if (cluster.enabled and gate_enabled) try runtime.install(&.{.{
+        .id = cluster.script_service.vm_endpoint,
+        .autostart = true,
+        .routines = &.{
+            .{ .endpoint = cluster.script_service.vm_endpoint, .handle = cluster.script_service.Service.run, .user_data = &cluster.script },
+            .{ .endpoint = cluster.script_service.db_endpoint, .handle = cluster.script_service.Service.database, .user_data = &cluster.script },
+        },
+    }});
     try runtime.installImages(images);
     runtime.counter = counter;
     const udp = udpContext();
@@ -544,6 +553,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),
             .kv_test = std.mem.eql(u8, config[0..8], "QMSH0001"),
         });
+        if (gate_enabled) try cluster.installScripts(gateContext());
         if (http_enabled) {
             http_state.bus = network;
             http_state.length = try cluster.readHw(&http_state.data);
@@ -583,6 +593,8 @@ pub fn tick() !bool {
     if (cluster.enabled and poll) {
         try scheduleTick(context, replica_endpoint);
         try scheduleTick(context, ptah_endpoint);
+        if (gate_enabled and cluster.script.vm_retry != null) try scheduleTick(context, cluster.script_service.vm_endpoint);
+        if (gate_enabled and (cluster.script.pending != null or cluster.script.db_retry != null)) try scheduleTick(context, cluster.script_service.db_endpoint);
         if (gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null)
             try scheduleTick(context, mosaic_endpoint);
     }
@@ -803,4 +815,15 @@ fn mosaicHandler(context: rt.Context, message: rt.Message) rt.Error!void {
         .block_id = message.block_id,
     });
     cluster.receiveMosaic(@intCast(message.source - udp_endpoint - 1), bytes);
+}
+
+fn gateContext() rt.Context {
+    return .{ .runtime = &runtime, .routine = &gate_routines[0] };
+}
+fn gateHandler(ctx: rt.Context, m: rt.Message) rt.Error!void {
+    if (cluster.enabled and m.source == cluster.script_service.vm_endpoint) return cluster.script.complete(m);
+    try gates.Gateway.handle(ctx, m);
+}
+fn gatewayScripts(id: u64, service: []const u8, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    return cluster.script.request(gateContext(), id, service, method, body, writer);
 }

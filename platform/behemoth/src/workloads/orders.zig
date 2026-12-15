@@ -100,6 +100,21 @@ pub const Page = struct {
     }
 };
 
+/// The caller owns the returned status bytes. Both probes use the same snapshot.
+pub fn getVisible(view: catalog.View, allocator: Allocator, id: []const u8, tag: []const u8) Error!?Order {
+    const access = try view.kv(by_order_name);
+    const key = try index.key(allocator, .non_unique, &.{.{ .text = id }}, tag);
+    defer allocator.free(key);
+    const grant = (try access.get(allocator, key)) orelse return null;
+    defer allocator.free(grant);
+    if (!std.mem.eql(u8, grant, tag)) return error.BadFormat;
+    const orders = try view.kv(orders_name);
+    const bytes = (try orders.get(allocator, id)) orelse return null;
+    defer allocator.free(bytes);
+    const updated = try format.read(u64, bytes);
+    return .{ .id = id, .updated_at = updated, .status = try allocator.dupe(u8, bytes[8..]) };
+}
+
 pub fn listVisible(view: catalog.View, allocator: Allocator, query: Query) Error!Page {
     const window = std.math.add(usize, query.offset, query.limit) catch return error.InvalidQuery;
     const orders = try view.kv(orders_name);

@@ -110,6 +110,13 @@ test "visible orders join distinct tag hits before pagination and retain older i
     var now = try db.Orders.listVisible(try catalog.view(scope), allocator, .{ .tags = &.{"team"} });
     defer now.deinit();
     try testing.expectEqual(@as(usize, 1), now.total_count);
+    const snapshot = try db.Catalog.viewSnapshot(&store, before, scope);
+    const visible = (try db.Orders.getVisible(snapshot, allocator, "two", "team")).?;
+    defer allocator.free(visible.status);
+    try testing.expectEqualStrings("open", visible.status);
+    try testing.expectEqual(30, visible.updated_at);
+    try testing.expect(try db.Orders.getVisible(snapshot, allocator, "hidden", "team") == null);
+    try testing.expect(try db.Orders.getVisible(try catalog.view(scope), allocator, "two", "team") == null);
     const reverse = try (try catalog.view(scope)).kv("access_tags_by_order");
     const removed = try db.SecondaryIndex.key(allocator, .non_unique, &.{.{ .text = "two" }}, "team");
     defer allocator.free(removed);

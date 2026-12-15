@@ -11,14 +11,17 @@ pub const BlockKind = blocks.Kind;
 pub const min_block_size = blocks.min_size;
 pub const max_block_size = blocks.max_size;
 
+pub const ColumnBlock = @import("entities/column.zig");
 pub const Table = @import("table/table.zig").Table;
 pub const IndexedTable = @import("table/indexed.zig").IndexedTable;
+pub const Budget = @import("query/budget.zig");
 pub const Report = @import("query/report.zig").Report;
 pub const GroupQuery = @import("query/group.zig");
 pub const JoinQuery = @import("query/join.zig");
 pub const KV = @import("kv/kv.zig").KV;
 pub const Expiring = @import("kv/expiring.zig");
 pub const ChunkFiles = @import("kv/files.zig");
+pub const executeOnce = @import("catalog/once.zig").execute;
 pub const Catalog = @import("catalog/catalog.zig").Catalog;
 pub const Archive = @import("catalog/archive.zig").Archive;
 pub const CatalogHead = @import("catalog/catalog.zig").Head;
@@ -26,6 +29,7 @@ pub const CatalogTransaction = @import("catalog/catalog.zig").Transaction;
 pub const CatalogView = @import("catalog/catalog.zig").View;
 pub const Scope = @import("catalog/catalog.zig").Scope;
 pub const SecondaryIndex = @import("catalog/index.zig");
+pub const usage = @import("workloads/usage.zig").usage;
 pub const Orders = @import("workloads/orders.zig");
 pub const Registry = @import("workloads/registry.zig");
 pub const KeyTuple = @import("storage/tuple.zig");
@@ -43,6 +47,8 @@ pub const RowVisitor = entity.RowVisitor;
 
 test {
     _ = Report;
+    _ = Budget;
+    _ = @import("catalog/once.zig");
     _ = @import("tests/analytics.zig");
     _ = @import("tests/reports.zig");
     _ = @import("tests/blocks.zig");

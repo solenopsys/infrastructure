@@ -34,6 +34,10 @@ pub const Visitor = *const fn (?*anyopaque, u64, []const schema.Value, ?u64, ?[]
 /// An indexed equality join on all or a leading prefix of the right index.
 /// A null join key is unmatched. A partial index cannot represent all right rows.
 pub fn run(left: IndexedTable, right: IndexedTable, query: Query, context: ?*anyopaque, visitor: Visitor) Error!Stats {
+    return exchange(left, right, query, context, visitor, left.store.allocator, 0);
+}
+
+pub fn exchange(left: IndexedTable, right: IndexedTable, query: Query, context: ?*anyopaque, visitor: Visitor, alloc: std.mem.Allocator, shards: usize) Error!Stats {
     if (query.left_fields.len == 0 or query.left.distinct or query.left.total_count) return error.InvalidQuery;
     if (query.limit == 0) return .{};
     var right_file = right.store.fileSession();
@@ -42,7 +46,7 @@ pub fn run(left: IndexedTable, right: IndexedTable, query: Query, context: ?*any
     var left_file = left.store.fileSession();
     defer if (left_file) |*file| file.deinit();
     const left_read = if (left_file) |*file| file else left.store;
-    var arena = std.heap.ArenaAllocator.init(read.allocator);
+    var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const temp = arena.allocator();
     const left_state = try left.load(left_read, temp);
@@ -63,6 +67,22 @@ pub fn run(left: IndexedTable, right: IndexedTable, query: Query, context: ?*any
         if (col.json_path.len == 0 and from.kind != to.kind) return error.InvalidQuery;
     }
     const right_projected = try schema.selectFields(temp, right_layout, query.right_select);
+    if (shards != 0) {
+        const cols = index.definition.columns[0..query.left_fields.len];
+        const right_fields = try temp.alloc(u32, right_projected.len + cols.len);
+        for (right_fields[0..right_projected.len], right_projected) |*f, pos| f.* = right_layout.fields[pos].id;
+        for (right_fields[right_projected.len..], cols) |*f, c| {
+            if (c.json_path.len != 0) return error.InvalidQuery;
+            f.* = c.field;
+        }
+        var x = Exchange{ .buckets = try temp.alloc(Exchange.Bucket, shards), .temp = temp, .definition = index.definition, .left_len = left_projected.len, .right_len = right_projected.len, .query = query, .ctx = context, .visitor = visitor };
+        @memset(x.buckets, .empty);
+        _ = try right.scan(.{ .where = query.right_where, .select = right_fields }, &x, Exchange.build);
+        var l = query.left;
+        l.select = fields;
+        x.stats.left = try left.scan(l, &x, Exchange.probe);
+        return x.stats;
+    }
     var binder: records.Binder = .{ .temp = temp, .layout = right_layout };
     const filters = try binder.bindPredicates(query.right_where);
     const selected = try temp.alloc(usize, right_projected.len + binder.fields.items.len);
@@ -187,3 +207,62 @@ test "unmatched left row is paged once, and limit stops further probes" {
     try t.expectEqual(1, state.stats.returned);
     try t.expect(state.stopped);
 }
+
+const Exchange = struct {
+    const Row = struct { id: u64, cells: []schema.Value };
+    const Bucket = std.StringHashMapUnmanaged(std.ArrayList(Row));
+    buckets: []Bucket,
+    temp: std.mem.Allocator,
+    definition: indexing.Definition,
+    left_len: usize,
+    right_len: usize,
+    query: Query,
+    ctx: ?*anyopaque,
+    visitor: Visitor,
+    stats: Stats = .{},
+    skip: usize = 0,
+
+    fn bucket(self: *Exchange, key: []const u8) *Bucket {
+        return &self.buckets[std.hash.Wyhash.hash(0, key) % self.buckets.len];
+    }
+    fn build(ptr: ?*anyopaque, _: Table.Route, id: u64, cells: []const schema.Value) Error!bool {
+        const self: *Exchange = @ptrCast(@alignCast(ptr.?));
+        const keys = cells[self.right_len..];
+        for (keys) |k| if (k == .null_value) return true;
+        const key = try self.definition.prefix(self.temp, keys);
+        const entry = try self.bucket(key).getOrPut(self.temp, key);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        const copy = try self.temp.alloc(schema.Value, self.right_len);
+        for (copy, cells[0..self.right_len]) |*v, c| v.* = try schema.copyValue(self.temp, c);
+        try entry.value_ptr.append(self.temp, .{ .id = id, .cells = copy });
+        self.stats.right_rows += 1;
+        return true;
+    }
+    fn probe(ptr: ?*anyopaque, _: Table.Route, id: u64, cells: []const schema.Value) Error!bool {
+        const self: *Exchange = @ptrCast(@alignCast(ptr.?));
+        const left = cells[0..self.left_len];
+        const keys = cells[self.left_len..];
+        for (keys) |k| {
+            if (k == .null_value) break;
+        } else {
+            const key = try self.definition.prefix(self.temp, keys);
+            self.stats.probes += 1;
+            if (self.bucket(key).get(key)) |matches| {
+                if (self.query.kind == .anti) return true;
+                if (self.query.kind == .semi) return self.emit(id, left, null, null);
+                for (matches.items) |row| if (!try self.emit(id, left, row.id, row.cells)) return false;
+                return true;
+            }
+        }
+        if (self.query.kind == .left or self.query.kind == .anti) return self.emit(id, left, null, null);
+        return true;
+    }
+    fn emit(self: *Exchange, id: u64, left: []const schema.Value, rid: ?u64, right: ?[]const schema.Value) Error!bool {
+        if (self.skip < self.query.offset) {
+            self.skip += 1;
+            return true;
+        }
+        self.stats.returned += 1;
+        return try self.visitor(self.ctx, id, left, rid, right) and self.stats.returned != self.query.limit;
+    }
+};

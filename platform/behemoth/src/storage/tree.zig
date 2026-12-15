@@ -479,3 +479,11 @@ test "split treats a row leaf as indivisible and column refs as separate assignm
     try t.expect(try splitPage(&store, root, .{ .start = &key }, true, &seen, Sink.accept));
     try t.expectEqual(1, seen);
 }
+
+pub fn leafWeight(store: *Store, root: Hash) Error!usize {
+    const lease = try store.lease(root);
+    defer lease.release(store.allocator);
+    const page = try Page.parse(lease.view);
+    if (page.kind != .leaf) return error.BadFormat;
+    return page.count;
+}

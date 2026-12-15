@@ -108,3 +108,21 @@ test "cursor resumes after a full byte buffer without skipping prefix descendant
     try std.testing.expectEqual(0, try empty.read(table, 1, quantum, &buf));
     try std.testing.expect(empty.done);
 }
+
+/// ID export consists only of a little-endian u16 length and the binary key.
+pub fn nextId(bytes: *[]const u8) db.Error!?[]const u8 {
+    const input = bytes.*;
+    if (input.len == 0) return null;
+    if (input.len < 2) return error.BadFormat;
+    const n: usize = std.mem.readInt(u16, input[0..2], .little);
+    if (n == 0 or n > input.len - 2) return error.BadFormat;
+    bytes.* = input[2 + n ..];
+    return input[2..][0..n];
+}
+
+test "ID projection is length delimited, binary and fails on trailing data" {
+    var data: []const u8 = "\x02\x00a\x00\x01\x00z\xff";
+    try std.testing.expectEqualStrings("a\x00", (try nextId(&data)).?);
+    try std.testing.expectEqualStrings("z", (try nextId(&data)).?);
+    try std.testing.expectError(error.BadFormat, nextId(&data));
+}

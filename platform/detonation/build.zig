@@ -28,6 +28,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "revolution-abi", .module = shared },
             },
         }) });
+        kv_tests.root_module.addImport("rutineset", revolution.module("rutineset"));
+        kv_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
     }
     addDiskBoot(b, revolution, false, false);
@@ -74,6 +76,31 @@ pub fn build(b: *std.Build) void {
     }
     test_step.dependOn(bh_step);
 
+    const arm = revolution.module("qemu_kernel").resolved_target.?;
+    const guest_db = b.lazyDependency("behemoth", .{ .target = arm, .optimize = std.builtin.OptimizeMode.ReleaseSmall }) orelse return;
+    const fragment = b.createModule(.{ .root_source_file = b.path("../../rutines/behemoth/src/fragment.zig"), .imports = &.{
+        .{ .name = "behemoth", .module = guest_db.module("behemoth") },
+        .{ .name = "rutineset", .module = runtime },
+    } });
+    const probe = b.addExecutable(.{ .name = "behemoth-probe", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/behemoth_guest.zig"),
+        .target = arm,
+        .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "fragment", .module = fragment },
+            .{ .name = "behemoth", .module = guest_db.module("behemoth") },
+            .{ .name = "behemoth-revolution", .module = behemothVolume(b, guest_db, shared) },
+            .{ .name = "rutineset", .module = runtime },
+        },
+    }) });
+    probe.root_module.addAssemblyFile(b.path("tools/behemoth_boot.S"));
+    probe.setLinkerScript(revolution.path("src/hal/qemu_aarch64/linker.ld"));
+    probe.entry = .disabled;
+    const crash = b.addSystemCommand(&.{"python3"});
+    crash.addFileArg(b.path("tools/qemu_behemoth.py"));
+    crash.addArtifactArg(probe);
+    b.step("qemu-behemoth-test", "Interrupt and recover Behemoth catalog publications").dependOn(&crash.step);
+
     const jobs_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/jobs.zig"),
         .target = target,
@@ -92,7 +119,7 @@ pub fn build(b: *std.Build) void {
             const vsr = b.lazyDependency("vsr", options) orelse return;
             const behemoth = b.lazyDependency("behemoth", options) orelse return;
             addDiskBoot(b, revolution, true, boot_stack_kib == 256);
-            break :blk b.createModule(.{
+            const guest = b.createModule(.{
                 .root_source_file = b.path("src/cluster_guest.zig"),
                 .target = options.target,
                 .optimize = options.optimize,
@@ -107,6 +134,8 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "ipc_abi", .module = runtime.import_table.get("ipc_abi").? },
                 },
             });
+            guest.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+            break :blk guest;
         } else b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") });
         app.addImport("quic-test", b.createModule(.{
             .root_source_file = b.path("src/quic_mesh.zig"),

@@ -8,52 +8,19 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 from qemu_persistent_test import cluster
+from deploy_service import call, deploy, prepare_client
 
 root = Path(__file__).resolve().parents[3]
-organic = root / "tools/organic/zig-out/bin/organic"
-compiler = root / "libs/zRun/zig-out/bin/zrun-compile"
 image = root / "platform/detonation/zig-out/detonation-kv.img"
 fixtures = root / "rutines/wt/src/tls/test_certs.zig"
-
-
-def call(directory, profile, service, method, *args, denied=False):
-    path = directory / "request.json"
-    path.write_text(json.dumps(dict(service=service, method=method, args=args,
-                                    auth="bad" if denied else profile["auth"])))
-    env = dict(os.environ, ORGANIC_BUILD_DIR=str(directory), NRPC_ADDRESS=profile["address"],
-               NRPC_PORT=str(profile["port"]), NRPC_CA_FILE=profile["ca_file"], NRPC_TIMEOUT_MS="12000")
-    deadline = time.monotonic() + 50
-    while True:
-        result = subprocess.run([organic, "detonation", "call", "@" + str(path)],
-                                env=env, capture_output=True, text=True, timeout=18)
-        if denied and "code=unauthorized" in result.stderr:
-            print("Organic denied", method, flush=True)
-            return
-        if result.returncode == 0 and result.stdout.strip():
-            assert not denied, "Unauthorized request accepted"
-            reply = json.loads(result.stdout)
-            if service != "cluster" or reply["totals"]["fresh_nodes"] == 3:
-                print("Organic", service, method, "PASS", flush=True)
-                return reply
-        if time.monotonic() >= deadline or (result.returncode and "CONNECTION_CLOSE" not in result.stderr and "timeout" not in result.stderr.lower()):
-            raise RuntimeError(f"{service}.{method}: {result.stderr[-850:]}")
-        time.sleep(1)
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix="organic-qemu-") as state:
         directory = Path(state)
-        source = directory / "call.js"
-        source.write_text('var req = JSON.parse(JSON.parse(__host("")).cli.param);\n'
-                          'print(__host(JSON.stringify({op:"plugin.call",plugin:"nrpc",method:"call",payload:req})));\n')
-        (directory / "organic.json").write_text('{"artifacts":{"test/detonation":{}}}')
-        artifacts = directory / "artifacts/test"
-        artifacts.mkdir(parents=True)
-        with (artifacts / "detonation.zbc").open("wb") as output:
-            subprocess.run([compiler, source], stdout=output, check=True)
+        prepare_client(directory)
         command = [sys.executable, Path(__file__).with_name("qemu_kv_cluster.py"),
                    image, "--serve", state, fixtures]
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
@@ -64,6 +31,42 @@ def main():
         encoded = base64.b64encode(block).decode()
         with cluster(command, directory, 256, port) as first:
             call(directory, first, "cluster", "snapshot")
+            service_dir = root / "platform/detonation/services"
+            call(directory, first, "orders", "get", {"id":"a"}, error="unknown_method")
+            deploy(directory, first, "orders", service_dir / "orders.ts", 3)
+            deploy(directory, first, "notes", service_dir / "notes.ts", 3)
+            assert call(directory, first, "notes", "ping") == {"message":"ready"}
+            assert call(directory, first, "notes", "save", {"id":"o-42", "text":"hello"}) == {"text":"hello"}
+            assert call(directory, first, "notes", "save", {"id":"a-1", "text":"two"}) == {"text":"two"}
+            assert call(directory, first, "notes", "pair", {"id":"o-42"}, "a-1") == {"texts":["hello","two"]}
+            order = dict(id="o-42", operationId="op-71", status="new")
+            def orders(method, value, **kwargs):
+                return call(directory, first, "orders", method, value, **kwargs)
+            orders("create", order, denied=True)
+            orders("get", {"id": "o-42"}, error="not_found")
+            orders("create", dict(order, status="bad"), error="invalid_arguments")
+            orders("get", {"id":"a", "tag":"private"}, error="invalid_arguments")
+            orders("list", {"limit":11}, error="invalid_arguments")
+            orders("unsupported", {}, error="unknown_method")
+            created = orders("create", order)
+            assert created["id"] == "o-42" and int(created["updated_at"]) > 0
+            assert orders("create", order) == created
+            orders("create", dict(order, id="a-1"), error="conflict")
+            orders("create", dict(order, operationId="different"), error="conflict")
+            assert orders("get", {"id":"o-42"}) == {"order": dict(created, status="new")}
+            other = orders("create", dict(order, id="a-1", operationId="op-72"))
+            before_restart = orders("list", {})
+            assert before_restart == {
+                "total": 2, "items": [dict(other, status="new"), dict(created, status="new")]}
+            assert orders("list", {"offset": 0, "limit": 1, "status": "new"}) == {
+                "total": 2, "items": [dict(other, status="new")]}
+            assert orders("list", {"offset": 1, "limit": 1}) == {
+                "total": 2, "items": [dict(created, status="new")]}
+            assert call(directory, first, "notes", "read", {"id":"o-42"}) == {"text":"hello"}
+            updated = directory / "updated.ts"
+            updated.write_text((service_dir / "notes.ts").read_text().replace('"ready"', '"updated"'))
+            deploy(directory, first, "notes", updated, 3)
+            assert call(directory, first, "notes", "ping") == {"message":"updated"}
             call(directory, first, "mosaic", "put", encoded, "2", denied=True)
             put = call(directory, first, "mosaic", "put", encoded, "2")
             assert put["hash"] == digest and len(set(put["nodes"])) == 2
@@ -74,6 +77,15 @@ def main():
         with cluster(command, directory, 512, port) as second:
             assert first["auth"] == second["auth"]
             call(directory, second, "cluster", "snapshot")
+            # Check the entire persisted set before issuing any write or replay.
+            assert call(directory, second, "orders", "list", {}) == before_restart
+            for item in before_restart["items"]:
+                assert call(directory, second, "orders", "get", {"id": item["id"]}) == {"order": item}
+            assert call(directory, second, "orders", "create", order) == created
+            assert call(directory, second, "notes", "ping") == {"message":"updated"}
+            assert call(directory, second, "notes", "read", {"id":"o-42"}) == {"text":"hello"}
+            assert call(directory, second, "orders", "list", {}) == before_restart
+            print("ORDERS RESTART PASS", before_restart, flush=True)
             restored = call(directory, second, "mosaic", "get", digest)
             assert restored["hash"] == digest and base64.b64decode(restored["data"]) == block
             print("ORGANIC RESTART PASS", digest, flush=True)

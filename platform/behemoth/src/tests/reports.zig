@@ -3,28 +3,7 @@ const db = @import("../root.zig");
 const t = std.testing;
 const a = t.allocator;
 const scope: db.Scope = .{ .tenant = "org", .module = "analytics", .store = "usage" };
-const usage = db.Report{ .nodes = &.{
-    .{ .scan = .{ .name = "links" } },
-    .{ .scan = .{ .name = "events", .where = &.{
-        .{ .field = 3, .op = .ge, .value = .{ .int = 10 } },
-        .{ .field = 3, .op = .le, .value = .{ .int = 20 } },
-    } } },
-    .{ .join = .{ .left = 0, .right = 1, .kind = .left, .left_fields = &.{2}, .right_index = "func", .fields = &.{
-        .{ .id = 1, .source = .{ .left = 1 } },
-        .{ .id = 2, .source = .{ .right = 1 } },
-        .{ .id = 3, .source = .{ .right = 2 } },
-        .{ .id = 4, .source = .{ .right = 3 } },
-    } } },
-    .{ .aggregate = .{ .input = 2, .query = .{
-        .by = &.{.{ .column = .{ .field = 1 } }},
-        .measures = &.{
-            .{ .operation = .count, .column = .{ .field = 2 } },
-            .{ .operation = .count_distinct, .column = .{ .field = 3 } },
-            .{ .operation = .max, .column = .{ .field = 4 } },
-        },
-        .order_by = &.{.{ .target = .{ .measure = 0 }, .direction = .desc }},
-    } } },
-} };
+const usage = db.usage;
 
 test "02 Usage report pushes period into right input and counts distinct across functions" {
     for ([_]db.Table.Layout{ .row, .column }) |layout| {
@@ -55,9 +34,39 @@ test "02 Usage report pushes period into right input and counts distinct across 
         try tx.stageIndexedTable("links", links);
         try tx.stageIndexedTable("events", events);
         _ = try tx.commit();
-        var report = try usage.run(try catalog.view(scope), a);
+        const wire = try usage.encode(a);
+        defer a.free(wire);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const decoded = try db.Report.decode(arena.allocator(), wire);
+        const view = try catalog.view(scope);
+        var report = try decoded.run(view, a);
+        var nodes = [_]db.Report.Node{ usage.nodes[0], usage.nodes[1], usage.nodes[2], usage.nodes[3], usage.nodes[2], usage.nodes[3] };
+        nodes[4].join.left = 2;
+        nodes[5].aggregate.input = 4;
+        const chain = db.Report{ .nodes = &nodes };
+        var outputs = try chain.runAll(view, a);
+        defer outputs.deinit();
+        try t.expectEqual(2, outputs.items.len);
+        try t.expectEqual(4, outputs.items[0].groups[0].measures[0].count);
+        try t.expectEqual(8, outputs.items[1].groups[0].measures[0].count);
+        var shuffled_chain = try chain.runAllWithExchange(view, a, 3);
+        defer shuffled_chain.deinit();
+        for (outputs.items, shuffled_chain.items) |direct, shuffled| try t.expectEqualDeep(direct.groups, shuffled.groups);
+        nodes[4].join.left_fields = &.{4};
+        try t.expectError(error.InvalidQuery, chain.runAll(view, a));
+        nodes[4].join.left_fields = &.{42};
+        try t.expectError(error.UnknownField, chain.runAll(view, a));
+        nodes[4].join.left = 4;
+        try t.expectError(error.InvalidQuery, chain.runAll(view, a));
         defer report.deinit();
         try t.expectEqual(2, report.groups.len);
+        const link = usage.nodes[2].join;
+        for ([_]usize{ 1, 2, 7 }) |workers| {
+            var exchanged = try db.GroupQuery.runExchange(links, events, a, .{ .kind = link.kind, .left_fields = link.left_fields, .right_index = link.right_index, .right_where = usage.nodes[1].scan.where }, link.fields, usage.nodes[3].aggregate.query, workers);
+            defer exchanged.deinit();
+            try t.expectEqualDeep(report.groups, exchanged.groups);
+        }
         const top = report.groups[0];
         try t.expectEqualStrings("A", top.keys[0].text);
         try t.expectEqual(4, top.measures[0].count);
@@ -220,6 +229,22 @@ test "08 all tags via distinct having, any tags and absent tags via filtered joi
     try tags.putBatch(&.{ .{ .values = &.{ n(1), text("a") } }, .{ .values = &.{ n(1), text("b") } }, .{ .values = &.{ n(1), text("c") } }, .{ .values = &.{ n(2), text("a") } }, .{ .values = &.{ n(2), text("a") } } });
     var q = db.JoinQuery.Query{ .left_fields = &.{1}, .right_index = "lead", .right_where = &.{.{ .field = 2, .op = .in, .values = &.{ text("a"), text("b") } }} };
     var all = try db.GroupQuery.runJoin(leads, tags, a, q, &.{ .{ .id = 1, .source = .{ .left = 1 } }, .{ .id = 2, .source = .{ .right = 2 } } }, .{ .by = &.{.{ .column = .{ .field = 1 } }}, .measures = &.{.{ .operation = .count_distinct, .column = .{ .field = 2 } }}, .having = &.{.{ .measure = 0, .op = .eq, .value = .{ .count = 2 } }} });
+    for ([_]usize{ 1, 2, 7 }) |workers| {
+        var shuffled = try db.GroupQuery.runExchange(leads, tags, a, q, &.{ .{ .id = 1, .source = .{ .left = 1 } }, .{ .id = 2, .source = .{ .right = 2 } } }, .{ .by = &.{.{ .column = .{ .field = 1 } }}, .measures = &.{.{ .operation = .count_distinct, .column = .{ .field = 2 } }}, .having = &.{.{ .measure = 0, .op = .eq, .value = .{ .count = 2 } }} }, workers);
+        defer shuffled.deinit();
+        try t.expectEqualDeep(all.groups, shuffled.groups);
+        var variant = q;
+        variant.kind = .semi;
+        var any_match = try db.GroupQuery.runExchange(leads, tags, a, variant, &.{}, .{ .measures = &.{.{ .operation = .count }} }, workers);
+        defer any_match.deinit();
+        try t.expectEqual(2, any_match.groups[0].measures[0].count);
+        variant.kind = .anti;
+        variant.right_where = &.{};
+        var absent = try db.GroupQuery.runExchange(leads, tags, a, variant, &.{.{ .id = 1, .source = .{ .left = 1 } }}, .{ .by = &.{.{ .column = .{ .field = 1 } }}, .measures = &.{} }, workers);
+        defer absent.deinit();
+        try t.expectEqual(1, absent.groups.len);
+        try t.expectEqual(3, absent.groups[0].keys[0].int);
+    }
     defer all.deinit();
     try t.expectEqual(1, all.groups.len);
     try t.expectEqual(1, all.groups[0].keys[0].int);
@@ -420,4 +445,48 @@ test "18 invoice reference, lines and billed entry uniqueness share a commit" {
     try t.expectEqual(25, row.values[2].int);
     var persisted = try view.indexedTable("lines");
     for (1..3) |id| try t.expectError(error.UniqueViolation, persisted.putBatch(&.{.{ .values = &.{ n(@intCast(id)), text("another"), n(1) }, .on_conflict = .fail }}));
+}
+
+test "bounded sort, exact distinct and hash exchange fail closed then run against temporary pages" {
+    var source = db.Store.init(a);
+    defer source.deinit();
+    const opts = db.Table.Options{ .partition_width = 16, .shards = 3 };
+    var table = try Table.create(&source, .{ .table = opts, .indexes = &.{.{ .definition = .{ .name = "id", .columns = &.{.{ .field = 1 }} } }} }, &.{field(1, .int)});
+    var rows: [128]Input = undefined;
+    var cells: [128][1]V = undefined;
+    for (&rows, &cells, 0..) |*row, *cell, index| {
+        cell.* = .{n(@intCast(index % 64))};
+        row.* = .{ .values = cell };
+    }
+    try table.putBatch(&rows);
+    var pool = db.Budget.Pool{ .parent = a, .limit = 8192 };
+    const bounded = pool.allocator();
+    var store = db.Store.borrowMemory(&source, bounded);
+    defer store.deinit();
+    table.store = &store;
+    const sort = Table.Query{ .order_by = &.{.{ .field = 1, .direction = .desc }}, .distinct = true };
+    const q = db.GroupQuery.Query{ .measures = &.{.{ .operation = .count_distinct, .column = .{ .field = 1 } }} };
+    const link = db.JoinQuery.Query{ .left_fields = &.{1}, .right_index = "id" };
+    const select = [_]db.GroupQuery.JoinedField{.{ .id = 1, .source = .{ .left = 1 } }};
+    try t.expectError(error.OutOfMemory, count(table, sort));
+    try t.expectError(error.OutOfMemory, db.GroupQuery.run(table, bounded, q));
+    try t.expectError(error.OutOfMemory, db.GroupQuery.runExchange(table, table, bounded, link, &select, q, 7));
+    try t.expectEqual(0, pool.live);
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var spill = try db.Budget.Spill.open(t.io, dir.dir, "work", 1024);
+    defer spill.deinit();
+    pool.spill = &spill;
+    try t.expectEqual(64, try count(table, sort));
+    {
+        var agg = try db.GroupQuery.run(table, bounded, q);
+        defer agg.deinit();
+        try t.expectEqual(64, agg.groups[0].measures[0].count);
+        var shuffled = try db.GroupQuery.runExchange(table, table, bounded, link, &select, q, 7);
+        defer shuffled.deinit();
+        try t.expectEqualDeep(agg.groups, shuffled.groups);
+    }
+    try t.expectEqual(0, pool.live);
+    try t.expectEqual(0, spill.live);
+    try t.expect(pool.peak <= 8192 and spill.peak > 0);
 }

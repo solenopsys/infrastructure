@@ -367,6 +367,7 @@ test "streaming column scan reads over 100 windows using a bounded allocator" {
     var file = try buddy.Store.openFile(a, &path, 64);
     defer file.deinit();
     const rows = 2048;
+    var key_root: db.Hash = undefined;
     var root: db.Hash = undefined;
     {
         var store = db.Store.initBacked(a, adapter.backing(&file));
@@ -381,6 +382,9 @@ test "streaming column scan reads over 100 windows using a bounded allocator" {
             row.* = .{ .id = index * 1024, .values = @as(*[1]db.Value, v) };
         }
         try table.putBatch(entries);
+        var hot = try db.KV.create(&store, .{});
+        try hot.put("hot", "value");
+        key_root = hot.snapshot;
         root = table.snapshot;
     }
     // Every group has its own manifest and column block of at least 4 KiB.
@@ -393,5 +397,33 @@ test "streaming column scan reads over 100 windows using a bounded allocator" {
     const total = try table.summarize(.{}, &.{}, 1);
     try t.expectEqual(rows, total.count);
     try t.expectEqual(rows * (rows - 1) / 2, total.sum.?.uint);
+    var budget = try db.Budget.Node.init(a, 256 * 1024, .{ .cache = 64 * 1024, .cursors = 128 * 1024, .queues = 32 * 1024, .aggregates = 32 * 1024 });
+    var cache = db.Store.initBacked(budget.cache.allocator(), adapter.backing(&file));
+    defer cache.deinit();
+    var scan = db.Store.initBacked(budget.cursors.allocator(), adapter.backing(&file));
+    defer scan.deinit();
+    const Probe = struct {
+        hot: db.KV,
+        queue: std.mem.Allocator,
+        reads: usize = 0,
+        blocks: usize = 0,
+        fn visit(ptr: ?*anyopaque, _: db.Table.Route, _: u64, _: []const db.Value) db.Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            const v = (try self.hot.getWithStore(self.hot.store, self.queue, "hot")) orelse return error.BadFormat;
+            defer self.queue.free(v);
+            if (!std.mem.eql(u8, v, "value")) return error.BadFormat;
+            const blocks = self.hot.store.stats().blocks;
+            if (self.reads != 0 and blocks != self.blocks) return error.BadFormat;
+            self.blocks = blocks;
+            self.reads += 1;
+            return true;
+        }
+    };
+    var probe = Probe{ .hot = try db.KV.open(&cache, key_root), .queue = budget.queues.allocator() };
+    _ = try (try db.Table.open(&scan, root)).scan(.{ .select = &.{1} }, &probe, Probe.visit);
+    try t.expectEqual(rows, probe.reads);
+    try t.expect(probe.blocks > 0);
+    try t.expectEqual(0, budget.queues.live);
+    try t.expect(budget.cursors.peak <= 128 * 1024);
     try t.expectEqual(0, store.stats().blocks);
 }

@@ -12,8 +12,21 @@ const record_size = payload_size + @sizeOf(Hash);
 pub const Head = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    device: ?Device = null,
+
+    pub const Device = struct {
+        context: *anyopaque,
+        read: *const fn (*anyopaque) Error!?Hash,
+        publish: *const fn (*anyopaque, ?Hash, Hash) Error!void,
+    };
+
+    pub fn fromDevice(device: Device) Head {
+        return .{ .io = undefined, .dir = undefined, .device = device };
+    }
 
     pub fn read(self: Head) Error!?Hash {
+        if (self.device) |dev| return dev.read(dev.context);
+        if (@import("builtin").os.tag == .freestanding) return error.StorageFailure;
         const file = self.dir.openFile(self.io, name, .{}) catch |failure| switch (failure) {
             error.FileNotFound => return null,
             else => return error.StorageFailure,
@@ -30,6 +43,8 @@ pub const Head = struct {
 
     /// Call after flushing every block referenced by replacement.
     pub fn publish(self: Head, expected: ?Hash, replacement: Hash) Error!void {
+        if (self.device) |dev| return dev.publish(dev.context, expected, replacement);
+        if (@import("builtin").os.tag == .freestanding) return error.StorageFailure;
         const locked = self.dir.createFile(self.io, lock_name, .{ .truncate = false, .lock = .exclusive }) catch return error.StorageFailure;
         defer locked.close(self.io);
         if (!equal(try self.read(), expected)) return error.Conflict;

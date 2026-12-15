@@ -4,23 +4,24 @@ The public [Zig API](src/root.zig) operates on immutable snapshots of Table, KV 
 
 ## Running tests
 
-Use Zig 0.17.0 from this directory. The first command runs the engine tests in memory. The second adds the Buddy adapter, Linux file-backed integration tests and the Revolution volume header test.
+Use Zig 0.17.0 from this directory. The first command runs the engine tests in memory. The second adds the Buddy adapter, Linux file-backed integration tests and Revolution volume recovery tests.
 
 ```sh
 zig build test
 zig build test -Dbuddy-dir=../buddy -Drevolution-abi-dir=../../libs/revolution-abi --summary all
 ```
 
-Append `-Doptimize=ReleaseSafe` to check the optimized build. The optional Detonation replication test runs from `platform/detonation` with `zig build test-vsr-kv -Dvsr-kv=true`.
+Append `-Doptimize=ReleaseSafe` to check the optimized build. See the [linked Behemoth routines](../../rutines/behemoth/README.md) for the Detonation, VSR and QEMU test commands.
 
 ## Operations
 
-- [Report](src/query/report.zig) v1 accepts a filtered scan or two inputs and an indexed join followed by aggregation. A self-join can reuse one input. Field aliases distinguish overlapping source IDs. See [Usage](src/tests/reports.zig) for a complete plan. The API accepts Zig values directly. A JSON wire decoder and arbitrary chains of joins are outside v1.
+- [Report](src/query/report.zig) v1 supports filtered scans, chains of indexed joins and multiple consumers of an intermediate table. Use `runAll` for multiple aggregate outputs. `encode` and `decode` exchange versioned JSON. Supply an arena to `decode` and keep it alive through execution. `restrict` applies mandatory source predicates to each scan. See [Usage](src/workloads/usage.zig) and its [integration tests](src/tests/reports.zig).
+- [Catalog](src/catalog/catalog.zig) accepts a directory head or a [Volume](src/storage/revolution.zig) head. One owner serializes publications. After an ambiguous commit, recover the volume before issuing another command. [executeOnce](src/catalog/once.zig) commits the application changes and a replay receipt in one catalog transaction.
 - [IndexedTable](src/table/indexed.zig) supports nested boolean filters, ordered pages with totals, per-field conflict rules and an ordered patch returning the changed row. Keep required visibility predicates in `where`. A nested `filter` is combined with them by conjunction.
-- [GroupQuery](src/query/group.zig) aggregates a scan, join or concurrent local scans. Min/max can return another field from the winning row. Equal values retain the first row in scan order. Parallel grouping merges exact distinct sets and sums with counts before applying group predicates and pagination. Distinct sets and sorting use RAM.
+- [GroupQuery](src/query/group.zig) aggregates a scan, join or concurrent local scans. Min/max can return another field from the winning row. Equal values retain the first row in scan order. Parallel grouping merges exact distinct sets and sums with counts before applying group predicates and pagination. Use `runExchange` to repartition by join keys and group keys in the local process. [Budget](src/query/budget.zig) supports allocation limits and optional temporary file mappings for exact distinct, sorting and join state. File-backed pages remain subject to the OS page cache.
 - [KV](src/kv/kv.zig) distinguishes a missing key from an empty value in compareExchange. [Expiring](src/kv/expiring.zig) and [ChunkFiles](src/kv/files.zig) each require their own dedicated KV entity. Supply timestamps in milliseconds. A value expires when now reaches its deadline. ChunkFiles preserves ordered and repeated chunks. Removing the last reference removes the logical key. Historical snapshots still retain their data.
 - [Column groups](src/entities/column_group.zig) store optional BHZ1 bounds for signed and unsigned integer fields. Readers accept older groups without the trailer. Upgrade readers before writing the new format. [Archive](src/catalog/archive.zig) requires a common catalog, tenant, module, matching schemas, a single stable primary key, an integer timestamp and a dedicated receipts KV in the source store. Retain receipts through the retry period.
-- Table.summarizeAdaptive, KV.countAdaptive and GroupQuery.runParallel split existing tree pages and column groups among local workers. The caller keeps the source store immutable during execution. The worker count can vary between scans of one snapshot. These paths use local threads. Remote routing and execution through Revolution RutineSet are separate work.
+- Table.summarizeAdaptive, KV.countAdaptive and GroupQuery.runParallel split existing tree pages and column groups among local workers. The caller keeps the source store immutable during execution. The worker count can vary between scans of one snapshot. `Table.summarizeWeighted` trades extra metadata reads for a lower peak row count per worker. The [fragment protocol](../../rutines/behemoth/src/fragment.zig) runs a separate count and sum over one immutable uint block on a remote Runtime.
 
 ## Workload checks
 

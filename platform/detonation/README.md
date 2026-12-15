@@ -37,9 +37,32 @@ zig build qemu-management-test -Dvsr-kv=true -Dmanagement-test=true
 
 The check uses a host NRPC client using the same protocol as Organic and a loopback-bound UDP proxy for QEMU virtual Ethernet. The test certificate is suitable only for this environment. The test checks rejection of an invalid token, reports from three nodes, a running Ptah set, and the `stale` status after one node stops.
 
+## TypeScript services over WT
+
+[Gates](src/gates.zig) forwards authenticated application calls to [the script routine](src/script_service.zig). The node looks up `/services/<name>` in replicated settings, loads the trusted bytecode block from local Buddy by SHA-256 and caches the decoded function. The disk image is independent of the application. Only trusted administrators should hold the management token. It authorizes code deployment as well as API calls.
+
+From the infrastructure root, with a running three-node cluster, set PROFILE to its management.json path. The host uses the existing transplit binary in ../business/integration/native/libs/transplit/zig-out/bin, zrun-compile and Organic. Override the compiler paths with TRANSPLIT and ZRUN_COMPILER. Use --replicas 1 for a single node.
+
+```sh
+python3 platform/detonation/tools/deploy_service.py "$PROFILE" orders platform/detonation/services/orders.ts
+python3 platform/detonation/tools/deploy_service.py "$PROFILE" notes platform/detonation/services/notes.ts
+```
+
+The deployment tool sends a padded 4096-byte bytecode block via mosaic.put and publishes its hash and byte length via config.set. Repeating the command with changed TypeScript updates subsequent calls. Keep a copy of the previous descriptor to roll back. The block must be present on the serving node.
+
+See [orders.ts](services/orders.ts) and [notes.ts](services/notes.ts). A script reads `JSON.parse(__host(""))` and returns one JSON string with `reply`, `error`, or `query` plus optional `state`. After a successful query the same program receives phase=result, state and result. The [data routine](src/service_data.zig) supports insert, get and scan on JSON documents scoped by service and entity. Each insert commits separately. The current limit is eight queries and 250,000 VM instructions per request, with one active Gates stream. This is a trusted deployment environment.
+
+| Service | Method | JSON args |
+|---|---|---|
+| orders | create | `[{"id":"o-42","operationId":"op-71","status":"new"}]` |
+| orders | get | `[{"id":"o-42"}]` |
+| orders | list | `[{"offset":0,"limit":10,"status":"new"}]` |
+| notes | save | `[{"id":"a","text":"first"}]` |
+| notes | pair | `[{"id":"a"},"b"]` |
+
 ## Testing through the Organic CLI
 
-From the infrastructure root with the `libs/zRun` submodule initialized:
+From the infrastructure root with the `libs/zRun` submodule initialized and transplit available:
 
 ```sh
 (cd libs/zRun && zig build -Doptimize=small)
@@ -48,7 +71,7 @@ From the infrastructure root with the `libs/zRun` submodule initialized:
 python3 platform/detonation/tools/qemu_organic_test.py
 ```
 
-The test creates temporary disks and a zRun command for Organic's built-in `nrpc.call` plugin. It checks three fresh reports, rejection of an invalid token, writing a 4096-byte block to two nodes, placement, and reading before and after a restart. While the gateway closes the previous connection, a new connection may receive QUIC CONNECTION_REFUSED. The test retries such connections after a delay. It runs over loopback and does not require a public address.
+The test creates temporary disks and a zRun command for Organic's built-in `nrpc.call` plugin. It deploys both TypeScript services, replaces the notes bytecode live, verifies data after reboot and checks three fresh reports, rejection of an invalid token, writing a 4096-byte block to two nodes, placement, and reading before and after a restart. While the gateway closes the previous connection, a new connection may receive QUIC CONNECTION_REFUSED. The test retries such connections after a delay. It runs over loopback and does not require a public address.
 
 ## Mosaic blocks
 

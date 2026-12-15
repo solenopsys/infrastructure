@@ -58,6 +58,8 @@ pub const Store = struct {
     backing: ?Backing = null,
     pending: std.ArrayList(Hash) = .empty,
     borrowed: bool = false,
+    /// Optional counter on an isolated read session. Includes cache hits.
+    reads: ?*usize = null,
 
     pub fn init(allocator: Allocator) Store {
         return .{ .allocator = allocator };
@@ -95,6 +97,7 @@ pub const Store = struct {
     }
 
     pub fn raw(self: *Store, address: Hash) Error![]const u8 {
+        if (self.reads) |counter| counter.* += 1;
         if (self.blocks.get(address)) |block| return block;
         const backing = self.backing orelse return error.MissingBlock;
         const block = (try backing.read(backing.context, self.allocator, address)) orelse return error.MissingBlock;
@@ -149,6 +152,7 @@ pub const Store = struct {
     }
 
     pub fn lease(self: *Store, address: Hash) Error!Lease {
+        if (self.reads) |counter| counter.* += 1;
         if (self.blocks.get(address)) |block| return .{ .view = try parseBlock(block) };
         const backing = self.backing orelse return error.MissingBlock;
         const block = (try backing.read(backing.context, self.allocator, address)) orelse return error.MissingBlock;

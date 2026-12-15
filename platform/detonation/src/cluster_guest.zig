@@ -165,6 +165,7 @@ pub fn init(options: struct {
         });
     }
     try hw.install(mosaic.store);
+
     std.log.warn("KV REPLICA READY index={} reopened={} op={}", .{ index, !fresh, state.operation() });
 }
 
@@ -649,4 +650,21 @@ pub fn jobRequest(id: u64, method: []const u8, body: []const u8, now: u64, write
     const hex = std.fmt.bytesToHex(hash, .lower);
     try std.json.Stringify.value(.{ .hash = hex[0..], .node = j.peer.? }, .{}, writer);
     return "";
+}
+
+pub const script_service = @import("script_service.zig");
+pub var script: script_service.Service = .{ .state = &state, .submit = submitScript, .clock = &clock_ns };
+
+pub fn installScripts(ctx: rt.Context) !void {
+    script.store = mosaic.store;
+    try script.register(ctx);
+}
+
+fn submitScript(id: u32, command: []const u8) bool {
+    if (!registered or client.request_inflight != null) return false;
+    embedded.request(&client, onScriptReply, id, command) catch return false;
+    return true;
+}
+fn onScriptReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
+    script.committed(@intCast(token), if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0);
 }

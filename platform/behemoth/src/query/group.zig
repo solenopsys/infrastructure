@@ -384,16 +384,21 @@ const join = @import("join.zig");
 pub const JoinedField = struct { id: u32, source: union(enum) { left: u32, right: u32 } };
 
 pub fn runJoin(left: indexed.IndexedTable, right: indexed.IndexedTable, allocator: Allocator, link: join.Query, fields: []const JoinedField, request: Query) Error!Result {
+    return runExchange(left, right, allocator, link, fields, request, 0);
+}
+
+pub fn runExchange(left: indexed.IndexedTable, right: indexed.IndexedTable, allocator: Allocator, link: join.Query, fields: []const JoinedField, request: Query, shard_count: usize) Error!Result {
     // Filters belong to the two inputs. Applying them after null extension changes left joins.
     if (request.filter != null or request.where.len != 0 or request.any_of.len != 0 or request.ids.start != null or request.ids.end != null or link.left.select != null or link.right_select != null) return error.InvalidQuery;
     for (fields, 0..) |field, i| {
         for (fields[0..i]) |prev| if (prev.id == field.id) return error.InvalidQuery;
         if (field.source == .right and (link.kind == .semi or link.kind == .anti)) return error.InvalidQuery;
     }
-    return aggregate(Joined{ .left = left, .right = right, .allocator = allocator, .link = link, .fields = fields }, allocator, request);
+    return aggregate(Joined{ .shard_count = shard_count, .left = left, .right = right, .allocator = allocator, .link = link, .fields = fields }, allocator, request);
 }
 
 const Joined = struct {
+    shard_count: usize,
     left: indexed.IndexedTable,
     right: indexed.IndexedTable,
     allocator: Allocator,
@@ -422,11 +427,19 @@ const Joined = struct {
         link.left.select = left.items;
         link.right_select = right.items;
         var feed = Feed{ .slots = slots, .row = try temp.alloc(Value, slots.len), .context = context };
-        const stats = try join.run(self.left, self.right, link, &feed, Feed.visit);
+        feed.buckets = try temp.alloc(std.ArrayList([]const Value), self.shard_count);
+        feed.temp = temp;
+        @memset(feed.buckets, .empty);
+        const stats = try join.exchange(self.left, self.right, link, &feed, Feed.visit, temp, self.shard_count);
+        for (feed.buckets) |bucket| for (bucket.items) |row| {
+            _ = try context.consume(row);
+        };
         return stats.left;
     }
     const Slot = union(enum) { left: usize, right: usize };
     const Feed = struct {
+        buckets: []std.ArrayList([]const Value) = &.{},
+        temp: Allocator = undefined,
         slots: []const Slot,
         row: []Value,
         context: *Collector,
@@ -436,7 +449,16 @@ const Joined = struct {
                 .left => |i| left[i],
                 .right => |i| if (right) |r| r[i] else .null_value,
             };
-            return self.context.consume(self.row);
+            if (self.buckets.len == 0) return self.context.consume(self.row);
+            var key: format.Bytes = .empty;
+            for (self.context.request.by, self.context.selected_keys) |k, pos| {
+                const v = try k.column.cell(self.temp, self.row[pos]);
+                try k.column.append(self.temp, &key, try transform(k.transform, v));
+            }
+            const copy = try self.temp.alloc(Value, self.row.len);
+            for (copy, self.row) |*out, v| out.* = try schema.copyValue(self.temp, v);
+            try self.buckets[std.hash.Wyhash.hash(0, key.items) % self.buckets.len].append(self.temp, copy);
+            return true;
         }
     };
 };

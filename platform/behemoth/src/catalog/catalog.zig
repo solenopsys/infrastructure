@@ -67,6 +67,11 @@ pub const Catalog = struct {
         return .{ .store = store, .head = head, .snapshot = snapshot, .root = try loadRoot(store, snapshot) };
     }
 
+    /// The embedding owner atomically publishes this catalog with its own watermark.
+    pub fn fromSnapshot(store: *Store, snapshot: Hash) Error!Catalog {
+        return .{ .store = store, .head = null, .snapshot = snapshot, .root = try loadRoot(store, snapshot) };
+    }
+
     pub fn view(self: Catalog, scope: Scope) Error!View {
         if (self.uncertain) return error.CommitUncertain;
         return .{ .store = self.store, .root = self.root, .fields = try scope.fields() };

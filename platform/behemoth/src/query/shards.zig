@@ -181,3 +181,50 @@ test "adaptive planning handles empty work and does not rewrite input routes" {
     try t.expectEqual(1, out[1].target.shard);
     try t.expectEqual(jobs[1].root, out[1].root);
 }
+
+/// Minimize the heaviest contiguous range of indivisible jobs.
+pub fn balance(jobs: []Job, weights: []const usize, workers: u32) Error!void {
+    if (workers == 0 or jobs.len != weights.len) return error.InvalidQuery;
+    if (jobs.len == 0) return;
+    var lo: usize = 0;
+    var hi: usize = 0;
+    for (weights) |weight| {
+        lo = @max(lo, weight);
+        hi = std.math.add(usize, hi, weight) catch return error.InvalidQuery;
+    }
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        var n: usize = 1;
+        var sum: usize = 0;
+        for (weights) |weight| {
+            if (sum + weight > mid) {
+                n += 1;
+                sum = 0;
+            }
+            sum += weight;
+        }
+        if (n > workers) lo = mid + 1 else hi = mid;
+    }
+    var shard: u32 = 0;
+    var sum: usize = 0;
+    const n = @min(workers, jobs.len);
+    for (jobs, weights, 0..) |*job, weight, i| {
+        if (i != 0 and (sum + weight > lo or jobs.len - i == n - shard - 1)) {
+            shard += 1;
+            sum = 0;
+        }
+        job.target.shard = shard;
+        sum += weight;
+    }
+}
+
+test "weighted frontier keeps 101 blocks intact on seven workers" {
+    var jobs: [101]Job = undefined;
+    var weights: [101]usize = @splat(1);
+    weights[0] = 100;
+    for (&jobs, 0..) |*j, i| j.* = .{ .target = directory.route(1, i), .root = @splat(0) };
+    try balance(&jobs, &weights, 7);
+    try std.testing.expectEqual(1, jobs[1].target.shard);
+    try std.testing.expectEqual(6, jobs[100].target.shard);
+    try std.testing.expectError(error.InvalidQuery, balance(&jobs, &weights, 0));
+}

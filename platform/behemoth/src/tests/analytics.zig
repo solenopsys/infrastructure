@@ -164,3 +164,48 @@ test "parallel group merge applies distinct, weighted mean, extrema, having and 
         try t.expectEqual(3, m[4].count);
     }
 }
+
+test "101 column groups on seven shards: weighted cost, metadata reads, narrow half-open window" {
+    var store = db.Store.init(a);
+    defer store.deinit();
+    var table = try db.Table.create(&store, .{ .layout = .column, .partition_width = 200000 }, fields[0..1]);
+    var rows: [200]db.Table.Input = undefined;
+    for (&rows, 0..) |*row, k| row.* = .{ .id = if (k < 100) k else (k - 99) * 1024, .values = &.{i(1)} };
+    try table.putBatch(&rows);
+    const levels = try table.summarizeAdaptive(t.io, 7, .{}, &.{}, 1);
+    const weighted = try table.summarizeWeighted(t.io, 7, .{}, &.{}, 1);
+    try t.expectEqual(101, weighted.jobs);
+    try t.expectEqual(7, weighted.workers);
+    try t.expectEqual(200, weighted.summary.count);
+    try t.expectEqual(levels.summary.count, weighted.summary.count);
+    try t.expectEqual(100, weighted.peak_rows);
+    try t.expect(weighted.peak_rows < levels.peak_rows);
+    try t.expect(weighted.planner_reads > levels.planner_reads);
+    const narrow = try table.summarizeWeighted(t.io, 7, .{ .start = 8192, .end = 10240 }, &.{}, 1);
+    try t.expectEqual(2, narrow.summary.count);
+    try t.expectEqual(2, narrow.jobs);
+    try t.expect(narrow.planner_reads < weighted.planner_reads);
+}
+
+test "ingestion minute 96+2 groups, equal timestamps and a late event" {
+    var store = db.Store.init(a);
+    defer store.deinit();
+    var table = try db.Table.create(&store, .{ .layout = .column, .partition_width = 96 * 1024, .shards = 7 }, fields[0..2]);
+    var rows: [98]db.Table.Input = undefined;
+    var values: [98][2]db.Value = undefined;
+    for (&rows, &values, 0..) |*row, *v, k| {
+        v.* = .{ i(if (k < 96) 59 else 60), i(if (k == 96) 60 else 59) };
+        row.* = .{ .id = k * 1024, .values = v };
+    }
+    try table.putBatch(rows[0..96]);
+    const prior = table;
+    try table.putBatch(rows[96..]);
+    const minute = [_]db.Table.Predicate{ .{ .field = 2, .op = .ge, .operand = i(0) }, .{ .field = 2, .op = .lt, .operand = i(60) } };
+    try t.expectEqual(96, (try prior.summarize(.{}, &minute, null)).count);
+    const first = try table.summarizeWeighted(t.io, 7, .{ .end = 96 * 1024 }, &.{}, null);
+    const second = try table.summarizeWeighted(t.io, 7, .{ .start = 96 * 1024 }, &.{}, null);
+    try t.expectEqual(96, first.jobs);
+    try t.expectEqual(2, second.jobs);
+    try t.expectEqual(97, (try table.summarize(.{}, &minute, null)).count);
+    try t.expectEqual(1, (try table.summarize(.{}, &.{.{ .field = 2, .op = .eq, .operand = i(60) }}, null)).count);
+}
