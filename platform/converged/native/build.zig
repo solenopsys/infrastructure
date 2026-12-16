@@ -21,6 +21,22 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const lib_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_window_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "rutineset", .module = revolution.module("rutineset") },
+            .{ .name = "zrun", .module = zrun_mod },
+        },
+    });
+    const shared_lib = b.addLibrary(.{
+        .name = "converged_ui",
+        .linkage = .dynamic,
+        .root_module = lib_mod,
+    });
+    b.installArtifact(shared_lib);
+
     const tests = b.addTest(.{
         .root_module = native_mod,
     });

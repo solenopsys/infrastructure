@@ -261,6 +261,15 @@ pub fn build(b: *std.Build) void {
     const hw_block_step = b.step("hw-block", "Compile and package hw as a Microcore native block");
     hw_block_step.dependOn(&install_hw_block.step);
 
+    const converged_ui_block = native_block.add(b, .{
+        .name = "converged-ui-probe",
+        .source = b.path("programs/converged_ui_probe.zig"),
+        .target = qemu_target,
+        .optimize = .ReleaseSmall,
+    });
+    const install_converged_ui_block = b.addInstallFile(converged_ui_block, "blocks/converged-ui-probe.mcb");
+    b.step("converged-ui-block", "Compile and package the Converged VirtIO-GPU 2-button UI probe as an MCB").dependOn(&install_converged_ui_block.step);
+
     const virtio_driver_block = native_block.add(b, .{
         .name = "virtio-net",
         .source = b.path("programs/virtio_net.zig"),
@@ -716,6 +725,12 @@ pub fn build(b: *std.Build) void {
         qemu_disk_test.addFileArg(router_block);
         const qemu_disk_test_step = b.step("qemu-disk-test", "Exercise BuddyBlocks allocation and routed virtio-blk write, flush, and read");
         qemu_disk_test_step.dependOn(&qemu_disk_test.step);
+
+        const qemu_ui_test = b.addSystemCommand(&.{ "python3", "tools/qemu_ui_test.py" });
+        qemu_ui_test.addFileArg(qemu_kernel.getEmittedBin());
+        qemu_ui_test.addFileArg(converged_ui_block);
+        const qemu_ui_test_step = b.step("qemu-ui-test", "Boot Revolution OS in QEMU with virtio-gpu and render a 2-button Converged UI");
+        qemu_ui_test_step.dependOn(&qemu_ui_test.step);
     }
 }
 
