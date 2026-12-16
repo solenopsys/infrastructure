@@ -1,0 +1,94 @@
+const std = @import("std");
+pub const types = @import("types.zig");
+pub const storage = @import("storage.zig");
+pub const orchestrator = @import("orchestrator.zig");
+pub const rutines = @import("rutines.zig");
+
+test {
+    _ = rutines;
+}
+
+test "Expansion: cascade replication (1 -> 2 -> 4), reputation, failure repair, and locality scheduling" {
+    const gpa = std.testing.allocator;
+    var orch = orchestrator.Orchestrator.init(gpa);
+    defer orch.deinit();
+
+    // Register 4 clusters in Region 1 (EU) and 1 in Region 2 (APAC).
+    for ([_]types.ClusterNode{
+        .{ .id = 1, .region = 1, .owner = 100, .total = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .free = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .last_heartbeat_ms = 1000 },
+        .{ .id = 2, .region = 1, .owner = 200, .total = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .free = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .last_heartbeat_ms = 1000 },
+        .{ .id = 3, .region = 1, .owner = 300, .total = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .free = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .last_heartbeat_ms = 1000 },
+        .{ .id = 4, .region = 1, .owner = 400, .total = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .free = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .last_heartbeat_ms = 1000 },
+        .{ .id = 5, .region = 2, .owner = 500, .total = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .free = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 }, .last_heartbeat_ms = 1000 },
+    }) |node| {
+        try orch.registerCluster(node);
+    }
+
+    const block_a: types.BlockHash = @splat(0xaa);
+    try orch.directory.registerBlock(block_a, 4 * 1024 * 1024, 100, 1, 1, .public_global, 2);
+
+    // 1. Simulate demand spike in Region 1 -> locateSources records demand.
+    for (0..5) |_| {
+        var srcs: std.ArrayList(storage.BlockSource) = .empty;
+        defer srcs.deinit(gpa);
+        try orch.directory.locateSources(block_a, 1, &orch.clusters, &srcs);
+        try std.testing.expectEqual(@as(usize, 1), srcs.items.len);
+        try std.testing.expectEqual(@as(types.ClusterId, 1), srcs.items[0].cluster_id);
+    }
+
+    // 2. Cascade wave 1: 1 donor -> 1 copy (total 2 replicas).
+    var cmds: std.ArrayList(types.CopyCommand) = .empty;
+    defer cmds.deinit(gpa);
+    try orch.directory.planCascadeWave(block_a, 1, 3, &orch.clusters, &cmds);
+    try std.testing.expectEqual(@as(usize, 1), cmds.items.len);
+    try orch.directory.confirmReplica(block_a, cmds.items[0].to_cluster);
+
+    // 3. Cascade wave 2: 2 donors -> 2 copies (total 4 replicas).
+    cmds.clearRetainingCapacity();
+    try orch.directory.planCascadeWave(block_a, 1, 3, &orch.clusters, &cmds);
+    try std.testing.expectEqual(@as(usize, 2), cmds.items.len);
+    for (cmds.items) |c| try orch.directory.confirmReplica(block_a, c.to_cluster);
+
+    // 4. Reputation penalty on failed serve lowers node priority.
+    try orch.directory.recordServeOutcome(block_a, 1, false, &orch.clusters);
+    try std.testing.expectEqual(@as(u16, 450), orch.clusters.get(1).?.reputation);
+
+    // 5. Data-locality + owner-priority scheduling picks cluster 1 for owner 100.
+    const decision = try orch.scheduleWorkload(.{
+        .id = 1,
+        .requester = 100,
+        .preferred_region = 1,
+        .resources = .{ .cpu_millis = 2000, .ram_mib = 1024, .disk_gib = 10 },
+        .required_blocks = &.{block_a},
+        .is_owner_priority = true,
+    });
+    try std.testing.expectEqual(@as(types.ClusterId, 1), decision.cluster_id);
+    try std.testing.expectEqual(@as(u32, 1), decision.local_block_hits);
+
+    // 6. Failure detection & anti-entropy repair for private block.
+    const block_b: types.BlockHash = @splat(0xbb);
+    try orch.directory.registerBlock(block_b, 1024, 200, 1, 2, .regional_only, 2);
+    try orch.heartbeat(2, 20_000);
+    try orch.heartbeat(3, 20_000);
+    const dead = orch.sweepDeadClusters(20_000);
+    try std.testing.expectEqual(@as(u32, 3), dead);
+
+    cmds.clearRetainingCapacity();
+    try orch.directory.planFailureRepair(&orch.clusters, &cmds);
+    try std.testing.expect(cmds.items.len >= 1);
+
+    // 7. Settlement batching to Evolution.
+    try orch.recordUsage(.{
+        .provider = 200,
+        .consumer = 100,
+        .cluster_id = 2,
+        .cpu_millis_sec = 4000,
+        .storage_gib_hours = 1,
+        .egress_mib = 128,
+        .epoch = 1,
+    });
+    const batch = try orch.drainSettlementBatch(10);
+    defer gpa.free(batch);
+    try std.testing.expectEqual(@as(usize, 1), batch.len);
+    try std.testing.expectEqual(@as(usize, 0), orch.pending_receipts.items.len);
+}

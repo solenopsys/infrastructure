@@ -1,0 +1,17 @@
+.{
+    .name = .expansion,
+    .version = "0.1.0",
+    .fingerprint = 0xf0695b727345943f,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .revolution = .{
+            .path = "../revolution",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

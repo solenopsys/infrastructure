@@ -1,0 +1,23 @@
+.{
+    .name = .evolution,
+    .version = "0.1.0",
+    .fingerprint = 0x420c28935f7bf25c,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .fujin_compiler = .{
+            .path = "../../tools/fujin/compiler",
+        },
+        .revolution_abi = .{
+            .path = "../../libs/revolution-abi",
+        },
+        .revolution = .{
+            .path = "../revolution",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
