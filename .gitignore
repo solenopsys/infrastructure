@@ -9,3 +9,4 @@ __pycache__/
 *.py[cod]
 pre-docs/
 work/
+rd/
