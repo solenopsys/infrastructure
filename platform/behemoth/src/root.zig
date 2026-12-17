@@ -6,6 +6,8 @@ const tree = @import("storage/tree.zig");
 pub const Error = @import("errors.zig").Error;
 pub const Hash = blocks.Hash;
 pub const Store = blocks.Store;
+pub const MemoryCache = @import("storage/memory_cache.zig").MemoryCache;
+pub const ClusterMemoryCache = @import("storage/cluster_cache.zig").ClusterMemoryCache;
 pub const BlockBacking = blocks.Backing;
 pub const BlockKind = blocks.Kind;
 pub const min_block_size = blocks.min_size;
@@ -46,6 +48,8 @@ pub const KvVisitor = tree.Visitor;
 pub const RowVisitor = entity.RowVisitor;
 
 test {
+    _ = MemoryCache;
+    _ = ClusterMemoryCache;
     _ = Report;
     _ = Budget;
     _ = @import("catalog/once.zig");

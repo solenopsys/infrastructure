@@ -51,10 +51,25 @@ pub const ResourceCapacity = struct {
     }
 };
 
+pub const NetEndpoint = extern struct {
+    ip: [4]u8 = .{ 0, 0, 0, 0 },
+    port: u16 = 0,
+    _pad: u16 = 0,
+
+    pub fn isValid(self: NetEndpoint) bool {
+        return self.port != 0 and (self.ip[0] != 0 or self.ip[1] != 0 or self.ip[2] != 0 or self.ip[3] != 0);
+    }
+
+    pub fn eql(self: NetEndpoint, other: NetEndpoint) bool {
+        return std.mem.eql(u8, &self.ip, &other.ip) and self.port == other.port;
+    }
+};
+
 pub const ClusterNode = struct {
     id: ClusterId,
     region: RegionId,
     owner: AccountId,
+    endpoint: NetEndpoint = .{},
     total: ResourceCapacity,
     free: ResourceCapacity,
     /// Trust/reputation score in [0..1000], updated from verified block serves.
@@ -73,6 +88,7 @@ pub const ReplicaInfo = struct {
 pub const CopyCommand = struct {
     block: BlockHash,
     from_cluster: ClusterId,
+    donor_endpoint: NetEndpoint = .{},
     to_cluster: ClusterId,
     epoch: Epoch,
 };
@@ -105,3 +121,15 @@ pub const UsageReceipt = struct {
     egress_mib: u64,
     epoch: Epoch,
 };
+
+test "NetEndpoint validation and ResourceCapacity arithmetic" {
+    const empty: NetEndpoint = .{};
+    try std.testing.expect(!empty.isValid());
+    const ep: NetEndpoint = .{ .ip = .{ 10, 0, 1, 20 }, .port = 4434 };
+    try std.testing.expect(ep.isValid());
+    try std.testing.expect(ep.eql(.{ .ip = .{ 10, 0, 1, 20 }, .port = 4434 }));
+
+    var cap: ResourceCapacity = .{ .cpu_millis = 4000, .ram_mib = 8192, .disk_gib = 100, .bandwidth_mbps = 1000 };
+    try std.testing.expect(cap.subtract(.{ .cpu_millis = 1000, .ram_mib = 2048 }));
+    try std.testing.expectEqual(@as(u32, 3000), cap.cpu_millis);
+}

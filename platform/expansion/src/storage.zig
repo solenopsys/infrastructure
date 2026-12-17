@@ -28,6 +28,7 @@ pub const BlockRecord = struct {
 
 pub const BlockSource = struct {
     cluster_id: t.ClusterId,
+    endpoint: t.NetEndpoint,
     region: t.RegionId,
     reputation: u16,
     same_region: bool,
@@ -104,6 +105,7 @@ pub const BlockDirectory = struct {
             if (node.status == .offline) continue;
             try out_sources.append(self.allocator, .{
                 .cluster_id = node.id,
+                .endpoint = node.endpoint,
                 .region = node.region,
                 .reputation = node.reputation,
                 .same_region = node.region == requester_region,
@@ -185,9 +187,11 @@ pub const BlockDirectory = struct {
 
         const wave_count = @min(donors.items.len, targets.items.len);
         for (0..wave_count) |i| {
+            const donor_ep = if (clusters.get(donors.items[i])) |d| d.endpoint else t.NetEndpoint{};
             try commands.append(self.allocator, .{
                 .block = hash,
                 .from_cluster = donors.items[i],
+                .donor_endpoint = donor_ep,
                 .to_cluster = targets.items[i],
                 .epoch = rec.epoch + 1,
             });
@@ -222,9 +226,11 @@ pub const BlockDirectory = struct {
                 if (rec.hasReplicaOn(node.id)) continue;
                 if (!isPlacementAllowed(rec, node)) continue;
                 if (node.free.disk_gib == 0) continue;
+                const donor_ep = if (clusters.get(donor)) |d| d.endpoint else t.NetEndpoint{};
                 try commands.append(self.allocator, .{
                     .block = rec.hash,
                     .from_cluster = donor,
+                    .donor_endpoint = donor_ep,
                     .to_cluster = node.id,
                     .epoch = rec.epoch + 1,
                 });

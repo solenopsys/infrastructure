@@ -1,0 +1,17 @@
+.{
+    .name = .membrane,
+    .version = "0.1.0",
+    .fingerprint = 0xee5f2b165a8c7ec1,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .revolution = .{ .path = "../revolution" },
+        .behemoth = .{ .path = "../behemoth" },
+        .expansion = .{ .path = "../expansion" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
