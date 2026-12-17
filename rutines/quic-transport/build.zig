@@ -105,7 +105,10 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "quic-transport", .module = module }},
         }),
     });
-    b.step("bench-kvm", "Benchmark 32 x 1 MiB binary mosaic.put_raw into live x86_64 KVM node").dependOn(&b.addRunArtifact(bench_kvm).step);
+    const bench_options = b.addOptions();
+    bench_options.addOption([]const u8, "profile", b.option([]const u8, "profile", "KVM management.json path") orelse "/tmp/detonation-kvm-1node/management.json");
+    bench_kvm.root_module.addOptions("bench_options", bench_options);
+    b.step("bench-kvm", "Benchmark 256 x 1 MiB binary mosaic.put_raw into live x86_64 KVM node").dependOn(&b.addRunArtifact(bench_kvm).step);
 
     const bench_kvm_echo = b.addExecutable(.{
         .name = "bench-kvm-echo",

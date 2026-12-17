@@ -10,7 +10,7 @@ pub const catalog_key = "\x00behemoth/catalog/v1";
 pub const scope = db.Scope{ .tenant = "local", .module = "orders", .store = "main" };
 pub const mosaic_key_prefix = "mosaic/";
 
-pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, order = 6, insert_document = 7 };
+pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, order = 6, insert_document = 7, mosaic_group = 8 };
 
 pub const Volume = @import("behemoth-revolution").Volume;
 
@@ -129,6 +129,32 @@ pub const State = struct {
                 },
                 else => @panic("Behemoth configuration write failed"),
             };
+        }
+        if (command == .mosaic_group) {
+            // Single-replica placement. Validate the entire set before applying
+            // any insertion, including replays against an existing catalog.
+            const limit = @import("revolution-abi").storage.group_limit;
+            if (end != payload.len or key.len % 33 != 0 or key.len / 33 > limit) return false;
+            var keys: [limit][mosaic_key_prefix.len + 32]u8 = undefined;
+            var values: [limit][3]u8 = undefined;
+            var entries: [limit]db.KV.Input = undefined;
+            var n: usize = 0;
+            for (0..key.len / 33) |i| {
+                const record = key[i * 33 ..][0..33];
+                if (record[32] > 8) return false;
+                keys[i] = mosaic_key_prefix.* ++ record[0..32].*;
+                for (keys[0..i]) |*prior| if (std.mem.eql(u8, prior, &keys[i])) return false;
+                values[i] = .{ 1, 1, record[32] };
+                const value = values[i][0..if (record[32] == 0) @as(usize, 2) else 3];
+                if (self.kv.get(self.volume.allocator, &keys[i]) catch @panic("Mosaic group read failed")) |existing| {
+                    defer self.volume.allocator.free(existing);
+                    if (!std.mem.eql(u8, existing, value)) return false;
+                } else {
+                    entries[n] = .{ .key = &keys[i], .value = value };
+                    n += 1;
+                }
+            }
+            if (n != 0) self.kv.putBatch(entries[0..n]) catch @panic("Mosaic group publication failed");
         }
         if (command == .mosaic_publish) {
             const placement = payload[end..];

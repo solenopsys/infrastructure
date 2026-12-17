@@ -280,10 +280,14 @@ pub const Node = struct {
         self.pool.deinit(allocator);
     }
 
-    pub fn tick(self: *Node) void {
+    pub fn pumpStorage(self: *Node) void {
         // Process at most the queue that already existed at the start of the tick.
         const pending = self.storage.pending.count;
         for (0..pending) |_| self.storage.run();
+    }
+
+    pub fn tick(self: *Node) void {
+        self.pumpStorage();
         self.replica.tick();
     }
 };

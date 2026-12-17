@@ -110,7 +110,17 @@ pub const storage = struct {
         if (max_block_size < min_block_size) @compileError("max_block_size must be >= min_block_size");
     }
 
+    pub const group_limit = 8;
+    pub const VerifiedGroup = struct {
+        count: usize = 0,
+        classes: [group_limit]u8 = undefined,
+        hashes: [group_limit][32]u8 = undefined,
+    };
+
     pub const BlockStore = struct {
+        /// Trusted owner only. Bytes are concatenated in descriptor order,
+        /// prehashed by Mosaic and borrowed until this synchronous call returns.
+        put_verified: ?*const fn (*anyopaque, *const VerifiedGroup, []const u8) anyerror!void = null,
         context: *anyopaque,
         get: *const fn (*anyopaque, [32]u8, *[min_block_size]u8) anyerror!void,
         put: *const fn (*anyopaque, [32]u8, *const [min_block_size]u8) anyerror!void,

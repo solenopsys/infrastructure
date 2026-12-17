@@ -109,6 +109,7 @@ def main():
                 "node": i + 1,
                 "address": "127.0.0.1",
                 "port": fwd_ports[i],
+                "packet_size": 8192,
                 "ca_file": str(ca_file.resolve()),
                 "auth": auth,
             })
@@ -138,6 +139,7 @@ def main():
         profile = {
             "address": "127.0.0.1",
             "port": fwd_ports[0],
+            "packet_size": 8192,
             "ca_file": str(ca_file.resolve()),
             "auth": nodes_profile[0]["auth"],
             "nodes": nodes_profile,

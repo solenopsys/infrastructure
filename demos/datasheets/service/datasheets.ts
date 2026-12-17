@@ -61,17 +61,17 @@ function handle(): void {
   if (method === "putManifest") {
     const sha = String(args[0] || "").trim().toLowerCase();
     const manifest = args[1];
-    if (!sha || !manifest || !manifest.blocks) {
+    if (!sha || !manifest || manifest.schema !== "datasheet/v1" || !manifest.meta || manifest.meta.length !== 64) {
       emit({ error: "invalid_manifest" });
       return;
     }
     emit({
       query: {
-        entity: "manifests",
+        entity: "datasheet_meta",
         op: "insert",
         key: sha,
-        operationId: "mf:" + sha,
-        value: manifest,
+        operationId: "meta1:" + sha,
+        value: { schema: manifest.schema, meta: manifest.meta },
       },
       state: { method: "putManifest" },
     });
@@ -98,7 +98,7 @@ function handle(): void {
       return;
     }
     emit({
-      query: { entity: "manifests", op: "get", key: sha },
+      query: { entity: "datasheet_meta", op: "get", key: sha },
       state: { method: "manifest" },
     });
     return;

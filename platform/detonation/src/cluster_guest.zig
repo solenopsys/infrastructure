@@ -39,6 +39,8 @@ const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
 
 var mosaic: Mosaic = undefined;
 var configuration: Configuration = undefined;
+const MemoryCache = @import("behemoth").MemoryCache;
+var cache: MemoryCache = undefined;
 var volume: Region = undefined;
 var state: kv.State = undefined;
 var allocator: std.mem.Allocator = undefined;
@@ -122,7 +124,14 @@ pub fn init(options: struct {
     wall_ns = options.epoch;
     clock_ns = options.now;
     volume = .{ .device = device, .base = header_size };
+    // One bounded Buddy pool per node. Disk remains authoritative on allocation failure.
+    const cache_budget = @min(8 * storage.mib, options.memory.len / 8);
+    const shared: ?*MemoryCache = if (MemoryCache.init(allocator, cache_budget)) |instance| blk: {
+        cache = instance;
+        break :blk &cache;
+    } else |_| null;
     try state.open(.{
+        .cache = shared,
         .device = device,
         .base = header_size + protocol_size,
         .size = kv_size,
@@ -216,7 +225,8 @@ pub fn tick(now: u64) !void {
         node.tick();
         client.tick();
     }
-    if (now < next_tick) return;
+    // I/O completions may enqueue further WAL operations without loopback traffic.
+    if (now < next_tick) return node.pumpStorage();
     next_tick = now + tick_ns;
     node.tick();
 
@@ -269,7 +279,7 @@ pub fn tick(now: u64) !void {
         receive(packet.client, packet.bytes);
         allocator.free(packet.bytes);
     }
-    if (state.operation() > seen) {
+    if (testing_kv and state.operation() > seen) {
         if (state.get(allocator, "k") catch null) |value| {
             defer allocator.free(value);
             if (value.len == 1) {

@@ -12,6 +12,9 @@ const block_count: usize = 256;
 const RawBatchHandler = struct {
     allocator: std.mem.Allocator,
     frames: []const []const u8,
+    expected: *const [block_count][64]u8,
+    replies: [block_count]std.ArrayList(u8) = @splat(.empty),
+    completed: [block_count]bool = @splat(false),
     index: usize = 0,
     ok_count: usize = 0,
     failed: bool = false,
@@ -55,14 +58,27 @@ const RawBatchHandler = struct {
     }
 
     pub fn onStreamData(self: *@This(), session: *quic.ClientSession, sid: u64, data: []const u8, fin: bool) void {
-        if (sid == 0 and data.len > 0) {
-            const show = data[0..@min(data.len, 160)];
-            std.debug.print("[bench-kvm] stream0 reply ({d} B): {s}\n", .{ data.len, show });
-        }
-        if (fin) {
-            self.ok_count += 1;
-            self.pumpPipeline(session);
-        }
+        self.receive(session, sid, data, fin) catch {
+            self.failed = true;
+            session.closeConnection();
+        };
+    }
+
+    fn receive(self: *@This(), session: *quic.ClientSession, sid: u64, data: []const u8, fin: bool) !void {
+        if (sid % 4 != 0 or sid / 4 >= self.index) return error.InvalidStream;
+        const i: usize = @intCast(sid / 4);
+        const reply = &self.replies[i];
+        if (self.completed[i] or data.len > 4096 - reply.items.len) return error.InvalidReply;
+        try reply.appendSlice(self.allocator, data);
+        if (!fin) return;
+        const frame = (try quic.Frame.decode(reply.items, .{})) orelse return error.IncompleteFrame;
+        const env = try quic.envelope.decode(frame.message.envelope);
+        if (frame.consumed != reply.items.len or env.kind != .response) return error.RequestFailed;
+        const hash = extractJsonField(frame.message.payload, "hash") orelse return error.MissingDigest;
+        if (!std.mem.eql(u8, hash, &self.expected[i])) return error.WrongDigest;
+        self.completed[i] = true;
+        self.ok_count += 1;
+        self.pumpPipeline(session);
     }
 };
 
@@ -86,8 +102,8 @@ fn extractJsonField(json: []const u8, key: []const u8) ?[]const u8 {
 
 pub fn main() !void {
     const allocator = std.heap.smp_allocator;
-    const path = "/tmp/detonation-kvm-1node/management.json";
-    const fd = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    const path = @import("bench_options").profile ++ "\x00";
+    const fd = std.os.linux.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, 0);
     if (std.os.linux.errno(fd) != .SUCCESS) return error.ProfileNotFound;
     defer _ = std.os.linux.close(@intCast(fd));
     var prof_buf: [4096]u8 = undefined;
@@ -99,7 +115,8 @@ pub fn main() !void {
     const ca_file = extractJsonField(prof, "ca_file") orelse return error.MissingCaFile;
     const auth = extractJsonField(prof, "auth") orelse return error.MissingAuth;
 
-    // Pre-build 32 x 1 MiB binary NRPC frames (`mosaic.put_raw`, 0 Base64, 0 JSON).
+    var expected: [block_count][64]u8 = undefined;
+    // Pre-build 256 x 1 MiB binary NRPC frames (`mosaic.put_raw`, 0 Base64, 0 JSON).
     const frames = try allocator.alloc([]u8, block_count);
     defer {
         for (frames) |f| allocator.free(f);
@@ -111,6 +128,9 @@ pub fn main() !void {
 
     for (0..block_count) |i| {
         @memset(raw_body[1..], @truncate(i + 1));
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw_body[1..], &hash, .{});
+        expected[i] = std.fmt.bytesToHex(hash, .lower);
         var rid_buf: [32]u8 = undefined;
         const rid = try std.fmt.bufPrint(&rid_buf, "kvm-raw-{d}", .{i});
         const env = quic.Envelope{
@@ -120,7 +140,7 @@ pub fn main() !void {
             .from = .{ .target = "bench-kvm", .service = "mosaic" },
             .method = "put_raw",
             .auth = auth,
-            .codec = .json,
+            .codec = .raw,
             .deadline_ms = 15_000,
         };
         const env_bytes = try quic.envelope.encodeAlloc(allocator, &env);
@@ -131,7 +151,8 @@ pub fn main() !void {
         });
     }
 
-    var handler: RawBatchHandler = .{ .allocator = allocator, .frames = frames };
+    var handler: RawBatchHandler = .{ .allocator = allocator, .frames = frames, .expected = &expected };
+    defer for (&handler.replies) |*reply| reply.deinit(allocator);
     const Peer = quic.Peer(RawBatchHandler);
     var peer = try Peer.init(allocator, &handler, .{
         .address = "127.0.0.1",
@@ -150,6 +171,7 @@ pub fn main() !void {
     });
     defer peer.deinit();
     try peer.run();
+    if (handler.failed or handler.ok_count != block_count) return error.UnconfirmedWrite;
 
     const elapsed_ns = @max(handler.finished_ns - handler.started_ns, 1);
     const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));

@@ -13,6 +13,7 @@ pub const Service = struct {
     request_id: u32 = 0,
     // One private storage client, one outstanding request. The digest stays
     // separate so a page can remain aligned and need no prefix or bounce buffer.
+    verified: ?*const abi.storage.VerifiedGroup = null,
     page_client: ipc.ProgramId = 0,
     page_hash: [32]u8 = undefined,
 
@@ -46,17 +47,17 @@ pub const Service = struct {
 
     fn process(self: *Service, message: rt.Message) !void {
         const direct = switch (message.kind) {
-            ipc.Kind.buddy_page_get, ipc.Kind.buddy_page_put => true,
+            ipc.Kind.buddy_page_get, ipc.Kind.buddy_page_put, ipc.Kind.buddy_verified_group => true,
             ipc.Kind.buddy_get, ipc.Kind.buddy_put => false,
             else => return error.Unsupported,
         };
         if (direct and (self.page_client == 0 or message.source != self.page_client)) return error.Unsupported;
         const bytes = self.context.block(message) orelse return error.InvalidBlockSize;
         const prefix: usize = if (direct) 0 else 32;
-        if (bytes.len < prefix + 4096 or bytes.len > prefix + 1024 * 1024 or
+        if (message.kind == ipc.Kind.buddy_verified_group) {
+            if (self.verified == null) return error.Unsupported;
+        } else if (bytes.len < prefix + 4096 or bytes.len > prefix + 1024 * 1024 or
             !std.math.isPowerOfTwo(bytes.len - prefix)) return error.InvalidBlockSize;
-        const digest = if (direct) &self.page_hash else bytes[0..32];
-        const payload = bytes[prefix..];
         if (self.store == null) {
             const capacity = try self.command(ipc.Kind.disk_capacity, 0, null);
             const sectors = (@as(u64, capacity.connection_id) << 32) | capacity.aux;
@@ -71,6 +72,23 @@ pub const Service = struct {
             }, size);
         }
         const store = &self.store.?;
+        if (message.kind == ipc.Kind.buddy_verified_group) {
+            const group = self.verified orelse return error.Unsupported;
+            if (group.count == 0 or group.count > abi.storage.group_limit) return error.InvalidBlockSize;
+            var payloads: [abi.storage.group_limit][]const u8 = undefined;
+            var rest: []const u8 = bytes;
+            for (group.classes[0..group.count], 0..) |class, i| {
+                if (class > abi.storage.max_size_class) return error.InvalidBlockSize;
+                const size = abi.storage.min_block_size << @intCast(class);
+                if (rest.len < size) return error.InvalidBlockSize;
+                payloads[i] = rest[0..size];
+                rest = rest[size..];
+            }
+            if (rest.len != 0) return error.InvalidBlockSize;
+            return store.putVerifiedGroup(payloads[0..group.count], group.hashes[0..group.count]);
+        }
+        const digest = if (direct) &self.page_hash else bytes[0..32];
+        const payload = bytes[prefix..];
         switch (message.kind) {
             ipc.Kind.buddy_put, ipc.Kind.buddy_page_put => {
                 const hash = try store.put(payload);

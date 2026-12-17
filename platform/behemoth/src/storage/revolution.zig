@@ -15,6 +15,7 @@ pub const Volume = struct {
         root: db.Hash = @splat(0),
     };
 
+    cache: ?*db.MemoryCache = null,
     device: abi.storage.SectorDevice,
     base: u64,
     size: u64,
@@ -121,12 +122,19 @@ pub const Volume = struct {
     fn read(context: *anyopaque, allocator: std.mem.Allocator, hash: db.Hash) db.Error!?[]u8 {
         const self: *Volume = @ptrCast(@alignCast(context));
         const entry = self.entries.get(hash) orelse return null;
+        if (self.cache) |cache| {
+            if (cache.getIn(.behemoth, hash, 0)) |hit| {
+                if (hit.len != entry.size) return error.BadFormat;
+                return try allocator.dupe(u8, hit);
+            }
+        }
         const bytes = try allocator.alloc(u8, entry.size);
         errdefer allocator.free(bytes);
         self.device.read(self.device.context, self.base + entry.offset, bytes) catch return error.StorageFailure;
         var digest: db.Hash = undefined;
         Sha256.hash(bytes, &digest, .{});
         if (!std.mem.eql(u8, &hash, &digest)) return error.BadFormat;
+        if (self.cache) |cache| cache.putIn(.behemoth, hash, bytes, 0, 0) catch {};
         return bytes;
     }
 
@@ -144,6 +152,7 @@ pub const Volume = struct {
             };
             self.device.writeMany(&ops) catch return error.StorageFailure;
             try self.entries.putNoClobber(self.allocator, hash, .{ .offset = self.tail + page, .size = @intCast(bytes.len) });
+            if (self.cache) |cache| cache.putVerifiedIn(.behemoth, hash, bytes, 0, 0) catch {};
             self.tail += page + bytes.len;
         }
     }
@@ -265,4 +274,27 @@ test "catalog publishes flushed blocks, rejects stale writers and recovers an in
         try t.expect(recovered.addressStats().slot_bytes >= initial_bytes);
         try t.expect(recovered.addressStats().slot_bytes >= recovered.addressStats().count * 48);
     }
+}
+
+test "one node cache serves verified volume pages privately and falls back after eviction" {
+    const t = std.testing;
+    var ram = try db.MemoryCache.init(t.allocator, page);
+    defer ram.deinit();
+    var bytes: [8 * page]u8 = @splat(0);
+    var disk = TestDisk{ .data = &bytes };
+    var volume = disk.volume();
+    defer volume.deinit();
+    volume.cache = &ram;
+    const block: [page]u8 = @splat(42);
+    const hash = db.MemoryCache.computeHash(&block);
+    try Volume.write(&volume, &.{&block}, &.{hash});
+    try t.expect(ram.getIn(.mosaic, hash, 0) == null);
+    const copy = (try Volume.read(&volume, t.allocator, hash)).?;
+    defer t.allocator.free(copy);
+    try t.expectEqualSlices(u8, &block, copy);
+    try t.expectEqual(1, ram.stats().hits);
+    try ram.putIn(.mosaic, db.MemoryCache.computeHash("public"), "public", 0, 0);
+    try t.expectEqual(1, ram.stats().evictions);
+    bytes[3 * page] ^= 1;
+    try t.expectError(error.BadFormat, Volume.read(&volume, t.allocator, hash));
 }

@@ -97,6 +97,7 @@ pub const Store = struct {
     reserved_metadata_pages: std.AutoHashMap(u64, u16),
     root_slot: u1 = 0,
     needs_reopen: bool = false,
+    group: ?*Group = null,
     active_leaf_page: u64 = 0,
     active_branch_page: u64 = 0,
     profiling: bool = false,
@@ -216,6 +217,7 @@ pub const Store = struct {
     }
 
     fn deinitMemory(self: *Store) void {
+        if (self.group) |group| self.allocator.destroy(group);
         self.index.deinit();
         self.branch_cache.deinit();
         self.leaf_cache.deinit();
@@ -261,15 +263,15 @@ pub const Store = struct {
         const hash_started = self.profileStart();
         const digest = fmt.hash(payload);
         self.profileHash(hash_started);
+        if (self.device != null) {
+            try self.putVerifiedGroup(&.{payload}, &.{digest});
+            return digest;
+        }
         if (self.index.get(digest)) |existing| {
             const block_size = try fmt.classSize(existing.size_class);
             const bytes = try self.readPayload(existing, @intCast(block_size));
             defer self.allocator.free(bytes);
             if (!std.mem.eql(u8, &fmt.hash(bytes), &digest)) return error.IntegrityError;
-            return digest;
-        }
-        if (self.device != null) {
-            try self.putDevice(payload, class, digest);
             return digest;
         }
         const offset = try self.allocateBlock(class);
@@ -306,10 +308,17 @@ pub const Store = struct {
 
     /// Inserts a group of blocks. Input slices remain borrowed until this call returns;
     /// payload bytes are submitted directly from those slices, without staging copies.
+    /// Sector devices publish groups of up to group_limit independently. On failure
+    /// earlier groups can already be durable. File-backed writes use their own queue.
     pub fn putMany(self: *Store, payloads: []const []const u8, digests: [][32]u8) !void {
         if (payloads.len != digests.len) return error.LengthMismatch;
         if (!has_file_io or self.device != null) {
-            for (payloads, digests) |payload, *digest| digest.* = try self.put(payload);
+            var pos: usize = 0;
+            while (pos < payloads.len) : (pos += group_limit) {
+                const end = @min(pos + group_limit, payloads.len);
+                for (payloads[pos..end], digests[pos..end]) |payload, *digest| digest.* = fmt.hash(payload);
+                try self.putVerifiedGroup(payloads[pos..end], digests[pos..end]);
+            }
             return;
         }
         var first: usize = 0;
@@ -442,8 +451,12 @@ pub const Store = struct {
     };
 
     fn findLeaf(self: *Store, digest: [32]u8) !Found {
-        if (self.header.root_ref == 0) return error.NotFound;
-        var current = fmt.NodeRef.fromRaw(self.header.root_ref);
+        return self.findFrom(self.header.root_ref, digest, null);
+    }
+
+    fn findFrom(self: *Store, root: u64, digest: [32]u8, group: ?*Group) !Found {
+        if (root == 0) return error.NotFound;
+        var current = fmt.NodeRef.fromRaw(root);
         var parent: ?fmt.NodeRef = null;
         var grand: ?fmt.NodeRef = null;
         var side: u1 = 0;
@@ -452,7 +465,7 @@ pub const Store = struct {
         var path_len: usize = 0;
         while (current.pageKind() == .branch) {
             if (path_len == path.len) return error.CorruptTree;
-            const branch = try self.readBranchPtr(current);
+            const branch: *const fmt.BranchPage = (if (group) |g| g.staged(current) else null) orelse try self.readBranchPtr(current);
             const bit = branch.bit_index[current.slot];
             const child_side = fmt.bitAt(digest, bit);
             const next_raw = if (child_side == 0) branch.child0[current.slot] else branch.child1[current.slot];
@@ -527,11 +540,13 @@ pub const Store = struct {
 
     const DeviceMutation = struct {
         const Page = struct { offset: u64, nodes: u16 };
-        pages: [3]Page = undefined,
+        pages: [1 + branch_pages]Page = undefined,
         page_count: usize = 0,
-        payload: ?fmt.DataRef = null,
+        payloads: [group_limit]fmt.DataRef = undefined,
+        payload_count: usize = 0,
 
         fn allocatePage(self: *DeviceMutation, store: *Store, kind: fmt.PageKind) !fmt.NodeRef {
+            if (self.page_count == self.pages.len) return error.CorruptTree;
             const offset = try store.allocateBlock(0);
             self.pages[self.page_count] = .{ .offset = offset, .nodes = 0 };
             self.page_count += 1;
@@ -549,65 +564,153 @@ pub const Store = struct {
                     store.needs_reopen = true;
                 };
             }
-            if (self.payload) |ref| store.buddy.release(ref.offset(), ref.size_class) catch {
+            for (self.payloads[0..self.payload_count]) |ref| store.buddy.release(ref.offset(), ref.size_class) catch {
                 store.needs_reopen = true;
             };
         }
     };
 
-    fn putDevice(self: *Store, payload: []const u8, class: u4, digest: [32]u8) !void {
-        var mutation: DeviceMutation = .{};
-        errdefer mutation.discard(self);
-        try self.index.ensureUnusedCapacity(1);
-        try self.leaf_hashes.ensureUnusedCapacity(1);
+    pub const group_limit = 8;
+    const branch_pages = (256 * group_limit + 239) / 240;
 
-        const offset = try self.allocateBlock(class);
-        const data = try fmt.DataRef.init(offset, class);
-        mutation.payload = data;
+    // Reused working space, never part of either committed tree. New ancestors
+    // are edited in place when several inserts share the same prefix.
+    const Group = struct {
+        leaf: fmt.LeafPage,
+        branches: [branch_pages]fmt.BranchPage,
+        retired: [256 * group_limit]fmt.NodeRef,
+        retired_count: usize,
+        mutation: DeviceMutation,
 
-        const leaf_ref = try mutation.allocatePage(self, .leaf);
-        var leaf = std.mem.zeroes(fmt.LeafPage);
-        leaf.header.kind = @backingInt(fmt.PageKind.leaf);
-        leaf.header.entry_count = 1;
-        leaf.data[0] = data.raw();
-        leaf.payload_len[0] = @intCast(payload.len);
-        if (self.device.?.write_batch) |batch_fn| {
-            const ops = [_]WriteOp{
-                .{ .offset = offset, .bytes = payload },
-                .{ .offset = leaf_ref.pageOffset(), .bytes = std.mem.asBytes(&leaf) },
-            };
-            try batch_fn(self.device.?.context, &ops);
-        } else {
-            try self.writePayload(payload, offset);
-            try self.writeExact(std.mem.asBytes(&leaf), leaf_ref.pageOffset());
+        fn staged(self: *Group, ref: fmt.NodeRef) ?*fmt.BranchPage {
+            for (self.mutation.pages[1..self.mutation.page_count], 0..) |page, i| {
+                if (page.offset == ref.pageOffset()) return &self.branches[i];
+            }
+            return null;
         }
-        mutation.countNodes(1);
 
-        var root = leaf_ref.raw();
-        var found: Found = undefined;
-        var ancestors: []const PathEntry = &.{};
-        if (self.header.root_ref != 0) {
-            found = try self.findLeaf(digest);
-            const candidate_hash = try self.hashAtLeaf(found.leaf);
+        fn addBranch(self: *Group, store: *Store, branch: Branch) !u64 {
+            const m = &self.mutation;
+            if (m.page_count == 1 or m.pages[m.page_count - 1].nodes == 240) {
+                _ = try m.allocatePage(store, .branch);
+                self.branches[m.page_count - 2] = std.mem.zeroes(fmt.BranchPage);
+            }
+            const page = &self.branches[m.page_count - 2];
+            const slot = page.header.entry_count;
+            page.child0[slot] = branch.children[0];
+            page.child1[slot] = branch.children[1];
+            page.bit_index[slot] = branch.bit;
+            page.header.entry_count += 1;
+            m.countNodes(page.header.entry_count);
+            return (try fmt.NodeRef.init(m.pages[m.page_count - 1].offset / fmt.page_size, slot, .branch)).raw();
+        }
+
+        fn insert(self: *Group, store: *Store, root: u64, leaf: fmt.NodeRef, hashes: []const [32]u8) !u64 {
+            if (root == 0) return leaf.raw();
+            const digest = hashes[leaf.slot];
+            const found = try store.findFrom(root, digest, self);
+            const old_hash = if (found.leaf.page == leaf.page) hashes[found.leaf.slot] else try store.hashAtLeaf(found.leaf);
             var differing: usize = 0;
-            while (differing < 256 and fmt.bitAt(candidate_hash, @intCast(differing)) == fmt.bitAt(digest, @intCast(differing))) : (differing += 1) {}
+            while (differing < 256 and fmt.bitAt(old_hash, @intCast(differing)) == fmt.bitAt(digest, @intCast(differing))) : (differing += 1) {}
             if (differing == 256) return error.DuplicateHash;
-            var subtree = self.header.root_ref;
-            var shared: usize = 0;
+            var subtree = root;
+            var depth: usize = 0;
             for (found.path[0..found.path_len]) |entry| {
                 if (entry.bit_index >= differing) break;
                 subtree = entry.next_raw;
-                shared += 1;
+                depth += 1;
             }
-            ancestors = found.path[0..shared];
             const bit: u8 = @intCast(differing);
-            const children = if (fmt.bitAt(digest, bit) == 0) [2]u64{ root, subtree } else [2]u64{ subtree, root };
-            root = try self.copyDevicePath(&mutation, ancestors, root, .{ .children = children, .bit = bit });
+            const pair = if (fmt.bitAt(digest, bit) == 0) [2]u64{ leaf.raw(), subtree } else [2]u64{ subtree, leaf.raw() };
+            var child = try self.addBranch(store, .{ .children = pair, .bit = bit });
+            while (depth > 0) {
+                depth -= 1;
+                const entry = found.path[depth];
+                const slot = entry.ref.slot;
+                if (self.staged(entry.ref)) |page| {
+                    if (entry.side == 0) page.child0[slot] = child else page.child1[slot] = child;
+                    return root;
+                }
+                const old = try store.readBranchPtr(entry.ref);
+                const children = if (entry.side == 0) [2]u64{ child, old.child1[slot] } else [2]u64{ old.child0[slot], child };
+                child = try self.addBranch(store, .{ .children = children, .bit = entry.bit_index });
+                self.retired[self.retired_count] = entry.ref;
+                self.retired_count += 1;
+            }
+            return child;
         }
-        try self.publishDeviceRoot(&mutation, root);
-        self.index.putAssumeCapacity(digest, data);
-        self.leaf_hashes.putAssumeCapacity(leaf_ref.raw(), digest);
-        for (ancestors) |entry| try self.retireDeviceNode(entry.ref);
+    };
+
+    /// Owner-only fast path. The caller must already have verified SHA-256
+    /// over the immutable payloads. One root publication per nonempty group.
+    pub fn putVerifiedGroup(self: *Store, payloads: []const []const u8, digests: []const [32]u8) !void {
+        if (self.needs_reopen) return error.NeedsReopen;
+        const device = self.device orelse return error.Unsupported;
+        if (payloads.len != digests.len or payloads.len > group_limit) return error.LengthMismatch;
+        var hashes: [group_limit][32]u8 = undefined;
+        var pending: [group_limit][]const u8 = undefined;
+        var count: usize = 0;
+        outer: for (payloads, digests) |payload, digest| {
+            const class = try fmt.classForLength(payload.len);
+            if (self.index.get(digest)) |existing| {
+                if (existing.size_class != class) return error.IntegrityError;
+                continue;
+            }
+            for (hashes[0..count]) |prior| if (std.mem.eql(u8, &prior, &digest)) continue :outer;
+            hashes[count] = digest;
+            pending[count] = payload;
+            count += 1;
+        }
+        if (count == 0) return;
+        if (self.group == null) self.group = try self.allocator.create(Group);
+        const g = self.group.?;
+        g.retired_count = 0;
+        g.leaf = std.mem.zeroes(fmt.LeafPage);
+        g.leaf.header.kind = @backingInt(fmt.PageKind.leaf);
+        g.leaf.header.entry_count = @intCast(count);
+        g.mutation = .{};
+        const m = &g.mutation;
+        errdefer m.discard(self);
+        try self.index.ensureUnusedCapacity(@intCast(count));
+        try self.leaf_hashes.ensureUnusedCapacity(@intCast(count));
+        var ops: [group_limit + 1 + branch_pages]WriteOp = undefined;
+        var refs: [group_limit]fmt.NodeRef = undefined;
+        var root = self.header.root_ref;
+        for (pending[0..count], 0..) |payload, i| {
+            const class = try fmt.classForLength(payload.len);
+            const offset = try self.allocateBlock(class);
+            const data = fmt.DataRef.init(offset, class) catch |err| {
+                try self.buddy.release(offset, class);
+                return err;
+            };
+            m.payloads[i] = data;
+            m.payload_count += 1;
+            g.leaf.data[i] = data.raw();
+            g.leaf.payload_len[i] = @intCast(payload.len);
+            ops[i] = .{ .offset = offset, .bytes = payload };
+        }
+        const first = try m.allocatePage(self, .leaf);
+        m.countNodes(@intCast(count));
+        ops[count] = .{ .offset = first.pageOffset(), .bytes = std.mem.asBytes(&g.leaf) };
+        for (0..count) |i| {
+            refs[i] = try fmt.NodeRef.init(first.page, @intCast(i), .leaf);
+            root = try g.insert(self, root, refs[i], hashes[0..count]);
+        }
+        for (m.pages[1..m.page_count], 0..) |page, i| {
+            ops[count + 1 + i] = .{ .offset = page.offset, .bytes = std.mem.asBytes(&g.branches[i]) };
+        }
+        const writes = ops[0 .. count + m.page_count];
+        if (device.write_batch) |batch| {
+            try batch(device.context, writes);
+        } else {
+            for (writes) |op| try self.writeExact(op.bytes, op.offset);
+        }
+        try self.publishDeviceRoot(m, root);
+        for (0..count) |i| {
+            self.index.putAssumeCapacity(hashes[i], m.payloads[i]);
+            self.leaf_hashes.putAssumeCapacity(refs[i].raw(), hashes[i]);
+        }
+        for (g.retired[0..g.retired_count]) |ref| try self.retireDeviceNode(ref);
         self.needs_reopen = false;
     }
 
@@ -618,7 +721,7 @@ pub const Store = struct {
         const root = if (found.parent) |parent| blk: {
             const page = try self.readBranchPtr(parent);
             const sibling = if (found.side == 0) page.child1[parent.slot] else page.child0[parent.slot];
-            break :blk try self.copyDevicePath(&mutation, path[0 .. path.len - 1], sibling, null);
+            break :blk try self.copyDevicePath(&mutation, path[0 .. path.len - 1], sibling);
         } else 0;
         try self.publishDeviceRoot(&mutation, root);
         _ = self.index.remove(digest);
@@ -633,15 +736,14 @@ pub const Store = struct {
 
     // Copy only the ancestors whose child changes. Pack the new nodes into
     // fresh pages so a torn write cannot damage a previously reachable node.
-    fn copyDevicePath(self: *Store, mutation: *DeviceMutation, path: []const PathEntry, child: u64, inserted: ?Branch) !u64 {
+    fn copyDevicePath(self: *Store, mutation: *DeviceMutation, path: []const PathEntry, child: u64) !u64 {
         var root = child;
         var remaining = path.len;
-        var next = inserted;
-        while (next != null or remaining != 0) {
+        while (remaining != 0) {
             const ref = try mutation.allocatePage(self, .branch);
             var page = std.mem.zeroes(fmt.BranchPage);
             while (page.header.entry_count < page.child0.len) {
-                const branch = next orelse blk: {
+                const branch = blk: {
                     if (remaining == 0) break;
                     remaining -= 1;
                     const entry = path[remaining];
@@ -652,7 +754,6 @@ pub const Store = struct {
                         [2]u64{ old.child0[entry.ref.slot], root };
                     break :blk Branch{ .children = children, .bit = entry.bit_index };
                 };
-                next = null;
                 const slot = page.header.entry_count;
                 page.child0[slot] = branch.children[0];
                 page.child1[slot] = branch.children[1];
@@ -1755,4 +1856,81 @@ fn randomBlock(allocator: std.mem.Allocator, size: usize, seed: usize) ![]u8 {
         byte.* = @truncate(state >> 24);
     }
     return block;
+}
+
+test "device group packs leaves, shares prefixes and deduplicates across groups" {
+    const a = std.testing.allocator;
+    const durable = try a.alloc(u8, fmt.macro_size);
+    defer a.free(durable);
+    const buffered = try a.alloc(u8, durable.len);
+    defer a.free(buffered);
+    @memset(durable, 0);
+    var disk: CrashDevice = .{ .durable = durable, .buffered = buffered };
+    var blocks: [8][4096]u8 = undefined;
+    var payloads: [8][]const u8 = undefined;
+    var hashes: [8][32]u8 = undefined;
+    {
+        var store = try disk.restart(null);
+        defer store.deinit();
+        for (0..12) |batch| {
+            for (&blocks, 0..) |*block, i| {
+                @memset(block, @intCast(batch * 8 + i));
+                payloads[i] = block;
+            }
+            const before = store.header.generation;
+            try store.putMany(&payloads, &hashes);
+            try std.testing.expectEqual(before + 1, store.header.generation);
+            const steps = disk.step;
+            try store.putMany(&payloads, &hashes);
+            try std.testing.expectEqual(steps, disk.step);
+        }
+        try std.testing.expect(try store.delete(hashes[0]));
+    }
+    var reopened = try disk.restart(null);
+    defer reopened.deinit();
+    try std.testing.expectEqual(95, reopened.index.count());
+    for (0..96) |i| {
+        @memset(&blocks[0], @intCast(i));
+        const hash = fmt.hash(&blocks[0]);
+        if (i == 88) {
+            try std.testing.expect(!reopened.index.contains(hash));
+        } else try CrashDevice.expectBlock(&reopened, hash, &blocks[0]);
+    }
+}
+
+test "device group cannot expose a partial set after power loss" {
+    const a = std.testing.allocator;
+    const durable = try a.alloc(u8, fmt.macro_size);
+    defer a.free(durable);
+    const buffered = try a.alloc(u8, durable.len);
+    defer a.free(buffered);
+    var disk: CrashDevice = .{ .durable = durable, .buffered = buffered };
+    const old: [4096]u8 = @splat(4);
+    const x: [4096]u8 = @splat(5);
+    const y: [8192]u8 = @splat(6);
+    const payloads = [_][]const u8{ &x, &y, &x, &old };
+    var hashes: [4][32]u8 = undefined;
+    // Payloads x/y, shared leaf, branch, barrier, root, barrier.
+    for (1..8) |step| {
+        @memset(durable, 0);
+        {
+            var store = try disk.restart(null);
+            defer store.deinit();
+            _ = try store.put(&old);
+        }
+        {
+            var store = try disk.restart(.{ .step = step, .persisted = if (step == 5 or step == 7) .{ .flush = step == 7 } else .{ .write = .{ .len = 16 } } });
+            defer store.deinit();
+            try std.testing.expectError(error.PowerCut, store.putMany(&payloads, &hashes));
+            if (step < 6) {
+                try std.testing.expectEqual(1, store.index.count());
+                try std.testing.expect(!store.needs_reopen);
+            } else try std.testing.expect(store.needs_reopen);
+        }
+        var store = try disk.restart(null);
+        defer store.deinit();
+        try CrashDevice.expectBlock(&store, fmt.hash(&old), &old);
+        try std.testing.expectEqual(step == 7, store.index.contains(fmt.hash(&x)));
+        try std.testing.expectEqual(step == 7, store.index.contains(fmt.hash(&y)));
+    }
 }

@@ -36,7 +36,7 @@ pub const Stats = struct {
 /// Matches `platform/buddy/src/allocator.zig` class layout (4 KiB .. 1 MiB).
 pub const BuddyRamPool = struct {
     allocator: Allocator,
-    ram: []u8,
+    ram: []align(min_block_size) u8,
     top_class: u4,
     free_by_class: [class_count]std.ArrayListUnmanaged(usize),
     allocated_bytes: usize = 0,
@@ -63,8 +63,7 @@ pub const BuddyRamPool = struct {
         const unit = classSize(top_class);
         const managed_bytes = (requested_bytes / unit) * unit;
 
-        const ram = try allocator.alloc(u8, managed_bytes);
-        errdefer allocator.free(ram);
+        const ram = try allocator.alignedAlloc(u8, .fromByteUnits(min_block_size), managed_bytes);
 
         var pool = BuddyRamPool{
             .allocator = allocator,
@@ -75,9 +74,15 @@ pub const BuddyRamPool = struct {
         };
         errdefer pool.deinit();
 
+        // Evicting blocks must not allocate while the guest is under pressure.
+        // At most one child of each sibling pair can be free after coalescing.
+        for (0..@as(usize, top_class) + 1) |i| {
+            const slots = managed_bytes / classSize(@intCast(i));
+            try pool.free_by_class[i].ensureTotalCapacityPrecise(allocator, if (i == top_class) slots else slots / 2);
+        }
         var offset: usize = 0;
         while (offset < managed_bytes) : (offset += unit) {
-            try pool.free_by_class[top_class].append(allocator, offset);
+            pool.free_by_class[top_class].appendAssumeCapacity(offset);
         }
         return pool;
     }
@@ -102,9 +107,6 @@ pub const BuddyRamPool = struct {
         while (class <= self.top_class and self.free_by_class[class].items.len == 0) : (class += 1) {}
         if (class > self.top_class) return null; // Pool full for this class; caller should evict.
 
-        for (self.free_by_class[target..class]) |*list| {
-            try list.ensureUnusedCapacity(self.allocator, 1);
-        }
         const offset = self.free_by_class[class].pop().?;
         while (class > target) {
             class -= 1;
@@ -131,7 +133,7 @@ pub const BuddyRamPool = struct {
             offset = @min(offset, buddy_offset);
             class += 1;
         }
-        try self.free_by_class[class].append(self.allocator, offset);
+        self.free_by_class[class].appendAssumeCapacity(offset);
     }
 
     pub fn slice(self: *const BuddyRamPool, offset: usize, len: usize) []const u8 {
@@ -162,6 +164,8 @@ const BlockEntry = struct {
 };
 
 pub const MemoryCache = struct {
+    pub const Domain = enum { application, behemoth, mosaic };
+    const CacheKey = struct { domain: Domain, digest: Hash };
     pub const KeyValue = struct {
         hash: Hash,
         bytes: []const u8,
@@ -171,7 +175,7 @@ pub const MemoryCache = struct {
     pool: BuddyRamPool,
     bytes_used: usize = 0,
     access_seq: u64 = 0,
-    entries: std.AutoHashMapUnmanaged(Hash, BlockEntry) = .empty,
+    entries: std.AutoHashMapUnmanaged(CacheKey, BlockEntry) = .empty,
     /// Behemoth KV store holding key -> BlockHash links (with TTL via `Expiring`).
     kv_store: *blocks.Store,
     kv: KV,
@@ -244,12 +248,16 @@ pub const MemoryCache = struct {
         ttl_ms: u64,
         now_ms: u64,
     ) Error!void {
+        return self.putVerifiedIn(.application, expected_hash, data, ttl_ms, now_ms);
+    }
+
+    pub fn putVerifiedIn(self: *MemoryCache, domain: Domain, expected_hash: Hash, data: []const u8, ttl_ms: u64, now_ms: u64) Error!void {
         const actual = computeHash(data);
         if (!std.mem.eql(u8, &actual, &expected_hash)) {
             self.rejected_corrupt += 1;
             return error.HashCollision;
         }
-        return self.put(expected_hash, data, ttl_ms, now_ms);
+        return self.putIn(domain, expected_hash, data, ttl_ms, now_ms);
     }
 
     /// Store or refresh a block in the Buddy RAM pool. Evicts expired entries first,
@@ -261,6 +269,12 @@ pub const MemoryCache = struct {
         ttl_ms: u64,
         now_ms: u64,
     ) Error!void {
+        return self.putIn(.application, hash, data, ttl_ms, now_ms);
+    }
+
+    /// Only insert bytes already verified by the owning storage service.
+    pub fn putIn(self: *MemoryCache, domain: Domain, digest: Hash, data: []const u8, ttl_ms: u64, now_ms: u64) Error!void {
+        const hash = CacheKey{ .domain = domain, .digest = digest };
         if (data.len == 0 or data.len > self.pool.capacity()) return error.BlockTooLarge;
         const target_class = try BuddyRamPool.classForLen(data.len);
         if (target_class > self.pool.top_class) return error.BlockTooLarge;
@@ -282,7 +296,7 @@ pub const MemoryCache = struct {
         }
 
         // First reclaim expired entries before evicting live LRU entries.
-        _ = self.purgeExpired(now_ms);
+        if (now_ms != 0) _ = self.purgeExpired(now_ms);
 
         var maybe_offset = try self.pool.allocate(target_class);
         while (maybe_offset == null) {
@@ -306,6 +320,11 @@ pub const MemoryCache = struct {
 
     /// Borrow a cached block slice directly from the Buddy RAM pool.
     pub fn get(self: *MemoryCache, hash: Hash, now_ms: u64) ?[]const u8 {
+        return self.getIn(.application, hash, now_ms);
+    }
+
+    pub fn getIn(self: *MemoryCache, domain: Domain, digest: Hash, now_ms: u64) ?[]const u8 {
+        const hash = CacheKey{ .domain = domain, .digest = digest };
         if (self.entries.getPtr(hash)) |entry| {
             if (entry.expires_at != 0 and entry.expires_at <= now_ms) {
                 const expired = entry.*;
@@ -326,13 +345,13 @@ pub const MemoryCache = struct {
     }
 
     pub fn contains(self: *const MemoryCache, hash: Hash, now_ms: u64) bool {
-        const entry = self.entries.get(hash) orelse return false;
+        const entry = self.entries.get(.{ .domain = .application, .digest = hash }) orelse return false;
         if (entry.expires_at != 0 and entry.expires_at <= now_ms) return false;
         return true;
     }
 
     pub fn invalidate(self: *MemoryCache, hash: Hash) bool {
-        const kv_entry = self.entries.fetchRemove(hash) orelse return false;
+        const kv_entry = self.entries.fetchRemove(.{ .domain = .application, .digest = hash }) orelse return false;
         self.bytes_used -= kv_entry.value.len;
         self.pool.release(kv_entry.value.offset, kv_entry.value.class) catch {};
         return true;
@@ -341,7 +360,7 @@ pub const MemoryCache = struct {
     /// Remove all expired BuddyBlocks from RAM and coalesce their Buddy segments.
     pub fn purgeExpired(self: *MemoryCache, now_ms: u64) usize {
         var removed: usize = 0;
-        var to_remove: std.ArrayList(Hash) = .empty;
+        var to_remove: std.ArrayList(CacheKey) = .empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.entries.iterator();
@@ -408,7 +427,7 @@ pub const MemoryCache = struct {
     }
 
     fn evictOneLru(self: *MemoryCache) Error!bool {
-        var victim: ?Hash = null;
+        var victim: ?CacheKey = null;
         var oldest_seq: u64 = std.math.maxInt(u64);
 
         var it = self.entries.iterator();
@@ -506,4 +525,15 @@ test "MemoryCache verifies SHA-256, uses Buddy RAM pool with LRU+TTL, and dedupl
     try std.testing.expectEqual(@as(usize, 1), cache.purgeExpired(700));
     try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().buddy_allocated_bytes);
+}
+
+test "private cache entries cannot be read or invalidated via public keys" {
+    var cache = try MemoryCache.init(std.testing.allocator, 8192);
+    defer cache.deinit();
+    const digest = MemoryCache.computeHash("private");
+    try cache.putIn(.behemoth, digest, "private", 0, 0);
+    try std.testing.expect(cache.getIn(.mosaic, digest, 0) == null);
+    try std.testing.expect(cache.get(digest, 0) == null);
+    try std.testing.expect(!cache.invalidate(digest));
+    try std.testing.expectEqualStrings("private", cache.getIn(.behemoth, digest, 0).?);
 }

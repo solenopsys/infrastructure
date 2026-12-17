@@ -46,7 +46,16 @@ pub const Storage = struct {
     }
 
     pub fn blocks(self: *Storage) abi.storage.BlockStore {
-        return .{ .context = self, .get = get, .put = put, .get_var = getVar, .put_var = putVar };
+        return .{ .context = self, .get = get, .put = put, .get_var = getVar, .put_var = putVar, .put_verified = putVerified };
+    }
+
+    fn putVerified(context: *anyopaque, group: *const abi.storage.VerifiedGroup, bytes: []const u8) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        if (self.buddy.verified != null or bytes.len > abi.storage.group_limit * abi.storage.max_block_size) return error.InvalidBlockSize;
+        self.buddy.verified = group;
+        defer self.buddy.verified = null;
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_verified_group, ipc.Kind.buddy_complete, 0, @constCast(bytes));
+        if (reply.status != 0) return error.BuddyWrite;
     }
 
     fn get(context: *anyopaque, hash: [32]u8, bytes: *[4096]u8) !void {

@@ -16,6 +16,7 @@ pub const Request = struct {
     user: []const u8 = "",
     auth: []const u8 = "",
     body: []const u8,
+    codec: quic.envelope.PayloadCodec = .json,
     deadline_ms: u32 = default_deadline_ms,
 };
 
@@ -26,6 +27,7 @@ pub const Config = struct {
     ca_file: []const u8,
     alpn: []const u8 = "solenopsys-rpc/1",
     identity: []const u8,
+    packet_size: u16 = 1200,
     timeout_ms: u32 = default_deadline_ms,
     max_envelope_bytes: usize = default_max_envelope_bytes,
     max_payload_bytes: usize = default_max_payload_bytes,
@@ -81,7 +83,7 @@ const Handler = struct {
 
 var request_sequence: std.atomic.Value(u64) = .init(0);
 
-/// Sends one JSON NRPC request directly to a QUIC endpoint and waits for its response.
+/// Sends one NRPC request directly to a QUIC endpoint and waits for its response.
 pub fn call(allocator: std.mem.Allocator, config: Config, request: Request) !Response {
     const request_id = try std.fmt.allocPrint(allocator, "{s}:nrpc:{x}", .{ config.identity, request_sequence.fetchAdd(1, .monotonic) });
     defer allocator.free(request_id);
@@ -94,7 +96,7 @@ pub fn call(allocator: std.mem.Allocator, config: Config, request: Request) !Res
         .scope = request.scope,
         .user = request.user,
         .auth = request.auth,
-        .codec = .json,
+        .codec = request.codec,
         .deadline_ms = request.deadline_ms,
     };
     const envelope_bytes = try quic.envelope.encodeAlloc(allocator, &envelope);
@@ -114,7 +116,7 @@ pub fn call(allocator: std.mem.Allocator, config: Config, request: Request) !Res
         .server_name = config.server_name,
         .alpn = config.alpn,
         .ca = .{ .file = config.ca_file },
-        .conn_config = .{ .disable_pmtud = true, .max_idle_timeout = @intCast(config.timeout_ms) },
+        .conn_config = .{ .disable_pmtud = true, .initial_max_packet_size = config.packet_size, .max_idle_timeout = @intCast(config.timeout_ms) },
     });
     defer peer.deinit();
     try peer.run();
@@ -180,7 +182,7 @@ const BatchHandler = struct {
     }
 };
 
-/// Sends a batch of JSON NRPC requests sequentially over ONE persistent QUIC connection
+/// Sends a batch of NRPC requests sequentially over ONE persistent QUIC connection
 /// (1 TLS 1.3 handshake for the entire batch).
 pub fn callBatch(allocator: std.mem.Allocator, config: Config, requests: []const Request) ![]Response {
     if (requests.len == 0) return allocator.alloc(Response, 0);
@@ -213,7 +215,7 @@ pub fn callBatch(allocator: std.mem.Allocator, config: Config, requests: []const
             .scope = req.scope,
             .user = req.user,
             .auth = req.auth,
-            .codec = .json,
+            .codec = req.codec,
             .deadline_ms = req.deadline_ms,
         };
         const env_bytes = try quic.envelope.encodeAlloc(allocator, &env);
@@ -244,7 +246,7 @@ pub fn callBatch(allocator: std.mem.Allocator, config: Config, requests: []const
         .server_name = config.server_name,
         .alpn = config.alpn,
         .ca = .{ .file = config.ca_file },
-        .conn_config = .{ .disable_pmtud = true, .max_idle_timeout = @intCast(config.timeout_ms) },
+        .conn_config = .{ .disable_pmtud = true, .initial_max_packet_size = config.packet_size, .max_idle_timeout = @intCast(config.timeout_ms) },
     });
     defer peer.deinit();
     try peer.run();

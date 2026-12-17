@@ -211,7 +211,7 @@ pub const Gateway = struct {
         const response: codec.envelope.Envelope = .{
             .kind = if (code.len == 0) .response else .@"error",
             .request_id = env.request_id,
-            .codec = .json,
+            .codec = if (code.len == 0 and std.mem.eql(u8, env.to.service, "mosaic") and std.mem.eql(u8, env.method, "get_raw")) .raw else .json,
             .fin = true,
             .error_code = code,
         };
