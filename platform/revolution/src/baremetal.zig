@@ -1191,7 +1191,7 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
     const counter_frequency = readCounterFrequency();
     const reactor_mod = @import("reactor.zig");
     const idle_spin_budget: u32 = 2048;
-    const max_idle_ticks: u64 = @max(counter_frequency / 1000, 1); // 1 ms ceiling when completely idle
+    const max_idle_ticks: u64 = @max(counter_frequency / 500, 1); // 2 ms ceiling when completely idle
     const HwClock = struct {
         pub fn now(_: *@This()) u64 {
             return readCounter();
@@ -1202,19 +1202,19 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
             hal.cpuRelax();
         }
         pub fn maskInterrupts(_: *@This()) void {
-            if (builtin.cpu.arch == .aarch64) hal.maskInterrupts();
+            hal.maskInterrupts();
         }
         pub fn unmaskInterrupts(_: *@This()) void {
-            if (builtin.cpu.arch == .aarch64) hal.unmaskInterrupts();
+            hal.unmaskInterrupts();
         }
         pub fn waitForTimerMasked(_: *@This(), ticks: u64) void {
-            if (builtin.cpu.arch == .aarch64) hal.waitForTimerMasked(ticks) else hal.cpuRelax();
+            hal.waitForTimerMasked(ticks);
         }
     };
     var hw_clock: HwClock = .{};
     var hw_wakeup: HwWakeup = .{};
     var net_reactor = reactor_mod.Reactor(HwClock, HwWakeup, 16).init(&hw_clock, &hw_wakeup, idle_spin_budget, max_idle_ticks);
-    if (builtin.cpu.arch == .aarch64) hal.enableVirtualTimer();
+    hal.enableVirtualTimer();
     while (true) {
         if (builtin.cpu.arch == .aarch64) hal.checkBootStack();
         const frames_before = network_bus.received +% network_bus.transmitted;

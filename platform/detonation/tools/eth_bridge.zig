@@ -81,111 +81,251 @@ fn setSockBufs(fd: posix.fd_t) void {
     _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, val.ptr, val.len);
 }
 
-const unix_sock_path = "/tmp/detonation-kvm-1node/eth.sock";
+const max_nodes: usize = 3;
+const default_unix_sock_path = "/tmp/detonation-kvm-1node/eth.sock";
 
-pub fn main() !void {
-    const udp_port_req: u16 = 0;
-    const node_id: u8 = 1;
+const GuestConn = struct {
+    fd: posix.fd_t = -1,
+    node_id: u8 = 0, // learned from source MAC byte 11 (1..max_nodes)
+    rx_buf: [128 * kib]u8 = undefined,
+    rx_len: usize = 0,
+};
 
-    _ = linux.unlink(unix_sock_path);
-    const unix_srv: posix.fd_t = @intCast(linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0));
+const HostUdp = struct {
+    fd: posix.fd_t = -1,
+    port: u16 = 0,
+    has_client: bool = false,
+    client_addr: posix.sockaddr.in = undefined,
+    client_len: posix.socklen_t = @sizeOf(posix.sockaddr.in),
+};
+
+fn forwardToGuest(guests: *[max_nodes]GuestConn, target_node_id: u8, packet: []const u8) void {
+    var delivered = false;
+    for (guests) |*g| {
+        if (g.fd < 0) continue;
+        if (g.node_id == target_node_id) {
+            sendAll(g.fd, packet) catch {
+                _ = linux.close(g.fd);
+                g.fd = -1;
+                g.node_id = 0;
+                g.rx_len = 0;
+            };
+            delivered = true;
+            break;
+        }
+    }
+    if (!delivered) {
+        // Target MAC not learned yet — flood to all connected guests.
+        for (guests) |*g| {
+            if (g.fd < 0) continue;
+            sendAll(g.fd, packet) catch {
+                _ = linux.close(g.fd);
+                g.fd = -1;
+                g.node_id = 0;
+                g.rx_len = 0;
+            };
+        }
+    }
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var args_it = init.args.iterate();
+    _ = args_it.next(); // argv[0]
+    var sock_path_buf: [108]u8 = @splat(0);
+    const sock_path: [:0]const u8 = if (args_it.next()) |s| blk: {
+        const n = @min(s.len, sock_path_buf.len - 1);
+        @memcpy(sock_path_buf[0..n], s[0..n]);
+        sock_path_buf[n] = 0;
+        break :blk sock_path_buf[0..n :0];
+    } else default_unix_sock_path;
+
+    const num_nodes: usize = if (args_it.next()) |s|
+        @max(1, @min(max_nodes, std.fmt.parseInt(usize, s, 10) catch 1))
+    else
+        1;
+
+    _ = linux.unlink(sock_path.ptr);
+    const unix_srv: posix.fd_t = @intCast(linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0));
     defer {
         _ = linux.close(unix_srv);
-        _ = linux.unlink(unix_sock_path);
+        _ = linux.unlink(sock_path.ptr);
     }
     var unix_addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
-    @memcpy(unix_addr.path[0..unix_sock_path.len], unix_sock_path);
+    @memcpy(unix_addr.path[0..sock_path.len], sock_path);
     if (linux.errno(linux.bind(unix_srv, @ptrCast(&unix_addr), @sizeOf(posix.sockaddr.un))) != .SUCCESS) return error.BindUnixFailed;
-    if (linux.errno(linux.listen(unix_srv, 4)) != .SUCCESS) return error.ListenFailed;
+    if (linux.errno(linux.listen(unix_srv, 8)) != .SUCCESS) return error.ListenFailed;
 
-    const udp_fd: posix.fd_t = @intCast(linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0));
-    defer _ = linux.close(udp_fd);
-    setSockBufs(udp_fd);
-    var udp_addr = posix.sockaddr.in{
-        .family = posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, udp_port_req),
-        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    var udps: [max_nodes]HostUdp = @splat(.{});
+    for (0..num_nodes) |i| {
+        const fd: posix.fd_t = @intCast(linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0));
+        setSockBufs(fd);
+        var udp_addr = posix.sockaddr.in{
+            .family = posix.AF.INET,
+            .port = 0,
+            .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+        };
+        if (linux.errno(linux.bind(fd, @ptrCast(&udp_addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.BindUdpFailed;
+        var udp_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        _ = linux.getsockname(fd, @ptrCast(&udp_addr), &udp_len);
+        udps[i].fd = fd;
+        udps[i].port = std.mem.bigToNative(u16, udp_addr.port);
+    }
+    defer for (0..num_nodes) |i| {
+        if (udps[i].fd >= 0) _ = linux.close(udps[i].fd);
     };
-    if (linux.errno(linux.bind(udp_fd, @ptrCast(&udp_addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.BindUdpFailed;
-    var udp_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-    _ = linux.getsockname(udp_fd, @ptrCast(&udp_addr), &udp_len);
-    const udp_port = std.mem.bigToNative(u16, udp_addr.port);
 
-    var ready_buf: [128]u8 = undefined;
-    const ready_msg = try std.fmt.bufPrint(&ready_buf, "READY {s} {d}\n", .{ unix_sock_path, udp_port });
-    _ = linux.write(1, ready_msg.ptr, ready_msg.len);
+    var ready_buf: [256]u8 = undefined;
+    var ready_w = std.Io.Writer.fixed(&ready_buf);
+    try ready_w.print("READY {s}", .{sock_path});
+    for (0..num_nodes) |i| try ready_w.print(" {d}", .{udps[i].port});
+    try ready_w.writeByte('\n');
+    _ = linux.write(1, ready_w.buffered().ptr, ready_w.buffered().len);
 
-    // Accept QEMU -netdev stream,id=net0,addr.type=unix,addr.path=...
-    const conn_rc = linux.accept4(unix_srv, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC);
-    if (linux.errno(conn_rc) != .SUCCESS) return error.AcceptFailed;
-    const conn: posix.fd_t = @intCast(conn_rc);
-    defer _ = linux.close(conn);
-    setSockBufs(conn);
-
-    var has_client = false;
-    var client_addr: posix.sockaddr.in = undefined;
-    var client_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    var guests: [max_nodes]GuestConn = @splat(.{});
+    defer for (&guests) |*g| {
+        if (g.fd >= 0) _ = linux.close(g.fd);
+    };
 
     var udp_rx: [max_udp_payload + 64]u8 = undefined;
     var eth_tx_batch: [128 * kib]u8 = undefined;
-    var tcp_rx: [128 * kib]u8 = undefined;
-    var tcp_rx_len: usize = 0;
-
-    var pfds = [2]posix.pollfd{
-        .{ .fd = udp_fd, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = conn, .events = posix.POLL.IN, .revents = 0 },
-    };
+    var pfds: [1 + max_nodes + max_nodes]posix.pollfd = undefined;
 
     while (true) {
-        _ = linux.poll(&pfds, 2, 50);
+        var nfds: usize = 0;
+        pfds[nfds] = .{ .fd = unix_srv, .events = posix.POLL.IN, .revents = 0 };
+        nfds += 1;
 
-        // Drain UDP -> single batched TCP write to QEMU (1 syscall per burst instead of 1 per packet).
+        const udp_start = nfds;
+        for (0..num_nodes) |i| {
+            pfds[nfds] = .{ .fd = udps[i].fd, .events = posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+
+        const guest_start = nfds;
+        var guest_map: [max_nodes]usize = undefined;
+        var active_guests: usize = 0;
+        for (0..max_nodes) |gi| {
+            if (guests[gi].fd >= 0) {
+                pfds[nfds] = .{ .fd = guests[gi].fd, .events = posix.POLL.IN, .revents = 0 };
+                guest_map[active_guests] = gi;
+                active_guests += 1;
+                nfds += 1;
+            }
+        }
+
+        _ = linux.poll(&pfds, nfds, 20);
+
+        // Accept new QEMU guest connections.
         if (pfds[0].revents & posix.POLL.IN != 0) {
+            while (true) {
+                const conn_rc = linux.accept4(unix_srv, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC);
+                const err = linux.errno(conn_rc);
+                if (err != .SUCCESS) break;
+                const conn: posix.fd_t = @intCast(conn_rc);
+                setSockBufs(conn);
+                var placed = false;
+                for (&guests) |*g| {
+                    if (g.fd < 0) {
+                        g.fd = conn;
+                        g.node_id = 0;
+                        g.rx_len = 0;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) _ = linux.close(conn);
+            }
+        }
+
+        // Drain host UDP -> batched framed Ethernet to target guest.
+        for (0..num_nodes) |i| {
+            if (pfds[udp_start + i].revents & posix.POLL.IN == 0) continue;
+            const target_id: u8 = @intCast(i + 1);
             var batch_len: usize = 0;
             while (batch_len + 4 + eth_ip_udp_header + max_udp_payload <= eth_tx_batch.len) {
                 var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
                 var from_addr: posix.sockaddr.in = undefined;
-                const rc = linux.recvfrom(udp_fd, &udp_rx, udp_rx.len, 0, @ptrCast(&from_addr), &from_len);
+                const rc = linux.recvfrom(udps[i].fd, &udp_rx, udp_rx.len, 0, @ptrCast(&from_addr), &from_len);
                 const err = linux.errno(rc);
-                if (err == .AGAIN) break;
-                if (err != .SUCCESS) break;
+                if (err == .AGAIN or err != .SUCCESS) break;
                 if (rc > max_udp_payload) continue;
-                client_addr = from_addr;
-                client_len = from_len;
-                has_client = true;
-                const flen = wrapUdpFrame(eth_tx_batch[batch_len + 4 ..], udp_rx[0..rc], node_id);
+                udps[i].client_addr = from_addr;
+                udps[i].client_len = from_len;
+                udps[i].has_client = true;
+                const flen = wrapUdpFrame(eth_tx_batch[batch_len + 4 ..], udp_rx[0..rc], target_id);
                 std.mem.writeInt(u32, eth_tx_batch[batch_len..][0..4], @intCast(flen), .big);
                 batch_len += 4 + flen;
             }
-            if (batch_len > 0) sendAll(conn, eth_tx_batch[0..batch_len]) catch return;
+            if (batch_len > 0) forwardToGuest(&guests, target_id, eth_tx_batch[0..batch_len]);
         }
 
-        // Drain TCP-framed Ethernet from QEMU -> UDP to client in a tight burst.
-        if (pfds[1].revents & posix.POLL.IN != 0) {
-            while (true) {
-                if (tcp_rx_len >= tcp_rx.len) break;
-                const rc = linux.recvfrom(conn, tcp_rx[tcp_rx_len..].ptr, tcp_rx.len - tcp_rx_len, 0, null, null);
+        // Drain guest Ethernet -> host UDP or peer guest L2 switch.
+        for (0..active_guests) |ai| {
+            if (pfds[guest_start + ai].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) == 0) continue;
+            const gi = guest_map[ai];
+            const g = &guests[gi];
+            while (g.fd >= 0) {
+                if (g.rx_len >= g.rx_buf.len) break;
+                const rc = linux.recvfrom(g.fd, g.rx_buf[g.rx_len..].ptr, g.rx_buf.len - g.rx_len, 0, null, null);
                 const err = linux.errno(rc);
                 if (err == .AGAIN) break;
-                if (err != .SUCCESS or rc == 0) return;
-                tcp_rx_len += rc;
+                if (err != .SUCCESS or rc == 0) {
+                    _ = linux.close(g.fd);
+                    g.fd = -1;
+                    g.node_id = 0;
+                    g.rx_len = 0;
+                    break;
+                }
+                g.rx_len += rc;
 
                 var consumed: usize = 0;
-                while (tcp_rx_len - consumed >= 4) {
-                    const flen = std.mem.readInt(u32, tcp_rx[consumed..][0..4], .big);
-                    if (tcp_rx_len - consumed < 4 + flen) break;
-                    const frame = tcp_rx[consumed + 4 ..][0..flen];
+                while (g.rx_len - consumed >= 4) {
+                    const flen = std.mem.readInt(u32, g.rx_buf[consumed..][0..4], .big);
+                    if (flen > 64 * kib) {
+                        consumed = g.rx_len;
+                        break;
+                    }
+                    if (g.rx_len - consumed < 4 + flen) break;
+                    const framed = g.rx_buf[consumed .. consumed + 4 + flen];
+                    const frame = framed[4..];
                     consumed += 4 + flen;
-                    if (has_client) {
-                        if (unwrapUdpFrame(frame, node_id)) |payload| {
-                            _ = linux.sendto(udp_fd, payload.ptr, payload.len, 0, @ptrCast(&client_addr), client_len);
+
+                    // Learn source guest node_id from Ethernet src MAC (52:54:00:44:54:<node_id>).
+                    if (frame.len >= 12 and std.mem.eql(u8, frame[6..11], &mac_prefix) and frame[11] >= 1 and frame[11] <= max_nodes) {
+                        g.node_id = frame[11];
+                    }
+
+                    // Check if destined to host gate_mac (10.44.0.254:4435).
+                    if (g.node_id >= 1 and g.node_id <= num_nodes) {
+                        if (unwrapUdpFrame(frame, g.node_id)) |payload| {
+                            const u = &udps[g.node_id - 1];
+                            if (u.has_client) {
+                                _ = linux.sendto(u.fd, payload.ptr, payload.len, 0, @ptrCast(&u.client_addr), u.client_len);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Otherwise L2 switch: forward to peer guest(s) (unicast if known, else flood).
+                    if (frame.len >= 6 and std.mem.eql(u8, frame[0..5], &mac_prefix) and frame[5] >= 1 and frame[5] <= max_nodes) {
+                        const dst_id = frame[5];
+                        for (0..max_nodes) |oj| {
+                            if (oj == gi or guests[oj].fd < 0) continue;
+                            if (guests[oj].node_id == dst_id or guests[oj].node_id == 0) {
+                                sendAll(guests[oj].fd, framed) catch {};
+                            }
+                        }
+                    } else {
+                        for (0..max_nodes) |oj| {
+                            if (oj == gi or guests[oj].fd < 0) continue;
+                            sendAll(guests[oj].fd, framed) catch {};
                         }
                     }
                 }
                 if (consumed > 0) {
-                    const rem = tcp_rx_len - consumed;
-                    if (rem > 0) std.mem.copyForwards(u8, tcp_rx[0..rem], tcp_rx[consumed..tcp_rx_len]);
-                    tcp_rx_len = rem;
+                    const rem = g.rx_len - consumed;
+                    if (rem > 0) std.mem.copyForwards(u8, g.rx_buf[0..rem], g.rx_buf[consumed..g.rx_len]);
+                    g.rx_len = rem;
                 }
             }
         }

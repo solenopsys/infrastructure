@@ -37,154 +37,129 @@ def extract_ca_pem(tls_fixtures: Path) -> str:
 
 
 def main():
-    if len(sys.argv) != 8:
-        raise SystemExit("usage: qemu_x86_kvm.py KERNEL OWNER_MCB BLK_MCB NET_MCB HW_MCB TLS_FIXTURES NODE_DIR")
-    kernel, owner_mcb, blk_mcb, net_mcb, hw_mcb, tls_fixtures, node_dir = [Path(a) for a in sys.argv[1:]]
+    if len(sys.argv) != 9:
+        raise SystemExit("usage: qemu_x86_kvm.py KERNEL OWNER_MCB BLK_MCB NET_MCB HW_MCB TLS_FIXTURES ETH_BRIDGE NODE_DIR")
+    kernel, owner_mcb, blk_mcb, net_mcb, hw_mcb, tls_fixtures, eth_bridge, node_dir = [Path(a) for a in sys.argv[1:]]
     node_dir.mkdir(parents=True, exist_ok=True)
 
     ram_mib = int(os.environ.get("DETONATION_QEMU_RAM_MIB", "384"))
     disk_mib = int(os.environ.get("DETONATION_QEMU_DISK_MIB", "2048"))
-    disk = node_dir / "node-0.raw"
-    if not disk.exists() or disk.stat().st_size < disk_mib * 1024 * 1024:
-        with disk.open("wb") as f:
-            f.truncate(disk_mib * 1024 * 1024)
-
-    seed = os.urandom(32)
-    epoch_ns = time.time_ns()
-    app_config = b"NODE0001" + seed + struct.pack("<Q", epoch_ns)
-    auth = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
+    num_nodes = max(1, min(3, int(os.environ.get("DETONATION_KVM_NODES", "1"))))
+    mode = b"MGMT0001" if num_nodes == 3 else b"NODE0001"
 
     ca_file = node_dir / "test-ca.pem"
     ca_file.write_text(extract_ca_pem(tls_fixtures))
 
-    # Build disk_boot.Handoff struct (528 bytes) at HANDOFF_ADDR.
-    # images[0] = owner, images[1] = hw routine
+    unix_sock_path = str(node_dir / "eth.sock")
+    bridge_proc = subprocess.Popen(
+        [str(eth_bridge), unix_sock_path, str(num_nodes)],
+        stdout=subprocess.PIPE, text=True, bufsize=1,
+    )
+    ready_line = bridge_proc.stdout.readline().strip()
+    if not ready_line.startswith("READY "):
+        bridge_proc.terminate()
+        raise RuntimeError(f"eth-bridge failed to start: {ready_line!r}")
+    parts = ready_line.split()
+    unix_sock_path = parts[1]
+    fwd_ports = [int(p) for p in parts[2:]]
+    if len(fwd_ports) != num_nodes:
+        bridge_proc.terminate()
+        raise RuntimeError(f"eth-bridge returned {len(fwd_ports)} ports, expected {num_nodes}")
+
     images = [
         pack_image(OWNER_ADDR, owner_mcb.stat().st_size),
         pack_image(HW_ADDR, hw_mcb.stat().st_size, endpoint=40, flags=4, set_id=40),
     ] + [pack_image(0, 0)] * (MAX_IMAGES - 2)
-    options = HEAP_MIB << 8  # application_heap_mib=80, probe_storage=0
-    handoff = (
-        b"RVBUDDY1"
-        + struct.pack("<Q", 2)
-        + b"".join(images)
-        + pack_image(BLK_ADDR, blk_mcb.stat().st_size)
-        + struct.pack("<II", 8, options)  # scratch_lba=8 (skip 4 KiB boot-probe block)
-        + pack_image(NET_ADDR, net_mcb.stat().st_size)
-        + app_config
-        + pack_image(HEAP_ADDR, HEAP_MIB * 1024 * 1024)
-    )
-    handoff_file = node_dir / "handoff.bin"
-    handoff_file.write_bytes(handoff)
+    options = HEAP_MIB << 8
 
-    # Lossless TCP-framed Ethernet link (-netdev socket,connect=...) between host
-    # forwarder and QEMU microvm: zero UDP buffer drops on 1 MiB+ QUIC bursts!
-    eth_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    eth_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    eth_srv.bind(("127.0.0.1", 0))
-    eth_srv.listen(1)
-    host_eth_port = eth_srv.getsockname()[1]
-
-    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-    udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-    udp_sock.bind(("127.0.0.1", 0))
-    fwd_port = udp_sock.getsockname()[1]
-
-    import select, threading
-    closed = threading.Event()
-
-    def forward_loop():
-        eth_srv.settimeout(5.0)
-        try:
-            conn, _ = eth_srv.accept()
-        except OSError:
-            return
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        client = None
-        rx_buf = bytearray()
-        try:
-            while not closed.is_set():
-                readable, _, _ = select.select([udp_sock, conn], [], [], 0.05)
-                for src in readable:
-                    if src is udp_sock:
-                        data, addr = udp_sock.recvfrom(65535)
-                        if len(data) <= 1472:
-                            client = addr
-                            frame = qemu_wt_forward.wrap(data, 1)
-                            conn.sendall(struct.pack("!I", len(frame)) + frame)
-                    else:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            return
-                        rx_buf.extend(chunk)
-                        while len(rx_buf) >= 4:
-                            flen = struct.unpack_from("!I", rx_buf, 0)[0]
-                            if len(rx_buf) < 4 + flen:
-                                break
-                            data = bytes(rx_buf[4:4 + flen])
-                            del rx_buf[:4 + flen]
-                            if (client and len(data) >= 42 and data[:6] == qemu_wt_forward.GATE_MAC
-                                  and data[6:12] == qemu_wt_forward.MAC_PREFIX + b"\x01"
-                                  and data[34:38] == struct.pack("!HH", 4434, 4435)):
-                                length = struct.unpack_from("!H", data, 38)[0]
-                                if 8 <= length <= len(data) - 34:
-                                    udp_sock.sendto(data[42:34 + length], client)
-        finally:
-            conn.close()
-
-    fwd_thread = threading.Thread(target=forward_loop, daemon=True)
-    fwd_thread.start()
-
+    epoch_ns = time.time_ns()
+    nodes_profile = []
+    procs = []
     try:
-        profile = {
-            "address": "127.0.0.1",
-            "port": fwd_port,
-            "ca_file": str(ca_file.resolve()),
-            "auth": auth,
-            "nodes": [{
-                "node": 1,
+        for i in range(num_nodes):
+            disk = node_dir / f"node-{i}.raw"
+            if not disk.exists() or disk.stat().st_size < disk_mib * 1024 * 1024:
+                with disk.open("wb") as f:
+                    f.truncate(disk_mib * 1024 * 1024)
+
+            cfg_file = node_dir / f"node-{i}.seed"
+            if cfg_file.exists() and len(cfg_file.read_bytes()) == 32:
+                seed = cfg_file.read_bytes()
+            else:
+                seed = os.urandom(32)
+                cfg_file.write_bytes(seed)
+
+            app_config = mode + seed + struct.pack("<Q", epoch_ns)
+            auth = hashlib.sha256(b"detonation-gates/v1" + seed).hexdigest()
+
+            handoff = (
+                b"RVBUDDY1"
+                + struct.pack("<Q", 2)
+                + b"".join(images)
+                + pack_image(BLK_ADDR, blk_mcb.stat().st_size)
+                + struct.pack("<II", 8, options)
+                + pack_image(NET_ADDR, net_mcb.stat().st_size)
+                + app_config
+                + pack_image(HEAP_ADDR, HEAP_MIB * 1024 * 1024)
+            )
+            handoff_file = node_dir / f"handoff-{i}.bin"
+            handoff_file.write_bytes(handoff)
+
+            nodes_profile.append({
+                "node": i + 1,
                 "address": "127.0.0.1",
-                "port": fwd_port,
+                "port": fwd_ports[i],
                 "ca_file": str(ca_file.resolve()),
                 "auth": auth,
-            }],
+            })
+
+            cmd = [
+                "qemu-system-x86_64",
+                "-machine", "microvm",
+                "-accel", "kvm",
+                "-cpu", "host",
+                "-smp", "1",
+                "-m", f"{ram_mib}M",
+                "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot",
+                "-global", "virtio-mmio.force-legacy=off",
+                "-drive", f"if=none,id=disk0,file={disk},format=raw,cache=unsafe",
+                "-device", "virtio-blk-device,drive=disk0",
+                "-netdev", f"stream,id=net0,server=off,addr.type=unix,addr.path={unix_sock_path}",
+                "-device", f"virtio-net-device,netdev=net0,mac=52:54:00:44:54:{i + 1:02x}",
+                "-device", f"loader,file={handoff_file},addr=0x{HANDOFF_ADDR:08x},force-raw=on",
+                "-device", f"loader,file={owner_mcb},addr=0x{OWNER_ADDR:08x},force-raw=on",
+                "-device", f"loader,file={hw_mcb},addr=0x{HW_ADDR:08x},force-raw=on",
+                "-device", f"loader,file={blk_mcb},addr=0x{BLK_ADDR:08x},force-raw=on",
+                "-device", f"loader,file={net_mcb},addr=0x{NET_ADDR:08x},force-raw=on",
+                "-kernel", str(kernel),
+            ]
+            procs.append(subprocess.Popen(cmd))
+
+        profile = {
+            "address": "127.0.0.1",
+            "port": fwd_ports[0],
+            "ca_file": str(ca_file.resolve()),
+            "auth": nodes_profile[0]["auth"],
+            "nodes": nodes_profile,
         }
         profile_path = node_dir / "management.json"
         profile_path.write_text(json.dumps(profile, indent=2))
-
-        cmd = [
-            "qemu-system-x86_64",
-            "-machine", "microvm",
-            "-accel", "kvm",
-            "-cpu", "host",
-            "-smp", "1",
-            "-m", f"{ram_mib}M",
-            "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot",
-            "-global", "virtio-mmio.force-legacy=off",
-            "-drive", f"if=none,id=disk0,file={disk},format=raw,cache=unsafe",
-            "-device", "virtio-blk-device,drive=disk0",
-            "-netdev", f"socket,id=net0,connect=127.0.0.1:{host_eth_port}",
-            "-device", "virtio-net-device,netdev=net0,mac=52:54:00:44:54:01",
-            "-device", f"loader,file={handoff_file},addr=0x{HANDOFF_ADDR:08x},force-raw=on",
-            "-device", f"loader,file={owner_mcb},addr=0x{OWNER_ADDR:08x},force-raw=on",
-            "-device", f"loader,file={hw_mcb},addr=0x{HW_ADDR:08x},force-raw=on",
-            "-device", f"loader,file={blk_mcb},addr=0x{BLK_ADDR:08x},force-raw=on",
-            "-device", f"loader,file={net_mcb},addr=0x{NET_ADDR:08x},force-raw=on",
-            "-kernel", str(kernel),
-        ]
-        print(f"WT management endpoint on 127.0.0.1:{fwd_port} (nodes=1, arch=x86_64-kvm), profile {profile_path}", flush=True)
-        proc = subprocess.Popen(cmd)
+        ports_str = ",".join(str(p) for p in fwd_ports)
+        print(f"WT management endpoint on 127.0.0.1:[{ports_str}] (nodes={num_nodes}, arch=x86_64-kvm), profile {profile_path}", flush=True)
         try:
-            proc.wait()
+            for p in procs:
+                p.wait()
         except KeyboardInterrupt:
-            proc.terminate()
-            proc.wait()
+            for p in procs:
+                p.terminate()
+            for p in procs:
+                p.wait()
     finally:
-        closed.set()
-        fwd_thread.join(timeout=1)
-        eth_srv.close()
-        udp_sock.close()
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        bridge_proc.terminate()
+        bridge_proc.wait(timeout=2)
 
 
 if __name__ == "__main__":

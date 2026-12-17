@@ -101,8 +101,25 @@ long_mode_start:
     fninit
     call baremetal_main
 2:
-    pause
+    cli
+    hlt
     jmp 2b
+
+.global lapic_timer_isr
+.type lapic_timer_isr, @function
+.balign 16
+lapic_timer_isr:
+    pushq %rax
+    movl $0xfee000b0, %eax
+    movl $0, (%rax)
+    popq %rax
+    iretq
+
+.global lapic_spurious_isr
+.type lapic_spurious_isr, @function
+.balign 16
+lapic_spurious_isr:
+    iretq
 
 .balign 8
 gdt:

@@ -54,7 +54,11 @@ const RawBatchHandler = struct {
         self.pumpPipeline(session);
     }
 
-    pub fn onStreamData(self: *@This(), session: *quic.ClientSession, _: u64, _: []const u8, fin: bool) void {
+    pub fn onStreamData(self: *@This(), session: *quic.ClientSession, sid: u64, data: []const u8, fin: bool) void {
+        if (sid == 0 and data.len > 0) {
+            const show = data[0..@min(data.len, 160)];
+            std.debug.print("[bench-kvm] stream0 reply ({d} B): {s}\n", .{ data.len, show });
+        }
         if (fin) {
             self.ok_count += 1;
             self.pumpPipeline(session);

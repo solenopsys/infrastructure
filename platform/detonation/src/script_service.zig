@@ -4,7 +4,10 @@ const kv = @import("replicated_kv.zig");
 const rt = @import("rutineset");
 const vm_mod = @import("service_vm.zig");
 const data = @import("service_data.zig");
+const storage = @import("revolution-abi").storage;
 const Writer = std.Io.Writer;
+const ipc_block_bytes = 64 * storage.kib;
+const temp_bytes = 512 * storage.kib;
 const Action = struct { query: ?data.Query = null, state: std.json.Value = .null };
 pub const vm_endpoint = 26;
 pub const db_endpoint = 27;
@@ -23,9 +26,9 @@ pub const Service = struct {
     clock: *const u64,
     // Gates currently allows one active stream. The block moves through all
     // three endpoints. Only its current owner may read or write the contents.
-    bytes: [4096]u8 = undefined,
-    work: [4096]u8 = undefined,
-    temp: [512 * 1024]u8 = undefined,
+    bytes: [ipc_block_bytes]u8 = undefined,
+    work: [ipc_block_bytes]u8 = undefined,
+    temp: [temp_bytes]u8 = undefined,
     connection: ?u64 = null,
     serial: u32 = 0,
     queries: u8 = 0,

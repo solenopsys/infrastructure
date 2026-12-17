@@ -109,19 +109,116 @@ pub fn wakeMask() u32 {
     return 0;
 }
 
-pub fn maskInterrupts() void {}
-pub fn unmaskInterrupts() void {}
-pub fn enableVirtualTimer() void {}
+const lapic_base: usize = 0xfee0_0000;
+const lapic_svr_offset: usize = 0x0f0;
+const lapic_lvt_timer_offset: usize = 0x320;
+const lapic_timer_init_offset: usize = 0x380;
+const lapic_timer_div_offset: usize = 0x3e0;
+const lapic_timer_vector: u8 = 0x40;
+const lapic_spurious_vector: u8 = 0xff;
+const lapic_divide_by_16: u32 = 0x03;
+
+const IdtGate = packed struct(u128) {
+    offset_low: u16,
+    selector: u16,
+    ist: u3 = 0,
+    zero0: u5 = 0,
+    gate_type: u4 = 0xE,
+    zero1: u1 = 0,
+    dpl: u2 = 0,
+    present: u1 = 1,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32 = 0,
+
+    fn interrupt(addr: u64, selector: u16) IdtGate {
+        return .{
+            .offset_low = @truncate(addr),
+            .selector = selector,
+            .offset_mid = @truncate(addr >> 16),
+            .offset_high = @truncate(addr >> 32),
+        };
+    }
+};
+
+const Idtr = packed struct(u80) {
+    limit: u16,
+    base: u64,
+};
+
+extern const lapic_timer_isr: u8;
+extern const lapic_spurious_isr: u8;
+
+var idt: [256]IdtGate align(16) = @splat(@bitCast(@as(u128, 0)));
+var lapic_ready: bool = false;
+var lapic_timer_hz: u64 = 0;
+
+fn lapicWrite(offset: usize, value: u32) void {
+    const reg: *volatile u32 = @ptrFromInt(lapic_base + offset);
+    reg.* = value;
+}
+
+pub fn maskInterrupts() void {
+    asm volatile ("cli" ::: .{ .memory = true });
+}
+
+pub fn unmaskInterrupts() void {
+    asm volatile ("sti" ::: .{ .memory = true });
+}
+
+pub fn enableVirtualTimer() void {
+    if (lapic_ready) return;
+    idt[lapic_timer_vector] = IdtGate.interrupt(@intFromPtr(&lapic_timer_isr), 0x08);
+    idt[lapic_spurious_vector] = IdtGate.interrupt(@intFromPtr(&lapic_spurious_isr), 0x08);
+    const idtr: Idtr = .{
+        .limit = @sizeOf(@TypeOf(idt)) - 1,
+        .base = @intFromPtr(&idt),
+    };
+    asm volatile ("lidt (%[ptr])"
+        :
+        : [ptr] "r" (&idtr),
+        : .{ .memory = true });
+
+    // Enable Local APIC and configure one-shot timer on vector 0x40 (divide by 16).
+    lapicWrite(lapic_svr_offset, 0x100 | @as(u32, lapic_spurious_vector));
+    lapicWrite(lapic_timer_div_offset, lapic_divide_by_16);
+    lapicWrite(lapic_lvt_timer_offset, lapic_timer_vector);
+    lapicWrite(lapic_timer_init_offset, 0);
+
+    // KVM paravirtualized CPUID leaf 0x40000010 EBX reports LAPIC bus frequency in kHz.
+    var bus_hz: u64 = 1_000_000_000;
+    const kvm_leaf = cpuid(0x4000_0000, 0);
+    if (kvm_leaf[0] >= 0x4000_0010) {
+        const bus_khz = cpuid(0x4000_0010, 0)[1];
+        if (bus_khz != 0) bus_hz = @as(u64, bus_khz) * 1000;
+    }
+    lapic_timer_hz = @max(bus_hz / 16, 1);
+    lapic_ready = true;
+}
+
 pub fn checkBootStack() void {}
 
 pub fn waitForTimerMasked(ticks: u64) void {
-    const start = readCounter();
-    const limit = @min(ticks, 50_000);
-    while (readCounter() -% start < limit) cpuRelax();
+    if (!lapic_ready or ticks == 0) {
+        cpuRelax();
+        return;
+    }
+    const tsc_hz = readCounterFrequency();
+    const lapic_ticks: u128 = (@as(u128, ticks) * lapic_timer_hz) / tsc_hz;
+    const clamped: u32 = @intCast(@max(@as(u128, 1), @min(lapic_ticks, @as(u128, 0xffff_ffff))));
+    lapicWrite(lapic_timer_init_offset, clamped);
+    // On x86, STI enables interrupts after the immediately following HLT instruction,
+    // preventing lost wakeups between arming the timer and halting the vCPU.
+    asm volatile ("sti\nhlt\ncli" ::: .{ .memory = true });
+    lapicWrite(lapic_timer_init_offset, 0);
 }
 
 pub fn waitForInterruptMasked() void {
-    cpuRelax();
+    if (!lapic_ready) {
+        cpuRelax();
+        return;
+    }
+    asm volatile ("sti\nhlt\ncli" ::: .{ .memory = true });
 }
 
 pub fn systemOff() noreturn {
@@ -139,4 +236,15 @@ pub fn initSerial() void {
     out8(0x3fb, 0x03);
     out8(0x3fa, 0xc7);
     out8(0x3fc, 0x0b);
+}
+
+test "IdtGate encodes 64-bit interrupt gate fields cleanly" {
+    const std = @import("std");
+    const gate = IdtGate.interrupt(0x0000_0000_0123_4567, 0x08);
+    try std.testing.expectEqual(@as(u16, 0x4567), gate.offset_low);
+    try std.testing.expectEqual(@as(u16, 0x0123), gate.offset_mid);
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), gate.offset_high);
+    try std.testing.expectEqual(@as(u16, 0x08), gate.selector);
+    try std.testing.expectEqual(@as(u4, 0xE), gate.gate_type);
+    try std.testing.expectEqual(@as(u1, 1), gate.present);
 }

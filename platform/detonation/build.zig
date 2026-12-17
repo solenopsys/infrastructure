@@ -357,7 +357,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
     if (cluster) {
         pack.addArg("--network-driver");
         pack.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));
-        pack.addArgs(&.{ "--data-mib", "96", "--heap-mib", "64" });
+        pack.addArgs(&.{ "--data-mib", "208", "--heap-mib", "64" });
         const test_cluster = b.addSystemCommand(&.{"python3"});
         test_cluster.addFileArg(b.path("tools/qemu_kv_cluster.py"));
         test_cluster.addFileArg(image);

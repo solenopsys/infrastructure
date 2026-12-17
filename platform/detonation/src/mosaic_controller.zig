@@ -334,21 +334,7 @@ pub const Controller = struct {
                     }
                     active.nodes = bytes[1];
                     switch (active.method) {
-                        .stat, .put => {
-                            if (active.stage == .publish and active.method == .put) {
-                                self.prof_publish_ns +%= now -| self.prof_stage_start;
-                                self.prof_count += 1;
-                                if (self.prof_count % 16 == 0) {
-                                    std.log.err("MOSAIC PROF ({d} puts): avg parse+sha={d}us store_disk={d}us vsr_publish={d}us", .{
-                                        self.prof_count,
-                                        self.prof_parse_ns / (self.prof_count * 1000),
-                                        self.prof_store_ns / (self.prof_count * 1000),
-                                        self.prof_publish_ns / (self.prof_count * 1000),
-                                    });
-                                }
-                            }
-                            return writeResult(active, reachable, writer);
-                        },
+                        .stat, .put => return writeResult(active, reachable, writer),
                         .get, .repair => active.advance(.fetch),
                     }
                 } else {

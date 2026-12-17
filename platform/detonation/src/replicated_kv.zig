@@ -99,6 +99,8 @@ pub const State = struct {
         if (command == .insert_document) {
             documents.apply(self, key, payload[end..], op) catch |err| switch (err) {
                 error.Invalid => return false,
+                error.StorageFailure => @panic("document write failed: kv volume full"),
+                error.OutOfMemory => @panic("document write failed: out of memory"),
                 else => @panic("document write failed"),
             };
         }
