@@ -1,7 +1,9 @@
 pub const hash_set = @import("hash_set.zig");
 pub const domains = @import("domains.zig");
+pub const memory_isolation = @import("memory_isolation.zig");
 test {
     _ = domains;
+    _ = memory_isolation;
 }
 const ipc = @import("ipc_abi");
 

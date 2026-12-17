@@ -39,6 +39,17 @@ pub fn build(b: *std.Build) void {
 
     const tcp_test_ipc = b.createModule(.{ .root_source_file = b.path("src/ipc_abi.zig"), .target = target, .optimize = optimize });
     tcp_test_ipc.addImport("revolution-abi", abi);
+    const host_mmu_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/mmu.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "revolution-abi", .module = abi },
+        },
+    });
+    const mmu_tests = b.addTest(.{ .root_module = host_mmu_module });
+    test_step.dependOn(&b.addRunArtifact(mmu_tests).step);
+
     const rutineset_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/rutineset.zig"),
         .target = target,
@@ -46,6 +57,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "ipc_abi", .module = tcp_test_ipc },
             .{ .name = "revolution-abi", .module = abi },
+            .{ .name = "mmu", .module = host_mmu_module },
         },
     }) });
     test_step.dependOn(&b.addRunArtifact(rutineset_tests).step);
@@ -117,12 +129,13 @@ pub fn build(b: *std.Build) void {
     qemu_module.addImport("net_abi", qemu_net_module);
     qemu_module.addImport("ipc_abi", qemu_ipc_module);
     qemu_module.addImport("hal", hal_module);
-    hal_module.addImport("mmu", b.createModule(.{
+    const qemu_mmu_module = b.createModule(.{
         .root_source_file = b.path("src/hal/mmu.zig"),
         .imports = &.{.{ .name = "revolution-abi", .module = abi }},
         .target = qemu_target,
         .optimize = .ReleaseSmall,
-    }));
+    });
+    hal_module.addImport("mmu", qemu_mmu_module);
     if (baremetal_arch == .aarch64) {
         const stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)") orelse 512;
         if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
@@ -140,6 +153,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "ipc_abi", .module = qemu_ipc_module },
             .{ .name = "revolution-abi", .module = abi },
+            .{ .name = "mmu", .module = qemu_mmu_module },
         },
     });
     const qemu_storage_module = b.addModule("qemu_storage_abi", .{
@@ -400,6 +414,7 @@ pub fn build(b: *std.Build) void {
     verify_qemu.addFileArg(qemu_kernel.getEmittedBin());
     if (baremetal_arch == .aarch64) {
         verify_qemu.expectStdOutMatch("EL0 MAP READ WRITE REVOKE PASS");
+        verify_qemu.expectStdOutMatch("EL0 ISOLATION SUITE PASS");
         verify_qemu.expectStdOutMatch("OWNER INTERCORE PASS 256");
     }
     verify_qemu.expectStdOutMatch("Hello from native hw!");

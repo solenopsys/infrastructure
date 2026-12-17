@@ -1,4 +1,5 @@
 const domain_check = @import("domain_check.zig");
+const isolation_check = @import("isolation_check.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("hal");
@@ -1413,8 +1414,9 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
         }
 
         if (builtin.cpu.arch == .aarch64) {
-            hal.pages.check(@import("rutineset").domains) catch |err| @panic(@errorName(err));
+            isolation_check.check() catch |err| @panic(@errorName(err));
             hal.print("[revolution] EL0 MAP READ WRITE REVOKE PASS\r\n");
+            hal.print("[revolution] EL0 ISOLATION SUITE PASS\r\n");
             domain_check.check() catch |err| @panic(@errorName(err));
             hal.print("[revolution] OWNER INTERCORE PASS 256\r\n");
         }

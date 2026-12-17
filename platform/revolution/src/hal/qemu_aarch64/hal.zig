@@ -1,5 +1,5 @@
 pub const pages = @import("pages.zig");
-pub const mmu = @import("mmu").WithoutAddressSpaces(.virtual_machine);
+pub const mmu = @import("mmu").Interface(pages.Backend);
 
 const uart_base: usize = 0x0900_0000;
 const uart_data: *volatile u32 = @ptrFromInt(uart_base);

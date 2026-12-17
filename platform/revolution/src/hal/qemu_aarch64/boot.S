@@ -118,7 +118,7 @@ vectors:
     VECTOR irq_entry
     VECTOR exception_unhandled
     VECTOR exception_unhandled
-    VECTOR user_probe_return
+    VECTOR el0_sync_entry
     VECTOR exception_unhandled
     VECTOR exception_unhandled
     VECTOR exception_unhandled
@@ -127,41 +127,130 @@ vectors:
     VECTOR exception_unhandled
     VECTOR exception_unhandled
 
-// The only EL0 entry here is a fixed, stackless load/store probe.
-// Keep the privileged return PC and interrupt state on the EL1 stack.
-.global user_probe
-user_probe:
-    mrs x9, daif
-    msr daifset, #0xf
-    stp x30, x9, [sp, #-16]!
-    mov x9, #0x3c0
-    msr spsr_el1, x9
-    mov x9, #0x80000000
-    add x9, x9, #4096
-    msr elr_el1, x9
+// General-purpose EL0 routine trampoline.
+// Signature: void enter_el0_routine(u64 entry_va, u64 stack_top_va, u64 arg0, u64 arg1, El0Exit *exit_out)
+// Saves EL1 callee-saved state on SP_EL1, switches to EL0t with isolated SP_EL0,
+// and catches SVC or any synchronous EL0 fault in el0_sync_entry.
+.global enter_el0_routine
+.type enter_el0_routine, %function
+enter_el0_routine:
+    mrs     x9, daif
+    msr     daifset, #0xf
+    mrs     x10, sp_el0
+    sub     sp, sp, #128
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    stp     x9,  x10, [sp, #96]
+    stp     x4,  xzr, [sp, #112]
+
+    msr     sp_el0, x1
+    mov     x9, #0x3c0
+    msr     spsr_el1, x9
+    msr     elr_el1, x0
+
+    // Pass only arg0/arg1 to EL0 and scrub all other GPRs to prevent kernel info leaks.
+    mov     x0, x2
+    mov     x1, x3
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    mov     x5, xzr
+    mov     x6, xzr
+    mov     x7, xzr
+    mov     x8, xzr
+    mov     x9, xzr
+    mov     x10, xzr
+    mov     x11, xzr
+    mov     x12, xzr
+    mov     x13, xzr
+    mov     x14, xzr
+    mov     x15, xzr
+    mov     x16, xzr
+    mov     x17, xzr
+    mov     x18, xzr
+    mov     x19, xzr
+    mov     x20, xzr
+    mov     x21, xzr
+    mov     x22, xzr
+    mov     x23, xzr
+    mov     x24, xzr
+    mov     x25, xzr
+    mov     x26, xzr
+    mov     x27, xzr
+    mov     x28, xzr
+    mov     x29, xzr
+    mov     x30, xzr
     eret
-user_probe_return:
-    mrs x0, esr_el1
-    lsr x0, x0, #26
-    mov x9, #0x3c5
-    msr spsr_el1, x9
-    adr x9, 1f
-    msr elr_el1, x9
-    eret
-1:
-    ldp x30, x9, [sp], #16
-    msr daif, x9
+
+el0_sync_entry:
+    // SP is SP_EL1, untouched while EL0 ran on SP_EL0.
+    ldr     x4, [sp, #112]
+    mrs     x5, esr_el1
+    mrs     x6, far_el1
+    mrs     x7, elr_el1
+    str     x0, [x4, #0]
+    str     x5, [x4, #8]
+    str     x6, [x4, #16]
+    str     x7, [x4, #24]
+
+    ldp     x9,  x10, [sp, #96]
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #0]
+    add     sp, sp, #128
+    msr     sp_el0, x10
+    msr     daif, x9
     ret
 
+// Page-aligned EL0 probe payloads mapped RX into isolated user address spaces.
 .balign 4096
-.global user_probe_code
-user_probe_code:
-    mov x1, #0x80000000
-    cbz x0, 1f
-    strb w0, [x1]
-    svc #0
-1:  ldrb w0, [x1]
-    svc #0
+.global el0_probe_page
+el0_probe_page:
+.global el0_probe_mem
+el0_probe_mem:
+    // x0 = value (0 => read byte at 0x80000000; non-zero => write byte x0 to 0x80000000)
+    mov     x2, #0x80000000
+    cbz     x0, 1f
+    strb    w0, [x2]
+    svc     #0
+1:
+    ldrb    w0, [x2]
+    svc     #0
+
+.global el0_probe_stack_compute
+el0_probe_stack_compute:
+    // Uses isolated EL0 stack to compute (x0 * 3 + x1), stores u64 at [0x80000000], returns it in x0.
+    sub     sp, sp, #32
+    stp     x0, x1, [sp, #0]
+    ldp     x2, x3, [sp, #0]
+    add     x4, x2, x2
+    add     x4, x4, x2
+    add     x4, x4, x3
+    str     x4, [sp, #16]
+    ldr     x0, [sp, #16]
+    mov     x5, #0x80000000
+    str     x0, [x5]
+    add     sp, sp, #32
+    svc     #0
+
+.global el0_probe_attack
+el0_probe_attack:
+    // x0 = 0 => attempt illegal read of kernel RAM (0x40000000)
+    // x0 = 1 => attempt illegal execution of writable data page (0x80000000) (W^X check)
+    cbnz    x0, 2f
+    mov     x2, #0x40000000
+    ldr     x0, [x2]
+    svc     #0
+2:
+    mov     x2, #0x80000000
+    br      x2
 .balign 4096
 exception_unhandled:
     b       exception_unhandled

@@ -116,6 +116,16 @@ pub const Tree = struct {
         }
         return true;
     }
+    pub fn exists(self: *Tree, id: Id) bool {
+        return self.find(id) != null;
+    }
+    pub fn isUnder(self: *Tree, id: Id, parent: Id) bool {
+        return self.under(id, parent);
+    }
+    pub fn hasRight(self: *Tree, id: Id, mask: u32) bool {
+        const n = self.find(id) orelse return false;
+        return (n.grant.rights & mask) == mask;
+    }
     pub fn availableDevices(self: *Tree, id: Id) u64 {
         var devices = (self.find(id) orelse return 0).grant.devices;
         for (&self.nodes) |*n| if (n.id != 0 and n.parent == id) {
