@@ -80,6 +80,34 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(uplink_tests).step);
 
+    const host_expansion = b.createModule(.{
+        .root_source_file = b.path("../expansion/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "rutineset", .module = runtime }},
+    });
+    const host_membrane = b.createModule(.{
+        .root_source_file = b.path("../membrane/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "rutineset", .module = runtime },
+            .{ .name = "behemoth", .module = engine.module("behemoth") },
+            .{ .name = "expansion", .module = host_expansion },
+        },
+    });
+    const contour_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/membrane_contour.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "behemoth", .module = engine.module("behemoth") },
+            .{ .name = "expansion", .module = host_expansion },
+            .{ .name = "membrane", .module = host_membrane },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(contour_tests).step);
+
     const bh_step = b.step("test-behemoth", "Test linked Behemoth shards on Revolution");
     for ([_]*std.Build.Module{ bh, linked }) |mod| {
         bh_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
@@ -147,6 +175,33 @@ pub fn build(b: *std.Build) void {
             guest.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
             break :blk guest;
         } else b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") });
+        const guest_behemoth = b.lazyDependency("behemoth", options) orelse return;
+        const guest_expansion = b.createModule(.{
+            .root_source_file = b.path("../expansion/src/root.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+            .imports = &.{.{ .name = "rutineset", .module = runtime }},
+        });
+        const guest_membrane = b.createModule(.{
+            .root_source_file = b.path("../membrane/src/root.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+            .imports = &.{
+                .{ .name = "rutineset", .module = runtime },
+                .{ .name = "behemoth", .module = guest_behemoth.module("behemoth") },
+                .{ .name = "expansion", .module = guest_expansion },
+            },
+        });
+        const contour_mod = b.createModule(.{
+            .root_source_file = b.path("src/membrane_contour.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+            .imports = &.{
+                .{ .name = "behemoth", .module = guest_behemoth.module("behemoth") },
+                .{ .name = "expansion", .module = guest_expansion },
+                .{ .name = "membrane", .module = guest_membrane },
+            },
+        });
         app.addImport("quic-test", b.createModule(.{
             .root_source_file = b.path("src/quic_mesh.zig"),
             .target = options.target,
@@ -161,6 +216,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "ipc_abi", .module = runtime.import_table.get("ipc_abi").? },
                 .{ .name = "revolution-abi", .module = shared },
                 .{ .name = "cluster-guest", .module = cluster },
+                .{ .name = "membrane-contour", .module = contour_mod },
             },
         }));
         if (!with_kv) {
@@ -170,6 +226,12 @@ pub fn build(b: *std.Build) void {
             mesh.addFileArg(revolution.namedLazyPath("qemu_kernel"));
             mesh.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));
             b.step("qemu-quic-mesh-test", "Verify QUIC streams among three Revolution guests").dependOn(&mesh.step);
+
+            const contour_cmd = b.addSystemCommand(&.{"python3"});
+            contour_cmd.addFileArg(b.path("tools/qemu_membrane_contour_test.py"));
+            contour_cmd.addFileArg(revolution.namedLazyPath("qemu_kernel"));
+            contour_cmd.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));
+            b.step("qemu-membrane-contour-test", "Verify 3-VM User <-> Membrane Gate <-> Expansion Citadel over WT/QUIC").dependOn(&contour_cmd.step);
         }
     } else {
         app.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }));

@@ -10,6 +10,7 @@ const hw_http = @import("hw_http_state.zig");
 const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
 const cluster = @import("cluster-guest");
+const contour = @import("membrane-contour");
 const storage = @import("revolution-abi").storage;
 const SectorDevice = storage.SectorDevice;
 pub const block_layout: storage.BlockLayout = if (cluster.enabled) cluster.block_layout else undefined;
@@ -20,7 +21,7 @@ pub const completion_marker = "[microcore] QUIC MESH PASS node=";
 
 pub fn accepts(config: *const [48]u8) bool {
     const mode = config[0..8];
-    if (std.mem.eql(u8, mode, "QMSH0001")) return true;
+    if (std.mem.eql(u8, mode, "QMSH0001") or std.mem.eql(u8, mode, "MEMB0001")) return true;
     return cluster.enabled and (std.mem.eql(u8, mode, "PTAH0001") or
         std.mem.eql(u8, mode, "MGMT0001") or std.mem.eql(u8, mode, "MGMTEST1") or
         std.mem.eql(u8, mode, "NODE0001") or std.mem.eql(u8, mode, "NODEHTTP"));
@@ -41,6 +42,19 @@ var gate_enabled = false;
 var http_enabled = false;
 var http_ready = false;
 var http_state: hw_http.State = undefined;
+var contour_mode = false;
+var contour_done = false;
+var contour_reported = false;
+var contour_user: contour.UserNode = undefined;
+var contour_gate: contour.GateNode = undefined;
+var contour_exp: contour.ExpansionNode = undefined;
+var contour_rx: [net.mesh_nodes][contour.max_frame_size]u8 = undefined;
+var contour_rx_len: [net.mesh_nodes]usize = @splat(0);
+var contour_tx_buf: [contour.max_frame_size]u8 = undefined;
+var contour_gate_to_exp_buf: [contour.max_frame_size]u8 = undefined;
+var contour_gate_to_exp_len: usize = 0;
+var contour_gate_to_user_buf: [contour.max_frame_size]u8 = undefined;
+var contour_gate_to_user_len: usize = 0;
 var cpu_count: u8 = 0;
 var gate_routines: [1]rt.Routine = undefined;
 const max_datagram = 1472;
@@ -240,6 +254,8 @@ const Peer = struct {
         try quic.State.handle(.{ .runtime = context.runtime, .routine = &descriptor }, message);
         if (cluster.enabled) {
             try self.forward(context);
+        } else if (contour_mode) {
+            try self.stepContour();
         } else {
             try self.probe();
         }
@@ -323,6 +339,103 @@ const Peer = struct {
             self.answered = true;
         }
     }
+
+    fn stepContour(self: *Peer) rt.Error!void {
+        const connection = switch (self.protocol.role) {
+            .client => |client| client,
+            .server => |server| if (server.entries.items.len != 0) server.entries.items[0].conn else return,
+        };
+        if (!connection.isEstablished()) return;
+        if (self.protocol.role == .client and self.stream_id == null) {
+            const stream = connection.openStream() catch return error.Unsupported;
+            self.stream_id = stream.stream_id;
+        }
+        const stream = connection.streams.getStream(self.stream_id orelse 0) orelse return;
+        const idx = self.id - 1;
+
+        // Drain incoming QUIC stream bytes into per-peer reassembly buffer.
+        while (stream.recv.read()) |bytes| {
+            defer connection.allocator.free(bytes);
+            if (bytes.len > contour_rx[idx].len - contour_rx_len[idx]) return error.InvalidConfiguration;
+            @memcpy(contour_rx[idx][contour_rx_len[idx]..][0..bytes.len], bytes);
+            contour_rx_len[idx] += bytes.len;
+        }
+
+        // VM 1 (User Node) <-> Peer 2 (Membrane Gate)
+        if (local == 1 and self.id == 2) {
+            while (contour.decodeFrame(contour_rx[idx][0..contour_rx_len[idx]]) catch return error.InvalidConfiguration) |dec| {
+                contour_user.onReply(dec) catch return error.InvalidConfiguration;
+                const rem = contour_rx_len[idx] - dec.consumed;
+                if (rem != 0) std.mem.copyForwards(u8, contour_rx[idx][0..rem], contour_rx[idx][dec.consumed..contour_rx_len[idx]]);
+                contour_rx_len[idx] = rem;
+            }
+            if (contour_user.nextOutbound(&contour_tx_buf) catch return error.InvalidConfiguration) |n| {
+                stream.send.writeData(contour_tx_buf[0..n]) catch return error.Unsupported;
+            }
+            if (contour_user.isDone() and !contour_reported) {
+                contour_reported = true;
+                contour_done = true;
+                std.log.warn("[detonation] USER NODE CONTOUR PASS donor={d}.{d}.{d}.{d}:{d} sha256=ok", .{
+                    contour_user.donor_ip[0], contour_user.donor_ip[1], contour_user.donor_ip[2], contour_user.donor_ip[3], contour_user.donor_port,
+                });
+            }
+        }
+        // VM 2 (Membrane Gate): Peer 1 = User Node, Peer 3 = Expansion Citadel
+        else if (local == 2 and self.id == 1) {
+            if (contour_gate_to_user_len != 0) {
+                stream.send.writeData(contour_gate_to_user_buf[0..contour_gate_to_user_len]) catch return error.Unsupported;
+                contour_gate_to_user_len = 0;
+            }
+            while (contour.decodeFrame(contour_rx[idx][0..contour_rx_len[idx]]) catch return error.InvalidConfiguration) |dec| {
+                const action = contour_gate.onUserFrame(dec, &contour_tx_buf) catch return error.InvalidConfiguration;
+                switch (action) {
+                    .reply_to_user => |n| stream.send.writeData(contour_tx_buf[0..n]) catch return error.Unsupported,
+                    .forward_to_expansion => |n| {
+                        @memcpy(contour_gate_to_exp_buf[0..n], contour_tx_buf[0..n]);
+                        contour_gate_to_exp_len = n;
+                    },
+                    .none => {},
+                }
+                const rem = contour_rx_len[idx] - dec.consumed;
+                if (rem != 0) std.mem.copyForwards(u8, contour_rx[idx][0..rem], contour_rx[idx][dec.consumed..contour_rx_len[idx]]);
+                contour_rx_len[idx] = rem;
+            }
+            if (!contour_reported and contour_gate.denied_auth == 1 and contour_gate.cache_hits == 1 and contour_gate.citadel_forwards == 3) {
+                contour_reported = true;
+                std.log.warn("[membrane] GATE PASS denied_auth={d} cache_hits={d} citadel_forwards={d}", .{
+                    contour_gate.denied_auth, contour_gate.cache_hits, contour_gate.citadel_forwards,
+                });
+            }
+        } else if (local == 2 and self.id == 3) {
+            if (contour_gate_to_exp_len != 0) {
+                stream.send.writeData(contour_gate_to_exp_buf[0..contour_gate_to_exp_len]) catch return error.Unsupported;
+                contour_gate_to_exp_len = 0;
+            }
+            while (contour.decodeFrame(contour_rx[idx][0..contour_rx_len[idx]]) catch return error.InvalidConfiguration) |dec| {
+                const n = contour_gate.onExpansionReply(dec, &contour_gate_to_user_buf) catch return error.InvalidConfiguration;
+                contour_gate_to_user_len = n;
+                const rem = contour_rx_len[idx] - dec.consumed;
+                if (rem != 0) std.mem.copyForwards(u8, contour_rx[idx][0..rem], contour_rx[idx][dec.consumed..contour_rx_len[idx]]);
+                contour_rx_len[idx] = rem;
+            }
+        }
+        // VM 3 (Expansion Citadel) <-> Peer 2 (Membrane Gate)
+        else if (local == 3 and self.id == 2) {
+            while (contour.decodeFrame(contour_rx[idx][0..contour_rx_len[idx]]) catch return error.InvalidConfiguration) |dec| {
+                const n = contour_exp.onGateFrame(dec, &contour_tx_buf) catch return error.InvalidConfiguration;
+                stream.send.writeData(contour_tx_buf[0..n]) catch return error.Unsupported;
+                const rem = contour_rx_len[idx] - dec.consumed;
+                if (rem != 0) std.mem.copyForwards(u8, contour_rx[idx][0..rem], contour_rx[idx][dec.consumed..contour_rx_len[idx]]);
+                contour_rx_len[idx] = rem;
+            }
+            if (!contour_reported and contour_exp.clusters_registered == 1 and contour_exp.blocks_announced == 1 and contour_exp.locates_served == 1) {
+                contour_reported = true;
+                std.log.warn("[expansion] CITADEL PASS clusters={d} blocks={d} locates={d}", .{
+                    contour_exp.clusters_registered, contour_exp.blocks_announced, contour_exp.locates_served,
+                });
+            }
+        }
+    }
 };
 
 fn connect(peer: *Peer, client: *quic.Connection, allocator: std.mem.Allocator) !void {
@@ -385,6 +498,7 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
 pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, blocks: ?storage.BlockStore, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
     cpu_count = vcpus;
     const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
+    contour_mode = !cluster.enabled and std.mem.eql(u8, config[0..8], "MEMB0001");
     http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
     const standalone_wt = cluster.enabled and std.mem.eql(u8, config[0..8], "NODE0001");
     const standalone = standalone_wt or http_enabled;
@@ -416,6 +530,16 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     started_ns = wt_monotonic_ns();
     arena = .init(&memory);
     const allocator = arena.allocator();
+    if (contour_mode) {
+        contour_done = false;
+        contour_reported = false;
+        contour_rx_len = @splat(0);
+        contour_gate_to_exp_len = 0;
+        contour_gate_to_user_len = 0;
+        if (local == 1) contour_user = contour.UserNode.init();
+        if (local == 2) contour_gate = try contour.GateNode.init(allocator);
+        if (local == 3) contour_exp = contour.ExpansionNode.init(allocator);
+    }
 
     const certificate = if (member_count > 1 or gate_enabled) blk: {
         try credentials.load();
@@ -605,6 +729,7 @@ pub fn tick() !bool {
     // one round so a burst of completions can catch up with ingress.
     for (0..net.mesh_nodes) |_| try runtime.tick();
     if (cluster.enabled) cluster.reportNode(&runtime, @intCast(now), bus.ticks_per_second, cpu_count);
+    if (contour_mode) return false;
     return complete and !cluster.enabled;
 }
 
