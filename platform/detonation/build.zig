@@ -70,6 +70,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "behemoth", .module = engine.module("behemoth") },
         },
     });
+    const uplink_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/membrane_uplink.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "behemoth", .module = engine.module("behemoth") },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(uplink_tests).step);
+
     const bh_step = b.step("test-behemoth", "Test linked Behemoth shards on Revolution");
     for ([_]*std.Build.Module{ bh, linked }) |mod| {
         bh_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
