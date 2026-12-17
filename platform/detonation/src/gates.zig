@@ -7,7 +7,7 @@ const storage = @import("revolution-abi").storage;
 
 pub const port: u16 = 4434;
 pub const alpn = [_][]const u8{"solenopsys-rpc/1"};
-pub const max_datagram: usize = 1472;
+pub const max_datagram: usize = 8 * storage.kib;
 
 const max_block_b64: usize = std.base64.standard.Encoder.calcSize(storage.max_block_size);
 const json_rpc_overhead: usize = storage.min_block_size;
@@ -53,7 +53,7 @@ pub const Gateway = struct {
         if (bytes.len > self.rx.len) return;
         @memcpy(self.rx[0..bytes.len], bytes);
         const server = self.protocol.role.server;
-        var scratch: [1500]u8 = undefined;
+        var scratch: [max_datagram + 64]u8 = undefined;
         switch (server.recvDatagram(self.rx[0..bytes.len], self.protocol.remote, self.protocol.local, 0, &scratch)) {
             .send_response => |packet| if (self.protocol.control_length == 0 and packet.len <= self.protocol.control_packet.len) {
                 @memcpy(self.protocol.control_packet[0..packet.len], packet);

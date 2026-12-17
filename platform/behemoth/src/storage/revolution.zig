@@ -138,8 +138,11 @@ pub const Volume = struct {
             var header: [page]u8 = @splat(0);
             @memcpy(header[0..32], &hash);
             std.mem.writeInt(u32, header[32..36], @intCast(bytes.len), .little);
-            self.device.write(self.device.context, self.base + self.tail + page, bytes) catch return error.StorageFailure;
-            self.device.write(self.device.context, self.base + self.tail, &header) catch return error.StorageFailure;
+            const ops = [_]abi.storage.WriteOp{
+                .{ .offset = self.base + self.tail + page, .bytes = bytes },
+                .{ .offset = self.base + self.tail, .bytes = &header },
+            };
+            self.device.writeMany(&ops) catch return error.StorageFailure;
             try self.entries.putNoClobber(self.allocator, hash, .{ .offset = self.tail + page, .size = @intCast(bytes.len) });
             self.tail += page + bytes.len;
         }

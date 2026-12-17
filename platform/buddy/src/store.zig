@@ -4,11 +4,17 @@ const alloc_mod = @import("allocator.zig");
 const has_file_io = @import("builtin").os.tag == .linux;
 const IoUring = if (has_file_io) std.os.linux.IoUring else void;
 
+pub const WriteOp = struct {
+    offset: u64,
+    bytes: []const u8,
+};
+
 pub const BlockDevice = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque, u64, []u8) anyerror!void,
     write: *const fn (*anyopaque, u64, []const u8) anyerror!void,
     flush: *const fn (*anyopaque) anyerror!void,
+    write_batch: ?*const fn (*anyopaque, []const WriteOp) anyerror!void = null,
 };
 
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
@@ -558,7 +564,6 @@ pub const Store = struct {
         const offset = try self.allocateBlock(class);
         const data = try fmt.DataRef.init(offset, class);
         mutation.payload = data;
-        try self.writePayload(payload, offset);
 
         const leaf_ref = try mutation.allocatePage(self, .leaf);
         var leaf = std.mem.zeroes(fmt.LeafPage);
@@ -566,7 +571,16 @@ pub const Store = struct {
         leaf.header.entry_count = 1;
         leaf.data[0] = data.raw();
         leaf.payload_len[0] = @intCast(payload.len);
-        try self.writeExact(std.mem.asBytes(&leaf), leaf_ref.pageOffset());
+        if (self.device.?.write_batch) |batch_fn| {
+            const ops = [_]WriteOp{
+                .{ .offset = offset, .bytes = payload },
+                .{ .offset = leaf_ref.pageOffset(), .bytes = std.mem.asBytes(&leaf) },
+            };
+            try batch_fn(self.device.?.context, &ops);
+        } else {
+            try self.writePayload(payload, offset);
+            try self.writeExact(std.mem.asBytes(&leaf), leaf_ref.pageOffset());
+        }
         mutation.countNodes(1);
 
         var root = leaf_ref.raw();

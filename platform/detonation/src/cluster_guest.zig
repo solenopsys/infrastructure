@@ -204,23 +204,17 @@ pub fn receive(to_client: bool, bytes: []const u8) void {
 pub fn tick(now: u64) !void {
     clock_ns = now;
     mosaic.pumpFetch(now);
-    // Drain local VSR loopback packets immediately and advance VSR state machine
-    // without waiting for the 10 ms periodic heartbeat timer.
-    var drained: usize = 0;
-    while (loopback.count > 0) {
-        const packet = loopback.pop().?;
-        receive(packet.client, packet.bytes);
-        allocator.free(packet.bytes);
-        drained += 1;
-    }
-    if (drained > 0) {
-        node.tick();
-        client.tick();
+    // Drain local VSR loopback packets immediately (request -> prepare -> commit -> reply)
+    // without stalling on the 10 ms periodic heartbeat timer.
+    for (0..4) |_| {
+        if (loopback.count == 0) break;
         while (loopback.count > 0) {
             const packet = loopback.pop().?;
             receive(packet.client, packet.bytes);
             allocator.free(packet.bytes);
         }
+        node.tick();
+        client.tick();
     }
     if (now < next_tick) return;
     next_tick = now + tick_ns;

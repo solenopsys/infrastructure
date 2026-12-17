@@ -98,6 +98,36 @@ pub const Context = struct {
         @panic("Owner dependency did not return its shared block");
     }
 
+    /// Pipelined multi-request exchange with a native driver routine (e.g. multi-slot DMA).
+    /// Submits all requests into the driver's DMA queue before awaiting all completions.
+    pub fn exchangeBatch(self: Context, target: ipc.ProgramId, requests: []const Message, reply_kind: u16, budget: usize) Error!bool {
+        if (self.native != null or target == self.routine.endpoint) return error.Unsupported;
+        if (requests.len == 0) return true;
+        const owner = self.runtime;
+        const peer = owner.findRoutine(target) orelse return error.InvalidConfiguration;
+        if (peer.native_entry == null) return error.InvalidConfiguration;
+        for (requests) |req| try self.send(req);
+        var completed: usize = 0;
+        var ok = true;
+        for (0..budget) |_| {
+            ipc.dispatch(&owner.bus, ipc.queue_capacity);
+            while (ipc.receive(&owner.bus, self.routine.endpoint)) |reply| {
+                if (reply.source == target and reply.kind == reply_kind) {
+                    if (reply.status != 0 or reply.flags & ipc.delivery_error != 0) ok = false;
+                    completed += 1;
+                }
+            }
+            if (completed >= requests.len) return ok;
+            // Drain all queued requests/polls into the driver in one burst so its DMA ring fills.
+            while (owner.bus.submissions.hasRoom()) {
+                const message = ipc.receive(&owner.bus, target) orelse break;
+                peer.handle(.{ .runtime = owner, .routine = peer }, message) catch
+                    @panic("Owner dependency failed while handling a batched shared block");
+            }
+        }
+        @panic("Owner dependency did not return its batched shared blocks");
+    }
+
     pub fn start(self: Context, id: SetId) Error!void {
         if (self.native) |call| return abi.asError(call.operations.lifecycle(call.token, .start, id));
         if (!self.routine.manages_sets) return error.AccessDenied;

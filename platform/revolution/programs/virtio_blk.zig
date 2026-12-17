@@ -3,8 +3,11 @@ const builtin = @import("builtin");
 const storage = @import("storage_abi");
 const ipc = @import("ipc_abi");
 const abi = @import("revolution-abi");
+const dma_ring = @import("dma_ring");
 
-const queue_size: usize = 8;
+const max_in_flight: usize = 32;
+const descriptors_per_slot: usize = 3;
+const queue_size: usize = 128; // power of two >= max_in_flight * descriptors_per_slot (96)
 const block_sectors: u64 = storage.block_size / 512;
 const descriptor_next: u16 = 1;
 const descriptor_write: u16 = 2;
@@ -42,13 +45,15 @@ var available: Available align(2) = .{};
 var used: Used align(4) = .{};
 var request_header: RequestHeader align(16) = .{};
 var request_status: u8 = 0xff;
+var slot_headers: [max_in_flight]RequestHeader align(16) = @splat(.{});
+var slot_statuses: [max_in_flight]u8 align(16) = @splat(0xff);
+var dma_queue: dma_ring.DmaQueue(max_in_flight, ipc.Message) = .{};
 var initialized = false;
 var flush_supported = false;
 var request_in_flight = false;
 var last_used: u16 = 0;
 var router_initialized = false;
-var router_request_in_flight = false;
-var router_request: ?ipc.Message = null;
+var poll_armed = false;
 
 fn reg(offset: usize) *volatile u32 {
     return @ptrFromInt(mmio_base + offset);
@@ -206,70 +211,105 @@ fn replyRouter(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message, status:
     });
 }
 
-fn prepareRequest(message: ipc.Message, data: ?[*]u8) bool {
+fn prepareSlot(slot: u16, message: ipc.Message, data: ?[*]u8) bool {
+    const base: usize = @as(usize, slot) * descriptors_per_slot;
+    const d0: *volatile Descriptor = @ptrCast(&descriptors[base]);
+    const d1: *volatile Descriptor = @ptrCast(&descriptors[base + 1]);
+    const d2: *volatile Descriptor = @ptrCast(&descriptors[base + 2]);
+    const hdr: *volatile RequestHeader = @ptrCast(&slot_headers[slot]);
+    const st: *volatile u8 = @ptrCast(&slot_statuses[slot]);
+
     if (message.kind == ipc.Kind.disk_flush) {
         if (!flush_supported or message.block_id != 0 or message.length != 0 or
             message.offset != 0 or message.aux != 0) return false;
-        request_header = .{ .kind = request_flush };
-        descriptors[1] = .{ .address = @intFromPtr(&request_status), .length = 1, .flags = descriptor_write };
+        hdr.* = .{ .kind = request_flush };
+        st.* = 0xff;
+        d0.* = .{ .address = @intFromPtr(&slot_headers[slot]), .length = @sizeOf(RequestHeader), .flags = descriptor_next, .next = @intCast(base + 1) };
+        d1.* = .{ .address = @intFromPtr(&slot_statuses[slot]), .length = 1, .flags = descriptor_write };
         return true;
     }
 
     const is_read = message.kind == ipc.Kind.disk_read;
     if ((!is_read and message.kind != ipc.Kind.disk_write) or message.length == 0 or
-        message.length > 1024 * 1024 or message.length % 512 != 0) return false;
+        message.length > abi.storage.max_block_size or message.length % 512 != 0) return false;
     const data_ptr = data orelse return false;
     const sector = message.aux;
     const sectors: u64 = message.length / 512;
     const capacity: u64 = @as(u64, readReg(0x100)) | (@as(u64, readReg(0x104)) << 32);
     if (sector > capacity or sectors > capacity - sector) return false;
 
-    request_header = .{ .kind = if (is_read) request_read else request_write, .sector = sector };
-    descriptors[1] = .{
+    hdr.* = .{ .kind = if (is_read) request_read else request_write, .sector = sector };
+    st.* = 0xff;
+    d0.* = .{ .address = @intFromPtr(&slot_headers[slot]), .length = @sizeOf(RequestHeader), .flags = descriptor_next, .next = @intCast(base + 1) };
+    d1.* = .{
         .address = @intFromPtr(data_ptr),
         .length = message.length,
         .flags = descriptor_next | if (is_read) descriptor_write else 0,
-        .next = 2,
+        .next = @intCast(base + 2),
     };
-    descriptors[2] = .{ .address = @intFromPtr(&request_status), .length = 1, .flags = descriptor_write };
+    d2.* = .{ .address = @intFromPtr(&slot_statuses[slot]), .length = 1, .flags = descriptor_write };
     return true;
 }
 
-fn submitRouterRequest(bus: *storage.BuddyBlocksSystemBus, message: ipc.Message) bool {
-    const data = if (message.block_id != 0)
-        ipc.getBlock(&bus.router, message.block_id, ipc.Program.disk, message.offset, message.length)
-    else
-        null;
-    if (!prepareRequest(message, if (data) |bytes| bytes.ptr else null)) return false;
-    submitPrepared(message);
-    return true;
+fn enqueueSlot(slot: u16) void {
+    const avail_idx_ptr: *volatile u16 = @ptrCast(&available.index);
+    const avail_idx = avail_idx_ptr.*;
+    const ring_entry: *volatile u16 = @ptrCast(&available.ring[avail_idx % queue_size]);
+    ring_entry.* = @intCast(@as(usize, slot) * descriptors_per_slot);
+    deviceWriteBarrier();
+    avail_idx_ptr.* = avail_idx +% 1;
 }
 
-fn submitPrepared(message: ipc.Message) void {
-    request_status = 0xff;
-    descriptors[0] = .{ .address = @intFromPtr(&request_header), .length = @sizeOf(RequestHeader), .flags = descriptor_next, .next = 1 };
-    available.ring[available.index % queue_size] = 0;
-    deviceWriteBarrier();
-    available.index +%= 1;
-    deviceWriteBarrier();
-    writeReg(0x050, 0);
-    router_request = message;
-    router_request_in_flight = true;
+fn kickDoorbellIfNeeded() void {
+    if (dma_queue.takeKick()) {
+        deviceWriteBarrier();
+        writeReg(0x050, 0);
+    }
+}
+
+fn drainUsedRouter(bus: *storage.BuddyBlocksSystemBus) void {
+    const used_index = @as(*volatile u16, @ptrCast(&used.index)).*;
+    if (last_used == used_index) return;
+    deviceReadBarrier();
+    while (last_used != used_index) {
+        const elem: *volatile UsedElement = @ptrCast(&used.ring[last_used % queue_size]);
+        const head_desc = elem.id;
+        last_used +%= 1;
+        const slot: u16 = @intCast(head_desc / descriptors_per_slot);
+        const status = @as(*volatile u8, @ptrCast(&slot_statuses[slot])).*;
+        if (dma_queue.release(slot)) |message| {
+            replyRouter(bus, message, status);
+        }
+    }
 }
 
 fn runRouter(bus: *storage.BuddyBlocksSystemBus) usize {
-    if (router_request_in_flight) {
-        const used_index = @as(*volatile u16, @ptrCast(&used.index)).*;
-        if (last_used == used_index) return 1;
-        deviceReadBarrier();
-        last_used +%= 1;
-        router_request_in_flight = false;
-        if (router_request) |message| replyRouter(bus, message, request_status);
-        router_request = null;
-        return 1;
+    drainUsedRouter(bus);
+    // Submit up to max_in_flight DMA requests in one batch with a single MMIO kick.
+    while (dma_queue.available() > 0) {
+        const message = ipc.receive(&bus.router, ipc.Program.disk) orelse break;
+        const is_barrier = message.kind == ipc.Kind.disk_flush;
+        if (is_barrier and dma_queue.in_flight > 0) {
+            // Drain prior writes before submitting flush barrier.
+            kickDoorbellIfNeeded();
+            while (dma_queue.in_flight > 0) drainUsedRouter(bus);
+        }
+        const slot = dma_queue.acquire(message, is_barrier) orelse {
+            replyRouter(bus, message, 1);
+            break;
+        };
+        const data = if (message.block_id != 0)
+            ipc.getBlock(&bus.router, message.block_id, ipc.Program.disk, message.offset, message.length)
+        else
+            null;
+        if (!prepareSlot(slot, message, if (data) |bytes| bytes.ptr else null)) {
+            _ = dma_queue.release(slot);
+            replyRouter(bus, message, 1);
+            continue;
+        }
+        enqueueSlot(slot);
     }
-    const message = ipc.receive(&bus.router, ipc.Program.disk) orelse return 1;
-    if (!submitRouterRequest(bus, message)) replyRouter(bus, message, 1);
+    kickDoorbellIfNeeded();
     return 1;
 }
 
@@ -293,6 +333,22 @@ fn nativePoll(call: *const abi.rutine.Call) usize {
     return @intFromBool(call.operations.send(call.token, &poll) == .ok);
 }
 
+fn drainUsedNative(call: *const abi.rutine.Call) void {
+    const used_index = @as(*volatile u16, @ptrCast(&used.index)).*;
+    if (last_used == used_index) return;
+    deviceReadBarrier();
+    while (last_used != used_index) {
+        const elem: *volatile UsedElement = @ptrCast(&used.ring[last_used % queue_size]);
+        const head_desc = elem.id;
+        last_used +%= 1;
+        const slot: u16 = @intCast(head_desc / descriptors_per_slot);
+        const status = @as(*volatile u8, @ptrCast(&slot_statuses[slot])).*;
+        if (dma_queue.release(slot)) |pending| {
+            _ = nativeReply(call, pending, status, 0);
+        }
+    }
+}
+
 fn handleNative(call: *const abi.rutine.Call) usize {
     if (!call.valid() or call.endpoint != ipc.Program.disk) return 0;
     const message = call.message;
@@ -301,26 +357,34 @@ fn handleNative(call: *const abi.rutine.Call) usize {
         native_ready = initializeDevice() == 0;
         if (!native_ready) return nativeReply(call, message, 1, 0);
     }
+    drainUsedNative(call);
     if (message.kind == ipc.Kind.disk_poll) {
         if (message.source != call.endpoint) return 1;
-        const pending = router_request orelse return 1;
-        const used_index = @as(*volatile u16, @ptrCast(&used.index)).*;
-        if (last_used == used_index) return nativePoll(call);
-        deviceReadBarrier();
-        last_used +%= 1;
-        router_request = null;
-        router_request_in_flight = false;
-        return nativeReply(call, pending, request_status, 0);
+        poll_armed = false;
+        if (dma_queue.in_flight > 0) {
+            poll_armed = nativePoll(call) != 0;
+        }
+        return 1;
     }
     if (message.kind == ipc.Kind.disk_capacity) {
         const capacity = @as(u64, readReg(0x100)) | (@as(u64, readReg(0x104)) << 32);
         return nativeReply(call, message, 0, capacity);
     }
-    if (router_request_in_flight) return nativeReply(call, message, 1, 0);
+    const is_barrier = message.kind == ipc.Kind.disk_flush;
+    if (is_barrier and dma_queue.in_flight > 0) {
+        while (dma_queue.in_flight > 0) drainUsedNative(call);
+    }
+    const slot = dma_queue.acquire(message, is_barrier) orelse return nativeReply(call, message, 1, 0);
     const data = if (message.block_id != 0) call.operations.block(call.token, &message) else null;
-    if (!prepareRequest(message, data)) return nativeReply(call, message, 1, 0);
-    if (nativePoll(call) == 0) return 0;
-    submitPrepared(message);
+    if (!prepareSlot(slot, message, data)) {
+        _ = dma_queue.release(slot);
+        return nativeReply(call, message, 1, 0);
+    }
+    enqueueSlot(slot);
+    kickDoorbellIfNeeded();
+    if (!poll_armed) {
+        poll_armed = nativePoll(call) != 0;
+    }
     return 1;
 }
 

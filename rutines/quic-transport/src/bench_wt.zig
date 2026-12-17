@@ -27,7 +27,7 @@ const mib: usize = 1024 * kib;
 const block_size: usize = 1 * mib;
 const block_count: usize = 64;
 const total_bytes: usize = block_size * block_count;
-const datagram_buf_size: usize = 1500;
+const datagram_buf_size: usize = 8 * kib + 64;
 
 fn runBench(allocator: std.mem.Allocator) !struct { mib_per_sec: f64, elapsed_s: f64, packets: usize } {
     const alpn = [_][]const u8{"detonation-bench"};
@@ -35,6 +35,7 @@ fn runBench(allocator: std.mem.Allocator) !struct { mib_per_sec: f64, elapsed_s:
     defer allocator.destroy(client);
     try quic.connectInto(client, allocator, "localhost", .{
         .disable_pmtud = true,
+        .initial_max_packet_size = 8 * kib,
         .initial_max_data = 16 * mib,
         .initial_max_stream_data_bidi_local = 8 * mib,
         .initial_max_stream_data_bidi_remote = 8 * mib,
@@ -58,6 +59,7 @@ fn runBench(allocator: std.mem.Allocator) !struct { mib_per_sec: f64, elapsed_s:
         .alpn = &alpn,
     }, .{
         .disable_pmtud = true,
+        .initial_max_packet_size = 8 * kib,
         .initial_max_data = 16 * mib,
         .initial_max_stream_data_bidi_local = 8 * mib,
         .initial_max_stream_data_bidi_remote = 8 * mib,

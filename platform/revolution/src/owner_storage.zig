@@ -42,7 +42,7 @@ pub const Storage = struct {
     }
 
     pub fn device(self: *Storage) abi.storage.SectorDevice {
-        return .{ .context = self, .read = read, .write = write, .flush = flush };
+        return .{ .context = self, .read = read, .write = write, .flush = flush, .write_batch = writeBatch };
     }
 
     pub fn blocks(self: *Storage) abi.storage.BlockStore {
@@ -83,9 +83,6 @@ pub const Storage = struct {
     fn putVar(context: *anyopaque, hash: [32]u8, bytes: []const u8) !void {
         if (bytes.len < abi.storage.min_block_size or bytes.len > abi.storage.max_block_size or !std.math.isPowerOfTwo(bytes.len))
             return error.InvalidBlockSize;
-        var actual: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
-        if (!std.mem.eql(u8, &actual, &hash)) return error.InvalidHash;
         const self: *Storage = @ptrCast(@alignCast(context));
         const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_put, ipc.Kind.buddy_complete, 0, @constCast(bytes));
         if (reply.status != 0 or !std.mem.eql(u8, &self.buddy.page_hash, &hash)) return error.BuddyWrite;
@@ -101,6 +98,64 @@ pub const Storage = struct {
     fn write(context: *anyopaque, offset: u64, bytes: []const u8) !void {
         const self: *Storage = @ptrCast(@alignCast(context));
         try self.sectors(ipc.Kind.disk_write, offset, @constCast(bytes));
+    }
+
+    fn writeBatch(context: *anyopaque, ops: []const abi.storage.WriteOp) !void {
+        const self: *Storage = @ptrCast(@alignCast(context));
+        if (ops.len == 0) return;
+        const max_batch: usize = 8;
+        var pos: usize = 0;
+        while (pos < ops.len) {
+            const end = @min(pos + max_batch, ops.len);
+            const slice = ops[pos..end];
+            var registered: usize = 0;
+            var sent: usize = 0;
+            defer {
+                for (0..registered) |i| {
+                    if (!ipc.unregisterBlock(&self.owner.bus, client_block + @as(ipc.BlockId, @intCast(i)), client)) {
+                        @panic("storage routine did not return batched shared block");
+                    }
+                }
+            }
+            for (slice, 0..) |op, i| {
+                if (op.offset % sector_size != 0 or op.bytes.len == 0 or
+                    op.bytes.len > abi.storage.max_block_size or op.bytes.len % sector_size != 0)
+                {
+                    return error.UnalignedDiskRequest;
+                }
+                const lba = std.math.cast(u32, @as(u64, self.base_lba) + op.offset / sector_size) orelse return error.DiskRange;
+                const bid = client_block + @as(ipc.BlockId, @intCast(i));
+                if (!ipc.registerBlock(&self.owner.bus, bid, client, @constCast(op.bytes.ptr), @intCast(op.bytes.len))) {
+                    return error.DiskBuffer;
+                }
+                registered += 1;
+                self.request_id +%= 1;
+                if (!ipc.send(&self.owner.bus, .{
+                    .source = client,
+                    .target = ipc.Program.disk,
+                    .kind = ipc.Kind.disk_write,
+                    .request_id = self.request_id,
+                    .block_id = bid,
+                    .length = @intCast(op.bytes.len),
+                    .aux = lba,
+                })) return error.DiskQueueFull;
+                sent += 1;
+            }
+            var completed: usize = 0;
+            var failed = false;
+            for (0..4_000_000) |_| {
+                self.owner.tick() catch return error.StorageRuntime;
+                while (ipc.receive(&self.owner.bus, client)) |reply| {
+                    if (reply.kind == ipc.Kind.disk_complete) {
+                        if (reply.status != 0 or reply.flags & ipc.delivery_error != 0) failed = true;
+                        completed += 1;
+                    }
+                }
+                if (completed >= sent) break;
+            }
+            if (completed < sent or failed) return error.DiskOperation;
+            pos = end;
+        }
     }
 
     fn flush(context: *anyopaque) !void {

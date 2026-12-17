@@ -1,6 +1,6 @@
 const kib: usize = 1024;
 const mib: usize = 1024 * kib;
-pub const max_frame_size = 1514;
+pub const max_frame_size = 8 * kib + 64;
 pub const ring_capacity = 256;
 pub const tcp_message_data_size = 1460;
 pub const max_connections = 8;

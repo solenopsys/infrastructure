@@ -20,11 +20,12 @@ fn streamFrameHeaderOverhead(stream_id: u64, offset: u64, max_data_len: u64) usi
     + packet_mod.varIntLength(stream_id) + (if (offset > 0) packet_mod.varIntLength(offset) else 0) + packet_mod.varIntLength(max_data_len); // length field (always present with LEN flag)
 }
 
+const kib: usize = 1024;
 /// Default QUIC packet size (UDP payload).
 const DEFAULT_MAX_PACKET_SIZE: usize = 1200;
 
-/// Absolute maximum packet size we ever assemble (probes included).
-const ABSOLUTE_MAX_PACKET_SIZE: usize = 1500;
+/// Absolute maximum packet size we ever assemble (supports 8 KiB Jumbo on loopback/VirtIO).
+const ABSOLUTE_MAX_PACKET_SIZE: usize = 8 * kib;
 
 /// Minimum Initial packet size for client.
 const MIN_INITIAL_PACKET_SIZE: usize = 1200;

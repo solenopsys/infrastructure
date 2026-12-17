@@ -58,7 +58,7 @@ var contour_gate_to_user_buf: [contour.max_frame_size]u8 = undefined;
 var contour_gate_to_user_len: usize = 0;
 var cpu_count: u8 = 0;
 var gate_routines: [1]rt.Routine = undefined;
-const max_datagram = 1472;
+const max_datagram = 8 * storage.kib;
 const header_len = 42;
 const payload = "detonation-quic-mesh";
 

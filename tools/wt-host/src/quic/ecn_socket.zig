@@ -250,7 +250,7 @@ pub const SendBatch = struct {
     /// thing to fit one datagram's length field.
     const max_gso_bytes: usize = 65535;
     /// Room for one packet, and the size of a `reserve` slot.
-    pub const max_packet: usize = 1500;
+    pub const max_packet: usize = 8 * 1024;
 
     sockfd: posix.socket_t,
     count: usize = 0,

@@ -67,6 +67,7 @@ pub const Service = struct {
                 .read = read,
                 .write = write,
                 .flush = flush,
+                .write_batch = writeBatch,
             }, size);
         }
         const store = &self.store.?;
@@ -90,6 +91,48 @@ pub const Service = struct {
     fn write(context: *anyopaque, offset: u64, bytes: []const u8) !void {
         const self: *Service = @ptrCast(@alignCast(context));
         _ = try self.command(ipc.Kind.disk_write, offset, @constCast(bytes));
+    }
+
+    fn writeBatch(context: *anyopaque, ops: []const buddy.WriteOp) !void {
+        const self: *Service = @ptrCast(@alignCast(context));
+        if (ops.len == 0) return;
+        const shared_id_base: ipc.BlockId = 0xffff_ffd0;
+        const max_batch: usize = 8;
+        var pos: usize = 0;
+        while (pos < ops.len) {
+            const end = @min(pos + max_batch, ops.len);
+            const slice = ops[pos..end];
+            var registered: usize = 0;
+            var sent: usize = 0;
+            defer {
+                for (0..registered) |i| {
+                    self.context.unregisterBlock(shared_id_base + @as(ipc.BlockId, @intCast(i))) catch
+                        @panic("Buddy batched disk command did not return the shared block");
+                }
+            }
+            var reqs: [max_batch]rt.Message = undefined;
+            for (slice, 0..) |op, i| {
+                const length = std.math.cast(u32, op.bytes.len) orelse return error.InvalidBlockSize;
+                if (op.offset % 512 != 0 or length == 0 or length % 512 != 0) return error.UnalignedDiskRequest;
+                const lba = std.math.cast(u32, @as(u64, self.base_lba) + op.offset / 512) orelse return error.DiskRange;
+                const bid = shared_id_base + @as(ipc.BlockId, @intCast(i));
+                try self.context.registerBlock(bid, @constCast(op.bytes));
+                registered += 1;
+                self.request_id +%= 1;
+                reqs[i] = .{
+                    .target = ipc.Program.disk,
+                    .kind = ipc.Kind.disk_write,
+                    .block_id = bid,
+                    .length = length,
+                    .aux = lba,
+                    .request_id = self.request_id,
+                };
+                sent += 1;
+            }
+            const ok = try self.context.exchangeBatch(ipc.Program.disk, reqs[0..sent], ipc.Kind.disk_complete, 4_000_000);
+            if (!ok) return error.DiskOperation;
+            pos = end;
+        }
     }
 
     fn flush(context: *anyopaque) !void {

@@ -125,7 +125,7 @@ def main():
                 "-drive", f"if=none,id=disk0,file={disk},format=raw,cache=unsafe",
                 "-device", "virtio-blk-device,drive=disk0",
                 "-netdev", f"stream,id=net0,server=off,addr.type=unix,addr.path={unix_sock_path}",
-                "-device", f"virtio-net-device,netdev=net0,mac=52:54:00:44:54:{i + 1:02x}",
+                "-device", f"virtio-net-device,netdev=net0,mac=52:54:00:44:54:{i + 1:02x},host_mtu=9000",
                 "-device", f"loader,file={handoff_file},addr=0x{HANDOFF_ADDR:08x},force-raw=on",
                 "-device", f"loader,file={owner_mcb},addr=0x{OWNER_ADDR:08x},force-raw=on",
                 "-device", f"loader,file={hw_mcb},addr=0x{HW_ADDR:08x},force-raw=on",

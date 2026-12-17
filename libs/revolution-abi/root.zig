@@ -118,10 +118,23 @@ pub const storage = struct {
         put_var: ?*const fn (*anyopaque, [32]u8, []const u8) anyerror!void = null,
     };
 
+    pub const WriteOp = struct {
+        offset: u64,
+        bytes: []const u8,
+    };
+
     pub const SectorDevice = struct {
         context: *anyopaque,
         read: *const fn (*anyopaque, u64, []u8) anyerror!void,
         write: *const fn (*anyopaque, u64, []const u8) anyerror!void,
         flush: *const fn (*anyopaque) anyerror!void,
+        /// Optional pipelined multi-write DMA submission (queues all ops into the
+        /// hardware DMA ring with a single doorbell kick before awaiting completions).
+        write_batch: ?*const fn (*anyopaque, []const WriteOp) anyerror!void = null,
+
+        pub fn writeMany(self: SectorDevice, ops: []const WriteOp) anyerror!void {
+            if (self.write_batch) |batch_fn| return batch_fn(self.context, ops);
+            for (ops) |op| try self.write(self.context, op.offset, op.bytes);
+        }
     };
 };

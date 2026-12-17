@@ -7,7 +7,7 @@ const quic = @import("quic-transport");
 const kib: usize = 1024;
 const mib: usize = 1024 * kib;
 const block_size: usize = 1 * mib;
-const block_count: usize = 64;
+const block_count: usize = 256;
 
 const RawBatchHandler = struct {
     allocator: std.mem.Allocator,
@@ -141,6 +141,7 @@ pub fn main() !void {
         .ca = .{ .file = ca_file },
         .conn_config = .{
             .disable_pmtud = true,
+            .initial_max_packet_size = 8 * kib,
             .max_idle_timeout = 15_000,
             .initial_max_data = 16 * mib,
             .initial_max_stream_data_bidi_local = 8 * mib,

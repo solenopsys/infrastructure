@@ -545,6 +545,7 @@ pub const ConnectionConfig = struct {
     enable_v2: bool = false,
     // Disable Path MTU Discovery (PMTUD)
     disable_pmtud: bool = false,
+    initial_max_packet_size: usize = 1200,
     // QUIC-LB CID encoding config (server-side, for load balancer routing)
     quic_lb: ?quic_lb.Config = null,
     // QLOG output directory (if set, writes .sqlog files)
@@ -685,6 +686,7 @@ pub const Connection = struct {
 
     // Whether PMTUD is disabled
     disable_pmtud: bool = false,
+    initial_max_packet_size: usize = 1200,
 
     // Keep-alive: computed interval in nanoseconds (0 = disabled)
     keep_alive_interval_ns: i64 = 0,
@@ -940,6 +942,8 @@ pub const Connection = struct {
         conn.local_params = local_params;
         conn.enable_v2 = config.enable_v2;
         conn.disable_pmtud = config.disable_pmtud;
+        conn.packer.max_packet_size = config.initial_max_packet_size;
+        conn.pacer.max_datagram_size = config.initial_max_packet_size;
 
         // Compute keep-alive interval: clamp to idle_timeout/2
         if (config.keep_alive_period > 0) {
@@ -980,6 +984,7 @@ pub const Connection = struct {
             conn.dcid[0..conn.dcid_len],
             header.version,
         );
+        conn.packer.max_packet_size = config.initial_max_packet_size;
 
         // Register the preferred_address CID in local CID pool (RFC 9000 §5.1.1: seq=1)
         if (is_server) {
@@ -4785,6 +4790,8 @@ pub fn connectInto(
     @memcpy(conn.initial_dcid_buf[0..8], &dcid);
     conn.enable_v2 = config.enable_v2;
     conn.disable_pmtud = config.disable_pmtud;
+    conn.packer.max_packet_size = config.initial_max_packet_size;
+    conn.pacer.max_datagram_size = config.initial_max_packet_size;
 
     // Compute keep-alive interval: clamp to idle_timeout/2
     if (config.keep_alive_period > 0) {
@@ -4822,6 +4829,7 @@ pub fn connectInto(
         conn.dcid[0..conn.dcid_len],
         conn.version,
     );
+    conn.packer.max_packet_size = config.initial_max_packet_size;
 
     // If a token from NEW_TOKEN was provided, include it in the Initial packet
     if (initial_token) |token| {

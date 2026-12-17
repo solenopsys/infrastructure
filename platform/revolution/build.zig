@@ -57,6 +57,13 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(reactor_tests).step);
 
+    const dma_ring_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/dma_ring.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(dma_ring_tests).step);
+
     const bench_reactor_mod = b.createModule(.{
         .root_source_file = b.path("src/bench_reactor.zig"),
         .target = target,
@@ -122,6 +129,12 @@ pub fn build(b: *std.Build) void {
             .cpu_features_add = blk: {
                 var features = std.Target.Cpu.Feature.Set.empty;
                 features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.aes)));
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.pclmul)));
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sha)));
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sse4_1)));
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sse4_2)));
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.avx)));
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.avx2)));
                 break :blk features;
             },
         }),
@@ -215,7 +228,7 @@ pub fn build(b: *std.Build) void {
     qemu_module.addImport("buddy-store", b.createModule(.{
         .root_source_file = buddy.path("src/store.zig"),
         .target = qemu_target,
-        .optimize = .ReleaseSmall,
+        .optimize = kernel_opt,
     }));
     const sector_store = b.addModule("block-store", .{
         .root_source_file = buddy.path("src/revolution/sector_store.zig"),
@@ -556,11 +569,19 @@ pub fn build(b: *std.Build) void {
     const qemu_http_step = b.step("qemu-http", "Boot the HTTP server and forward localhost:18080 to guest port 80");
     qemu_http_step.dependOn(&run_http.step);
 
+    const qemu_dma_ring_module = b.createModule(.{
+        .root_source_file = b.path("src/dma_ring.zig"),
+        .target = qemu_target,
+        .optimize = .ReleaseSmall,
+    });
     const virtio_blk_driver_block = native_block.add(b, .{
         .name = "virtio-blk",
         .source = b.path("programs/virtio_blk.zig"),
         .target = qemu_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "dma_ring", .module = qemu_dma_ring_module },
+        },
     });
     b.addNamedLazyPath("virtio_blk_mcb", virtio_blk_driver_block);
     if (baremetal_arch == .aarch64) {
