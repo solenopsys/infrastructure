@@ -45,6 +45,20 @@ pub fn build(b: *std.Build) void {
     }) });
     b.step("test", "Run the QUIC IPC tests").dependOn(&b.addRunArtifact(tests).step);
 
+    const bench_wt = b.addExecutable(.{
+        .name = "bench-wt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_wt.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quic-routine", .module = routine },
+                .{ .name = "wt-test-platform", .module = wt.module("wt-test-platform") },
+            },
+        }),
+    });
+    b.step("bench-wt", "Benchmark raw native wt QUIC 64 x 1 MiB throughput").dependOn(&b.addRunArtifact(bench_wt).step);
+
     if (!host_sockets) return;
     const module = b.addModule("quic-transport", .{
         .root_source_file = b.path("src/root.zig"),
@@ -67,4 +81,15 @@ pub fn build(b: *std.Build) void {
     });
     check.addImport("quic-transport", module);
     check_step.dependOn(&b.addObject(.{ .name = "quic_transport_check", .root_module = check }).step);
+
+    const bench_kvm = b.addExecutable(.{
+        .name = "bench-kvm",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_kvm_put.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "quic-transport", .module = module }},
+        }),
+    });
+    b.step("bench-kvm", "Benchmark 32 x 1 MiB binary mosaic.put_raw into live x86_64 KVM node").dependOn(&b.addRunArtifact(bench_kvm).step);
 }

@@ -67,7 +67,7 @@ _start:
     loop 1b
 
     movl %cr4, %eax
-    orl $((1 << 5) | (1 << 9) | (1 << 10)), %eax
+    orl $((1 << 5) | (1 << 9) | (1 << 10) | (1 << 18)), %eax
     movl %eax, %cr4
     movl $page_map_l4, %eax
     movl %eax, %cr3
@@ -92,6 +92,11 @@ long_mode_start:
     movw %ax, %ss
     movq $stack_top, %rsp
     xorq %rbp, %rbp
+    // Enable x87 + SSE + AVX in XCR0 so host-accelerated VSR/AES/SHA instructions work.
+    xorl %ecx, %ecx
+    xgetbv
+    orl $7, %eax
+    xsetbv
     xorq %rdi, %rdi
     fninit
     call baremetal_main
@@ -110,6 +115,10 @@ gdt_pointer:
     .long gdt
 
 .section .bss, "aw", @nobits
+.balign 16
+stack_bottom:
+    .skip 524288
+stack_top:
 .balign 4096
 page_map_l4:
     .skip 4096
@@ -117,7 +126,3 @@ page_directory_pointers:
     .skip 4096
 page_directories:
     .skip 16384
-.balign 16
-stack_bottom:
-    .skip 65536
-stack_top:

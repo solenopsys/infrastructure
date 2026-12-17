@@ -5,6 +5,7 @@ const kv = @import("replicated_kv.zig");
 const Configuration = @import("config_api.zig").Controller;
 const Mosaic = @import("mosaic_controller.zig").Controller;
 const hw = @import("hw.zig");
+const GuestHeap = @import("guest-heap").GuestHeap;
 const monitor = @import("monitor.zig");
 const ptah = @import("ptah.zig");
 const rt = @import("rutineset");
@@ -22,11 +23,11 @@ const cluster_id: u128 = 0x4445544f4e4154494f4e;
 const client_prefix: u128 = 0x44545600000000000000000000000000;
 const client_mask: u128 = 0xffff_ff00_0000_0000_0000_0000_0000_00ff;
 const control = 0;
-const header_size = 4096;
-const protocol_size = 64 * 1024 * 1024;
-const kv_size = 16 * 1024 * 1024;
+const header_size = storage.min_block_size;
+const protocol_size = 64 * storage.max_block_size;
+const kv_size = 16 * storage.max_block_size;
 const mosaic_base = header_size + protocol_size + kv_size;
-const data_size = 96 * 1024 * 1024;
+const data_size = 96 * storage.max_block_size;
 pub const block_layout: storage.BlockLayout = .{
     .buddy_offset = data_size,
     .legacy_base = mosaic_base,
@@ -40,7 +41,7 @@ var configuration: Configuration = undefined;
 var volume: Region = undefined;
 var state: kv.State = undefined;
 var allocator: std.mem.Allocator = undefined;
-var heap: std.heap.FixedBufferAllocator = undefined;
+var heap: GuestHeap = undefined;
 var node: embedded.Node = undefined;
 var pool: vsr.message_pool.MessagePool = undefined;
 var client: embedded.Client = undefined;
@@ -201,6 +202,25 @@ pub fn receive(to_client: bool, bytes: []const u8) void {
 
 pub fn tick(now: u64) !void {
     clock_ns = now;
+    mosaic.pumpFetch(now);
+    // Drain local VSR loopback packets immediately and advance VSR state machine
+    // without waiting for the 10 ms periodic heartbeat timer.
+    var drained: usize = 0;
+    while (loopback.count > 0) {
+        const packet = loopback.pop().?;
+        receive(packet.client, packet.bytes);
+        allocator.free(packet.bytes);
+        drained += 1;
+    }
+    if (drained > 0) {
+        node.tick();
+        client.tick();
+        while (loopback.count > 0) {
+            const packet = loopback.pop().?;
+            receive(packet.client, packet.bytes);
+            allocator.free(packet.bytes);
+        }
+    }
     if (now < next_tick) return;
     next_tick = now + tick_ns;
     node.tick();
@@ -437,8 +457,8 @@ var monitor_sampler: monitor.Sampler = .{};
 pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u8) void {
     var sample = monitor_sampler.sample(runtime, now, frequency, .{
         .vcpus = vcpus,
-        .kv_heap_bytes = heap.buffer.len,
-        .kv_heap_used_bytes = heap.end_index,
+        .kv_heap_bytes = heap.capacity,
+        .kv_heap_used_bytes = heap.used_bytes,
         .state_volume_bytes = protocol_size + kv_size,
         .applied_operation = state.operation(),
     }) orelse return;

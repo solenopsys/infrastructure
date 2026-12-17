@@ -50,6 +50,38 @@ pub fn build(b: *std.Build) void {
     const mmu_tests = b.addTest(.{ .root_module = host_mmu_module });
     test_step.dependOn(&b.addRunArtifact(mmu_tests).step);
 
+    const reactor_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/reactor.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(reactor_tests).step);
+
+    const bench_reactor_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_reactor.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "rutineset", .module = b.createModule(.{
+                .root_source_file = b.path("src/rutineset.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "ipc_abi", .module = tcp_test_ipc },
+                    .{ .name = "revolution-abi", .module = abi },
+                    .{ .name = "mmu", .module = host_mmu_module },
+                },
+            }) },
+            .{ .name = "revolution-abi", .module = abi },
+        },
+    });
+    const bench_reactor_exe = b.addExecutable(.{
+        .name = "bench-reactor",
+        .root_module = bench_reactor_mod,
+    });
+    const bench_step = b.step("bench-reactor", "Benchmark native Revolution reactor GB/s throughput");
+    bench_step.dependOn(&b.addRunArtifact(bench_reactor_exe).step);
+
     const rutineset_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/rutineset.zig"),
         .target = target,
@@ -87,6 +119,11 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .x86_64,
             .os_tag = .freestanding,
             .abi = .none,
+            .cpu_features_add = blk: {
+                var features = std.Target.Cpu.Feature.Set.empty;
+                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.aes)));
+                break :blk features;
+            },
         }),
         .riscv64 => b.resolveTargetQuery(.{
             .cpu_arch = .riscv64,
@@ -100,10 +137,11 @@ pub fn build(b: *std.Build) void {
             },
         }),
     };
+    const kernel_opt: std.builtin.OptimizeMode = if (baremetal_arch == .x86_64) .ReleaseFast else .ReleaseSmall;
     const qemu_module = b.addModule("qemu_kernel", .{
         .root_source_file = b.path("src/baremetal.zig"),
         .target = qemu_target,
-        .optimize = .ReleaseSmall,
+        .optimize = kernel_opt,
         .code_model = if (baremetal_arch == .riscv64) .medium else .default,
     });
     const hal_module = b.createModule(.{
@@ -113,7 +151,7 @@ pub fn build(b: *std.Build) void {
             .riscv64 => b.path("src/hal/qemu_riscv64/hal.zig"),
         },
         .target = qemu_target,
-        .optimize = .ReleaseSmall,
+        .optimize = kernel_opt,
     });
     const qemu_ipc_module = b.createModule(.{
         .root_source_file = b.path("src/ipc_abi.zig"),
@@ -271,6 +309,7 @@ pub fn build(b: *std.Build) void {
         .target = qemu_target,
         .optimize = .ReleaseSmall,
     });
+    b.addNamedLazyPath("hw_mcb", hw_block);
     const install_hw_block = b.addInstallFile(hw_block, "blocks/hw.mcb");
     const hw_block_step = b.step("hw-block", "Compile and package hw as a Microcore native block");
     hw_block_step.dependOn(&install_hw_block.step);
@@ -524,7 +563,22 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     b.addNamedLazyPath("virtio_blk_mcb", virtio_blk_driver_block);
-    if (baremetal_arch == .aarch64) addDiskBoot(b, qemu_target, qemu_kernel.getEmittedBin(), hw_block, virtio_blk_driver_block);
+    if (baremetal_arch == .aarch64) {
+        addDiskBoot(b, qemu_target, qemu_kernel.getEmittedBin(), hw_block, virtio_blk_driver_block);
+    } else if (baremetal_arch == .x86_64) {
+        const owner = native_block.add(b, .{
+            .name = "disk-owner",
+            .source = b.path("programs/disk_owner.zig"),
+            .target = qemu_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "disk_boot_abi", .module = b.createModule(.{ .root_source_file = b.path("src/disk_boot_abi.zig"), .imports = &.{.{ .name = "revolution-abi", .module = b.modules.get("revolution-abi").? }} }) },
+                .{ .name = "rutineset", .module = b.modules.get("rutineset").? },
+                .{ .name = "ipc_abi", .module = b.modules.get("rutineset").?.import_table.get("ipc_abi").? },
+            },
+        });
+        b.addNamedLazyPath("disk_boot_owner", owner);
+    }
     const install_virtio_blk = b.addInstallFile(virtio_blk_driver_block, "blocks/virtio-blk.mcb");
     const disk_reader_block = native_block.add(b, .{
         .name = "disk-read-probe",

@@ -130,8 +130,10 @@ pub const State = struct {
         }
         if (command == .mosaic_publish) {
             const placement = payload[end..];
+            const size_class: u8 = if (placement.len == 4) placement[3] else 0;
             if (key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
-                !std.mem.startsWith(u8, key, mosaic_key_prefix) or placement.len != 3 or
+                !std.mem.startsWith(u8, key, mosaic_key_prefix) or (placement.len != 3 and placement.len != 4) or
+                size_class > 8 or
                 placement[0] == 0 or placement[1] & ~@as(u8, 0b111) != 0 or
                 @popCount(placement[1]) != placement[0] or
                 placement[2] & ~@as(u8, 0b111) != 0 or
@@ -140,13 +142,18 @@ pub const State = struct {
             defer if (existing) |value| self.volume.allocator.free(value);
             // The previous placement is a compare-and-swap precondition. An
             // empty mask is reserved for first publication.
-            const previous = [2]u8{ placement[0], placement[2] };
             const matches = if (existing) |value|
-                std.mem.eql(u8, value, &previous)
+                (value.len == 2 or value.len == 3) and value[0] == placement[0] and value[1] == placement[2]
             else
                 placement[2] == 0;
-            if (matches)
-                self.kv.put(key, placement[0..2]) catch @panic("Mosaic metadata write failed");
+            if (matches) {
+                if (size_class == 0) {
+                    self.kv.put(key, placement[0..2]) catch @panic("Mosaic metadata write failed");
+                } else {
+                    const meta = [3]u8{ placement[0], placement[1], size_class };
+                    self.kv.put(key, &meta) catch @panic("Mosaic metadata write failed");
+                }
+            }
         }
         self.volume.publish(self.kv.snapshot, op) catch @panic("Behemoth snapshot flush failed");
         return true;

@@ -278,6 +278,8 @@ pub const Runtime = struct {
         return error.UnknownSet;
     }
 
+    pub const default_batch_budget: usize = 32;
+
     pub fn tick(self: *Runtime) Error!void {
         ipc.dispatch(&self.bus, ipc.queue_capacity);
         for (self.sets[0..self.set_count], 0..) |set, index| {
@@ -296,6 +298,36 @@ pub const Runtime = struct {
                 try result;
             }
         }
+    }
+
+    /// Batched work-conserving drain: dispatches and processes up to `budget` messages
+    /// across active routines in one reactor pass, returning the count of messages handled.
+    pub fn tickBatch(self: *Runtime, budget: usize) Error!usize {
+        var total_handled: usize = 0;
+        while (total_handled < budget) {
+            ipc.dispatch(&self.bus, ipc.queue_capacity);
+            var round_handled: usize = 0;
+            for (self.sets[0..self.set_count], 0..) |set, index| {
+                if (!self.running[index]) continue;
+                const pending = self.start_pending[self.first_member[index]..][0..set.routines.len];
+                for (set.routines, pending) |*routine, *notify| {
+                    if (total_handled >= budget or !self.bus.submissions.hasRoom()) return total_handled;
+                    const message = if (notify.*) blk: {
+                        notify.* = false;
+                        break :blk Message{ .kind = started, .target = routine.endpoint };
+                    } else ipc.receive(&self.bus, routine.endpoint) orelse continue;
+                    const before = if (self.counter) |counter| counter() else 0;
+                    const result = routine.handle(.{ .runtime = self, .routine = routine }, message);
+                    if (self.counter) |counter| self.handler_ticks[index] +%= counter() -% before;
+                    self.handled[index] +%= 1;
+                    round_handled += 1;
+                    total_handled += 1;
+                    try result;
+                }
+            }
+            if (round_handled == 0) break;
+        }
+        return total_handled;
     }
 
     pub fn isRunning(self: *const Runtime, id: SetId) bool {
@@ -437,6 +469,13 @@ test "Owner installs native sets atomically and runs multiple members under one 
     try testing.expectEqual(@as(u32, 20), handled);
     try owner.tick();
     try testing.expectEqual(@as(u32, 22), handled);
+    // Verify tickBatch drains a burst of messages in a single reactor pass.
+    try first.send(.{ .target = 31 });
+    try first.send(.{ .target = 32 });
+    try first.send(.{ .target = 31 });
+    const drained = try owner.tickBatch(Runtime.default_batch_budget);
+    try testing.expectEqual(@as(usize, 3), drained);
+    try testing.expectEqual(@as(u32, 25), handled);
     try owner.stop(50);
     try owner.stop(50);
     try testing.expect(!owner.isRunning(50));

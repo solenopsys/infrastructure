@@ -3,7 +3,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const revolution = b.dependency("revolution", .{});
+    const kvm_x86 = b.option(bool, "kvm-x86", "Build Detonation guest for x86_64 KVM microvm") orelse false;
+    const revolution = if (kvm_x86)
+        b.dependency("revolution", .{ .@"baremetal-arch" = .x86_64 })
+    else
+        b.dependency("revolution", .{});
     const boot_stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)");
     if (boot_stack_kib) |stack_kib| {
         if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
@@ -32,7 +36,7 @@ pub fn build(b: *std.Build) void {
         kv_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
     }
-    addDiskBoot(b, revolution, false, false);
+    if (!kvm_x86) addDiskBoot(b, revolution, false, false);
     const runtime = revolution.module("rutineset");
     const app = b.addModule("detonation", .{
         .root_source_file = b.path("src/root.zig"),
@@ -108,36 +112,53 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(contour_tests).step);
 
+    const lz4_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/lz4_routine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "rutineset", .module = runtime }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(lz4_tests).step);
+
+    const guest_heap_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/guest_heap.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(guest_heap_tests).step);
+
     const bh_step = b.step("test-behemoth", "Test linked Behemoth shards on Revolution");
     for ([_]*std.Build.Module{ bh, linked }) |mod| {
         bh_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
     test_step.dependOn(bh_step);
 
-    const arm = revolution.module("qemu_kernel").resolved_target.?;
-    const guest_db = b.lazyDependency("behemoth", .{ .target = arm, .optimize = std.builtin.OptimizeMode.ReleaseSmall }) orelse return;
-    const fragment = b.createModule(.{ .root_source_file = b.path("../../rutines/behemoth/src/fragment.zig"), .imports = &.{
-        .{ .name = "behemoth", .module = guest_db.module("behemoth") },
-        .{ .name = "rutineset", .module = runtime },
-    } });
-    const probe = b.addExecutable(.{ .name = "behemoth-probe", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/behemoth_guest.zig"),
-        .target = arm,
-        .optimize = .ReleaseSmall,
-        .imports = &.{
-            .{ .name = "fragment", .module = fragment },
+    if (!kvm_x86) {
+        const arm = revolution.module("qemu_kernel").resolved_target.?;
+        const guest_db = b.lazyDependency("behemoth", .{ .target = arm, .optimize = std.builtin.OptimizeMode.ReleaseSmall }) orelse return;
+        const fragment = b.createModule(.{ .root_source_file = b.path("../../rutines/behemoth/src/fragment.zig"), .imports = &.{
             .{ .name = "behemoth", .module = guest_db.module("behemoth") },
-            .{ .name = "behemoth-revolution", .module = behemothVolume(b, guest_db, shared) },
             .{ .name = "rutineset", .module = runtime },
-        },
-    }) });
-    probe.root_module.addAssemblyFile(b.path("tools/behemoth_boot.S"));
-    probe.setLinkerScript(revolution.path("src/hal/qemu_aarch64/linker.ld"));
-    probe.entry = .disabled;
-    const crash = b.addSystemCommand(&.{"python3"});
-    crash.addFileArg(b.path("tools/qemu_behemoth.py"));
-    crash.addArtifactArg(probe);
-    b.step("qemu-behemoth-test", "Interrupt and recover Behemoth catalog publications").dependOn(&crash.step);
+        } });
+        const probe = b.addExecutable(.{ .name = "behemoth-probe", .root_module = b.createModule(.{
+            .root_source_file = b.path("src/behemoth_guest.zig"),
+            .target = arm,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "fragment", .module = fragment },
+                .{ .name = "behemoth", .module = guest_db.module("behemoth") },
+                .{ .name = "behemoth-revolution", .module = behemothVolume(b, guest_db, shared) },
+                .{ .name = "rutineset", .module = runtime },
+            },
+        }) });
+        probe.root_module.addAssemblyFile(b.path("tools/behemoth_boot.S"));
+        probe.setLinkerScript(revolution.path("src/hal/qemu_aarch64/linker.ld"));
+        probe.entry = .disabled;
+        const crash = b.addSystemCommand(&.{"python3"});
+        crash.addFileArg(b.path("tools/qemu_behemoth.py"));
+        crash.addArtifactArg(probe);
+        b.step("qemu-behemoth-test", "Interrupt and recover Behemoth catalog publications").dependOn(&crash.step);
+    }
 
     const jobs_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/jobs.zig"),
@@ -153,10 +174,15 @@ pub fn build(b: *std.Build) void {
         const options = .{ .target = kernel.resolved_target.?, .optimize = kernel.optimize.? };
         const transport = b.lazyDependency("quic_transport", options) orelse return;
         const wt = b.lazyDependency("wt", options) orelse return;
+        const guest_heap_mod = b.createModule(.{
+            .root_source_file = b.path("src/guest_heap.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+        });
         const cluster = if (with_kv) blk: {
             const vsr = b.lazyDependency("vsr", options) orelse return;
             const behemoth = b.lazyDependency("behemoth", options) orelse return;
-            addDiskBoot(b, revolution, true, boot_stack_kib == 256);
+            if (!kvm_x86) addDiskBoot(b, revolution, true, boot_stack_kib == 256);
             const guest = b.createModule(.{
                 .root_source_file = b.path("src/cluster_guest.zig"),
                 .target = options.target,
@@ -164,12 +190,14 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "quic-codec", .module = transport.module("quic-codec") },
                     .{ .name = "rutineset", .module = runtime },
+                .{ .name = "guest-heap", .module = guest_heap_mod },
                     .{ .name = "vsr", .module = vsr.module("vsr") },
                     .{ .name = "behemoth", .module = behemoth.module("behemoth") },
                     .{ .name = "block-store", .module = revolution.module("block-store") },
                     .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
                     .{ .name = "revolution-abi", .module = shared },
                     .{ .name = "ipc_abi", .module = runtime.import_table.get("ipc_abi").? },
+                    .{ .name = "guest-heap", .module = guest_heap_mod },
                 },
             });
             guest.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
@@ -188,6 +216,7 @@ pub fn build(b: *std.Build) void {
             .optimize = options.optimize,
             .imports = &.{
                 .{ .name = "rutineset", .module = runtime },
+                .{ .name = "guest-heap", .module = guest_heap_mod },
                 .{ .name = "behemoth", .module = guest_behemoth.module("behemoth") },
                 .{ .name = "expansion", .module = guest_expansion },
             },
@@ -202,13 +231,23 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "membrane", .module = guest_membrane },
             },
         });
+        const quic_routine_mod = b.createModule(.{
+            .root_source_file = transport.path("src/routine.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+            .imports = &.{
+                .{ .name = "wt-core", .module = wt.module("wt-core") },
+                .{ .name = "rutineset", .module = runtime },
+            },
+        });
         app.addImport("quic-test", b.createModule(.{
             .root_source_file = b.path("src/quic_mesh.zig"),
             .target = options.target,
             .optimize = options.optimize,
             .imports = &.{
                 .{ .name = "rutineset", .module = runtime },
-                .{ .name = "quic-routine", .module = transport.module("quic-routine") },
+                .{ .name = "guest-heap", .module = guest_heap_mod },
+                .{ .name = "quic-routine", .module = quic_routine_mod },
                 .{ .name = "quic-codec", .module = transport.module("quic-codec") },
                 .{ .name = "wt-core", .module = wt.module("wt-core") },
                 .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
@@ -232,6 +271,28 @@ pub fn build(b: *std.Build) void {
             contour_cmd.addFileArg(revolution.namedLazyPath("qemu_kernel"));
             contour_cmd.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));
             b.step("qemu-membrane-contour-test", "Verify 3-VM User <-> Membrane Gate <-> Expansion Citadel over WT/QUIC").dependOn(&contour_cmd.step);
+        }
+        if (kvm_x86 and with_kv) {
+            const eth_bridge = b.addExecutable(.{
+                .name = "eth-bridge",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/eth_bridge.zig"),
+                    .target = b.graph.host,
+                    .optimize = .ReleaseFast,
+                }),
+            });
+            const node_dir = b.option([]const u8, "node-dir", "Directory for x86_64 KVM standalone node state") orelse ".zig-cache/detonation-kvm-node";
+            const run_kvm = b.addSystemCommand(&.{"python3"});
+            run_kvm.addFileArg(b.path("tools/qemu_x86_kvm.py"));
+            run_kvm.addFileArg(revolution.namedLazyPath("qemu_kernel"));
+            run_kvm.addFileArg(revolution.namedLazyPath("disk_boot_owner"));
+            run_kvm.addFileArg(revolution.namedLazyPath("virtio_blk_mcb"));
+            run_kvm.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));
+            run_kvm.addFileArg(revolution.namedLazyPath("hw_mcb"));
+            run_kvm.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+            run_kvm.addArtifactArg(eth_bridge);
+            run_kvm.addArg(node_dir);
+            b.step("qemu-node-kvm", "Run 1 Detonation node on x86_64 KVM microvm").dependOn(&run_kvm.step);
         }
     } else {
         app.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }));

@@ -2,3 +2,6 @@ import proofs.security.Isolation
 import proofs.security.EncryptedBlocks
 import proofs.efficiency.BlockReplication
 import proofs.efficiency.BlockDelivery
+import proofs.efficiency.WorkConservation
+import proofs.efficiency.CreditFlowControl
+import proofs.efficiency.CostModelVsLinux

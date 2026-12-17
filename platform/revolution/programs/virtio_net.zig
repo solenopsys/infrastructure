@@ -2,7 +2,7 @@ const builtin = @import("builtin");
 const net = @import("net_abi");
 
 var mmio_base: usize = 0;
-const queue_size: usize = 8;
+const queue_size: usize = net.ring_capacity;
 const max_virtio_header_size: usize = 12;
 var virtio_header_size: usize = 10;
 const buffer_size = max_virtio_header_size + net.max_frame_size;
@@ -32,9 +32,10 @@ var rx_buffers: [queue_size][buffer_size]u8 align(16) = @splat(@splat(0));
 var tx_descriptors: [queue_size]Descriptor align(16) = @splat(.{});
 var tx_available: Available align(2) = .{};
 var tx_used: Used align(4) = .{};
-var tx_buffer: [buffer_size]u8 align(16) = @splat(0);
+var tx_buffers: [queue_size][buffer_size]u8 align(16) = @splat(@splat(0));
 var initialized = false;
-var tx_in_flight = false;
+var tx_next_slot: usize = 0;
+var tx_in_flight: usize = 0;
 var last_rx_used: u16 = 0;
 var last_tx_used: u16 = 0;
 
@@ -166,9 +167,10 @@ fn pollReceive(bus: *net.NetworkBus) void {
     deviceReadBarrier();
     const available_index = @as(*volatile u16, @ptrCast(&rx_used.index)).*;
     var received_any = false;
+    var avail_idx = @as(*volatile u16, @ptrCast(&rx_available.index)).*;
     while (last_rx_used != available_index) : (last_rx_used +%= 1) {
         received_any = true;
-        const element = rx_used.ring[last_rx_used % queue_size];
+        const element = @as(*volatile UsedElement, @ptrCast(&rx_used.ring[last_rx_used % queue_size])).*;
         const id: usize = element.id;
         if (id >= queue_size) {
             bus.dropped +%= 1;
@@ -180,10 +182,12 @@ fn pollReceive(bus: *net.NetworkBus) void {
             if (bus.rx.push(frame)) bus.received +%= 1 else bus.dropped +%= 1;
         } else bus.dropped +%= 1;
 
-        rx_available.ring[rx_available.index % queue_size] = @intCast(id);
-        rx_available.index +%= 1;
+        @as(*volatile u16, @ptrCast(&rx_available.ring[avail_idx % queue_size])).* = @intCast(id);
+        avail_idx +%= 1;
     }
     if (received_any) {
+        deviceWriteBarrier();
+        @as(*volatile u16, @ptrCast(&rx_available.index)).* = avail_idx;
         deviceWriteBarrier();
         writeReg(0x050, 0);
     }
@@ -192,29 +196,39 @@ fn pollReceive(bus: *net.NetworkBus) void {
 fn pollTransmit(bus: *net.NetworkBus) void {
     deviceReadBarrier();
     const used_index = @as(*volatile u16, @ptrCast(&tx_used.index)).*;
-    if (tx_in_flight and last_tx_used != used_index) {
-        last_tx_used +%= 1;
-        tx_in_flight = false;
+    while (last_tx_used != used_index) : (last_tx_used +%= 1) {
+        if (tx_in_flight > 0) tx_in_flight -= 1;
         bus.transmitted +%= 1;
     }
-    if (tx_in_flight) return;
-    const frame = bus.tx.pop() orelse return;
-    if (frame.len > net.max_frame_size) {
-        bus.dropped +%= 1;
-        return;
+
+    var submitted: usize = 0;
+    var avail_idx = @as(*volatile u16, @ptrCast(&tx_available.index)).*;
+    while (tx_in_flight < queue_size) {
+        const frame = bus.tx.pop() orelse break;
+        if (frame.len > net.max_frame_size) {
+            bus.dropped +%= 1;
+            continue;
+        }
+        const slot = tx_next_slot;
+        tx_next_slot = (tx_next_slot + 1) % queue_size;
+        @memset(tx_buffers[slot][0..virtio_header_size], 0);
+        @memcpy(tx_buffers[slot][virtio_header_size..][0..frame.len], frame);
+        @as(*volatile Descriptor, @ptrCast(&tx_descriptors[slot])).* = .{
+            .address = @intFromPtr(&tx_buffers[slot]),
+            .length = @intCast(virtio_header_size + frame.len),
+            .flags = 0,
+        };
+        @as(*volatile u16, @ptrCast(&tx_available.ring[avail_idx % queue_size])).* = @intCast(slot);
+        avail_idx +%= 1;
+        tx_in_flight += 1;
+        submitted += 1;
     }
-    @memset(tx_buffer[0..virtio_header_size], 0);
-    @memcpy(tx_buffer[virtio_header_size..][0..frame.len], frame);
-    tx_descriptors[0] = .{
-        .address = @intFromPtr(&tx_buffer),
-        .length = @intCast(virtio_header_size + frame.len),
-        .flags = 0,
-    };
-    tx_available.ring[tx_available.index % queue_size] = 0;
-    tx_available.index +%= 1;
-    tx_in_flight = true;
-    deviceWriteBarrier();
-    writeReg(0x050, 1);
+    if (submitted > 0) {
+        deviceWriteBarrier();
+        @as(*volatile u16, @ptrCast(&tx_available.index)).* = avail_idx;
+        deviceWriteBarrier();
+        writeReg(0x050, 1);
+    }
 }
 
 /// One cooperative driver step. The image owns the device; applications only

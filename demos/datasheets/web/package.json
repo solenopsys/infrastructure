@@ -1,0 +1,13 @@
+{
+  "name": "solenopsys-datasheets-spa",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "bun build ./src/main.tsx --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ./src/styles.css ./dist/styles.css"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

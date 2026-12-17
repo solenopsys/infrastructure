@@ -1,7 +1,8 @@
+const builtin = @import("builtin");
 const abi = @import("revolution-abi");
 
 pub const magic = "RVBUDDY1".*;
-pub const address: usize = 0x4280_0000;
+pub const address: usize = if (builtin.cpu.arch == .x86_64) 0x0400_0000 else 0x4280_0000;
 pub const max_images = 16;
 pub const mib = 1024 * 1024;
 pub const Hash = [32]u8;

@@ -43,14 +43,31 @@ pub fn readCounter() u64 {
     return (@as(u64, high) << 32) | low;
 }
 
+var cached_tsc_hz: u64 = 0;
+
 pub fn readCounterFrequency() u64 {
+    if (cached_tsc_hz != 0) return cached_tsc_hz;
+    // KVM paravirtualized CPUID leaf 0x40000010 reports exact TSC frequency in kHz in EAX.
+    const kvm_leaf = cpuid(0x4000_0000, 0);
+    if (kvm_leaf[0] >= 0x4000_0010) {
+        const tsc_khz = cpuid(0x4000_0010, 0)[0];
+        if (tsc_khz != 0) {
+            cached_tsc_hz = @as(u64, tsc_khz) * 1000;
+            return cached_tsc_hz;
+        }
+    }
     const leaf_15 = cpuid(0x15, 0);
     if (leaf_15[0] != 0 and leaf_15[1] != 0 and leaf_15[2] != 0) {
-        return @as(u64, leaf_15[2]) * leaf_15[1] / leaf_15[0];
+        cached_tsc_hz = @as(u64, leaf_15[2]) * leaf_15[1] / leaf_15[0];
+        return cached_tsc_hz;
     }
     const leaf_16 = cpuid(0x16, 0);
-    if (leaf_16[0] != 0) return @as(u64, leaf_16[0]) * 1_000_000;
-    return 1_000_000_000;
+    if (leaf_16[0] != 0) {
+        cached_tsc_hz = @as(u64, leaf_16[0]) * 1_000_000;
+        return cached_tsc_hz;
+    }
+    cached_tsc_hz = 3_000_000_000;
+    return cached_tsc_hz;
 }
 
 pub fn cpuRelax() void {
@@ -94,6 +111,15 @@ pub fn wakeMask() u32 {
 
 pub fn maskInterrupts() void {}
 pub fn unmaskInterrupts() void {}
+pub fn enableVirtualTimer() void {}
+pub fn checkBootStack() void {}
+
+pub fn waitForTimerMasked(ticks: u64) void {
+    const start = readCounter();
+    const limit = @min(ticks, 50_000);
+    while (readCounter() -% start < limit) cpuRelax();
+}
+
 pub fn waitForInterruptMasked() void {
     cpuRelax();
 }

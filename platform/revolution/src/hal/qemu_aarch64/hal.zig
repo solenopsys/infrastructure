@@ -130,9 +130,7 @@ pub fn waitForInterruptMasked() void {
 
 pub const enableVirtualTimer = gic.enableVirtualTimer;
 
-pub fn waitForTimer(ticks: u64) void {
-    // Keep the timer pending across WFI even if it expires before WFI executes.
-    maskInterrupts();
+pub fn waitForTimerMasked(ticks: u64) void {
     asm volatile (
         \\msr cntv_tval_el0, %[ticks]
         \\msr cntv_ctl_el0, %[enable]
@@ -144,6 +142,12 @@ pub fn waitForTimer(ticks: u64) void {
         : [ticks] "r" (ticks),
           [enable] "r" (@as(u64, 1)),
         : .{ .memory = true });
+}
+
+pub fn waitForTimer(ticks: u64) void {
+    // Keep the timer pending across WFI even if it expires before WFI executes.
+    maskInterrupts();
+    waitForTimerMasked(ticks);
     unmaskInterrupts();
 }
 

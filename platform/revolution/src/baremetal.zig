@@ -1094,7 +1094,7 @@ fn runSqlPagesBlock() noreturn {
 
 fn hasVirtioBlockDevice() bool {
     for (0..32) |slot| {
-        const candidate = 0x0a00_0000 + slot * 0x200;
+        const candidate = if (x86_64) 0xfeb0_0000 + slot * 0x200 else 0x0a00_0000 + slot * 0x200;
         const magic: *volatile u32 = @ptrFromInt(candidate);
         const version: *volatile u32 = @ptrFromInt(candidate + 4);
         const device_id: *volatile u32 = @ptrFromInt(candidate + 8);
@@ -1189,7 +1189,31 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
     var passed = false;
     var next_report: u64 = 0;
     const counter_frequency = readCounterFrequency();
-    const poll_interval_ticks = counter_frequency / 100; // 10 ms
+    const reactor_mod = @import("reactor.zig");
+    const idle_spin_budget: u32 = 2048;
+    const max_idle_ticks: u64 = @max(counter_frequency / 1000, 1); // 1 ms ceiling when completely idle
+    const HwClock = struct {
+        pub fn now(_: *@This()) u64 {
+            return readCounter();
+        }
+    };
+    const HwWakeup = struct {
+        pub fn cpuRelax(_: *@This()) void {
+            hal.cpuRelax();
+        }
+        pub fn maskInterrupts(_: *@This()) void {
+            if (builtin.cpu.arch == .aarch64) hal.maskInterrupts();
+        }
+        pub fn unmaskInterrupts(_: *@This()) void {
+            if (builtin.cpu.arch == .aarch64) hal.unmaskInterrupts();
+        }
+        pub fn waitForTimerMasked(_: *@This(), ticks: u64) void {
+            if (builtin.cpu.arch == .aarch64) hal.waitForTimerMasked(ticks) else hal.cpuRelax();
+        }
+    };
+    var hw_clock: HwClock = .{};
+    var hw_wakeup: HwWakeup = .{};
+    var net_reactor = reactor_mod.Reactor(HwClock, HwWakeup, 16).init(&hw_clock, &hw_wakeup, idle_spin_budget, max_idle_ticks);
     if (builtin.cpu.arch == .aarch64) hal.enableVirtualTimer();
     while (true) {
         if (builtin.cpu.arch == .aarch64) hal.checkBootStack();
@@ -1224,13 +1248,15 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
                 passed = true;
             }
         }
-        // Virtio and protocol timers are polled here. Sleep between polls when
-        // there were no frames moving through the driver.
-        if (builtin.cpu.arch == .aarch64) {
-            if (frames_before == network_bus.received +% network_bus.transmitted and
-                network_bus.tx.head == network_bus.tx.tail)
-                hal.waitForTimer(poll_interval_ticks);
-        } else hal.cpuRelax();
+        // Work-conserving adaptive-poll reactor: never parks while any frame moved
+        // or TX/RX rings have queued work; spins briefly on bursts before tickless WFI.
+        const frames_moved: usize = @intCast((network_bus.received +% network_bus.transmitted) -% frames_before);
+        const rx_queued: usize = (network_bus.rx.tail + net.ring_capacity - network_bus.rx.head) % net.ring_capacity;
+        const tx_queued: usize = (network_bus.tx.tail + net.ring_capacity - network_bus.tx.head) % net.ring_capacity;
+        _ = net_reactor.step(.{
+            .rx_ready = frames_moved + rx_queued,
+            .tx_ready = tx_queued,
+        }, null, null);
     }
 }
 
@@ -1384,7 +1410,7 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
         const secondary_mask = expected_ready_mask & ~@as(u32, 1);
         while (hal.idleMask() & secondary_mask != secondary_mask) hal.cpuRelax();
 
-        if (builtin.cpu.arch == .aarch64) {
+        if (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64) {
             const handoff: *disk_boot.Handoff = @ptrFromInt(disk_boot.address);
             if (eqlBytes(&handoff.magic, &disk_boot.magic)) {
                 runDiskBoot(handoff) catch |err| {

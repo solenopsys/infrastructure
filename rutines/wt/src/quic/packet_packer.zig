@@ -132,6 +132,8 @@ pub const PacketPacker = struct {
         datagram_queue: ?*conn_mod.DatagramQueue,
         ack_only: bool,
     ) !usize {
+        // RFC 9000 §14.1: a coalesced UDP datagram must never exceed max_packet_size.
+        const buf = out_buf[0..@min(out_buf.len, self.max_packet_size)];
         var offset: usize = 0;
 
         // Try packing Initial packet
@@ -144,7 +146,7 @@ pub const PacketPacker = struct {
         if (initial_seal != null) {
             const pad_target: usize = if (!self.is_server and handshake_seal == null) MIN_INITIAL_PACKET_SIZE else 0;
             const initial_len = try self.packSinglePacket(
-                out_buf[offset..],
+                buf[offset..],
                 .initial,
                 pkt_handler,
                 crypto_mgr,
@@ -162,13 +164,13 @@ pub const PacketPacker = struct {
 
         // Try packing 0-RTT packet (Long Header, type 0x10)
         // If coalesced after a padded Initial, no extra padding needed (already >= 1200)
-        if (early_seal != null and offset < out_buf.len and !ack_only) {
+        if (early_seal != null and offset < buf.len and !ack_only) {
             const pad_target: usize = if (initial_seal != null and offset > 0)
                 MIN_INITIAL_PACKET_SIZE -| offset
             else
                 0;
             const early_len = try self.packSinglePacket(
-                out_buf[offset..],
+                buf[offset..],
                 .application,
                 pkt_handler,
                 crypto_mgr,
@@ -187,7 +189,7 @@ pub const PacketPacker = struct {
         // Try packing Handshake packet
         // Padding logic: the coalesced datagram (Initial+Handshake) must reach 1200 bytes.
         // Both client and server pad the Handshake portion to fill the remainder.
-        if (handshake_seal != null and offset < out_buf.len) {
+        if (handshake_seal != null and offset < buf.len) {
             const hs_pad: usize = if (offset > 0)
                 MIN_INITIAL_PACKET_SIZE -| offset // Coalesced after Initial: pad remainder
             else if (!self.is_server and initial_seal == null)
@@ -195,7 +197,7 @@ pub const PacketPacker = struct {
             else
                 0;
             const hs_len = try self.packSinglePacket(
-                out_buf[offset..],
+                buf[offset..],
                 .handshake,
                 pkt_handler,
                 crypto_mgr,
@@ -212,9 +214,9 @@ pub const PacketPacker = struct {
         }
 
         // Try packing 1-RTT packet
-        if (app_seal != null and offset < out_buf.len) {
+        if (app_seal != null and offset < buf.len) {
             const app_len = try self.packSinglePacket(
-                out_buf[offset..],
+                buf[offset..],
                 .application,
                 pkt_handler,
                 crypto_mgr,

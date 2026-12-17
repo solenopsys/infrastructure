@@ -1,6 +1,8 @@
 //! Coordinates Mosaic over the native WT mesh and the VSR-backed Behemoth KV.
+//! Supports all 9 BuddyBlocks power-of-two size classes (4 KiB .. 1 MiB).
 const std = @import("std");
 const block_store = @import("block-store");
+const storage = @import("revolution-abi").storage;
 const kv = @import("replicated_kv.zig");
 
 const Hash = block_store.Hash;
@@ -10,9 +12,80 @@ const Decoder = std.base64.standard.Decoder;
 const Key = [kv.mosaic_key_prefix.len + @sizeOf(Hash)]u8;
 const Method = enum { put, get, stat, repair };
 const Stage = enum { lookup, fetch, store, publish };
-const Kind = enum(u8) { store = 1, ack, fetch, data, fetch_dependency, dependency };
-const retry_ns = 300 * std.time.ns_per_ms;
-const timeout_ns = 8 * std.time.ns_per_s;
+const Kind = enum(u8) { store = 1, ack, fetch, data, fetch_dependency, dependency, credit_ack };
+const retry_ns = 3000 * std.time.ns_per_ms;
+const timeout_ns = 20 * std.time.ns_per_s;
+const credit_window_slots: u32 = 4; // Matches Application.shared_count in quic_mesh.zig
+
+const CreditWindow = struct {
+    capacity: u32 = credit_window_slots,
+    credits: u32 = credit_window_slots,
+
+    fn reset(self: *CreditWindow) void {
+        self.credits = self.capacity;
+    }
+
+    fn tryConsume(self: *CreditWindow) bool {
+        if (self.credits == 0) return false;
+        self.credits -= 1;
+        return true;
+    }
+
+    fn replenish(self: *CreditWindow) void {
+        if (self.credits < self.capacity) self.credits += 1;
+    }
+};
+
+pub const min_block_size: usize = storage.min_block_size;
+pub const max_block_size: usize = storage.max_block_size;
+pub const max_size_class: u8 = storage.max_size_class;
+const wire_chunk_blocks: usize = 12;
+const wire_chunk_size: usize = wire_chunk_blocks * min_block_size;
+
+// Static BSS buffers (keeps 256 KiB boot stack clean for up to 1 MiB BuddyBlocks).
+var active_block_buf: [max_block_size]u8 = undefined;
+var peer_scratch_buf: [max_block_size]u8 = undefined;
+var b64_scratch: [Encoder.calcSize(max_block_size)]u8 = undefined;
+
+const RxAssembly = struct {
+    id: u64 = 0,
+    hash: Hash = @splat(0),
+    total_len: usize = 0,
+    received: usize = 0,
+    kind: Kind = .store,
+};
+
+const TxFetch = struct {
+    peer: u8,
+    kind: Kind,
+    id: u64,
+    hash: Hash,
+    total_len: usize,
+    offset: usize = 0,
+    window: CreditWindow = .{},
+};
+
+fn sizeClassFor(len: usize) ?u8 {
+    if (len < min_block_size or len > max_block_size or !std.math.isPowerOfTwo(len)) return null;
+    var c: u8 = 0;
+    while ((@as(usize, min_block_size) << @intCast(c)) < len) : (c += 1) {}
+    return c;
+}
+
+fn lenForClass(size_class: u8) usize {
+    return @as(usize, min_block_size) << @intCast(@min(size_class, max_size_class));
+}
+
+fn digestSlice(bytes: []const u8) Hash {
+    var out: Hash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn validSlice(hash: Hash, bytes: []const u8) bool {
+    const actual = digestSlice(bytes);
+    return std.mem.eql(u8, &actual, &hash);
+}
 
 const Operation = struct {
     id: u64,
@@ -23,18 +96,27 @@ const Operation = struct {
     nodes: u8 = 0,
     acked: u8 = 0,
     previous_nodes: u8 = 0,
-    bytes: Block = undefined,
+    size_class: u8 = 0,
+    block_len: usize = min_block_size,
     have_bytes: bool = false,
     stage: Stage = .lookup,
     commit: ?u64 = null,
     submitted: bool = false,
     retry_at: u64 = 0,
+    window: CreditWindow = .{},
+    send_offset: usize = 0,
 
     fn advance(self: *Operation, stage: Stage) void {
         self.stage = stage;
         self.submitted = false;
         self.commit = null;
         self.retry_at = 0;
+        self.window.reset();
+        self.send_offset = 0;
+    }
+
+    fn slice(self: *const Operation) []u8 {
+        return active_block_buf[0..self.block_len];
     }
 };
 
@@ -47,16 +129,36 @@ pub const Controller = struct {
     send: *const fn (u8, u2, []const u8) void,
     submit: *const fn (u64, []const u8) bool,
     active: ?Operation = null,
+    rx_assembly: RxAssembly = .{},
+    tx_fetch: ?TxFetch = null,
+    prof_count: u64 = 0,
+    prof_parse_ns: u64 = 0,
+    prof_store_ns: u64 = 0,
+    prof_publish_ns: u64 = 0,
+    prof_stage_start: u64 = 0,
 
     // Independent of the gateway request: a worker may need a code/config
     // page while the gateway is publishing or fetching a different block.
     pending_page: ?struct { id: u64, hash: Hash, nodes: u8 } = null,
+
+    fn storePut(self: *Controller, hash: Hash, bytes: []const u8) !void {
+        if (bytes.len == 4096) return self.store.put(self.store.context, hash, bytes[0..4096]);
+        if (self.store.put_var) |f| return f(self.store.context, hash, bytes);
+        return error.InvalidBlockSize;
+    }
+
+    fn storeGet(self: *Controller, hash: Hash, bytes: []u8) !void {
+        if (bytes.len == 4096) return self.store.get(self.store.context, hash, bytes[0..4096]);
+        if (self.store.get_var) |f| return f(self.store.context, hash, bytes);
+        return error.InvalidBlockSize;
+    }
+
     pub fn fetchDependency(self: *Controller, id: u64, hash: Hash) !void {
         const nodes = try self.locations(hash) & ~bit(self.index);
         if (nodes == 0) return error.NotFound;
         self.pending_page = .{ .id = id, .hash = hash, .nodes = nodes };
         for (0..self.count) |i| if (nodes & bit(@intCast(i)) != 0) {
-            self.sendPacket(@intCast(i), .fetch_dependency, id, hash, null);
+            self.sendControl(@intCast(i), .fetch_dependency, id, hash, 0);
         };
     }
 
@@ -67,24 +169,58 @@ pub const Controller = struct {
     }
 
     pub fn request(self: *Controller, id: u64, method_name: []const u8, body: []const u8, now: u64, reachable: u8, writer: *std.Io.Writer) !?[]const u8 {
-        const method = std.meta.stringToEnum(Method, method_name) orelse return "unknown_method";
+        const is_raw_put = std.mem.eql(u8, method_name, "put_raw");
+        const method: Method = if (is_raw_put) .put else (std.meta.stringToEnum(Method, method_name) orelse return "unknown_method");
         if (self.active == null or self.active.?.id != id) {
-            // The gateway only exposes one active stream and retires the old connection.
             self.active = null;
-            self.active = self.parse(id, method, body, now) catch return "invalid_arguments";
+            self.active = if (is_raw_put)
+                (self.parseRawPut(id, body, now) catch return "invalid_arguments")
+            else
+                (self.parse(id, method, body, now) catch return "invalid_arguments");
         }
         const result = try self.progress(&self.active.?, now, reachable, writer);
         if (result != null) self.active = null;
         return result;
     }
 
-    /// Publish a local result using the same replica acknowledgements and
-    /// VSR commit as a client put, without a JSON/base64 round trip.
+    /// Binary zero-Base64/zero-JSON parser for `mosaic.put_raw`: `[replicas: u8] ++ raw_block`.
+    fn parseRawPut(self: *Controller, id: u64, body: []const u8, now: u64) !Operation {
+        if (body.len < 1 + min_block_size) return error.InvalidArguments;
+        const desired = body[0];
+        if (desired == 0 or desired > self.count) return error.InvalidArguments;
+        const raw = body[1..];
+        const sc = sizeClassFor(raw.len) orelse return error.InvalidArguments;
+        @memcpy(active_block_buf[0..raw.len], raw);
+        const hash = digestSlice(active_block_buf[0..raw.len]);
+        self.prof_stage_start = now;
+        return .{
+            .id = id,
+            .method = .put,
+            .hash = hash,
+            .deadline = now + timeout_ns,
+            .desired = desired,
+            .size_class = sc,
+            .block_len = raw.len,
+            .have_bytes = true,
+        };
+    }
+
+    /// Publish a local 4 KiB result page using the same replica acknowledgements and VSR commit.
     pub fn publishPage(self: *Controller, id: u64, page: *const Block, now: u64, reachable: u8, writer: *std.Io.Writer) !?[]const u8 {
         if (self.active == null or self.active.?.id != id) {
             const hash = block_store.digest(page);
             const copies = @popCount(try self.locations(hash));
-            self.active = .{ .method = .put, .id = id, .hash = hash, .bytes = page.*, .have_bytes = true, .desired = if (copies == 0) @min(self.count, 2) else copies, .deadline = now + timeout_ns };
+            @memcpy(active_block_buf[0..4096], page);
+            self.active = .{
+                .method = .put,
+                .id = id,
+                .hash = hash,
+                .size_class = 0,
+                .block_len = 4096,
+                .have_bytes = true,
+                .desired = if (copies == 0) @min(self.count, 2) else copies,
+                .deadline = now + timeout_ns,
+            };
         }
         const result = try self.progress(&self.active.?, now, reachable, writer);
         if (result != null) self.active = null;
@@ -95,27 +231,47 @@ pub const Controller = struct {
         const key = kv.mosaic_key_prefix.* ++ hash;
         const value = (try self.metadata.get(self.allocator, &key)) orelse return 0;
         defer self.allocator.free(value);
-        if (value.len != 2) return error.InvalidMetadata;
+        if (value.len != 2 and value.len != 3) return error.InvalidMetadata;
         return value[1];
+    }
+
+    /// Zero-allocation parser for JSON string arrays `["arg0"]` or `["arg0","arg1"]`.
+    /// Avoids copying 1.4 MiB base64 payloads inside the guest heap arena.
+    fn extractJsonString(slice: []const u8, pos: *usize) ![]const u8 {
+        while (pos.* < slice.len and (slice[pos.*] == ' ' or slice[pos.*] == ',' or slice[pos.*] == '\n' or slice[pos.*] == '\r' or slice[pos.*] == '\t')) : (pos.* += 1) {}
+        if (pos.* >= slice.len or slice[pos.*] != '"') return error.InvalidArguments;
+        pos.* += 1;
+        const start = pos.*;
+        while (pos.* < slice.len and slice[pos.*] != '"') : (pos.* += 1) {
+            if (slice[pos.*] == '\\') return error.InvalidArguments;
+        }
+        if (pos.* >= slice.len) return error.InvalidArguments;
+        const result = slice[start..pos.*];
+        pos.* += 1;
+        return result;
     }
 
     fn parse(self: *Controller, id: u64, method: Method, body: []const u8, now: u64) !Operation {
         var active: Operation = .{ .id = id, .method = method, .hash = undefined, .deadline = now + timeout_ns };
-        // Organic's generic NRPC command sends a JSON array of strings.
-        const parsed = try std.json.parseFromSlice([]const []const u8, self.allocator, body, .{});
-        defer parsed.deinit();
-        const args = parsed.value;
+        var pos: usize = 0;
+        while (pos < body.len and body[pos] == ' ') : (pos += 1) {}
+        if (pos >= body.len or body[pos] != '[') return error.InvalidArguments;
+        pos += 1;
+        const arg0 = try extractJsonString(body, &pos);
         if (method == .put) {
-            if (args.len != 2 or try Decoder.calcSizeForSlice(args[0]) != block_store.block_size)
-                return error.InvalidArguments;
-            try Decoder.decode(&active.bytes, args[0]);
-            active.desired = try std.fmt.parseInt(u8, args[1], 10);
+            const arg1 = try extractJsonString(body, &pos);
+            const decoded_len = try Decoder.calcSizeForSlice(arg0);
+            const sc = sizeClassFor(decoded_len) orelse return error.InvalidArguments;
+            try Decoder.decode(active_block_buf[0..decoded_len], arg0);
+            active.desired = try std.fmt.parseInt(u8, arg1, 10);
             if (active.desired == 0 or active.desired > self.count) return error.InvalidArguments;
-            active.hash = block_store.digest(&active.bytes);
+            active.size_class = sc;
+            active.block_len = decoded_len;
+            active.hash = digestSlice(active_block_buf[0..decoded_len]);
             active.have_bytes = true;
         } else {
-            if (args.len != 1 or args[0].len != 64) return error.InvalidArguments;
-            _ = try std.fmt.hexToBytes(&active.hash, args[0]);
+            if (arg0.len != 64) return error.InvalidArguments;
+            _ = try std.fmt.hexToBytes(&active.hash, arg0);
         }
         return active;
     }
@@ -125,10 +281,39 @@ pub const Controller = struct {
         const key: Key = kv.mosaic_key_prefix.* ++ active.hash;
         switch (active.stage) {
             .lookup, .publish => {
+                // Fast local read for `mosaic.stat` and `mosaic.put` lookup (no wasted VSR round-trip).
+                if (active.stage == .lookup and (active.method == .stat or active.method == .put)) {
+                    const value = self.metadata.get(self.allocator, &key) catch return "unavailable";
+                    defer if (value) |bytes| self.allocator.free(bytes);
+                    if (value) |bytes| {
+                        if ((bytes.len != 2 and bytes.len != 3) or bytes[0] == 0 or @popCount(bytes[1]) != bytes[0] or
+                            bytes[1] >> @as(u3, @intCast(self.count)) != 0) return "invalid_metadata";
+                        if (active.method == .put and active.desired != bytes[0]) return "replica_conflict";
+                        active.desired = bytes[0];
+                        active.nodes = bytes[1];
+                        active.size_class = if (bytes.len == 3) bytes[2] else 0;
+                        active.block_len = lenForClass(active.size_class);
+                        return writeResult(active, reachable, writer);
+                    }
+                    if (active.method == .stat) return "not_found";
+                    self.prof_parse_ns +%= now -| self.prof_stage_start;
+                    self.prof_stage_start = now;
+                    active.nodes = selectPlacementMask(active.hash, self.count, active.desired, reachable);
+                    active.advance(.store);
+                    return null;
+                }
+
                 if (!active.submitted) {
-                    const read = .{ @backingInt(kv.Command.get), key.len, 0 } ++ key;
-                    const publish = .{ @backingInt(kv.Command.mosaic_publish), key.len, 0 } ++ key ++ .{ active.desired, active.acked, active.previous_nodes };
-                    active.submitted = self.submit(active.id, if (active.stage == .lookup) &read else &publish);
+                    if (active.stage == .lookup) {
+                        const read = .{ @backingInt(kv.Command.get), key.len, 0 } ++ key;
+                        active.submitted = self.submit(active.id, &read);
+                    } else if (active.size_class == 0) {
+                        const publish = .{ @backingInt(kv.Command.mosaic_publish), key.len, 0 } ++ key ++ .{ active.desired, active.acked, active.previous_nodes };
+                        active.submitted = self.submit(active.id, &publish);
+                    } else {
+                        const publish = .{ @backingInt(kv.Command.mosaic_publish), key.len, 0 } ++ key ++ .{ active.desired, active.acked, active.previous_nodes, active.size_class };
+                        active.submitted = self.submit(active.id, &publish);
+                    }
                     return null;
                 }
                 const op = active.commit orelse return null;
@@ -137,31 +322,39 @@ pub const Controller = struct {
                 const value = self.metadata.get(self.allocator, &key) catch return "unavailable";
                 defer if (value) |bytes| self.allocator.free(bytes);
                 if (value) |bytes| {
-                    if (bytes.len != 2 or bytes[0] == 0 or @popCount(bytes[1]) != bytes[0] or
+                    if ((bytes.len != 2 and bytes.len != 3) or bytes[0] == 0 or @popCount(bytes[1]) != bytes[0] or
                         bytes[1] >> @as(u3, @intCast(self.count)) != 0) return "invalid_metadata";
                     if (active.method == .put and active.desired != bytes[0]) return "replica_conflict";
                     active.desired = bytes[0];
+                    active.size_class = if (bytes.len == 3) bytes[2] else 0;
+                    active.block_len = lenForClass(active.size_class);
                     if (active.stage == .publish) {
                         if (active.method == .repair and active.nodes != bytes[1]) return "replica_conflict";
                         return writeResult(active, reachable, writer);
                     }
                     active.nodes = bytes[1];
                     switch (active.method) {
-                        .stat, .put => return writeResult(active, reachable, writer),
+                        .stat, .put => {
+                            if (active.stage == .publish and active.method == .put) {
+                                self.prof_publish_ns +%= now -| self.prof_stage_start;
+                                self.prof_count += 1;
+                                if (self.prof_count % 16 == 0) {
+                                    std.log.err("MOSAIC PROF ({d} puts): avg parse+sha={d}us store_disk={d}us vsr_publish={d}us", .{
+                                        self.prof_count,
+                                        self.prof_parse_ns / (self.prof_count * 1000),
+                                        self.prof_store_ns / (self.prof_count * 1000),
+                                        self.prof_publish_ns / (self.prof_count * 1000),
+                                    });
+                                }
+                            }
+                            return writeResult(active, reachable, writer);
+                        },
                         .get, .repair => active.advance(.fetch),
                     }
                 } else {
                     if (active.method != .put) return "not_found";
                     if (active.stage == .publish) return "unavailable";
-                    const candidates = if (@popCount(reachable) >= active.desired)
-                        reachable
-                    else
-                        (@as(u8, 1) << @as(u3, @intCast(self.count))) - 1;
-                    for (0..self.count) |offset| {
-                        const peer: u8 = @intCast((@as(usize, active.hash[0]) + offset) % self.count);
-                        active.nodes |= candidates & bit(peer);
-                        if (@popCount(active.nodes) == active.desired) break;
-                    }
+                    active.nodes = selectPlacementMask(active.hash, self.count, active.desired, reachable);
                     active.advance(.store);
                 }
             },
@@ -169,11 +362,16 @@ pub const Controller = struct {
                 if (!active.have_bytes and now >= active.retry_at) {
                     active.retry_at = now + retry_ns;
                     if (active.nodes & bit(self.index) != 0) {
-                        if (self.store.get(self.store.context, active.hash, &active.bytes)) |_| {
+                        if (self.storeGet(active.hash, active.slice())) |_| {
                             active.have_bytes = true;
                         } else |_| {}
                     }
-                    if (!active.have_bytes) self.sendTo(active.nodes & ~bit(self.index), .fetch, active, null);
+                    if (!active.have_bytes) {
+                        for (0..self.count) |peer| {
+                            if ((active.nodes & ~bit(self.index)) & bit(@intCast(peer)) != 0)
+                                self.sendControl(@intCast(peer), .fetch, active.id, active.hash, active.size_class);
+                        }
+                    }
                 }
                 if (active.have_bytes) {
                     if (active.method == .get) return writeResult(active, reachable, writer);
@@ -189,17 +387,36 @@ pub const Controller = struct {
                 }
             },
             .store => {
-                if (now >= active.retry_at and active.acked != active.nodes) {
-                    active.retry_at = now + retry_ns;
+                if (active.acked != active.nodes) {
                     const missing = active.nodes & ~active.acked;
                     if (missing & bit(self.index) != 0) {
-                        if (self.store.put(self.store.context, active.hash, &active.bytes)) |_| {
+                        if (self.storePut(active.hash, active.slice())) |_| {
                             active.acked |= bit(self.index);
                         } else |_| {}
                     }
-                    self.sendTo(missing & ~bit(self.index), .store, active, &active.bytes);
+                    const remote_missing = missing & ~bit(self.index);
+                    if (remote_missing != 0) {
+                        if (active.send_offset < active.block_len) {
+                            while (active.send_offset < active.block_len and active.window.tryConsume()) {
+                                const chunk = @min(wire_chunk_size, active.block_len - active.send_offset);
+                                for (0..self.count) |peer| {
+                                    if (remote_missing & bit(@intCast(peer)) != 0)
+                                        self.sendOneFragment(@intCast(peer), .store, active.id, active.hash, active.slice(), active.send_offset, chunk);
+                                }
+                                active.send_offset += chunk;
+                            }
+                            if (active.send_offset >= active.block_len and active.retry_at == 0)
+                                active.retry_at = now + retry_ns;
+                        } else if (now >= active.retry_at) {
+                            active.send_offset = 0;
+                            active.window.reset();
+                            active.retry_at = 0;
+                        }
+                    }
                 }
                 if (active.acked == active.nodes) {
+                    self.prof_store_ns +%= now -| self.prof_stage_start;
+                    self.prof_stage_start = now;
                     if (active.method == .repair and active.nodes == active.previous_nodes)
                         return writeResult(active, reachable, writer);
                     active.advance(.publish);
@@ -213,6 +430,22 @@ pub const Controller = struct {
         return @as(u8, 1) << @as(u3, @intCast(peer));
     }
 
+    /// Deterministically balance BuddyBlocks across all `count` cluster nodes by hash,
+    /// independent of which node acts as the ingress controller.
+    pub fn selectPlacementMask(hash: Hash, count: u8, desired: u8, reachable: u8) u8 {
+        const candidates = if (@popCount(reachable) >= desired)
+            reachable
+        else
+            (@as(u8, 1) << @as(u3, @intCast(count))) - 1;
+        var mask: u8 = 0;
+        for (0..count) |offset| {
+            const peer: u8 = @intCast((@as(usize, hash[0]) + offset) % count);
+            mask |= candidates & bit(peer);
+            if (@popCount(mask) == desired) break;
+        }
+        return mask;
+    }
+
     fn writeResult(active: *const Operation, reachable: u8, writer: *std.Io.Writer) !?[]const u8 {
         var nodes: [8]u16 = undefined;
         var len: usize = 0;
@@ -224,14 +457,17 @@ pub const Controller = struct {
         const hash = std.fmt.bytesToHex(active.hash, .lower);
         const available = @popCount(active.nodes & reachable);
         if (active.method == .get) {
-            var encoded: [Encoder.calcSize(block_store.block_size)]u8 = undefined;
+            const b64_len = Encoder.calcSize(active.block_len);
+            const encoded = Encoder.encode(b64_scratch[0..b64_len], active.slice());
             try std.json.Stringify.value(.{
                 .hash = hash[0..],
-                .data = Encoder.encode(&encoded, &active.bytes),
+                .size = active.block_len,
+                .data = encoded,
             }, .{}, writer);
         } else {
             try std.json.Stringify.value(.{
                 .hash = hash[0..],
+                .size = active.block_len,
                 .replicas = active.desired,
                 .nodes = nodes[0..len],
                 .reachable_replicas = available,
@@ -241,22 +477,48 @@ pub const Controller = struct {
         return "";
     }
 
-    const packet_header_size = 1 + @sizeOf(u64) + @sizeOf(Hash);
+    // Wire header: [kind(1), id(8), hash(32), total_len(4), offset(4)] = 49 bytes
+    const packet_header_size = 1 + @sizeOf(u64) + @sizeOf(Hash) + 8;
 
-    fn sendPacket(self: *Controller, peer: u8, kind: Kind, id: u64, hash: Hash, bytes: ?*const Block) void {
-        var packet: [packet_header_size + @sizeOf(Block)]u8 = undefined;
+    fn sendControl(self: *Controller, peer: u8, kind: Kind, id: u64, hash: Hash, size_class: u8) void {
+        var packet: [packet_header_size]u8 = undefined;
         packet[0] = @backingInt(kind);
         std.mem.writeInt(u64, packet[1..9], id, .little);
         packet[9..][0..@sizeOf(Hash)].* = hash;
-        const head = packet_header_size;
-        if (bytes) |data| @memcpy(packet[head..], data);
-        self.send(peer, 3, packet[0..if (bytes == null) head else packet.len]);
+        std.mem.writeInt(u32, packet[41..45], @intCast(lenForClass(size_class)), .little);
+        std.mem.writeInt(u32, packet[45..49], 0, .little);
+        self.send(peer, 3, &packet);
     }
 
-    fn sendTo(self: *Controller, mask: u8, kind: Kind, active: *const Operation, bytes: ?*const Block) void {
-        for (0..self.count) |peer| {
-            if (mask & bit(@intCast(peer)) != 0) self.sendPacket(@intCast(peer), kind, active.id, active.hash, bytes);
+    fn sendOneFragment(self: *Controller, peer: u8, kind: Kind, id: u64, hash: Hash, full: []const u8, off: usize, chunk: usize) void {
+        var packet: [packet_header_size + wire_chunk_size]u8 = undefined;
+        packet[0] = @backingInt(kind);
+        std.mem.writeInt(u64, packet[1..9], id, .little);
+        packet[9..][0..@sizeOf(Hash)].* = hash;
+        std.mem.writeInt(u32, packet[41..45], @intCast(full.len), .little);
+        std.mem.writeInt(u32, packet[45..49], @intCast(off), .little);
+        @memcpy(packet[packet_header_size..][0..chunk], full[off..][0..chunk]);
+        self.send(peer, 3, packet[0 .. packet_header_size + chunk]);
+    }
+
+    fn sendBlockFragments(self: *Controller, peer: u8, kind: Kind, id: u64, hash: Hash, bytes: []const u8) void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const chunk = @min(wire_chunk_size, bytes.len - off);
+            self.sendOneFragment(peer, kind, id, hash, bytes, off, chunk);
+            off += chunk;
         }
+    }
+
+    pub fn pumpFetch(self: *Controller, now: u64) void {
+        _ = now;
+        const tx = if (self.tx_fetch) |*t| t else return;
+        while (tx.offset < tx.total_len and tx.window.tryConsume()) {
+            const chunk = @min(wire_chunk_size, tx.total_len - tx.offset);
+            self.sendOneFragment(tx.peer, tx.kind, tx.id, tx.hash, peer_scratch_buf[0..tx.total_len], tx.offset, chunk);
+            tx.offset += chunk;
+        }
+        if (tx.offset >= tx.total_len) self.tx_fetch = null;
     }
 
     pub fn receive(self: *Controller, peer: u8, packet: []const u8) void {
@@ -265,32 +527,81 @@ pub const Controller = struct {
         const kind = std.enums.fromInt(Kind, packet[0]) orelse return;
         const id = std.mem.readInt(u64, packet[1..9], .little);
         const hash = packet[9..][0..@sizeOf(Hash)].*;
-        if (packet.len != head + if (kind == .store or kind == .data or kind == .dependency) @sizeOf(Block) else @as(usize, 0)) return;
+        const total_len: usize = std.mem.readInt(u32, packet[41..45], .little);
+        const offset: usize = std.mem.readInt(u32, packet[45..49], .little);
+        const payload = packet[head..];
+
         switch (kind) {
-            .store => {
-                self.store.put(self.store.context, hash, packet[head..][0..@sizeOf(Block)]) catch return;
-                self.sendPacket(peer, .ack, id, hash, null);
+            .ack => {
+                const active = if (self.active) |*op| op else return;
+                if (active.id == id and std.mem.eql(u8, &active.hash, &hash) and active.nodes & bit(peer) != 0 and active.stage == .store)
+                    active.acked |= bit(peer);
             },
-            .dependency => {
-                const wanted = self.pending_page orelse return;
-                if (wanted.id != id or wanted.nodes & bit(peer) == 0 or !std.mem.eql(u8, &hash, &wanted.hash)) return;
-                const page = packet[head..][0..@sizeOf(Block)];
-                if (!block_store.valid(hash, page)) return;
-                self.store.put(self.store.context, hash, page) catch return;
-                self.pending_page = null;
+            .credit_ack => {
+                if (self.active) |*op| {
+                    if (op.id == id and op.stage == .store) op.window.replenish();
+                }
+                if (self.tx_fetch) |*tx| {
+                    if (tx.id == id and tx.peer == peer) tx.window.replenish();
+                }
             },
             .fetch, .fetch_dependency => {
-                var block: Block = undefined;
-                self.store.get(self.store.context, hash, &block) catch return;
-                self.sendPacket(peer, if (kind == .fetch) .data else .dependency, id, hash, &block);
+                const len = if (sizeClassFor(total_len) != null) total_len else min_block_size;
+                self.storeGet(hash, peer_scratch_buf[0..len]) catch return;
+                const reply_kind: Kind = if (kind == .fetch) .data else .dependency;
+                if (len <= wire_chunk_size) {
+                    self.sendOneFragment(peer, reply_kind, id, hash, peer_scratch_buf[0..len], 0, len);
+                } else {
+                    self.tx_fetch = .{
+                        .peer = peer,
+                        .kind = reply_kind,
+                        .id = id,
+                        .hash = hash,
+                        .total_len = len,
+                    };
+                }
             },
-            .ack, .data => {
-                const active = if (self.active) |*operation| operation else return;
-                if (active.id != id or !std.mem.eql(u8, &active.hash, &hash) or active.nodes & bit(peer) == 0) return;
-                if (kind == .ack and active.stage == .store) active.acked |= bit(peer);
-                if (kind == .data and active.stage == .fetch and block_store.valid(hash, packet[head..][0..@sizeOf(Block)])) {
-                    active.bytes = packet[head..][0..@sizeOf(Block)].*;
-                    active.have_bytes = true;
+            .store, .data, .dependency => {
+                if (sizeClassFor(total_len) == null or offset + payload.len > total_len) return;
+                if (self.rx_assembly.id != id or !std.mem.eql(u8, &self.rx_assembly.hash, &hash) or
+                    self.rx_assembly.total_len != total_len or self.rx_assembly.kind != kind)
+                {
+                    self.rx_assembly = .{ .id = id, .hash = hash, .total_len = total_len, .received = 0, .kind = kind };
+                }
+                @memcpy(peer_scratch_buf[offset..][0..payload.len], payload);
+                if (offset == self.rx_assembly.received) {
+                    self.rx_assembly.received += payload.len;
+                } else if (offset + payload.len > self.rx_assembly.received) {
+                    self.rx_assembly.received = offset + payload.len;
+                }
+                if (self.rx_assembly.received < total_len) {
+                    self.sendControl(peer, .credit_ack, id, hash, sizeClassFor(total_len) orelse 0);
+                    return;
+                }
+                const full = peer_scratch_buf[0..total_len];
+                if (!validSlice(hash, full)) return;
+
+                switch (kind) {
+                    .store => {
+                        self.storePut(hash, full) catch return;
+                        self.sendControl(peer, .ack, id, hash, sizeClassFor(total_len) orelse 0);
+                    },
+                    .dependency => {
+                        const wanted = self.pending_page orelse return;
+                        if (wanted.id != id or wanted.nodes & bit(peer) == 0 or !std.mem.eql(u8, &hash, &wanted.hash)) return;
+                        self.storePut(hash, full) catch return;
+                        self.pending_page = null;
+                    },
+                    .data => {
+                        const active = if (self.active) |*op| op else return;
+                        if (active.id == id and std.mem.eql(u8, &active.hash, &hash) and active.nodes & bit(peer) != 0 and
+                            active.stage == .fetch and active.block_len == total_len)
+                        {
+                            @memcpy(active.slice(), full);
+                            active.have_bytes = true;
+                        }
+                    },
+                    else => {},
                 }
             },
         }

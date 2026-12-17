@@ -9,6 +9,7 @@ const wt = @import("wt-core");
 const hw_http = @import("hw_http_state.zig");
 const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
+const GuestHeap = @import("guest-heap").GuestHeap;
 const cluster = @import("cluster-guest");
 const contour = @import("membrane-contour");
 const storage = @import("revolution-abi").storage;
@@ -65,8 +66,9 @@ var random: std.Random.ChaCha = undefined;
 var epoch_seconds: i64 = 0;
 var started_ns: i64 = 0;
 var bus: *net.NetworkBus = undefined;
-var memory: [12 * 1024 * 1024]u8 = undefined;
-var arena: std.heap.FixedBufferAllocator = undefined;
+const mesh_heap_bytes: usize = 16 * storage.max_block_size;
+var memory: [mesh_heap_bytes]u8 align(16) = undefined;
+var arena: GuestHeap = undefined;
 var runtime: rt.Runtime = .{};
 var local: u8 = 0;
 var member_count: u8 = net.mesh_nodes;
@@ -80,9 +82,9 @@ const MosaicRequest = struct {
     id: ?u64 = null,
     method: [16]u8 = undefined,
     method_len: usize = 0,
-    body: [gates.max_payload]u8 = undefined,
+    body: []u8 = &.{},
     body_len: usize = 0,
-    output: [gates.max_payload]u8 = undefined,
+    output: []u8 = &.{},
     output_len: usize = 0,
     result: ?[]const u8 = null,
 };
@@ -530,6 +532,10 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     started_ns = wt_monotonic_ns();
     arena = .init(&memory);
     const allocator = arena.allocator();
+    if (gate_enabled) {
+        mosaic_rpc.body = try allocator.alloc(u8, gates.max_payload);
+        mosaic_rpc.output = try allocator.alloc(u8, gates.max_payload);
+    }
     if (contour_mode) {
         contour_done = false;
         contour_reported = false;
@@ -579,7 +585,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
                 .private_key_bytes = certificate.?.private_key_bytes,
                 .alpn = &alpn,
             }, connection_config, retry_key, reset_key);
-            server.max_connections = 1;
+            server.max_connections = gates.quic_max_connections;
             peer.protocol.role = .{ .server = server };
         }
         routines[index] = .{ .endpoint = peer.endpoint(), .handle = Peer.handle, .user_data = peer };
@@ -603,14 +609,14 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .alpn = &gates.alpn,
         }, .{
             .disable_pmtud = true,
-            .max_idle_timeout = 12000,
-            .handshake_timeout = 4000,
-            .initial_max_data = 16 * 1024,
-            .initial_max_stream_data_bidi_remote = 16 * 1024,
-            .initial_max_streams_bidi = 1,
+            .max_idle_timeout = gates.quic_idle_timeout_ms,
+            .handshake_timeout = gates.quic_handshake_timeout_ms,
+            .initial_max_data = gates.quic_connection_window,
+            .initial_max_stream_data_bidi_remote = gates.quic_stream_window,
+            .initial_max_streams_bidi = gates.quic_max_streams_bidi,
             .initial_max_streams_uni = 0,
         }, retry_key, reset_key);
-        server.max_connections = 1;
+        server.max_connections = gates.quic_max_connections;
         gate = .{
             .protocol = .{
                 .role = .{ .server = server },
@@ -692,6 +698,7 @@ fn udpContext() rt.Context {
 
 pub fn tick() !bool {
     const context = udpContext();
+    var rx_count: usize = 0;
     if (http_enabled) {
         ipc.dispatch(&bus.router, ipc.queue_capacity);
         if (!tcp.poll(bus)) return error.TcpInit;
@@ -700,65 +707,88 @@ pub fn tick() !bool {
             http_ready = true;
         }
     } else {
-        receiveDatagrams(context);
+        rx_count = receiveDatagrams(context);
     }
 
     var complete = true;
     const now = wt_monotonic_ns();
     const poll = now >= next_poll;
     if (poll) next_poll = now + std.time.ns_per_ms;
+    const wake_tx = poll or rx_count > 0 or (cluster.enabled and gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null);
     for (1..@as(usize, member_count) + 1) |id| {
         if (id == local) continue;
         const peer = &peers[id - 1];
         complete = complete and peer.read == payload.len;
-        if (!poll or peer.tx_in_use) continue;
-        peer.tx_in_use = try scheduleTransmit(context, peer.endpoint(), peer.txBlock());
+        if (!wake_tx or peer.tx_in_use) continue;
+        peer.tx_in_use = if (poll)
+            try scheduleTransmit(context, peer.endpoint(), peer.txBlock())
+        else
+            scheduleTransmitBuffer(context, peer.endpoint(), peer.txBlock());
     }
     if (cluster.enabled and poll) {
         try scheduleTick(context, replica_endpoint);
         try scheduleTick(context, ptah_endpoint);
         if (gate_enabled and cluster.script.vm_retry != null) try scheduleTick(context, cluster.script_service.vm_endpoint);
         if (gate_enabled and (cluster.script.pending != null or cluster.script.db_retry != null)) try scheduleTick(context, cluster.script_service.db_endpoint);
-        if (gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null)
-            try scheduleTick(context, mosaic_endpoint);
+    }
+    if (cluster.enabled and gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null) {
+        try scheduleTick(context, replica_endpoint);
+        try scheduleTick(context, mosaic_endpoint);
     }
     if (poll and http_enabled) try schedule(context, hw_http.endpoint, hw_http.tick);
-    if (poll and gate_enabled and !gate.tx_busy)
-        gate.tx_busy = try scheduleTransmit(context, gates_endpoint, gates_tx_block);
-    // The UDP routine receives completions from all peers. Drain more than
-    // one round so a burst of completions can catch up with ingress.
-    for (0..net.mesh_nodes) |_| try runtime.tick();
+    if (gate_enabled) {
+        if (poll) {
+            const server = gate.protocol.role.server;
+            for (server.entries.items) |entry| _ = server.tickEntry(entry);
+            server.freeDeadEntries();
+        }
+        gate.pollDirect();
+        var tx_burst: usize = 0;
+        while (tx_burst < 64) : (tx_burst += 1) {
+            const n = gate.transmitDirect(&gate.tx);
+            if (n == 0) break;
+            sendFrame(management_peer, gate.tx[0..n]);
+        }
+    }
+    // Drain a full batch of routine/IPC completions in one reactor pass.
+    _ = try runtime.tickBatch(rt.Runtime.default_batch_budget);
     if (cluster.enabled) cluster.reportNode(&runtime, @intCast(now), bus.ticks_per_second, cpu_count);
     if (contour_mode) return false;
     return complete and !cluster.enabled;
 }
 
-fn receiveDatagrams(context: rt.Context) void {
+fn receiveDatagrams(context: rt.Context) usize {
+    var count: usize = 0;
     while (bus.rx.pop()) |frame| {
         const datagram = parseFrame(frame) orelse continue;
+        count += 1;
         if (datagram.source == management_peer) {
-            if (gate.rx_busy) continue;
-            @memcpy(gate.rx[0..datagram.bytes.len], datagram.bytes);
-            context.send(.{
-                .target = gates_endpoint,
-                .kind = @backingInt(quic.Kind.receive),
-                .block_id = gates_rx_block,
-                .length = @intCast(datagram.bytes.len),
-            }) catch continue;
-            gate.rx_busy = true;
+            gate.receiveDirect(datagram.bytes);
             continue;
         }
         const peer = &peers[datagram.source - 1];
-        if (peer.rx_in_use) continue;
+        var peer_guard: usize = 0;
+        while (peer.rx_in_use and peer_guard < 16) : (peer_guard += 1) {
+            _ = runtime.tickBatch(8) catch {};
+        }
+        if (peer.rx_in_use) {
+            bus.dropped +%= 1;
+            continue;
+        }
         @memcpy(peer.receive_buffer[0..datagram.bytes.len], datagram.bytes);
         context.send(.{
             .target = peer.endpoint(),
             .kind = @backingInt(quic.Kind.receive),
             .block_id = peer.rxBlock(),
             .length = @intCast(datagram.bytes.len),
-        }) catch continue;
+        }) catch {
+            bus.dropped +%= 1;
+            continue;
+        };
         peer.rx_in_use = true;
+        _ = runtime.tickBatch(8) catch {};
     }
+    return count;
 }
 
 fn scheduleTick(context: rt.Context, endpoint: rt.Endpoint) !void {
@@ -770,6 +800,16 @@ fn schedule(context: rt.Context, endpoint: rt.Endpoint, kind: u16) !void {
         error.QueueFull => {}, // The next poll retries without advancing the service.
         else => return err,
     };
+}
+
+fn scheduleTransmitBuffer(context: rt.Context, endpoint: rt.Endpoint, block: u32) bool {
+    context.send(.{
+        .target = endpoint,
+        .kind = @backingInt(quic.Kind.transmit_buffer),
+        .block_id = block,
+        .length = max_datagram,
+    }) catch return false;
+    return true;
 }
 
 fn scheduleTransmit(context: rt.Context, endpoint: rt.Endpoint, block: u32) !bool {
@@ -821,7 +861,10 @@ fn udpCompletion(context: rt.Context, message: rt.Message) rt.Error!void {
             @backingInt(quic.Kind.transmit_ready) => {
                 gate.tx_busy = false;
                 const data = context.block(message) orelse return error.InvalidConfiguration;
-                if (data.len != 0) sendFrame(management_peer, data);
+                if (data.len != 0) {
+                    sendFrame(management_peer, data);
+                    gate.tx_busy = scheduleTransmitBuffer(context, gates_endpoint, gates_tx_block);
+                }
             },
             else => return error.InvalidConfiguration,
         }
@@ -835,7 +878,10 @@ fn udpCompletion(context: rt.Context, message: rt.Message) rt.Error!void {
         @backingInt(quic.Kind.transmit_ready) => {
             peer.tx_in_use = false;
             const data = context.block(message) orelse return error.InvalidConfiguration;
-            if (data.len != 0) sendFrame(peer.id, data);
+            if (data.len != 0) {
+                sendFrame(peer.id, data);
+                peer.tx_in_use = scheduleTransmitBuffer(context, peer.endpoint(), peer.txBlock());
+            }
         },
         else => return error.InvalidConfiguration,
     }
@@ -919,7 +965,7 @@ fn mosaicHandler(context: rt.Context, message: rt.Message) rt.Error!void {
     if (message.source == udp_endpoint and message.kind == @backingInt(ClusterKind.tick)) {
         const id = mosaic_rpc.id orelse return;
         if (mosaic_rpc.result != null) return;
-        var writer = std.Io.Writer.fixed(&mosaic_rpc.output);
+        var writer = std.Io.Writer.fixed(mosaic_rpc.output);
         mosaic_rpc.result = cluster.mosaicRequest(
             id,
             mosaic_rpc.method[0..mosaic_rpc.method_len],

@@ -37,7 +37,7 @@ pub const Storage = struct {
         const capacity = try self.request(ipc.Program.disk, ipc.Kind.disk_capacity, ipc.Kind.disk_complete, 0, null);
         if (capacity.status != 0) return error.DiskOperation;
         const sector_count = (@as(u64, capacity.connection_id) << 32) | capacity.aux;
-        if (sector_count < @as(u64, buddy_lba) + 1024 * 1024 / sector_size) return error.BuddyExtentTooSmall;
+        if (sector_count < @as(u64, buddy_lba) + abi.storage.max_block_size / sector_size) return error.BuddyExtentTooSmall;
         self.legacy = .{ .device = self.device(), .base = layout.legacy_base, .size = layout.legacy_size };
     }
 
@@ -46,7 +46,7 @@ pub const Storage = struct {
     }
 
     pub fn blocks(self: *Storage) abi.storage.BlockStore {
-        return .{ .context = self, .get = get, .put = put };
+        return .{ .context = self, .get = get, .put = put, .get_var = getVar, .put_var = putVar };
     }
 
     fn get(context: *anyopaque, hash: [32]u8, bytes: *[4096]u8) !void {
@@ -65,6 +65,28 @@ pub const Storage = struct {
         const self: *Storage = @ptrCast(@alignCast(context));
         if (!LegacyFormat.valid(hash, bytes)) return error.InvalidHash;
         // The synchronous write path only reads the registered page.
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_put, ipc.Kind.buddy_complete, 0, @constCast(bytes));
+        if (reply.status != 0 or !std.mem.eql(u8, &self.buddy.page_hash, &hash)) return error.BuddyWrite;
+    }
+
+    fn getVar(context: *anyopaque, hash: [32]u8, bytes: []u8) !void {
+        if (bytes.len < abi.storage.min_block_size or bytes.len > abi.storage.max_block_size or !std.math.isPowerOfTwo(bytes.len))
+            return error.InvalidBlockSize;
+        if (bytes.len == 4096) return get(context, hash, bytes[0..4096]);
+        const self: *Storage = @ptrCast(@alignCast(context));
+        self.buddy.page_hash = hash;
+        const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_get, ipc.Kind.buddy_complete, 0, bytes);
+        if (reply.status == ipc.Kind.buddy_not_found) return error.NotFound;
+        if (reply.status != 0) return error.BuddyRead;
+    }
+
+    fn putVar(context: *anyopaque, hash: [32]u8, bytes: []const u8) !void {
+        if (bytes.len < abi.storage.min_block_size or bytes.len > abi.storage.max_block_size or !std.math.isPowerOfTwo(bytes.len))
+            return error.InvalidBlockSize;
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+        if (!std.mem.eql(u8, &actual, &hash)) return error.InvalidHash;
+        const self: *Storage = @ptrCast(@alignCast(context));
         const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_put, ipc.Kind.buddy_complete, 0, @constCast(bytes));
         if (reply.status != 0 or !std.mem.eql(u8, &self.buddy.page_hash, &hash)) return error.BuddyWrite;
     }
@@ -92,7 +114,7 @@ pub const Storage = struct {
         var remaining = bytes;
         var lba = @as(u64, self.base_lba) + offset / sector_size;
         while (remaining.len != 0) {
-            const count = @min(remaining.len, 1024 * 1024);
+            const count = @min(remaining.len, abi.storage.max_block_size);
             const reply = try self.request(ipc.Program.disk, kind, ipc.Kind.disk_complete, std.math.cast(u32, lba) orelse return error.DiskRange, remaining[0..count]);
             if (reply.status != 0) return error.DiskOperation;
             lba += count / sector_size;

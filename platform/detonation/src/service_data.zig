@@ -5,12 +5,13 @@ const kv = @import("replicated_kv.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 pub const prefix = "\x00service/";
-const Filter = struct { field: []const u8, equals: []const u8 };
+const Filter = struct { field: []const u8, equals: []const u8 = "", contains: []const u8 = "" };
 const Op = enum { insert, get, scan };
 pub const Query = struct {
     entity: []const u8,
     op: Op,
     key: []const u8 = "",
+    prefix: []const u8 = "",
     operationId: []const u8 = "",
     value: std.json.Value = .null,
     filter: ?Filter = null,
@@ -20,6 +21,7 @@ pub const Query = struct {
     pub fn validate(q: Query) !void {
         if (!nameValid(q.entity)) return error.Invalid;
         if (q.op != .scan and (q.key.len == 0 or q.key.len > 128 or q.key[0] == 0)) return error.Invalid;
+        if (q.prefix.len > 128 or (q.prefix.len != 0 and q.prefix[0] == 0)) return error.Invalid;
         if (q.op == .insert and (q.operationId.len == 0 or q.operationId.len > 128 or q.value != .object)) return error.Invalid;
         if (q.limit > 100 or q.offset > 1000000) return error.Invalid;
     }
@@ -77,6 +79,23 @@ pub fn apply(state: *kv.State, root: []const u8, payload: []const u8, op: u64) !
     try table.putBatch(&.{ .{ .key = q.key, .value = row }, .{ .key = &index, .value = row }, .{ .key = receipt, .value = &record } });
     try state.kv.put(root, &table.snapshot);
 }
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var ok = true;
+        for (needle, 0..) |nc, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(nc)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 const Scan = struct {
     query: Query,
     w: *Writer,
@@ -88,7 +107,9 @@ const Scan = struct {
             var fixed = std.heap.FixedBufferAllocator.init(&space);
             const row = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), bytes, .{}) catch return error.BadFormat;
             const v = row.object.get("value").?.object.get(f.field) orelse return true;
-            if (v != .string or !std.mem.eql(u8, v.string, f.equals)) return true;
+            if (v != .string) return true;
+            if (f.equals.len != 0 and !std.mem.eql(u8, v.string, f.equals)) return true;
+            if (f.contains.len != 0 and !containsAsciiIgnoreCase(v.string, f.contains)) return true;
         }
         const i = self.total;
         self.total += 1;
@@ -104,7 +125,8 @@ pub fn result(state: *kv.State, root: []const u8, q: Query, a: Allocator, w: *Wr
     if (q.op == .scan) {
         var scan = Scan{ .w = w, .query = q };
         try w.writeAll("{\"items\":[");
-        if (table) |t| _ = try t.scan(.{ .keys = .{ .prefix = "\x00i" } }, &scan, Scan.visit);
+        const scan_prefix = if (q.prefix.len != 0) q.prefix else "\x00i";
+        if (table) |t| _ = try t.scan(.{ .keys = .{ .prefix = scan_prefix } }, &scan, Scan.visit);
         return w.print("],\"total\":{d}}}", .{scan.total});
     }
     const t = table orelse return error.NotFound;
@@ -120,5 +142,9 @@ test "service namespace excludes traversal and internal index keys" {
     var buf: [160]u8 = undefined;
     try std.testing.expectError(error.Invalid, scope(&buf, "a/b", "c"));
     try std.testing.expectError(error.Invalid, (Query{ .entity = "x", .key = "\x00i", .op = .get }).validate());
+    try std.testing.expectError(error.Invalid, (Query{ .entity = "x", .prefix = "\x00r", .op = .scan }).validate());
+    try (Query{ .entity = "datasheets", .prefix = "STM32", .op = .scan }).validate();
+    try std.testing.expect(containsAsciiIgnoreCase("CAP ALUM POLY 180UF", "poly"));
+    try std.testing.expect(!containsAsciiIgnoreCase("CAP ALUM", "stm32"));
     try std.testing.expectEqualStrings(prefix ++ "a/b", try scope(&buf, "a", "b"));
 }

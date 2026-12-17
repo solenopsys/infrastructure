@@ -107,7 +107,108 @@ pub fn call(raw_context: ?*anyopaque, allocator: std.mem.Allocator, request_json
     if (std.mem.eql(u8, plugin_name, "buddy")) return buddyCall(allocator, context.buddy_path, method, payload);
     if (std.mem.eql(u8, plugin_name, "nrpc")) return nrpcCall(allocator, context.nrpc, method, payload);
     if (std.mem.eql(u8, plugin_name, "bytecode")) return bytecodeCall(allocator, method, payload);
+    if (std.mem.eql(u8, plugin_name, "lz4")) return lz4Call(allocator, method, payload);
     return error.UnknownPlugin;
+}
+
+extern "c" fn LZ4_compressBound(inputSize: c_int) c_int;
+extern "c" fn LZ4_compress_default(src: [*]const u8, dst: [*]u8, srcSize: c_int, dstCapacity: c_int) c_int;
+extern "c" fn LZ4_decompress_safe(src: [*]const u8, dst: [*]u8, compressedSize: c_int, dstCapacity: c_int) c_int;
+
+fn lz4Call(allocator: std.mem.Allocator, method: []const u8, payload: std.json.Value) ![]const u8 {
+    if (std.mem.eql(u8, method, "compressBatch")) return lz4CompressBatch(allocator, payload);
+    const data_b64 = stringField(payload, "data") orelse return error.MissingLz4Data;
+    const decoder = std.base64.standard.Decoder;
+    const raw_len = try decoder.calcSizeForSlice(data_b64);
+    const raw = try allocator.alloc(u8, raw_len);
+    defer allocator.free(raw);
+    try decoder.decode(raw, data_b64);
+
+    const encoder = std.base64.standard.Encoder;
+    if (std.mem.eql(u8, method, "compress")) {
+        const src_len: c_int = @intCast(raw.len);
+        const bound = LZ4_compressBound(src_len);
+        if (bound <= 0) return error.Lz4CompressFailed;
+        const out_buf = try allocator.alloc(u8, @intCast(bound));
+        defer allocator.free(out_buf);
+        const written = LZ4_compress_default(raw.ptr, out_buf.ptr, src_len, bound);
+        if (written <= 0) return error.Lz4CompressFailed;
+        const compressed = out_buf[0..@intCast(written)];
+        const b64 = try allocator.alloc(u8, encoder.calcSize(compressed.len));
+        defer allocator.free(b64);
+        _ = encoder.encode(b64, compressed);
+        return std.fmt.allocPrint(allocator, "{{\"data\":\"{s}\",\"raw_size\":{d},\"compressed_size\":{d}}}", .{ b64, raw.len, compressed.len });
+    } else if (std.mem.eql(u8, method, "decompress")) {
+        const kib: i64 = 1024;
+        const mib: i64 = 1024 * kib;
+        const max_lz4_raw_size: i64 = 64 * mib;
+        const expected = intField(payload, "raw_size") orelse return error.MissingLz4RawSize;
+        if (expected <= 0 or expected > max_lz4_raw_size) return error.InvalidLz4RawSize;
+        const out_buf = try allocator.alloc(u8, @intCast(expected));
+        defer allocator.free(out_buf);
+        const written = LZ4_decompress_safe(raw.ptr, out_buf.ptr, @intCast(raw.len), @intCast(expected));
+        if (written < 0) return error.Lz4DecompressFailed;
+        const restored = out_buf[0..@intCast(written)];
+        const b64 = try allocator.alloc(u8, encoder.calcSize(restored.len));
+        defer allocator.free(b64);
+        _ = encoder.encode(b64, restored);
+        return std.fmt.allocPrint(allocator, "{{\"data\":\"{s}\",\"raw_size\":{d}}}", .{ b64, restored.len });
+    }
+    return error.UnknownLz4Method;
+}
+
+fn lz4CompressBatch(allocator: std.mem.Allocator, payload: std.json.Value) ![]const u8 {
+    const obj = switch (payload) {
+        .object => |v| v,
+        else => return error.MissingLz4Data,
+    };
+    const chunks_val = obj.get("chunks") orelse return error.MissingLz4Data;
+    const chunks = switch (chunks_val) {
+        .array => |a| a.items,
+        else => return error.MissingLz4Data,
+    };
+    const decoder = std.base64.standard.Decoder;
+    const encoder = std.base64.standard.Encoder;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    for (chunks, 0..) |item, i| {
+        if (i != 0) try out.append(allocator, ',');
+        const b64_in = switch (item) {
+            .string => |s| s,
+            else => return error.MissingLz4Data,
+        };
+        const raw_len = try decoder.calcSizeForSlice(b64_in);
+        const raw = try allocator.alloc(u8, raw_len);
+        defer allocator.free(raw);
+        try decoder.decode(raw, b64_in);
+
+        const src_len: c_int = @intCast(raw.len);
+        const bound = LZ4_compressBound(src_len);
+        if (bound <= 0) return error.Lz4CompressFailed;
+        const comp_buf = try allocator.alloc(u8, @intCast(bound));
+        defer allocator.free(comp_buf);
+        const written = LZ4_compress_default(raw.ptr, comp_buf.ptr, src_len, bound);
+        if (written <= 0) return error.Lz4CompressFailed;
+        const compressed = comp_buf[0..@intCast(written)];
+
+        const b64_out = try allocator.alloc(u8, encoder.calcSize(compressed.len));
+        defer allocator.free(b64_out);
+        _ = encoder.encode(b64_out, compressed);
+
+        const entry = try std.fmt.allocPrint(allocator, "{{\"data\":\"{s}\",\"raw_size\":{d},\"compressed_size\":{d}}}", .{ b64_out, raw.len, compressed.len });
+        defer allocator.free(entry);
+        try out.appendSlice(allocator, entry);
+    }
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
+
+fn intField(value: std.json.Value, name: []const u8) ?i64 {
+    if (value != .object) return null;
+    const field = value.object.get(name) orelse return null;
+    return if (field == .integer) field.integer else null;
 }
 
 fn bytecodeCall(allocator: std.mem.Allocator, method: []const u8, payload: std.json.Value) ![]const u8 {
@@ -128,6 +229,7 @@ fn bytecodeCall(allocator: std.mem.Allocator, method: []const u8, payload: std.j
 }
 
 fn nrpcCall(allocator: std.mem.Allocator, config: NrpcConfig, method: []const u8, payload: std.json.Value) ![]const u8 {
+    if (std.mem.eql(u8, method, "callBatch")) return nrpcCallBatch(allocator, config, payload);
     if (!std.mem.eql(u8, method, "call")) return error.UnknownNrpcMethod;
     const request = switch (payload) {
         .object => |value| value,
@@ -164,6 +266,81 @@ fn nrpcCall(allocator: std.mem.Allocator, config: NrpcConfig, method: []const u8
         return error.NrpcCallFailed;
     }
     return allocator.dupe(u8, response.body);
+}
+
+fn nrpcCallBatch(allocator: std.mem.Allocator, config: NrpcConfig, payload: std.json.Value) ![]const u8 {
+    const obj = switch (payload) {
+        .object => |v| v,
+        else => return error.InvalidNrpcPayload,
+    };
+    const list_val = obj.get("requests") orelse return error.InvalidNrpcPayload;
+    const items = switch (list_val) {
+        .array => |a| a.items,
+        else => return error.InvalidNrpcPayload,
+    };
+
+    const reqs = try allocator.alloc(quic_transport.client.Request, items.len);
+    defer allocator.free(reqs);
+    const bodies = try allocator.alloc([]u8, items.len);
+    var built_bodies: usize = 0;
+    defer {
+        for (bodies[0..built_bodies]) |b| allocator.free(b);
+        allocator.free(bodies);
+    }
+
+    for (items, 0..) |item, i| {
+        const req_obj = switch (item) {
+            .object => |v| v,
+            else => return error.InvalidNrpcPayload,
+        };
+        const service = stringField(item, "service") orelse config.service;
+        if (service.len == 0) return error.MissingNrpcService;
+        const service_method = stringField(item, "method") orelse return error.MissingNrpcServiceMethod;
+        const args = req_obj.get("args") orelse return error.MissingNrpcArguments;
+        bodies[i] = try std.json.Stringify.valueAlloc(allocator, args, .{});
+        built_bodies += 1;
+
+        reqs[i] = .{
+            .target = stringField(item, "target") orelse config.service_target,
+            .service = service,
+            .method = service_method,
+            .scope = stringField(item, "scope") orelse "",
+            .user = stringField(item, "user") orelse "",
+            .auth = stringField(item, "auth") orelse "",
+            .body = bodies[i],
+            .deadline_ms = jsonU32(req_obj, "deadlineMs") orelse config.timeout_ms,
+        };
+    }
+
+    const responses = try quic_transport.client.callBatch(allocator, .{
+        .address = config.address,
+        .port = config.port,
+        .server_name = config.server_name,
+        .ca_file = config.ca_file,
+        .alpn = config.alpn,
+        .identity = config.identity,
+        .timeout_ms = config.timeout_ms,
+    }, reqs);
+    defer {
+        for (responses) |*r| r.deinit(allocator);
+        allocator.free(responses);
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    for (responses, 0..) |resp, i| {
+        if (i != 0) try out.append(allocator, ',');
+        if (!resp.ok()) {
+            const err_json = try std.fmt.allocPrint(allocator, "{{\"error\":\"{s}\"}}", .{resp.error_code});
+            defer allocator.free(err_json);
+            try out.appendSlice(allocator, err_json);
+            continue;
+        }
+        try out.appendSlice(allocator, resp.body);
+    }
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
 }
 
 fn jsonU32(object: std.json.ObjectMap, key: []const u8) ?u32 {

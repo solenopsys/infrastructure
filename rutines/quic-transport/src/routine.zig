@@ -72,7 +72,7 @@ pub const State = struct {
                 switch (self.role) {
                     .client => |client| client.onTimeout() catch return,
                     .server => |server| {
-                        if (server.entries.items.len != 0) _ = server.tickEntry(server.entries.items[0]);
+                        for (server.entries.items) |entry| _ = server.tickEntry(entry);
                         server.freeDeadEntries();
                     },
                 }
@@ -113,7 +113,14 @@ pub const State = struct {
         }
         return switch (self.role) {
             .client => |client| client.send(buffer),
-            .server => |server| if (server.entries.items.len == 0) 0 else server.entries.items[0].conn.send(buffer),
+            .server => |server| blk: {
+                for (server.entries.items) |entry| {
+                    if (entry.conn.isClosed()) continue;
+                    const n = try entry.conn.send(buffer);
+                    if (n != 0) break :blk n;
+                }
+                break :blk 0;
+            },
         };
     }
 };

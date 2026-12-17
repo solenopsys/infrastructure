@@ -1,0 +1,19 @@
+{
+  "name": "datasheets",
+  "version": "1.0.0",
+  "description": "Electronic component datasheet search demo running on a 3-node Detonation cluster",
+  "services": [
+    {
+      "name": "datasheets",
+      "runtime": "zrun",
+      "source": "service/datasheets.ts",
+      "replicas": 3
+    }
+  ],
+  "static_spa": {
+    "dir": "web/dist",
+    "index": "index.html",
+    "storage": "buddyblocks",
+    "compression": "lz4"
+  }
+}

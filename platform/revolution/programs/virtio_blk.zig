@@ -84,7 +84,10 @@ fn deviceWriteBarrier() void {
 
 fn findDevice() bool {
     for (0..32) |slot| {
-        const candidate = 0x0a00_0000 + slot * 0x200;
+        const candidate = if (builtin.cpu.arch == .x86_64)
+            0xfeb0_0000 + slot * 0x200
+        else
+            0x0a00_0000 + slot * 0x200;
         const magic: *volatile u32 = @ptrFromInt(candidate);
         const version: *volatile u32 = @ptrFromInt(candidate + 4);
         const device_id: *volatile u32 = @ptrFromInt(candidate + 8);

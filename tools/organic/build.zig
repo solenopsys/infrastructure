@@ -37,9 +37,11 @@ pub fn build(b: *std.Build) void {
     });
     const wt = b.dependency("wt", .{ .target = target, .optimize = optimize }).module("wt");
     const quic_transport = b.dependency("quic_transport", .{ .target = target, .optimize = optimize, .@"host-sockets" = true }).module("quic-transport");
+    const lz4_dep = b.dependency("lz4", .{ .target = target, .optimize = optimize });
     exe.root_module.addImport("buddy", buddy);
     exe.root_module.addImport("wt", wt);
     exe.root_module.addImport("quic-transport", quic_transport);
+    exe.root_module.linkLibrary(lz4_dep.artifact("lz4"));
     exe.root_module.link_libc = true;
     exe.root_module.linkSystemLibrary("dl", .{});
     b.installArtifact(exe);

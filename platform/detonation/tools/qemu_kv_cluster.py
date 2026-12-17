@@ -228,18 +228,33 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
             wait_for(lambda: all(any(i == node and "KV REPLICA READY" in line for i, _, line in lines)
                                  for node in range(node_count)), "management nodes")
             listen_address = os.environ.get("DETONATION_QEMU_MANAGEMENT_ADDRESS", "127.0.0.1")
-            with Forward(port, listen_address=listen_address, listen_port=int(os.environ.get("DETONATION_QEMU_MANAGEMENT_PORT", "0"))) as proxy:
+            from contextlib import ExitStack
+            with ExitStack() as stack:
+                proxies = []
+                for idx in range(node_count):
+                    lport = int(os.environ.get("DETONATION_QEMU_MANAGEMENT_PORT", "0")) if idx == 0 else 0
+                    proxies.append(stack.enter_context(Forward(port, node=idx + 1, listen_address=listen_address, listen_port=lport)))
                 profile = directory / "management.json"
                 fd = os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
                     with os.fdopen(fd, "w", closefd=False) as output_file:
-                        json.dump({"address": listen_address, "port": proxy.port,
-                                   "alpn": "solenopsys-rpc/1", "server_name": "localhost",
-                                   "ca_file": str(ca.resolve()), "auth": tokens[0]}, output_file)
+                        json.dump({
+                            "address": listen_address,
+                            "port": proxies[0].port,
+                            "alpn": "solenopsys-rpc/1",
+                            "server_name": "localhost",
+                            "ca_file": str(ca.resolve()),
+                            "auth": tokens[0],
+                            "nodes": [
+                                {"node": idx + 1, "address": listen_address, "port": proxies[idx].port,
+                                 "ca_file": str(ca.resolve()), "auth": tokens[idx]}
+                                for idx in range(node_count)
+                            ],
+                        }, output_file)
                 finally:
                     os.close(fd)
-                print(f"WT management endpoint on {listen_address}:{proxy.port}, profile {profile}", flush=True)
+                print(f"WT management endpoint on {listen_address}:{proxies[0].port} (nodes={node_count}), profile {profile}", flush=True)
                 try:
                     while True:
                         i, _, line = output.get()

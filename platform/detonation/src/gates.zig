@@ -3,12 +3,29 @@ const std = @import("std");
 const codec = @import("quic-codec");
 const quic = @import("quic-routine");
 const rt = @import("rutineset");
+const storage = @import("revolution-abi").storage;
 
 pub const port: u16 = 4434;
 pub const alpn = [_][]const u8{"solenopsys-rpc/1"};
-pub const max_datagram = 1472;
-pub const max_payload = 6144;
-const limits: codec.Frame.Limits = .{ .max_envelope_bytes = 2048, .max_payload_bytes = max_payload };
+pub const max_datagram: usize = 1472;
+
+const max_block_b64: usize = std.base64.standard.Encoder.calcSize(storage.max_block_size);
+const json_rpc_overhead: usize = storage.min_block_size;
+pub const max_payload: usize = std.mem.alignForward(usize, max_block_b64 + json_rpc_overhead, storage.min_block_size);
+pub const max_envelope_bytes: usize = 2 * storage.kib;
+pub const max_frame_bytes: usize = codec.Frame.header_size + max_envelope_bytes + max_payload;
+const limits: codec.Frame.Limits = .{ .max_envelope_bytes = max_envelope_bytes, .max_payload_bytes = max_payload };
+
+// QUIC flow-control windows and limits derived at comptime from `max_frame_bytes`.
+pub const quic_stream_window: u64 = std.math.ceilPowerOfTwoAssert(u64, max_frame_bytes);
+pub const quic_connection_window: u64 = quic_stream_window * 8;
+pub const quic_max_streams_bidi: u64 = 1024;
+pub const quic_max_connections: usize = 8;
+pub const quic_idle_timeout_ms: u64 = 12 * std.time.ms_per_s;
+pub const quic_handshake_timeout_ms: u64 = 4 * std.time.ms_per_s;
+
+// Static BSS response buffer so 1 MiB BuddyBlocks never overflow the boot stack.
+var response_payload_buf: [max_payload + json_rpc_overhead]u8 = undefined;
 
 pub const Gateway = struct {
     protocol: quic.State,
@@ -23,13 +40,50 @@ pub const Gateway = struct {
     tx: [max_datagram]u8 = undefined,
     rx_busy: bool = false,
     tx_busy: bool = false,
-    request: [codec.Frame.header_size + limits.max_envelope_bytes + limits.max_payload_bytes]u8 = undefined,
+    request: [max_frame_bytes]u8 = undefined,
     length: usize = 0,
-    stream_id: ?u64 = null,
+    stream_id: u64 = 0,
     connection_tag: ?u64 = null,
     answered: bool = false,
 
     const Request = *const fn (u64, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8;
+
+    pub fn receiveDirect(self: *Gateway, bytes: []const u8) void {
+        if (bytes.len > self.rx.len) return;
+        @memcpy(self.rx[0..bytes.len], bytes);
+        const server = self.protocol.role.server;
+        var scratch: [1500]u8 = undefined;
+        switch (server.recvDatagram(self.rx[0..bytes.len], self.protocol.remote, self.protocol.local, 0, &scratch)) {
+            .send_response => |packet| if (self.protocol.control_length == 0 and packet.len <= self.protocol.control_packet.len) {
+                @memcpy(self.protocol.control_packet[0..packet.len], packet);
+                self.protocol.control_length = packet.len;
+            },
+            else => {},
+        }
+    }
+
+    pub fn pollDirect(self: *Gateway) void {
+        self.poll() catch {
+            self.answered = true;
+        };
+    }
+
+    pub fn transmitDirect(self: *Gateway, buffer: []u8) usize {
+        if (self.protocol.control_length != 0) {
+            const length = self.protocol.control_length;
+            if (buffer.len < length) return 0;
+            @memcpy(buffer[0..length], self.protocol.control_packet[0..length]);
+            self.protocol.control_length = 0;
+            return length;
+        }
+        const server = self.protocol.role.server;
+        for (server.entries.items) |entry| {
+            if (entry.conn.isClosed()) continue;
+            const n = entry.conn.send(buffer) catch 0;
+            if (n != 0) return n;
+        }
+        return 0;
+    }
 
     pub fn handle(context: rt.Context, message: rt.Message) rt.Error!void {
         const gate = context.data(Gateway);
@@ -43,66 +97,85 @@ pub const Gateway = struct {
     }
 
     fn poll(self: *Gateway) !void {
-        const entries = self.protocol.role.server.entries.items;
+        const server = self.protocol.role.server;
+        // Evict closed or superseded connections so fresh clients are never blocked by stale slots.
+        var idx: usize = 0;
+        var evicted = false;
+        while (idx < server.entries.items.len) {
+            if (server.entries.items[idx].conn.isClosed() or
+                (server.entries.items.len > 1 and idx + 1 < server.entries.items.len))
+            {
+                server.removeConnection(server.entries.items[idx]);
+                evicted = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if (evicted) server.freeDeadEntries();
+        const entries = server.entries.items;
         if (entries.len == 0) {
             self.connection_tag = null;
             return;
         }
-        const conn = entries[0].conn;
+        const entry = entries[entries.len - 1];
+        const conn = entry.conn;
         // The server assigns an independently generated connection ID.
-        const entry_tag = entries[0].id;
+        const entry_tag = entry.id;
         if (self.connection_tag != entry_tag) {
             self.connection_tag = entry_tag;
-            self.stream_id = null;
+            self.stream_id = 0;
             self.length = 0;
             self.answered = false;
         }
         if (!conn.isEstablished()) return;
-        if (self.stream_id == null) {
-            var streams = conn.streams.streams.keyIterator();
-            self.stream_id = (streams.next() orelse return).*;
-        }
-        const stream = conn.streams.getStream(self.stream_id.?) orelse return;
-        if (self.answered) return;
-        while (stream.recv.read()) |bytes| {
-            defer conn.allocator.free(bytes);
-            if (bytes.len > self.request.len - self.length) {
-                stream.send.reset(1);
-                self.answered = true;
-                return;
+        // Support multiple sequential client-initiated bidirectional streams (0, 4, 8, ...)
+        // on the same established QUIC connection without repeating the TLS 1.3 handshake.
+        while (true) {
+            const stream = conn.streams.getStream(self.stream_id) orelse return;
+            while (stream.recv.read()) |bytes| {
+                defer conn.allocator.free(bytes);
+                if (bytes.len > self.request.len - self.length) {
+                    stream.send.reset(1);
+                    self.stream_id += 4;
+                    self.length = 0;
+                    return;
+                }
+                @memcpy(self.request[self.length..][0..bytes.len], bytes);
+                self.length += bytes.len;
             }
-            @memcpy(self.request[self.length..][0..bytes.len], bytes);
-            self.length += bytes.len;
+            if (!stream.recv.allReceived()) return;
+            const call_id: u64 = (entry_tag << 32) | (self.stream_id & 0xffff_ffff);
+            const done = self.reply(conn.allocator, call_id, &stream.send) catch blk: {
+                stream.send.reset(1);
+                break :blk true;
+            };
+            if (!done) return;
+            self.stream_id += 4;
+            self.length = 0;
         }
-        if (!stream.recv.allReceived()) return;
-        self.answered = self.reply(conn.allocator, &stream.send) catch blk: {
-            stream.send.reset(1);
-            break :blk true;
-        };
     }
 
-    fn reply(self: *Gateway, allocator: std.mem.Allocator, stream: anytype) !bool {
+    fn reply(self: *Gateway, allocator: std.mem.Allocator, call_id: u64, stream: anytype) !bool {
         const request = (try codec.Frame.decode(self.request[0..self.length], limits)) orelse return error.InvalidRequest;
         if (request.consumed != self.length) return error.InvalidRequest;
         const env = try codec.envelope.decode(request.message.envelope);
-        if (env.kind != .request or env.codec != .json or env.request_id.len == 0) return error.InvalidRequest;
-        var payload: [16 * 1024]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&payload);
+        if (env.kind != .request or env.request_id.len == 0) return error.InvalidRequest;
+        var writer = std.Io.Writer.fixed(&response_payload_buf);
         const code: []const u8 = if (env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))
             "unauthorized"
         else if (std.mem.eql(u8, env.to.service, "ptah"))
-            (try self.ptah(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
+            (try self.ptah(call_id, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "mosaic"))
-            (try self.mosaic(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
+            (try self.mosaic(call_id, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "config"))
-            (try self.configuration(self.connection_tag.?, env.method, request.message.payload, &writer)) orelse return false
+            (try self.configuration(call_id, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "hw") and std.mem.eql(u8, env.method, "get")) blk: {
             self.hw(&writer) catch break :blk "unavailable";
             break :blk "";
         } else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
             self.snapshot(&writer) catch break :blk "response_too_large";
             break :blk "";
-        } else (try self.script(self.connection_tag.?, env.to.service, env.method, request.message.payload, &writer)) orelse return false;
+        } else (try self.script(call_id, env.to.service, env.method, request.message.payload, &writer)) orelse return false;
         const response: codec.envelope.Envelope = .{
             .kind = if (code.len == 0) .response else .@"error",
             .request_id = env.request_id,

@@ -97,10 +97,25 @@ pub fn asStatus(result: Error!void) Status {
 pub const storage = struct {
     pub const BlockLayout = struct { buddy_offset: u64, legacy_base: u64, legacy_size: u64 };
 
+    pub const kib: usize = 1024;
+    pub const mib: usize = 1024 * kib;
+
+    pub const min_block_size: usize = 4 * kib;
+    pub const max_block_size: usize = 1 * mib;
+    pub const max_size_class: u8 = @intCast(@ctz(max_block_size / min_block_size));
+
+    comptime {
+        if (@popCount(min_block_size) != 1) @compileError("min_block_size must be a power of two");
+        if (@popCount(max_block_size) != 1) @compileError("max_block_size must be a power of two");
+        if (max_block_size < min_block_size) @compileError("max_block_size must be >= min_block_size");
+    }
+
     pub const BlockStore = struct {
         context: *anyopaque,
-        get: *const fn (*anyopaque, [32]u8, *[4096]u8) anyerror!void,
-        put: *const fn (*anyopaque, [32]u8, *const [4096]u8) anyerror!void,
+        get: *const fn (*anyopaque, [32]u8, *[min_block_size]u8) anyerror!void,
+        put: *const fn (*anyopaque, [32]u8, *const [min_block_size]u8) anyerror!void,
+        get_var: ?*const fn (*anyopaque, [32]u8, []u8) anyerror!void = null,
+        put_var: ?*const fn (*anyopaque, [32]u8, []const u8) anyerror!void = null,
     };
 
     pub const SectorDevice = struct {
