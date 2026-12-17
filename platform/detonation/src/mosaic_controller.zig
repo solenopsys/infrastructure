@@ -281,8 +281,9 @@ pub const Controller = struct {
         const key: Key = kv.mosaic_key_prefix.* ++ active.hash;
         switch (active.stage) {
             .lookup, .publish => {
-                // Fast local read for `mosaic.stat` and `mosaic.put` lookup (no wasted VSR round-trip).
-                if (active.stage == .lookup and (active.method == .stat or active.method == .put)) {
+                // Fast local read for `mosaic.stat`, `mosaic.put`, and immutable `mosaic.get`
+                // (avoids a full 3-node VSR round-trip when metadata is already committed locally).
+                if (active.stage == .lookup and (active.method == .stat or active.method == .put or active.method == .get)) {
                     const value = self.metadata.get(self.allocator, &key) catch return "unavailable";
                     defer if (value) |bytes| self.allocator.free(bytes);
                     if (value) |bytes| {
@@ -293,14 +294,21 @@ pub const Controller = struct {
                         active.nodes = bytes[1];
                         active.size_class = if (bytes.len == 3) bytes[2] else 0;
                         active.block_len = lenForClass(active.size_class);
+                        if (active.method == .get) {
+                            active.advance(.fetch);
+                            return null;
+                        }
                         return writeResult(active, reachable, writer);
                     }
                     if (active.method == .stat) return "not_found";
-                    self.prof_parse_ns +%= now -| self.prof_stage_start;
-                    self.prof_stage_start = now;
-                    active.nodes = selectPlacementMask(active.hash, self.count, active.desired, reachable);
-                    active.advance(.store);
-                    return null;
+                    if (active.method == .put) {
+                        self.prof_parse_ns +%= now -| self.prof_stage_start;
+                        self.prof_stage_start = now;
+                        active.nodes = selectPlacementMask(active.hash, self.count, active.desired, reachable);
+                        active.advance(.store);
+                        return null;
+                    }
+                    // For `.get` miss locally, fall through to VSR `.get` in case this replica is lagging.
                 }
 
                 if (!active.submitted) {

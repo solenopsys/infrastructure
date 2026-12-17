@@ -150,6 +150,7 @@ extern const lapic_timer_isr: u8;
 extern const lapic_spurious_isr: u8;
 
 var idt: [256]IdtGate align(16) = @splat(@bitCast(@as(u128, 0)));
+var idtr_bytes: [10]u8 align(8) = @splat(0);
 var lapic_ready: bool = false;
 var lapic_timer_hz: u64 = 0;
 
@@ -158,25 +159,29 @@ fn lapicWrite(offset: usize, value: u32) void {
     reg.* = value;
 }
 
+// Keep IF=0 during normal kernel execution (avoids asynchronous x86_64 red-zone
+// clobbering); interrupts are enabled exclusively around the atomic `sti; hlt; cli`
+// inside `waitForTimerMasked` / `waitForInterruptMasked`.
 pub fn maskInterrupts() void {
     asm volatile ("cli" ::: .{ .memory = true });
 }
 
-pub fn unmaskInterrupts() void {
-    asm volatile ("sti" ::: .{ .memory = true });
-}
+pub fn unmaskInterrupts() void {}
 
 pub fn enableVirtualTimer() void {
     if (lapic_ready) return;
-    idt[lapic_timer_vector] = IdtGate.interrupt(@intFromPtr(&lapic_timer_isr), 0x08);
+    // Populate all external IRQ vectors (0x20..0xFF) so VirtIO / APIC interrupts
+    // cleanly wake HLT and EOI the LAPIC without ever triple-faulting.
+    for (0x20..256) |vec| {
+        idt[vec] = IdtGate.interrupt(@intFromPtr(&lapic_timer_isr), 0x08);
+    }
     idt[lapic_spurious_vector] = IdtGate.interrupt(@intFromPtr(&lapic_spurious_isr), 0x08);
-    const idtr: Idtr = .{
-        .limit = @sizeOf(@TypeOf(idt)) - 1,
-        .base = @intFromPtr(&idt),
-    };
+    const std = @import("std");
+    std.mem.writeInt(u16, idtr_bytes[0..2], @sizeOf(@TypeOf(idt)) - 1, .little);
+    std.mem.writeInt(u64, idtr_bytes[2..10], @intFromPtr(&idt), .little);
     asm volatile ("lidt (%[ptr])"
         :
-        : [ptr] "r" (&idtr),
+        : [ptr] "r" (&idtr_bytes),
         : .{ .memory = true });
 
     // Enable Local APIC and configure one-shot timer on vector 0x40 (divide by 16).

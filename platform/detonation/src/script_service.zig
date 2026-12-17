@@ -179,14 +179,18 @@ pub const Service = struct {
         if (self.clock.* >= self.deadline) return if (self.submitted and q.op == .insert) .outcome_unknown else .unavailable;
         var root_buf: [160]u8 = undefined;
         const root = try data.scope(&root_buf, self.service[0..self.service_len], q.entity);
-        if (!self.submitted) {
-            var packet: [4608]u8 = undefined;
-            self.submitted = self.submit(m.request_id, try data.packet(&packet, root, q));
-            return null;
+        // Read-only queries (.get / .scan) read directly from the locally committed
+        // Behemoth snapshot instead of paying a full 3-node VSR write round-trip.
+        if (q.op == .insert) {
+            if (!self.submitted) {
+                var packet: [4608]u8 = undefined;
+                self.submitted = self.submit(m.request_id, try data.packet(&packet, root, q));
+                return null;
+            }
+            const op = self.revision.?;
+            if (op == 0) return .unavailable;
+            if (self.state.operation() < op) return null;
         }
-        const op = self.revision.?;
-        if (op == 0) return .unavailable;
-        if (self.state.operation() < op) return null;
         var writer = Writer.fixed(&self.work);
         try writer.writeAll("{\"phase\":\"result\",\"state\":");
         try std.json.Stringify.value(action.state, .{}, &writer);

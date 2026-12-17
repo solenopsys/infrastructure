@@ -92,4 +92,21 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.step("bench-kvm", "Benchmark 32 x 1 MiB binary mosaic.put_raw into live x86_64 KVM node").dependOn(&b.addRunArtifact(bench_kvm).step);
+
+    const gw_mod = b.createModule(.{
+        .root_source_file = b.path("src/gateway_ffi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quic-transport", .module = module }},
+    });
+    const gw_lib = b.addLibrary(.{
+        .name = "detonation_gateway",
+        .linkage = .dynamic,
+        .root_module = gw_mod,
+    });
+    const gw_install = b.addInstallArtifact(gw_lib, .{});
+    b.step("gateway-ffi", "Build native Zig ReleaseFast libdetonation_gateway.so for Python/host gateways").dependOn(&gw_install.step);
+
+    const gw_tests = b.addTest(.{ .root_module = gw_mod });
+    b.step("test-gateway-ffi", "Run gateway_ffi unit tests").dependOn(&b.addRunArtifact(gw_tests).step);
 }
