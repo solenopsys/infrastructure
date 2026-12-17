@@ -170,6 +170,9 @@ pub fn unmaskInterrupts() void {}
 
 pub fn enableVirtualTimer() void {
     if (lapic_ready) return;
+    // Mask legacy 8259 PIC IRQs (SeaBIOS leaves PIC mapped to vectors 0x08..0x0F).
+    out8(0xa1, 0xff);
+    out8(0x21, 0xff);
     // Populate all external IRQ vectors (0x20..0xFF) so VirtIO / APIC interrupts
     // cleanly wake HLT and EOI the LAPIC without ever triple-faulting.
     for (0x20..256) |vec| {

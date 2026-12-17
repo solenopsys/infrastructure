@@ -1144,7 +1144,7 @@ pub const TlsConfig = struct {
     /// others we support (X25519, P-256) are only listed in supported_groups,
     /// and a server that wants one asks for it with a HelloRetryRequest.
     /// Empty leaves the choice to the server, at the cost of a round trip.
-    key_share_groups: []const tls.NamedGroup = &.{ .x25519, .secp256r1 },
+    key_share_groups: []const tls.NamedGroup = &.{.x25519},
     quic_version: u32 = protocol.QUIC_V1, // QUIC version (affects HKDF labels)
 };
 
@@ -1278,6 +1278,7 @@ pub const Tls13Handshake = struct {
     // P-256 key exchange
     p256_secret: [32]u8 = undefined,
     p256_public: [65]u8 = undefined, // our uncompressed public point
+    p256_ready: bool = false,
     peer_p256_public: [65]u8 = undefined, // peer's uncompressed public point
     negotiated_group: tls.NamedGroup = .x25519,
 
@@ -1435,14 +1436,28 @@ pub const Tls13Handshake = struct {
         // Generate X25519 key pair
         sys.randomBytes(&self.x25519_secret);
         self.x25519_public = X25519.recoverPublicKey(self.x25519_secret);
+        self.p256_ready = false;
 
-        // Generate P-256 key pair (offered alongside X25519 in ClientHello)
+        // Only generate P-256 key pair eagerly if requested in key_share_groups;
+        // otherwise generate lazily on HelloRetryRequest (~140 us saved per connection).
+        self.p256_ready = false;
+        for (config.key_share_groups) |g| {
+            if (g == .secp256r1) {
+                self.ensureP256KeyPair();
+                break;
+            }
+        }
+        self.negotiated_group = .x25519;
+    }
+
+    fn ensureP256KeyPair(self: *Tls13Handshake) void {
+        if (self.p256_ready) return;
         sys.randomBytes(&self.p256_secret);
         self.p256_public = (P256.basePoint.mulPublic(self.p256_secret, .big) catch blk: {
             sys.randomBytes(&self.p256_secret);
             break :blk P256.basePoint.mulPublic(self.p256_secret, .big) catch unreachable;
         }).toUncompressedSec1();
-        self.negotiated_group = .x25519;
+        self.p256_ready = true;
     }
 
     pub fn initClient(config: TlsConfig, local_tp: transport_params.TransportParams) Tls13Handshake {
@@ -1512,6 +1527,7 @@ pub const Tls13Handshake = struct {
         // Generate X25519 key pair
         sys.randomBytes(&self.x25519_secret);
         self.x25519_public = X25519.recoverPublicKey(self.x25519_secret);
+        self.p256_ready = false;
         self.negotiated_group = .x25519;
     }
 
@@ -1892,6 +1908,7 @@ pub const Tls13Handshake = struct {
 
         self.hrr_seen = true;
         self.hrr_group = group;
+        if (group == .secp256r1) self.ensureP256KeyPair();
         const shares: []const tls.NamedGroup = if (self.hrr_group) |*g| g[0..1] else self.config.key_share_groups;
         var buf: [4096]u8 = undefined;
         const ch2 = buildClientHello(&buf, self.clientHelloParams(shares, &self.transcript)) catch

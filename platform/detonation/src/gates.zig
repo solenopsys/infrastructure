@@ -43,6 +43,7 @@ pub const Gateway = struct {
     request: [max_frame_bytes]u8 = undefined,
     length: usize = 0,
     stream_id: u64 = 0,
+    echo_mode: bool = false,
     connection_tag: ?u64 = null,
     answered: bool = false,
 
@@ -125,15 +126,42 @@ pub const Gateway = struct {
             self.connection_tag = entry_tag;
             self.stream_id = 0;
             self.length = 0;
+            self.echo_mode = false;
             self.answered = false;
         }
         if (!conn.isEstablished()) return;
+        conn.streams.drainDisposalQueue();
         // Support multiple sequential client-initiated bidirectional streams (0, 4, 8, ...)
         // on the same established QUIC connection without repeating the TLS 1.3 handshake.
         while (true) {
             const stream = conn.streams.getStream(self.stream_id) orelse return;
+            if (self.echo_mode) {
+                while (stream.recv.read()) |bytes| {
+                    defer conn.allocator.free(bytes);
+                    stream.send.writeData(bytes) catch {
+                        stream.send.reset(1);
+                        self.echo_mode = false;
+                        return;
+                    };
+                }
+                if (stream.recv.allReceived()) {
+                    stream.send.close();
+                    self.echo_mode = false;
+                    self.stream_id += 4;
+                }
+                return;
+            }
             while (stream.recv.read()) |bytes| {
                 defer conn.allocator.free(bytes);
+                if (self.length == 0 and bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "ECHO")) {
+                    self.echo_mode = true;
+                    stream.send.writeData(bytes) catch {
+                        stream.send.reset(1);
+                        self.echo_mode = false;
+                        return;
+                    };
+                    break;
+                }
                 if (bytes.len > self.request.len - self.length) {
                     stream.send.reset(1);
                     self.stream_id += 4;
@@ -143,6 +171,7 @@ pub const Gateway = struct {
                 @memcpy(self.request[self.length..][0..bytes.len], bytes);
                 self.length += bytes.len;
             }
+            if (self.echo_mode) continue;
             if (!stream.recv.allReceived()) return;
             const call_id: u64 = (entry_tag << 32) | (self.stream_id & 0xffff_ffff);
             const done = self.reply(conn.allocator, call_id, &stream.send) catch blk: {
@@ -171,6 +200,9 @@ pub const Gateway = struct {
             (try self.configuration(call_id, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "hw") and std.mem.eql(u8, env.method, "get")) blk: {
             self.hw(&writer) catch break :blk "unavailable";
+            break :blk "";
+        } else if (std.mem.eql(u8, env.to.service, "echo")) blk: {
+            writer.writeAll(request.message.payload) catch break :blk "response_too_large";
             break :blk "";
         } else if (std.mem.eql(u8, env.to.service, "cluster") and std.mem.eql(u8, env.method, "snapshot")) blk: {
             self.snapshot(&writer) catch break :blk "response_too_large";

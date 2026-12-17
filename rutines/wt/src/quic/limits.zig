@@ -8,12 +8,12 @@
 
 /// Datagrams each direction can queue without allocating.
 /// `DatagramQueue.resize` allocates beyond this when an app asks for more.
-pub const datagram_static_items: usize = 32;
+pub const datagram_static_items: usize = 4;
 
 /// Packets buffered while their keys are missing (RFC 9001 4.1.4 permits
 /// dropping when full).
-pub const undecryptable_buf_len: usize = 32 * 1024;
-pub const undecryptable_max_pkts: usize = 32;
+pub const undecryptable_buf_len: usize = 8 * 1024;
+pub const undecryptable_max_pkts: usize = 16;
 
 /// Control frames queued for the next packet.
 pub const pending_frames: usize = 128;
