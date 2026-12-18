@@ -1,14 +1,14 @@
 import software.HAL
 
-/- Минимальная абстрактная модель одного узла Revolution.
-   Источник: whitepaper/struct/technology/revolution/architecture.md -/
+/-Minimal abstract model of one Revolution node.
+   Source: whitepaper/struct/technology/revolution/architecture.md -/
 
 namespace Revolution
 
 structure Routine where
   id : Nat
-  memory : List Nat       -- сегменты, явно предоставленные Owner
-  devices : List Nat      -- устройства, явно предоставленные Owner
+  memory : List Nat       -- segments explicitly provided by Owner
+  devices : List Nat      -- devices explicitly provided by Owner
   deriving Repr
 
 inductive MemoryRight where
@@ -17,7 +17,7 @@ inductive MemoryRight where
   | execute
   deriving Repr, BEq
 
--- Объект памяти связывает сегмент с доменом Owner.
+-- A memory object associates a segment with the Owner domain.
 structure MemoryObject where
   segmentId : Nat
   ownerId : Nat
@@ -34,7 +34,7 @@ structure DeviceGrant where
   deviceId : Nat
   deriving Repr
 
--- Дочерний домен и его пределы здесь только описаны, не проверяются.
+-- The child domain and its limits are only described here, not verified.
 structure OwnerDomain where
   id : Nat
   parentId : Option Nat
@@ -50,7 +50,7 @@ structure Reactor where
   ready : List Routine
   deriving Repr
 
--- Состояние Revolution OS на одном компьютере.
+-- Revolution OS status on one computer.
 structure OS where
   hal : HAL.Adapter
   owner : Owner
@@ -63,14 +63,14 @@ structure Message where
   value : Nat
   deriving Repr
 
--- Ring здесь — абстрактная очередь сообщений, без модели слотов и ёмкости.
+-- Ring here is an abstract message queue, without a slot or capacity model.
 abbrev Ring := List Message
 
--- Owner подготавливает рутину; наличие и пределы ресурсов здесь заданы извне.
+-- The Owner prepares the routine; the availability and limits of resources here are given externally.
 def prepare (id : Nat) (memory devices : List Nat) : Routine :=
   ⟨id, memory, devices⟩
 
--- Reactor исполняет один готовый контекст, помещая его в конец очереди.
+-- Reactor executes one ready context, placing it at the end of the queue.
 def step (reactor : Reactor) : Option (Nat × Reactor) :=
   match reactor.ready with
   | [] => none
@@ -81,7 +81,7 @@ def send (ring : Ring) (message : Message) : Ring := ring ++ [message]
 def canAccessMemory (routine : Routine) (segment : Nat) : Bool :=
   routine.memory.contains segment
 
--- Гарантия относится только к этой проверке модели, а не к реальной MMU.
+-- The warranty only applies to this model verification and not to the actual MMU.
 theorem no_ungranted_memory (routine : Routine) (segment : Nat)
     (h : segment ∉ routine.memory) : canAccessMemory routine segment = false := by
   simp [canAccessMemory, h]

@@ -1,17 +1,17 @@
-/- Формальная модель многоядерного реактора Revolution, колец команд,
-   иерархического колеса таймеров и кредитного управления потоком (backpressure).
-   Используется для математической верификации алгоритмов до их реализации в Zig. -/
+/-Formal model of the Revolution multi-core reactor, command rings,
+   hierarchical timer wheel and credit flow control (backpressure).
+   Used for mathematical verification of algorithms before their implementation in Zig. -/
 
 namespace Revolution.ReactorModel
 
-/-- Состояние одного процессорного ядра (Thread-per-Core). -/
+/-- State of one processor core (Thread-per-Core). -/
 inductive CoreState where
   | running
   | spinning (rem : Nat)
   | parked (deadline : Option Nat)
   deriving Repr, BEq, DecidableEq
 
-/-- Ограниченное FIFO-кольцо команд (SPSC / VirtIO / IPC mailbox). -/
+/-- Limited FIFO command ring (SPSC / VirtIO / IPC mailbox). -/
 structure CommandRing where
   capacity : Nat
   head : Nat
@@ -35,7 +35,7 @@ def push (r : CommandRing) : CommandRing :=
 def pop (r : CommandRing) : CommandRing :=
   if r.head < r.tail then { r with head := r.head + 1 } else r
 
-/-- Батч-выборка до `budget` команд за один проход реактора (как NAPI / io_uring). -/
+/-- Batch fetching up to `budget` commands in one pass of the reactor (like NAPI / io_uring). -/
 def popBatch (r : CommandRing) (budget : Nat) : CommandRing :=
   let n := min budget r.len
   { r with head := r.head + n }
@@ -72,13 +72,13 @@ theorem popBatch_len (r : CommandRing) (budget : Nat) (hv : r.valid) :
 
 end CommandRing
 
-/-- Запись таймера (QUIC PTO/ACK, VSR heartbeat, Mosaic timeout). -/
+/-- Timer recording (QUIC PTO/ACK, VSR heartbeat, Mosaic timeout). -/
 structure TimerEntry where
   id : Nat
   deadline : Nat
   deriving Repr, BEq, DecidableEq
 
-/-- Абстрактная модель иерархического колеса таймеров (Hashed Timing Wheel). -/
+/-- Abstract model of a hierarchical timer wheel (Hashed Timing Wheel). -/
 structure TimerWheel where
   timers : List TimerEntry
   deriving Repr, BEq, DecidableEq
@@ -99,7 +99,7 @@ def expired (w : TimerWheel) (now : Nat) : List TimerEntry :=
 def advance (w : TimerWheel) (now : Nat) : TimerWheel :=
   ⟨w.timers.filter (fun t => now < t.deadline)⟩
 
-/-- Точный ближайший дедлайн для tickless WFI (без периодического 10-мс опроса). -/
+/-- Exact nearest deadline for tickless WFI (without periodic 10ms polling). -/
 def nextDeadlineAux : List TimerEntry → Option Nat
   | [] => none
   | t :: ts =>
@@ -115,7 +115,7 @@ def hasExpired (w : TimerWheel) (now : Nat) : Bool :=
 
 end TimerWheel
 
-/-- Кредитный канал управления потоком (Credit-Based Backpressure, 0 мс пауз). -/
+/-- Credit flow control channel (Credit-Based Backpressure, 0 ms pauses). -/
 structure CreditChannel where
   capacity : Nat
   senderCredits : Nat
@@ -131,25 +131,25 @@ def init (cap : Nat) : CreditChannel :=
 def invariant (ch : CreditChannel) : Prop :=
   ch.senderCredits + ch.inFlight + ch.returningCredits = ch.capacity
 
-/-- Отправитель шлёт 1 фрагмент, если есть кредит (без sleep/pacing). -/
+/-- The sender sends 1 fragment if there is credit (without sleep/pacing). -/
 def send (ch : CreditChannel) : CreditChannel :=
   if ch.senderCredits > 0 then
     { ch with senderCredits := ch.senderCredits - 1, inFlight := ch.inFlight + 1 }
   else ch
 
-/-- Получатель обрабатывает 1 фрагмент и готовит возврат кредита. -/
+/-- The recipient processes 1 fragment and prepares a credit return. -/
 def consume (ch : CreditChannel) : CreditChannel :=
   if ch.inFlight > 0 then
     { ch with inFlight := ch.inFlight - 1, returningCredits := ch.returningCredits + 1 }
   else ch
 
-/-- Батч-возврат накопленных кредитов отправителю. -/
+/-- Batch return of accumulated credits to the sender. -/
 def returnCredits (ch : CreditChannel) : CreditChannel :=
   { ch with senderCredits := ch.senderCredits + ch.returningCredits, returningCredits := 0 }
 
 end CreditChannel
 
-/-- Реактор одного ядра CPU (Shared-Nothing). -/
+/-- Reactor of one CPU core (Shared-Nothing). -/
 structure CoreReactor where
   state : CoreState
   irqMasked : Bool
@@ -162,15 +162,15 @@ structure CoreReactor where
 
 namespace CoreReactor
 
-/-- Истинно, если на ядре есть хотя бы одна готовая задача (IPC, сеть/диск, таймер или IRQ). -/
+/-- True if the core has at least one task ready (IPC, network/disk, timer, or IRQ). -/
 def hasWork (c : CoreReactor) (now : Nat) : Bool :=
   (c.ipcInbox.len > 0) || (c.rxReady > 0) || (c.txReady > 0) ||
   c.timers.hasExpired now || c.pendingIrq
 
-/-- Один шаг верифицированного реактора:
-    1) Если есть работа -> батч-дренаж и ядро остаётся `running`.
-    2) Если работы нет, но идёт окно спиннинга -> декремент спина.
-    3) Иначе протокол `maskIRQ -> recheck -> park(nextDeadline)` (защита от lost wakeup). -/
+/-- One step of a verified reactor:
+    1) If there is work -> batch drainage and the core remains `running`.
+    2) If there is no work, but there is a spinning window -> spin decrement.
+    3) Otherwise, protocol `maskIRQ -> recheck -> park(nextDeadline)` (protection against lost wakeup). -/
 def step (c : CoreReactor) (now : Nat) (spinBudget : Nat) (batchBudget : Nat) : CoreReactor :=
   if c.hasWork now then
     { c with
@@ -191,26 +191,26 @@ def step (c : CoreReactor) (now : Nat) (spinBudget : Nat) (batchBudget : Nat) : 
     | .spinning (k + 1) =>
       { c with state := .spinning k, irqMasked := false }
     | .spinning 0 =>
-      -- Протокол maskIRQ -> recheck уже учтён веткой `if c.hasWork now`:
-      -- сюда мы попадаем только если `pendingIrq = false` и все кольца пусты.
+      -- The maskIRQ -> recheck protocol is already taken into account by the `if c.hasWork now` branch:
+      -- We get here only if `pendingIrq = false` and all rings are empty.
       { c with state := .parked c.timers.nextDeadline, irqMasked := false }
     | .parked _ =>
       { c with state := .parked c.timers.nextDeadline, irqMasked := false }
 
-/-- Внешнее аппаратное прерывание (VirtIO-Net / VirtIO-Blk / IPI). -/
+/-- External hardware interrupt (VirtIO-Net / VirtIO-Blk / IPI). -/
 def raiseIrq (c : CoreReactor) : CoreReactor :=
   { c with pendingIrq := true }
 
 end CoreReactor
 
-/-- Многоядерная система из `n` независимых реакторов с межъядерными SPSC-кольцами
-    и Coalesced IPI (IPI шлётся только если целевое ядро в `parked`). -/
+/-- Multi-core system of `n` independent reactors with inter-core SPSC rings
+    and Coalesced IPI (IPI is sent only if the target kernel is in `parked`). -/
 structure MultiCoreSystem (n : Nat) where
   cores : Fin n → CoreReactor
 
 namespace MultiCoreSystem
 
-/-- Отправка команды с ядра `src` на ядро `dst` через SPSC-кольцо с Coalesced IPI. -/
+/-- Sending a command from the `src` core to the `dst` core via an SPSC ring with Coalesced IPI. -/
 def sendCommand {n : Nat} (sys : MultiCoreSystem n) (dst : Fin n) : MultiCoreSystem n :=
   ⟨fun i =>
     if i = dst then

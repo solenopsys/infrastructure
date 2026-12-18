@@ -92,3 +92,21 @@ test "Expansion: cascade replication (1 -> 2 -> 4), reputation, failure repair, 
     try std.testing.expectEqual(@as(usize, 1), batch.len);
     try std.testing.expectEqual(@as(usize, 0), orch.pending_receipts.items.len);
 }
+
+test "Expansion verifies ciphertext and placement before replica confirmation" {
+    const sec = @import("rutineset").security;
+    var dir = storage.BlockDirectory.init(std.testing.allocator);
+    defer dir.deinit();
+    const p = sec.Protection{ .mode = .cluster, .epoch = 1, .key = sec.hash("secret"), .resource = sec.hash("resource") };
+    var page: [4096]u8 = undefined;
+    const id = p.seal(&page, &@as([4016]u8, @splat(1)), @splat(1));
+    try dir.registerBlock(id, 4096, 1, 2, 3, .regional_only, 2);
+    var node = types.ClusterNode{ .id = 4, .region = 1, .owner = 1, .total = .{}, .free = .{} };
+    try std.testing.expectError(error.PlacementDenied, dir.confirmPage(id, &page, node));
+    node.region = 2;
+    page[90] ^= 1;
+    try std.testing.expectError(error.InvalidBlock, dir.confirmPage(id, &page, node));
+    page[90] ^= 1;
+    try dir.confirmPage(id, &page, node);
+    try std.testing.expect(dir.blocks.getPtr(id).?.hasReplicaOn(4));
+}

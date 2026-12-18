@@ -1,16 +1,16 @@
 import hardware.Client
 
-/- Минимальная модель интерфейсного фреймворка Converged.
-   Источник: whitepaper/struct/technology/converged/architecture.md -/
+/-A minimal model of the Converged interface framework.
+   Source: whitepaper/struct/technology/converged/architecture.md -/
 namespace Converged
 
--- Сервис предоставляет доступ к указанным сущностям через интерфейс RPC.
+-- The service provides access to specified entities via the RPC interface.
 structure Service where
   name : String
   entityNames : List String
   deriving Repr
 
--- Описывает тип объекта; отдельные экземпляры хранятся вне интерфейса.
+-- Describes the type of object; individual instances are stored outside the interface.
 structure ObjectType where
   name : String
   entityName : String
@@ -23,24 +23,24 @@ inductive ObjectAction where
 
 structure ObjectUse where
   objectType : ObjectType
-  objectIds : List String -- выбранные объекты; пусто для нового объекта
+  objectIds : List String -- selected objects; empty for new object
   actions : List ObjectAction
   deriving Repr
 
--- Проекция работает с одним или несколькими типами объектов через сервис.
+-- A projection works with one or more object types through a service.
 structure Projection where
   name : String
   service : String
   objects : List ObjectUse
   deriving Repr
 
--- Surface объединяет проекции; прямые вызовы между Surface не описываются.
+-- Surface integrates projections; direct calls between Surfaces are not covered.
 structure Surface where
   name : String
   projections : List Projection
   deriving Repr
 
--- Предлагаемый минимум, а не утверждение о поддержке готовой реализацией.
+-- The proposed minimum, and not a statement of support by a ready-made implementation.
 structure WebSubset where
   html : List String
   css : List String
@@ -52,7 +52,7 @@ def minimalWeb : WebSubset :=
    ["display", "color", "background-color"],
    ["DOM", "events"]⟩
 
--- Компоненты среды названы явно; их реализация пока не моделируется.
+-- The components of the environment are named explicitly; their implementation has not yet been modeled.
 structure MicroBrowser where
   browserEngine : String
   javascriptEngine : String
@@ -76,7 +76,7 @@ inductive Environment where
   | revolution (browser : MicroBrowser)
   deriving Repr
 
--- Устройство и способ отображения разделены: браузер сам не является железом.
+-- The device and display method are separate: the browser itself is not hardware.
 structure Presentation where
   device : ClientHardware.Device
   environment : Environment
@@ -95,7 +95,7 @@ structure Framework where
   loaded : List Surface
   deriving Repr
 
--- Абстрактная загрузка по имени; получение и исполнение кода не моделируются.
+-- Abstract loading by name; receiving and executing code is not modeled.
 def loadSurface (framework : Framework) (name : String) : Option Framework :=
   match framework.available.find? (fun surface => surface.name == name) with
   | none => none

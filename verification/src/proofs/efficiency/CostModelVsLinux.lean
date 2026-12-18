@@ -1,16 +1,16 @@
-/- Формальная модель стоимости обработки блоков:
+/-Formal model of block processing cost:
    Revolution (Thread-per-Core Adaptive-Poll Reactor + Zero-Copy BuddyBlocks)
-   против классического стека Linux (IRQ + syscall + context switch + memcpy + lock)
-   и математическое объяснение потолка 200 КБ/с при старом `waitForTimer(10 ms)`. -/
+   vs classic Linux stack (IRQ + syscall + context switch + memcpy + lock)
+   and a mathematical explanation of the 200 KB/s ceiling with the old `waitForTimer(10 ms)`. -/
 
 namespace EfficiencyProofs.CostModelVsLinux
 
-/-- Параметры стоимости обработки одного блока размера `blockBytes` в Linux:
-    - `cIrq`: обработка прерывания ядром
-    - `cSyscall`: переключение user <-> kernel (syscall)
-    - `cCtxSwitch`: переключение контекста планировщика
-    - `copyCostPerByte`: стоимость `memcpy` (user <-> kernel <-> page cache)
-    - `cLock`: синхронизация / конкуренция на мьютексах/спинлоках -/
+/-- Parameters for the cost of processing one block of size `blockBytes` in Linux:
+    - `cIrq`: core interrupt handling
+    - `cSyscall`: switching user <-> kernel (syscall)
+    - `cCtxSwitch`: scheduler context switching
+    - `copyCostPerByte`: cost of `memcpy` (user <-> kernel <-> page cache)
+    - `cLock`: synchronization / contention on mutexes/spinlocks -/
 structure LinuxCost where
   cIrq : Nat
   cSyscall : Nat
@@ -19,28 +19,28 @@ structure LinuxCost where
   cLock : Nat
   deriving Repr
 
-/-- Параметры стоимости обработки батча из `batchSize` блоков в Revolution:
-    - `cDoorbell`: одна MMIO-запись на весь батч (делится на `batchSize`)
-    - `cRingDesc`: запись дескриптора в lock-free SPSC-кольцо (O(1))
-    - `zeroCopy`: `0 * blockBytes` (передача владения страницей BuddyBlock через MMU) -/
+/-- Cost parameters for processing a batch of `batchSize` blocks in Revolution:
+    - `cDoorbell`: one MMIO record for the entire batch (divided by `batchSize`)
+    - `cRingDesc`: writing a descriptor to a lock-free SPSC ring (O(1))
+    - `zeroCopy`: `0 * blockBytes` (transfer ownership of BuddyBlock page via MMU) -/
 structure RevolutionCost where
   cDoorbell : Nat
   cRingDesc : Nat
   deriving Repr
 
-/-- Суммарная стоимость обработки `batchSize` блоков размера `blockBytes` в Linux. -/
+/-- Total cost of processing `batchSize` blocks of size `blockBytes` in Linux. -/
 def linuxBatchCost (l : LinuxCost) (batchSize blockBytes : Nat) : Nat :=
   batchSize * (l.cIrq + l.cSyscall + l.cCtxSwitch + l.copyCostPerByte * blockBytes + l.cLock)
 
-/-- Суммарная стоимость обработки `batchSize` блоков в Revolution (1 doorbell на весь батч). -/
+/-- The total cost of processing `batchSize` blocks in Revolution (1 doorbell for the entire batch). -/
 def revolutionBatchCost (r : RevolutionCost) (batchSize : Nat) : Nat :=
   r.cDoorbell + batchSize * r.cRingDesc
 
-/-- Теорема 1 (Превосходство zero-copy батчевого реактора Revolution над Linux):
-    Если фиксированный оверхед Linux на каждый блок (syscall + ctx + copy + lock)
-    превышает стоимость записи дескриптора кольца (`cRingDesc`), то при достаточно
-    большом батче (`batchSize ≥ 1` и амортизации `cDoorbell`) суммарная стоимость
-    Revolution строго меньше стоимости Linux. -/
+/-- Theorem 1 (Superiority of the zero-copy Revolution batch reactor over Linux):
+    If Linux has a fixed overhead per block (syscall + ctx + copy + lock)
+    exceeds the cost of writing a ring descriptor (`cRingDesc`), then with sufficient
+    large batch (`batchSize ≥ 1` and depreciation `cDoorbell`) total cost
+    Revolution is strictly less than the cost of Linux. -/
 theorem revolution_beats_linux_on_batch (l : LinuxCost) (r : RevolutionCost)
     (batchSize blockBytes : Nat)
     (hsave : l.cIrq + l.cSyscall + l.cCtxSwitch + l.copyCostPerByte * blockBytes + l.cLock > r.cRingDesc)
@@ -54,9 +54,9 @@ theorem revolution_beats_linux_on_batch (l : LinuxCost) (r : RevolutionCost)
     omega
   omega
 
-/-- Теорема 2 (Линейное масштабирование Thread-per-Core vs узкое горлышко одного ядра):
-    `cores` независимых Shared-Nothing реакторов без общих блокировок дают строго
-    в `cores` раз большую пропускную способность, чем 1 ядро (`Core 0`). -/
+/-- Theorem 2 (Linear scaling Thread-per-Core vs single core bottleneck):
+    `cores` independent Shared-Nothing reactors without common locks give strictly
+    `cores` times more throughput than 1 core (`Core 0`). -/
 def singleCoreThroughput (perCore : Nat) : Nat := perCore
 def multiCoreThroughput (cores perCore : Nat) : Nat := cores * perCore
 
@@ -67,21 +67,21 @@ theorem multicore_strictly_beats_single_core (cores perCore : Nat)
   have h1 : 1 * perCore < cores * perCore := Nat.mul_lt_mul_of_pos_right (by omega) (by omega)
   simpa using h1
 
-/-- Теорема 3 (Математическое объяснение потолка 200 КБ/с при `waitForTimer(10 ms)`):
-    Если между шагами протокола реактор засыпает на `sleepMs = 10 ms`, то за 1 секунду
-    (`1000 ms`) выполняется не более `1000 / 10 = 100` раунд-трипов.
-    При размере блока `blockKiB` пропускная способность жёстко ограничена
-    `100 * blockKiB` (например, 100 * 1.2 KiB = 120 КБ/с на 1 MTU-пакет!). -/
+/-- Theorem 3 (Mathematical explanation of the 200 KB/s ceiling at `waitForTimer(10 ms)`):
+    If between protocol steps the reactor falls asleep on `sleepMs = 10 ms`, then in 1 second
+    (`1000 ms`) no more than `1000 / 10 = 100` round trips are performed.
+    With block size `blockKiB`, throughput is severely limited
+    `100 * blockKiB` (for example, 100 * 1.2 KiB = 120 KB/s per 1 MTU packet!). -/
 def maxOpsPerSec (windowMs sleepMs : Nat) : Nat := windowMs / sleepMs
 
 theorem timer_10ms_caps_at_100_ops_per_sec :
     maxOpsPerSec 1000 10 = 100 := by
   decide
 
-/-- Пример для 1 MiB zero-copy блока на 4 ядрах:
-    При `cDoorbell = 200` циклов, `cRingDesc = 20` циклов, батче `M = 64` и
-    Linux-стоимости (syscall + ctx + copy 1 MiB) > 50 000 циклов/блок,
-    Revolution на порядки дешевле Linux. -/
+/-- Example for 1 MiB zero-copy block on 4 cores:
+    With `cDoorbell = 200` cycles, `cRingDesc = 20` cycles, batch `M = 64` and
+    Linux costs (syscall + ctx + copy 1 MiB) > 50,000 cycles/block,
+    Revolution is orders of magnitude cheaper than Linux. -/
 example :
     revolutionBatchCost ⟨200, 20⟩ 64 < linuxBatchCost ⟨500, 1000, 1500, 1, 300⟩ 64 (1024 * 1024) := by
   decide

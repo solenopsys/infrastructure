@@ -1,15 +1,15 @@
-/- Упрощённая модель BuddyBlocks и buddy-аллокатора.
-   См. whitepaper/struct/technology/buddy/structure.md и
+/-Simplified model of BuddyBlocks and buddy allocator.
+   See whitepaper/struct/technology/buddy/structure.md and
    contexts/buddy-allocation.md. -/
 namespace BuddyBlocks
 
--- Идентификатор здесь условный: вычисление и проверка SHA-256 не моделируются.
+-- The identifier here is conditional: SHA-256 calculation and verification are not simulated.
 structure Block where
   hash : String
   sizeKiB : Nat
   deriving Repr, BEq
 
--- Политика видимости относится к использованию блока, а не к его хешу.
+-- The visibility policy refers to the usage of the block, not its hash.
 inductive Visibility where
   | rootOnly (clusterKey : String) (nodeId : Nat)
   | node (clusterKey : String) (nodeId : Nat)
@@ -22,27 +22,27 @@ structure ScopedBlock where
   visibility : Visibility
   deriving Repr, BEq
 
--- Хранимая копия блока на устройстве отдельного узла кластера.
+-- A stored copy of the block on the device of a separate cluster node.
 structure LocalCopy where
   block : Block
   nodeId : Nat
   deviceId : Nat
   deriving Repr
 
--- Узел дерева представляет область; две ветви — её равные половины.
+-- A tree node represents a region; two branches are its equal halves.
 inductive Area where
   | free
   | used
   | split (left right : Area)
   deriving Repr, BEq
 
--- false — левая половина, true — правая.
+-- false - left half, true - right.
 abbrev Path := List Bool
 
--- Порядок 0 соответствует 4 КиБ, каждый следующий вдвое больше.
+-- Order 0 corresponds to 4 KiB, each subsequent one is twice as large.
 def sizeKiB (order : Nat) : Nat := 4 * 2 ^ order
 
--- Выделить область заданного порядка, разделяя свободные области пополам.
+-- Select an area of ​​a given order, dividing the free areas in half.
 def allocate (order target : Nat) (area : Area) : Option (Area × Path) :=
   if target == order then
     match area with
@@ -64,7 +64,7 @@ def allocate (order target : Nat) (area : Area) : Option (Area × Path) :=
         | some (right', path) => some (.split left right', true :: path)
         | none => none
 
--- Освободить выделенную область и объединить свободные половины.
+-- Free the selected area and merge the free halves.
 def release (area : Area) (path : Path) : Option Area :=
   match area, path with
   | .used, [] => some .free
@@ -76,7 +76,7 @@ def release (area : Area) (path : Path) : Option Area :=
     | _, _ => some (.split left' right')
   | _, _ => none
 
--- 6 КиБ помещаются в 8 КиБ: из 16 КиБ выделяем половину.
+-- 6 KiB fits into 8 KiB: out of 16 KiB we allocate half.
 example : allocate 2 1 .free = some (.split .used .free, [false]) := rfl
 example : release (.split .used .free) [false] = some .free := rfl
 

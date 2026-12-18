@@ -1,11 +1,11 @@
 import software.Detonation
 import software.BuddyBlocks
 
-/- Минимальная модель Expansion как сети кластеров.
-   Источник: whitepaper/struct/technology/expansion/structure.md -/
+/-Minimal model of Expansion as a network of clusters.
+   Source: whitepaper/struct/technology/expansion/structure.md -/
 namespace Expansion
 
--- Объявленное размещение копий; доступность и целостность не проверяются.
+-- Announced placement of copies; Availability and integrity are not checked.
 structure BlockLocation where
   block : BuddyBlocks.Block
   clusterKeys : List String
@@ -18,7 +18,7 @@ structure ResourceOffer where
   storageGiB : Nat
   deriving Repr
 
--- Решение Expansion: какому кластеру предложить исполнение RutineSet.
+-- Expansion solution: which cluster to offer the execution of RutineSet.
 structure Assignment where
   tree : Detonation.RutineSet
   clusterKey : String
@@ -29,7 +29,7 @@ structure Platform where
   assignments : List Assignment
   deriving Repr
 
--- Выбор кластера записывается отдельно от выбора узла внутри него.
+-- The selection of a cluster is recorded separately from the selection of a node within it.
 def assign (platform : Platform) (tree : Detonation.RutineSet)
     (clusterKey : String) : Option Platform :=
   if platform.clusters.any (fun cluster => cluster.publicKey == clusterKey) then

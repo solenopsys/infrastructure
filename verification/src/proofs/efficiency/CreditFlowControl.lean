@@ -1,22 +1,22 @@
 import software.ReactorModel
 
-/- Математические доказательства для Credit-Based Flow Control (управление потоком
-   на кредитах вместо искусственных задержек `fragment_pace_ns = 20 ms`):
-   1. Закон сохранения кредитов при любых операциях send / consume / returnCredits.
-   2. Ноль переполнений и потерь в кольцах команд без единого sleep.
-   3. Отсутствие дедлоков (Liveness).
-   4. Строгое превосходство по скорости над sleep-пейсингом. -/
+/-Mathematical proof for Credit-Based Flow Control
+   on loans instead of artificial delays `fragment_pace_ns = 20 ms`):
+   1. The law of conservation of credits for any operations send / consume / returnCredits.
+   2. Zero overflows and losses in command rings without a single sleep.
+   3. Lack of deadlocks (Liveness).
+   4. Strict superiority in speed over sleep-pacing. -/
 
 namespace EfficiencyProofs.CreditFlowControl
 
 open Revolution.ReactorModel
 
-/-- Теорема 1: Начальное состояние канала удовлетворяет инварианту сохранения кредитов. -/
+/-- Theorem 1: The initial state of the channel satisfies the credit conservation invariant. -/
 theorem credit_invariant_init (cap : Nat) :
     (CreditChannel.init cap).invariant := by
   simp [CreditChannel.init, CreditChannel.invariant]
 
-/-- Теорема 2: Операция `send` сохраняет инвариант кредитов. -/
+/-- Theorem 2: Operation `send` preserves the invariant of loans. -/
 theorem credit_invariant_send (ch : CreditChannel) (hinv : ch.invariant) :
     ch.send.invariant := by
   unfold CreditChannel.send CreditChannel.invariant at *
@@ -24,7 +24,7 @@ theorem credit_invariant_send (ch : CreditChannel) (hinv : ch.invariant) :
   · dsimp only; omega
   · omega
 
-/-- Теорема 3: Операция `consume` (потребитель обработал фрагмент) сохраняет инвариант. -/
+/-- Theorem 3: Operation `consume` (the consumer processed the fragment) preserves the invariant. -/
 theorem credit_invariant_consume (ch : CreditChannel) (hinv : ch.invariant) :
     ch.consume.invariant := by
   unfold CreditChannel.consume CreditChannel.invariant at *
@@ -32,42 +32,42 @@ theorem credit_invariant_consume (ch : CreditChannel) (hinv : ch.invariant) :
   · dsimp only; omega
   · omega
 
-/-- Теорема 4: Операция `returnCredits` (батч-возврат кредитов) сохраняет инвариант. -/
+/-- Theorem 4: Operation `returnCredits` (batch repayment of loans) preserves the invariant. -/
 theorem credit_invariant_return (ch : CreditChannel) (hinv : ch.invariant) :
     ch.returnCredits.invariant := by
   unfold CreditChannel.returnCredits CreditChannel.invariant at *
   dsimp only
   omega
 
-/-- Теорема 5 (Zero Ring Overflow — ноль потерь без искусственных задержек):
-    При соблюдении инварианта кредитов число фрагментов в полёте НИКОГДА не превышает
-    ёмкость кольца получателя (`inFlight ≤ capacity`). Переполнение невозможно! -/
+/-- Theorem 5 (Zero Ring Overflow - zero losses without artificial delays):
+    If the credits invariant is observed, the number of fragments in flight NEVER exceeds
+    recipient ring capacity (`inFlight ≤ capacity`). Overflow is not possible! -/
 theorem zero_overflow_under_credits (ch : CreditChannel) (hinv : ch.invariant) :
     ch.inFlight ≤ ch.capacity := by
   unfold CreditChannel.invariant at hinv
   omega
 
-/-- Теорема 6 (Deadlock Freedom / Liveness):
-    Если ёмкость канала `capacity ≥ 1` и у отправителя кончились кредиты
-    (`senderCredits = 0`), то либо у получателя есть работа (`inFlight > 0`),
-    либо кредиты уже в пути обратно (`returningCredits > 0`). Канал не может зависнуть. -/
+/-- Theorem 6 (Deadlock Freedom / Liveness):
+    If the channel capacity is `capacity ≥ 1` and the sender has run out of credits
+    (`senderCredits = 0`), then either the recipient has a job (`inFlight > 0`),
+    or the credits are already on their way back (`returningCredits > 0`). The channel cannot freeze. -/
 theorem no_deadlock_with_credits (ch : CreditChannel)
     (hinv : ch.invariant) (hcap : ch.capacity ≥ 1) (hzero : ch.senderCredits = 0) :
     ch.inFlight > 0 ∨ ch.returningCredits > 0 := by
   unfold CreditChannel.invariant at hinv
   omega
 
-/-- Сравнение времени передачи блока из `fragments` фрагментов:
-    - Кредитный канал (0 пауз): `fragments * wireTime`
-    - Фиксированный sleep-пейсинг (как было 20 мс/фрагмент): `fragments * (wireTime + paceSleep)` -/
+/-- Comparison of block transmission time from `fragments` fragments:
+    - Credit channel (0 pauses): `fragments * wireTime`
+    - Fixed sleep pacing (as it was 20 ms/fragment): `fragments * (wireTime + paceSleep)` -/
 def creditTransferTime (fragments wireTime : Nat) : Nat :=
   fragments * wireTime
 
 def sleepPacedTransferTime (fragments wireTime paceSleep : Nat) : Nat :=
   fragments * (wireTime + paceSleep)
 
-/-- Теорема 7: Для любого непустого блока (`fragments ≥ 1`) и любой искусственной
-    паузы (`paceSleep > 0`) кредитное управление потоком строго быстрее sleep-пейсинга. -/
+/-- Theorem 7: For any non-empty block (`fragments ≥ 1`) and any artificial
+    pauses (`paceSleep > 0`) credit flow control is strictly faster than sleep pacing. -/
 theorem credit_strictly_faster_than_sleep_pacing (fragments wireTime paceSleep : Nat)
     (hfrag : fragments ≥ 1) (hpace : paceSleep > 0) :
     creditTransferTime fragments wireTime < sleepPacedTransferTime fragments wireTime paceSleep := by

@@ -1,5 +1,6 @@
 """Datasheets v1 storage and binary NRPC transport."""
 import ctypes as c
+from functools import cache
 import hashlib
 import json
 from pathlib import Path
@@ -20,13 +21,19 @@ class Call(c.Structure):
                 ("capacity", c.c_size_t), ("written", c.c_size_t)]
 
 
-def rpc(profile, requests):
-    """Pass bytes unchanged, encode structured service arguments as JSON."""
+@cache
+def batch_function():
     gateway = c.CDLL(str(GATEWAY))
     batch = gateway.detonation_nrpc_batch
     batch.argtypes = [c.c_char_p, c.c_uint16, c.c_char_p, c.c_char_p,
                       c.POINTER(Call), c.c_size_t, c.c_uint16]
     batch.restype = c.c_ssize_t
+    return batch
+
+
+def rpc(profile, requests):
+    """Pass bytes unchanged, encode structured service arguments as JSON."""
+    batch = batch_function()
     if not 1 <= len(requests) <= 32:
         raise ValueError("Invalid batch size")
     calls = (Call * len(requests))()
@@ -86,11 +93,15 @@ def decompress(block):
 
 
 def put(profile, blocks, replicas, counts):
+    items = [(digest(b), b) for b in blocks]
+    publish(profile, items, replicas, counts)
+    return [h for h, _ in items]
+
+
+def publish(profile, items, replicas, counts):
     if not 1 <= replicas <= len(profile.get("nodes") or [profile]):
         raise ValueError("Invalid replica count")
-    hashes = [digest(b) for b in blocks]
-    unique = dict(zip(hashes, blocks))
-    items = list(unique.items())
+    items = list(dict(items).items())
     # A full 1 MiB block and its metadata fit the current Gates frame.
     # Keep replica placement and remote acknowledgements on the normal path.
     local = len(profile.get("nodes") or [profile]) == 1
@@ -123,7 +134,6 @@ def put(profile, blocks, replicas, counts):
                 raise ValueError("Unexpected Mosaic acknowledgement")
             for node in reply["nodes"]:
                 counts[node] = counts.get(node, 0) + 1
-    return hashes
 
 
 def get(profile, hashes):
@@ -141,25 +151,26 @@ def prepare_blob(raw):
         raise ValueError("Empty blob")
     blocks = [compress(raw[i:i+CHUNK]) for i in range(0, len(raw), CHUNK)]
     return blocks, dict(codec="lz4", raw_size=len(raw), sha256=digest(raw),
-                compressed_size=sum(HEADER.unpack_from(b)[0] for b in blocks),
-                blocks=[digest(b) for b in blocks])
+                        compressed_size=sum(HEADER.unpack_from(b)[0] for b in blocks),
+                        blocks=[digest(b) for b in blocks])
 
 
 def store_blob(profile, raw, replicas, counts):
     blocks, meta = prepare_blob(raw)
-    put(profile, blocks, replicas, counts)
+    publish(profile, zip(meta["blocks"], blocks), replicas, counts)
     return meta
 
 
-def store_pdf(profile, raw, record, replicas, counts):
-    if digest(raw) != record["pdf_sha256"] or len(raw) != record["pdf_size"]:
-        raise ValueError("Catalog PDF mismatch")
+def prepare_pdf(raw, record):
     blocks, content = prepare_blob(raw)
+    if content["sha256"] != record["pdf_sha256"] or len(raw) != record["pdf_size"]:
+        raise ValueError("Catalog PDF mismatch")
     meta = dict(schema=SCHEMA, type="datasheet", mime="application/pdf",
                 filename=Path(record["pdf_zip_member"]).name,
                 **content)
     block = pad(json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
-    return {"schema": SCHEMA, "meta": put(profile, blocks + [block], replicas, counts)[-1]}
+    address = digest(block)
+    return [*zip(content["blocks"], blocks), (address, block)], {"schema": SCHEMA, "meta": address}
 
 
 def read_blob(profile, meta):

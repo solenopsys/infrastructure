@@ -1,10 +1,10 @@
 import software.Behemoth
 
-/- Состояние и компоненты Detonation. Источник:
+/-Detonation condition and components. Source:
    whitepaper/struct/technology/detonation/structure.md -/
 namespace Detonation
 
--- Логические роли; не предполагается отдельный процесс на каждом узле.
+-- Logical roles; There is no assumption of a separate process on each node.
 inductive Component where
   | ptah
   | bootstrap
@@ -15,8 +15,8 @@ inductive Component where
   | dataEngine
   deriving Repr, BEq
 
--- Желаемая конфигурация хранится в KV-сущности Behemoth.
--- Поля ниже — абстрактная расшифровка; сериализация в блоки не задана.
+-- The desired configuration is stored in the Behemoth KV entity.
+-- The fields below are an abstract transcript; block serialization is not specified.
 structure Configuration where
   entity : Behemoth.Entity
   members : List Nat
@@ -27,7 +27,7 @@ structure Configuration where
 def configEntity (definitionHash : String) (root : Behemoth.MetadataTree) : Behemoth.Entity :=
   ⟨"cluster-configuration", definitionHash, .treeKV, root⟩
 
--- Локальный снимок может отсутствовать и не обязательно совпадает с другими.
+-- A local snapshot may not be present and is not necessarily the same as others.
 structure Snapshot where
   revision : Nat
   config : Configuration
@@ -45,12 +45,12 @@ structure LocalState where
   snapshot : Option Snapshot
   deriving Repr
 
--- Решение здесь предоставляется извне; реализация VSR и его гарантии не заданы.
+-- The solution here is provided externally; the VSR implementation and its guarantees are not specified.
 structure ConsensusDecision where
   snapshot : Snapshot
   deriving Repr
 
--- Применяет уже доверенное решение к локальному снимку, без проверки протокола.
+-- Applies an already trusted solution to a local snapshot, without checking the protocol.
 def applyTrustedDecision (localState : LocalState) (decision : ConsensusDecision) : LocalState :=
   { localState with snapshot := some decision.snapshot }
 

@@ -9,7 +9,7 @@ import tempfile
 import time
 import zipfile
 
-from blocks import ROOT, put, rpc, store_blob, store_pdf
+from blocks import LIMIT, ROOT, prepare_pdf, publish, put, rpc, store_blob
 
 DEMO_DIR = ROOT / "demos/datasheets"
 RD = ROOT / "rd/datasheets-tools"
@@ -54,28 +54,41 @@ def main():
     args = parser.parse_args()
 
     profile = json.loads(args.profile.read_text())
-    node_counts: dict[int, int] = {0: 0, 1: 0, 2: 0}
+    node_counts: dict[int, int] = {}
 
     with tempfile.TemporaryDirectory(prefix="datasheets-") as td:
         work_dir = Path(td)
-
-
         t0 = time.monotonic()
         deploy_zrun_service(work_dir, profile)
         upload_static_spa(profile, node_counts)
 
         ingested_pdfs: set[str] = set()
         ingested_parts = 0
+        pdf_bytes_total = 0
+        prepare_s = publish_s = index_s = 0.0
+        pending_blocks = []
+        pending_bytes = 0
         pending_db_calls: list[tuple[str, str, list]] = []
 
         def flush_db_calls():
+            nonlocal pending_bytes, publish_s, index_s
+            # A reference becomes searchable only after all its blocks have
+            # been acknowledged. Retrying is safe because addresses are stable.
+            if pending_blocks:
+                started = time.monotonic()
+                publish(profile, pending_blocks, args.replicas, node_counts)
+                publish_s += time.monotonic() - started
+                pending_blocks.clear()
+                pending_bytes = 0
             if not pending_db_calls:
                 return
+            started = time.monotonic()
             for i in range(0, len(pending_db_calls), 16):
                 replies = rpc(profile, pending_db_calls[i:i + 16])
                 for rep in replies:
                     if "error" in rep:
                         raise RuntimeError(f"datasheets batch error: {rep}")
+            index_s += time.monotonic() - started
             pending_db_calls.clear()
 
         with zipfile.ZipFile(args.archive, "r") as zf, args.catalog.open("r", encoding="utf-8") as cf:
@@ -85,8 +98,13 @@ def main():
                 if sha not in ingested_pdfs:
                     if args.max_pdfs and len(ingested_pdfs) >= args.max_pdfs:
                         continue
+                    started = time.monotonic()
                     pdf_bytes = zf.read(rec["pdf_zip_member"])
-                    reference = store_pdf(profile, pdf_bytes, rec, args.replicas, node_counts)
+                    items, reference = prepare_pdf(pdf_bytes, rec)
+                    prepare_s += time.monotonic() - started
+                    pdf_bytes_total += len(pdf_bytes)
+                    pending_blocks.extend(items)
+                    pending_bytes += sum(len(b) for _, b in items)
                     pending_db_calls.append(("datasheets", "putManifest", [sha, reference]))
                     ingested_pdfs.add(sha)
                     print(f"[import] PDF {len(ingested_pdfs)} {rec['mpn']} meta={reference['meta']}", flush=True)
@@ -101,13 +119,15 @@ def main():
                     "has_pdf": True,
                 }]))
                 ingested_parts += 1
-                if len(pending_db_calls) >= 16:
+                if len(pending_db_calls) >= 16 or pending_bytes >= 8 * LIMIT:
                     flush_db_calls()
                 if args.max_pdfs and ingested_parts >= args.max_pdfs * 5:
                     break
             flush_db_calls()
 
         elapsed = time.monotonic() - t0
+        print(f"[import] PDF {pdf_bytes_total/LIMIT:.2f} MiB, ZIP/LZ4/hash {prepare_s:.3f}s, "
+              f"Mosaic {publish_s:.3f}s, index {index_s:.3f}s", flush=True)
         print(
             f"[import] COMPLETE in {elapsed:.2f}s: {ingested_parts} parts, {len(ingested_pdfs)} PDFs | "
             f"Mosaic cluster distribution by node = {node_counts}",

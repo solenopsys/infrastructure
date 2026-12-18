@@ -33,9 +33,7 @@ const Step = struct {
 };
 
 pub fn digest(page: *const Page) Hash {
-    var h: Hash = undefined;
-    std.crypto.hash.sha2.Sha256.hash(page, &h, .{});
-    return h;
+    return rt.security.hash(page);
 }
 pub fn read(store: Store, hash: Hash, data: *Page) !void {
     try store.get(store.context, hash, data);

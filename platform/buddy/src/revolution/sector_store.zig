@@ -5,12 +5,10 @@ const SectorDevice = @import("revolution-abi").storage.SectorDevice;
 pub const block_size = 4096;
 pub const Hash = [32]u8;
 pub const Block = [block_size]u8;
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const security = @import("rutineset").security;
 
 pub fn digest(bytes: *const Block) Hash {
-    var result: Hash = undefined;
-    Sha256.hash(bytes, &result, .{});
-    return result;
+    return security.hash(bytes);
 }
 
 pub fn valid(hash: Hash, bytes: *const Block) bool {
@@ -42,6 +40,19 @@ pub const Store = struct {
                 return .{ .offset = offset, .present = true };
         }
         return error.NoSpace;
+    }
+
+    pub fn putProtected(self: Store, protection: security.Protection, data: *const [4016]u8, nonce: [12]u8) !Hash {
+        var page: Block = undefined;
+        const id = protection.seal(&page, data, nonce);
+        try self.put(id, &page);
+        return id;
+    }
+
+    pub fn getProtected(self: Store, protection: security.Protection, id: Hash, data: *[4016]u8) !void {
+        var page: Block = undefined;
+        try self.get(id, &page);
+        try protection.open(data, &page, id);
     }
 
     pub fn get(self: Store, hash: Hash, bytes: *Block) !void {

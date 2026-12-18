@@ -1377,6 +1377,7 @@ fn eqlBytes(left: []const u8, right: []const u8) bool {
 export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
     if (core_id == 0) {
         hal.initSerial();
+        if (!@import("rutineset").security.selfTest()) @panic("Revolution crypto self-test failed");
         hal.initDistributor();
         setupDemoRegions();
     }

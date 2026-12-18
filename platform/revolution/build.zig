@@ -110,14 +110,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tcp_tests.step);
 
     const baremetal_arch = b.option(BaremetalArch, "baremetal-arch", "Bare-metal target: aarch64, x86_64, or riscv64") orelse .aarch64;
+    const accelerated = b.option(bool, "hardware-crypto", "Require AES and SHA CPU extensions (default on x86_64 and Cortex-A53)") orelse (baremetal_arch != .riscv64);
+    if (accelerated and baremetal_arch == .riscv64) @panic("RISC-V uses portable crypto");
     const qemu_target = switch (baremetal_arch) {
         .aarch64 => b.resolveTargetQuery(.{
             .cpu_arch = .aarch64,
             .os_tag = .freestanding,
             .abi = .none,
             .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a53 },
+            .cpu_features_sub = if (accelerated) .empty else std.Target.aarch64.featureSet(&.{ .aes, .sha2 }),
             .cpu_features_add = blk: {
                 var features = std.Target.Cpu.Feature.Set.empty;
+                if (accelerated) {
+                    features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.aes)));
+                    features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.sha2)));
+                }
                 features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.strict_align)));
                 break :blk features;
             },
@@ -128,6 +135,7 @@ pub fn build(b: *std.Build) void {
             .abi = .none,
             .cpu_features_add = blk: {
                 var features = std.Target.Cpu.Feature.Set.empty;
+                if (!accelerated) break :blk features;
                 features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.aes)));
                 features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.pclmul)));
                 features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sha)));
@@ -232,7 +240,7 @@ pub fn build(b: *std.Build) void {
     }));
     const sector_store = b.addModule("block-store", .{
         .root_source_file = buddy.path("src/revolution/sector_store.zig"),
-        .imports = &.{.{ .name = "revolution-abi", .module = abi }},
+        .imports = &.{ .{ .name = "rutineset", .module = owner_runtime }, .{ .name = "revolution-abi", .module = abi } },
     });
     qemu_module.addImport("block-store", sector_store);
     const qemu_sql_abi_module = b.createModule(.{

@@ -1,7 +1,7 @@
 import hardware.Hardware
 
-/- Проектная модель HAL Revolution: общий интерфейс и адаптеры платформ.
-   Источник: whitepaper/struct/technology/revolution/mechanism_hal.md -/
+/-HAL Revolution design model: common interface and platform adapters.
+   Source: whitepaper/struct/technology/revolution/mechanism_hal.md -/
 namespace HAL
 
 inductive Hypervisor where
@@ -10,7 +10,7 @@ inductive Hypervisor where
   | other (name : String)
   deriving Repr
 
--- Гостю доступны виртуальные CPU, память и устройства; не ресурсы хоста напрямую.
+-- The guest has access to virtual CPUs, memory and devices; not host resources directly.
 structure VirtualMachine where
   hypervisor : Hypervisor
   guestHardware : Revolution.Hardware
@@ -27,7 +27,7 @@ inductive PlatformBackend where
   | virtualMachine
   deriving Repr, BEq
 
--- Это конфигурация статически собираемого HAL, а не рутина или драйвер.
+-- This is a configuration of a statically assembled HAL, not a routine or driver.
 structure Adapter where
   arch : Revolution.Architecture
   platform : PlatformBackend
@@ -36,7 +36,7 @@ structure Adapter where
   paravirtualOperations : Bool
   deriving Repr
 
--- Выбор arch, platform и board backend из описания целевой платформы.
+-- Selecting arch, platform and board backend from the target platform description.
 def adapt (target : Target) : Adapter :=
   match target with
   | .bareMetal hardware board =>
@@ -45,11 +45,11 @@ def adapt (target : Target) : Adapter :=
       ⟨vm.guestHardware.processor.architecture, .virtualMachine, none,
         vm.guestHardware.capabilities, vm.paravirtualOperations⟩
 
--- Неподдерживаемые возможности сообщаются явно; скрытая эмуляция не предполагается.
+-- Unsupported features are communicated explicitly; hidden emulation is not expected.
 def supports (adapter : Adapter) (capability : Platform.Capability) : Bool :=
   adapter.capabilities.available.contains capability
 
--- Общие классы операций для Owner и Reactor; политика полномочий здесь не задана.
+-- Common operation classes for Owner and Reactor; no permission policy is specified here.
 inductive Operation where
   | switchContext
   | mapMemory
@@ -73,7 +73,7 @@ def requiredCapability (operation : Operation) : Platform.Capability :=
   | .mapDevice => .deviceAccessControl
   | .isolateDMA => .dmaIsolation
 
--- Проверка наличия возможности, а не исполнение операции и не проверка прав.
+-- Checking for availability, not performing an operation or checking permissions.
 def available (adapter : Adapter) (operation : Operation) : Bool :=
   supports adapter (requiredCapability operation)
 

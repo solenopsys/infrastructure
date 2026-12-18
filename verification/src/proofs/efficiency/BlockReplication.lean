@@ -1,12 +1,12 @@
 import Std
 
-/- Идеальная каскадная репликация одного блока.
-   Каждый раунд каждая имеющаяся копия создаёт одну новую копию;
-   источник тоже сохраняет свою копию. Реальные ограничения не моделируются. -/
+/-Perfect cascading replication of one block.
+   Each round, each existing copy creates one new copy;
+   the source also saves a copy of itself. Real constraints are not modeled. -/
 namespace EfficiencyProofs.BlockReplication
 
--- Статистика ведётся по идентификатору блока и региону запроса.
--- Содержимое и принадлежность блока приложению здесь не присутствуют.
+-- Statistics are kept by block identifier and request region.
+-- The content and ownership of the block to the application are not present here.
 abbrev Hits := String → String → Nat
 
 def recordHit (hits : Hits) (block region : String) : Hits :=
@@ -25,7 +25,7 @@ def cascade : Nat → Nat
   | 0 => 1
   | round + 1 => cascade round + cascade round
 
--- Для сравнения: только первоначальный источник создаёт одну копию за раунд.
+-- In comparison, only the original source creates one copy per round.
 def singleDonor (round : Nat) : Nat := 1 + round
 
 theorem cascade_doubles (round : Nat) :
@@ -37,8 +37,8 @@ theorem cascade_power (round : Nat) : cascade round = 2 ^ round := by
   | zero => rfl
   | succ n ih => simp [cascade, ih, Nat.pow_succ, Nat.two_mul, Nat.mul_comm]
 
--- При одинаковой длительности раунда и неограниченных ресурсах каскад
--- создаёт не меньше копий, чем один источник, создающий по копии за раунд.
+-- With the same round duration and unlimited resources, the cascade
+-- creates no fewer copies than one source creating one copy per round.
 theorem cascade_at_least_single (round : Nat) :
     singleDonor round ≤ cascade round := by
   induction round with

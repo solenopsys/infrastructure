@@ -1,26 +1,26 @@
 import software.ReactorModel
 
-/- Математические доказательства свойств реактора, колеса таймеров и
-   многоядерных колец команд:
-   1. Work Conservation (ядро никогда не спит при наличии работы).
-   2. Отсутствие потерянных пробуждений (Lost Wakeups) и Coalesced IPI.
-   3. Точность tickless-таймеров (ни один дедлайн не пропускается).
-   4. Устранение Head-of-Line (HoL) блокировки в кольцах команд. -/
+/-Mathematical proofs of the properties of the reactor, timer wheel and
+   multi-core instruction rings:
+   1. Work Conservation (the core never sleeps when there is work).
+   2. No Lost Wakeups and Coalesced IPI.
+   3. Accuracy of tickless timers (not a single deadline is missed).
+   4. Elimination of Head-of-Line (HoL) blocking in team rings. -/
 
 namespace EfficiencyProofs.WorkConservation
 
 open Revolution.ReactorModel
 
-/-- Теорема 1 (Work Conservation):
-    Если на ядре есть любая готовая работа (IPC, RX/TX устройства, истёкший таймер
-    или прерывание), шаг реактора ОБЯЗАН оставить ядро в состоянии `running`
-    и не может перевести его в `parked` (сон). -/
+/-- Theorem 1 (Work Conservation):
+    If there is any ready work on the core (IPC, RX/TX devices, expired timer
+    or interrupt), the reactor step MUST leave the core in state `running`
+    and cannot translate it into `parked` (sleep). -/
 theorem no_park_when_work_exists (c : CoreReactor) (now spinBudget batchBudget : Nat)
     (hwork : c.hasWork now = true) :
     (c.step now spinBudget batchBudget).state = .running := by
   simp [CoreReactor.step, hwork]
 
-/-- Следствие: при наличии работы ядро никогда не попадает в `parked`. -/
+/-- Consequence: if there is work, the kernel never gets to `parked`. -/
 theorem never_parked_with_work (c : CoreReactor) (now spinBudget batchBudget : Nat)
     (d : Option Nat) (hwork : c.hasWork now = true) :
     (c.step now spinBudget batchBudget).state ≠ .parked d := by
@@ -28,19 +28,19 @@ theorem never_parked_with_work (c : CoreReactor) (now spinBudget batchBudget : N
   intro h
   cases h
 
-/-- Теорема 2 (Absence of Lost Wakeups):
-    Если пришло аппаратное прерывание (VirtIO IRQ / IPI), реактор гарантированно
-    переходит в состояние `running` на следующем шаге (даже если был в `parked`). -/
+/-- Theorem 2 (Absence of Lost Wakeups):
+    If a hardware interrupt (VirtIO IRQ / IPI) arrives, the reactor is guaranteed
+    goes to state `running` at the next step (even if it was in `parked`). -/
 theorem irq_wakes_core (c : CoreReactor) (now spinBudget batchBudget : Nat) :
     ((c.raiseIrq).step now spinBudget batchBudget).state = .running := by
   have hw : (c.raiseIrq).hasWork now = true := by
     simp [CoreReactor.raiseIrq, CoreReactor.hasWork]
   exact no_park_when_work_exists c.raiseIrq now spinBudget batchBudget hw
 
-/-- Теорема 3 (Multi-Core Coalesced IPI Wakeup):
-    Когда ядро `src` кладёт команду в SPSC-кольцо спящего (`parked`) ядра `dst`,
-    целевое ядро получает `pendingIrq = true` и на ближайшем шаге гарантированно
-    просыпается в `running` (ноль 10-мс задержек). -/
+/-- Theorem 3 (Multi-Coalesced IPI Wakeup):
+    When the `src` core issues a command to the SPSC ring of the sleeping (`parked`) core `dst`,
+    the target kernel receives `pendingIrq = true` and is guaranteed to
+    wakes up in `running` (zero 10ms latency). -/
 theorem cross_core_send_wakes_parked_target {n : Nat} (sys : MultiCoreSystem n)
     (dst : Fin n) (d : Option Nat) (now spinBudget batchBudget : Nat)
     (hparked : (sys.cores dst).state = .parked d) :
@@ -51,17 +51,17 @@ theorem cross_core_send_wakes_parked_target {n : Nat} (sys : MultiCoreSystem n)
     simp [CoreReactor.hasWork, hirq]
   exact no_park_when_work_exists _ now spinBudget batchBudget hw
 
-/-- Теорема 4 (Zero IPI Overhead When Target Is Running):
-    Если целевое ядро `dst` уже активно (`running`), Coalesced IPI НЕ шлёт
-    лишнее аппаратное прерывание (`pendingIrq` не меняется) — обмен идёт
-    чисто через lock-free SPSC-кольцо в памяти без IRQ-шторма. -/
+/-- Theorem 4 (Zero IPI Overhead When Target Is Running):
+    If the target core `dst` is already active (`running`), Coalesced IPI does NOT send
+    unnecessary hardware interrupt (`pendingIrq` does not change) - exchange is in progress
+    purely through a lock-free SPSC ring in memory without IRQ storm. -/
 theorem no_ipi_when_target_running {n : Nat} (sys : MultiCoreSystem n) (dst : Fin n)
     (hrun : (sys.cores dst).state = .running)
     (hnoirq : (sys.cores dst).pendingIrq = false) :
     ((sys.sendCommand dst).cores dst).pendingIrq = false := by
   simp [MultiCoreSystem.sendCommand, hrun, hnoirq]
 
-/-- Вспомогательная лемма для точного минимума колеса таймеров. -/
+/-- An auxiliary lemma for the exact minimum of the timer wheel. -/
 private theorem nextDeadlineAux_le_all (ts : List TimerEntry) :
     ∀ t ∈ ts, ∃ d, TimerWheel.nextDeadlineAux ts = some d ∧ d ≤ t.deadline := by
   induction ts with
@@ -94,18 +94,18 @@ private theorem nextDeadlineAux_le_all (ts : List TimerEntry) :
         subst hdd
         exact Nat.le_trans (Nat.min_le_right _ _) hle
 
-/-- Теорема 5 (Tickless Timer Wheel — No Missed Deadlines):
-    Ближайший дедлайн `nextDeadline` для `WFI` всегда меньше либо равен дедлайну
-    ЛЮБОГО активного таймера в колесе (QUIC PTO, VSR heartbeat, Mosaic).
-    Реактор математически не может «проспать» ни один таймер. -/
+/-- Theorem 5 (Tickless Timer Wheel - No Missed Deadlines):
+    The nearest deadline `nextDeadline` for `WFI` is always less than or equal to the deadline
+    ANY active timer in the wheel (QUIC PTO, VSR heartbeat, Mosaic).
+    The reactor cannot mathematically “oversleep” any timer. -/
 theorem timer_wheel_no_missed_deadline (w : TimerWheel) (t : TimerEntry)
     (ht : t ∈ w.timers) :
     ∃ d, w.nextDeadline = some d ∧ d ≤ t.deadline :=
   nextDeadlineAux_le_all w.timers t ht
 
-/-- Теорема 6 (Tickless Timer Wheel — Exact Wakeup, No Spurious Early Wakes):
-    Если `nextDeadline = some d`, то в колесе существует реальный активный таймер
-    с дедлайном ровно `d` — никаких ложных ранних пробуждений. -/
+/-- Theorem 6 (Tickless Timer Wheel - Exact Wakeup, No Spurious Early Wakes):
+    If `nextDeadline = some d`, then there is a real active timer in the wheel
+    with a deadline of exactly `d` - no false early awakenings. -/
 theorem timer_wheel_exact_wakeup (ts : List TimerEntry) (d : Nat)
     (h : TimerWheel.nextDeadlineAux ts = some d) :
     ∃ t ∈ ts, t.deadline = d := by
@@ -131,9 +131,9 @@ theorem timer_wheel_exact_wakeup (ts : List TimerEntry) (d : Nat)
         rcases ih d' hxs with ⟨t, ht, htd⟩
         exact ⟨t, List.mem_cons_of_mem x ht, by omega⟩
 
-/-- Теорема 7 (Batch Drain Speedup):
-    За один шаг реактора батч-выборка с бюджетом `B ≥ 2` сокращает очередь длины `k ≥ 2`
-    строго сильнее, чем выборка по 1 сообщению (как было в старых `rutineset.zig` и `virtio_net.zig`). -/
+/-- Theorem 7 (Batch Drain Speedup):
+    In one reactor step, batch sampling with budget `B ≥ 2` reduces the queue length `k ≥ 2`
+    strictly stronger than sampling by 1 message (as was the case in the old `rutineset.zig` and `virtio_net.zig`). -/
 theorem batch_drain_strictly_better_than_single (r : CommandRing) (B : Nat)
     (hv : r.valid) (hB : B ≥ 2) (hlen : r.len ≥ 2) :
     (r.popBatch B).len < r.pop.len := by
@@ -141,17 +141,17 @@ theorem batch_drain_strictly_better_than_single (r : CommandRing) (B : Nat)
   unfold CommandRing.popBatch CommandRing.pop CommandRing.len at *
   split <;> (dsimp only; omega)
 
-/-- Модель Head-of-Line (HoL) блокировки в общем кольце vs раздельных колец по получателям:
-    - В общем кольце `sharedRingLatency` команда для свободного получателя B ждёт,
-      пока освободится заблокированный получатель A (`waitA`).
-    - В раздельных SPSC-кольцах `perDestRingLatency` получатель B обслуживается
-      независимо от A (`0` шагов ожидания A). -/
+/-- Head-of-Line (HoL) model of blocking in a common ring vs separate rings for recipients:
+    - In the general ring `sharedRingLatency` the command for the free recipient B is waiting,
+      until blocked recipient A (`waitA`) is released.
+    - In separate SPSC rings `perDestRingLatency`, recipient B is served
+      regardless of A (`0` waiting steps for A). -/
 def sharedRingLatency (waitA serviceB : Nat) : Nat := waitA + serviceB
 def perDestRingLatency (serviceB : Nat) : Nat := serviceB
 
-/-- Теорема 8 (Устранение Head-of-Line блокировки):
-    При любой задержке перегруженного получателя A (`waitA > 0`) раздельные
-    кольца команд обеспечивают строго меньшую латентность для получателя B. -/
+/-- Theorem 8 (Elimination of Head-of-Line blocking):
+    For any delay of the overloaded receiver A (`waitA > 0`), separate
+    command rings provide strictly lower latency for receiver B. -/
 theorem per_dest_rings_eliminate_hol_blocking (waitA serviceB : Nat) (hwait : waitA > 0) :
     perDestRingLatency serviceB < sharedRingLatency waitA serviceB := by
   unfold perDestRingLatency sharedRingLatency

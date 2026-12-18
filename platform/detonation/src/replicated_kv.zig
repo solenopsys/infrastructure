@@ -3,6 +3,7 @@ const std = @import("std");
 const vsr = @import("vsr");
 const db = @import("behemoth");
 
+pub const security = @import("security.zig");
 pub const config = @import("config_graph.zig");
 const block_store = @import("block-store");
 const documents = @import("service_data.zig");
@@ -10,17 +11,22 @@ pub const catalog_key = "\x00behemoth/catalog/v1";
 pub const scope = db.Scope{ .tenant = "local", .module = "orders", .store = "main" };
 pub const mosaic_key_prefix = "mosaic/";
 
-pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, order = 6, insert_document = 7, mosaic_group = 8 };
+pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, order = 6, insert_document = 7, mosaic_group = 8, security = 9 };
 
 pub const Volume = @import("behemoth-revolution").Volume;
 
 pub const State = struct {
+    trust: ?@import("rutineset").security.Principal = null,
     volume: Volume,
     store: db.Store,
     kv: db.KV,
     required: u64 = 0,
 
     pub fn open(self: *State, volume: Volume) !void {
+        return self.openPinned(volume, null);
+    }
+    pub fn openPinned(self: *State, volume: Volume, trust: ?@import("rutineset").security.Principal) !void {
+        self.trust = trust;
         self.volume = volume;
         self.required = 0;
         try self.volume.recover();
@@ -108,7 +114,9 @@ pub const State = struct {
             if (payload.len == end or payload.len - end > 128 or key.len > 256) return false;
             self.order(key, payload[end..], op) catch @panic("Behemoth catalog write failed");
         }
+        if (command == .security) security.apply(self, payload) catch @panic("security state failed");
         if (command == .put) {
+            if (std.mem.startsWith(u8, key, security.prefix)) return false;
             if (std.mem.eql(u8, key, catalog_key) or std.mem.startsWith(u8, key, documents.prefix)) return false;
             if (config.isReserved(key)) return false;
             self.kv.put(key, payload[end..]) catch @panic("Behemoth put failed");

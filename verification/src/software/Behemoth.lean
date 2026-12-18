@@ -1,11 +1,11 @@
 import software.BuddyBlocks
 import software.Detonation
 
-/- Упрощённая модель Behemoth. Источник:
+/-Simplified model of Behemoth. Source:
    whitepaper/struct/technology/behemoth/{subject,structure,mechanism}.md -/
 namespace Behemoth
 
--- Другие представления могут быть добавлены без изменения базовых вариантов.
+-- Other views can be added without changing the base options.
 inductive Representation where
   | table
   | column
@@ -13,14 +13,14 @@ inductive Representation where
   | other (name : String)
   deriving Repr, BEq
 
--- Лист ссылается на блок; ориентиры для отбора блоков пока не описаны.
+-- A sheet references a block; Guidelines for block selection have not yet been described.
 inductive MetadataTree where
   | empty
   | block (data : BuddyBlocks.Block)
   | branch (left right : MetadataTree)
   deriving Repr, BEq
 
--- Имя идентифицирует набор данных, а не отдельную запись внутри него.
+-- The name identifies the data set, not the individual record within it.
 structure Entity where
   name : String
   definitionHash : String
@@ -28,13 +28,13 @@ structure Entity where
   root : MetadataTree
   deriving Repr, BEq
 
--- Снимок состояния сущности отделён от хеша её определения.
+-- The snapshot of an entity's state is separated from the hash of its definition.
 structure EntityVersion where
   entityName : String
   root : MetadataTree
   deriving Repr
 
--- Индекс сам является сущностью и ссылается на индексируемую сущность.
+-- The index is itself an entity and refers to the entity being indexed.
 structure Index where
   entity : Entity
   targetName : String
@@ -45,7 +45,7 @@ structure Relation where
   targetName : String
   deriving Repr, BEq
 
--- Шард — вычислительный RutineSet, а не часть хранимых данных.
+-- A shard is a computational RutineSet, not a piece of stored data.
 structure Shard where
   tree : Detonation.RutineSet
   nodeId : Nat
@@ -59,7 +59,7 @@ structure Engine where
   shards : List Shard
   deriving Repr
 
--- Новое значение с новым корнем; запись блоков и публикация не моделируются.
+-- New meaning with new root; block writing and publishing are not modeled.
 def withRoot (entity : Entity) (root : MetadataTree) : Entity :=
   { entity with root := root }
 

@@ -83,6 +83,7 @@ const Region = struct {
 };
 
 pub fn init(options: struct {
+    trust: ?rt.security.Principal = null,
     index: u8,
     count: u8,
     nonce: u128,
@@ -130,13 +131,13 @@ pub fn init(options: struct {
         cache = instance;
         break :blk &cache;
     } else |_| null;
-    try state.open(.{
+    try state.openPinned(.{
         .cache = shared,
         .device = device,
         .base = header_size + protocol_size,
         .size = kv_size,
         .allocator = allocator,
-    });
+    }, options.trust);
     configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
         .index = index,

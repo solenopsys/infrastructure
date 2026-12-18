@@ -1,16 +1,16 @@
 import software.Expansion
 import software.BuddyBlocks
 
-/- Абстрактные сущности Evolution. Источник:
+/-Abstract entities Evolution. Source:
    whitepaper/struct/technology/evolution/{subject,structure}.md -/
 namespace Evolution
 
--- Значения ключей, подписей и хешей здесь условные строки.
+-- The values ​​of keys, signatures and hashes are conditional strings here.
 structure Validator where
   publicKey : String
   deriving Repr
 
--- Учёт прав и расчётов: строки и количества являются условными значениями.
+-- Accounting for rights and settlements: lines and quantities are conditional values.
 structure Ownership where
   subjectKey : String
   resourceId : String
@@ -23,7 +23,7 @@ structure Payment where
   amount : Nat
   deriving Repr
 
--- Тип контракта задаёт состав исполняемого RutineSet.
+-- The contract type specifies the composition of the executable RutineSet.
 structure Contract where
   id : String
   tree : Detonation.RutineSet
@@ -37,7 +37,7 @@ structure Transaction where
   input : BuddyBlocks.Block
   deriving Repr
 
--- Ссылки на результаты образуют предполагаемые зависимости; DAG не проверяется.
+-- Links to results form inferred dependencies; DAG is not checked.
 structure Result where
   transactionId : String
   output : BuddyBlocks.Block

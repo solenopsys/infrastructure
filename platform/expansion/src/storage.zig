@@ -1,4 +1,5 @@
 const std = @import("std");
+const sec = @import("rutineset").security;
 const t = @import("types.zig");
 
 pub const BlockRecord = struct {
@@ -77,6 +78,14 @@ pub const BlockDirectory = struct {
         try self.blocks.put(self.allocator, hash, rec);
     }
 
+    /// Check the received ciphertext before acknowledging a replica.
+    pub fn confirmPage(self: *BlockDirectory, expected: t.BlockHash, page: *const [4096]u8, cluster: t.ClusterNode) !void {
+        const rec = self.blocks.getPtr(expected) orelse return error.BlockNotFound;
+        if (!isPlacementAllowed(rec, &cluster)) return error.PlacementDenied;
+        if (rec.size_bytes != page.len or !std.mem.eql(u8, &expected, &sec.hash(page))) return error.InvalidBlock;
+        try self.confirmReplica(expected, cluster.id);
+    }
+
     pub fn confirmReplica(self: *BlockDirectory, hash: t.BlockHash, cluster_id: t.ClusterId) !void {
         const rec = self.blocks.getPtr(hash) orelse return error.BlockNotFound;
         if (rec.hasReplicaOn(cluster_id)) return;
@@ -102,7 +111,7 @@ pub const BlockDirectory = struct {
 
         for (rec.replicas.items) |r| {
             const node = clusters.get(r.cluster_id) orelse continue;
-            if (node.status == .offline) continue;
+            if (node.status == .offline or !isPlacementAllowed(rec, node)) continue;
             try out_sources.append(self.allocator, .{
                 .cluster_id = node.id,
                 .endpoint = node.endpoint,

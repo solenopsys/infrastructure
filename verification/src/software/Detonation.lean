@@ -1,17 +1,17 @@
 import software.Revolution
 
-/- Минимальная модель кластера. Источник:
+/-Minimal cluster model. Source:
    whitepaper/struct/technology/detonation/{structure,mechanism}.md -/
 namespace Detonation
 
--- Узел — физическая или виртуальная платформа с работающей на ней ОС.
+-- A node is a physical or virtual platform with an OS running on it.
 structure Node where
   id : Nat
   target : HAL.Target
   os : Revolution.OS
   deriving Repr
 
--- Один экземпляр RutineSet размещается целиком на одном узле.
+-- One RutineSet instance resides entirely on one node.
 structure RutineSet where
   id : Nat
   routines : List Revolution.Routine
@@ -28,15 +28,15 @@ structure Cluster where
   placements : List Placement
   deriving Repr
 
--- Абстрактное сопоставление ключа, не криптографическая аутентификация.
+-- Abstract key mapping, not cryptographic authentication.
 def join (cluster : Cluster) (node : Node) (clusterKey : String) : Option Cluster :=
   if clusterKey == cluster.publicKey then
     some { cluster with nodes := cluster.nodes ++ [node] }
   else
     none
 
--- Фиксируем решение о размещении только для существующего узла.
--- Это не запуск рутин и не проверка доступных ресурсов.
+-- We fix the placement decision only for the existing node.
+-- This is not running routines or checking available resources.
 def place (cluster : Cluster) (tree : RutineSet) (nodeId : Nat) : Option Cluster :=
   if cluster.nodes.any (fun node => node.id == nodeId) then
     some { cluster with placements := cluster.placements ++ [⟨tree, nodeId⟩] }

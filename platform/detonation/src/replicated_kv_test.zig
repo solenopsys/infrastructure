@@ -42,6 +42,7 @@ const Harness = struct {
     client: embedded.Client = undefined,
     pool: vsr.message_pool.MessagePool = undefined,
     now: u64 = 0,
+    trust: ?@import("rutineset").security.Principal = null,
     registered: bool = false,
     reply: u64 = 0,
 
@@ -50,12 +51,12 @@ const Harness = struct {
         node.arena = .init(allocator);
         errdefer node.arena.deinit();
         const heap = node.arena.allocator();
-        try node.kv_state.open(.{
+        try node.kv_state.openPinned(.{
             .device = node.disk.device(),
             .base = protocol_size,
             .size = kv_size,
             .allocator = heap,
-        });
+        }, self.trust);
         try node.replica.open(heap, .{
             .storage = .{ .size = protocol_size, .device = .{ .context = &node.disk, .read = Disk.read, .write = Disk.write, .flush = Disk.flush } },
             .format = format,
@@ -148,7 +149,10 @@ fn replied(context: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.
 test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     const harness = try allocator.create(Harness);
     defer allocator.destroy(harness);
-    harness.* = .{};
+    const sec = @import("rutineset").security;
+    const signer = sec.PrivateKey.generate(std.testing.io);
+    const cluster = sec.hash("cluster");
+    harness.* = .{ .trust = .{ .id = cluster, .key = signer.public_key.toBytes() } };
     defer harness.deinit();
     const client_options: embedded.Transport.Options = .{ .context = harness, .send = Harness.send };
     harness.pool = try vsr.message_pool.MessagePool.init(allocator, .client);
@@ -180,6 +184,18 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
         harness.tick();
     }
     try std.testing.expect(harness.registered);
+    const subject = sec.hash("node");
+    const access = sec.hash("access");
+    for ([_]kv.security.Action{ .join, .grant, .revoke, .grant, .update_key, .rotate_key, .leave, .join }, 1..) |action, seq| {
+        const change = kv.security.Change{ .action = action, .sequence = seq, .subject = subject, .value = if (action == .join or action == .update_key) signer.public_key.toBytes() else access, .membership = sec.hash("member") };
+        var packet = try change.packet(cluster, signer);
+        try harness.waitApplied(try harness.request(&packet));
+        for (&harness.nodes) |*n| {
+            const v = try kv.security.version(&n.kv_state);
+            try std.testing.expectEqual(seq, v.sequence);
+            try std.testing.expectEqual(seq >= 2 and seq <= 6 and seq != 3, (try kv.security.active(&n.kv_state, subject, access)) != null);
+        }
+    }
     const first = try harness.put('a');
     try harness.waitApplied(first);
     const docs = @import("service_data.zig");
@@ -207,6 +223,8 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     try harness.start(primary, false);
     try harness.waitApplied(read);
     for (&harness.nodes) |*node| {
+        try std.testing.expectEqual(kv.security.Version{ .sequence = 8, .epoch = 4 }, try kv.security.version(&node.kv_state));
+        try std.testing.expect((try kv.security.member(&node.kv_state, subject)) != null);
         const value = (try node.kv_state.get(allocator, "k")) orelse return error.MissingValue;
         defer allocator.free(value);
         try std.testing.expectEqualStrings("b", value);

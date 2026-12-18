@@ -1,7 +1,7 @@
 import software.Detonation
 import software.Evolution
 
-/- Инфраструктурный узел — кластер с указанной ролью в сети. -/
+/-An infrastructure node is a cluster with a specified role in the network. -/
 namespace Infrastructure
 
 inductive NodeType where
@@ -12,7 +12,7 @@ inductive NodeType where
   deriving Repr, BEq
 
 
--- Цитадель объединяет Expansion и Evolution, сохраняя их раздельные роли.
+-- Citadel combines Expansion and Evolution while maintaining their separate roles.
 structure Citadel where
   expansion : Expansion.Platform
   evolution : Evolution.Ledger

@@ -1,9 +1,9 @@
 import software.Revolution
 
-/- Свойства текущих проверок модели, не доказательство работы MMU или HAL. -/
+/-Properties of current model checks, not proof of operation of MMU or HAL. -/
 namespace SecurityProofs
 
--- Общий Owner не расширяет список сегментов отдельной рутины.
+-- The general Owner does not expand the list of segments of an individual routine.
 theorem shared_owner_does_not_grant_memory
     (owner : Revolution.Owner) (first second : Revolution.Routine) (segment : Nat)
     (_firstBelongs : first ∈ owner.routines)
@@ -13,7 +13,7 @@ theorem shared_owner_does_not_grant_memory
     Revolution.canAccessMemory first segment = false := by
   exact Revolution.no_ungranted_memory first segment notGranted
 
--- Проверка HAL не заявляет возможность, которой нет в профиле адаптера.
+-- The HAL check does not declare a capability that is not in the adapter profile.
 theorem unsupported_hal_operation
     (adapter : HAL.Adapter) (operation : HAL.Operation)
     (notSupported : HAL.requiredCapability operation ∉ adapter.capabilities.available) :

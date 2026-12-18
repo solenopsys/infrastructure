@@ -1,35 +1,35 @@
-/- Абстрактные возможности платформы для Revolution.
-   Источник: whitepaper/struct/technology/revolution/mechanism_hardware.md -/
+/-Abstract platform capabilities for Revolution.
+   Source: whitepaper/struct/technology/revolution/mechanism_hardware.md -/
 namespace Platform
 
--- Семантические возможности, а не конкретные инструкции определённой ISA.
+-- Semantic capabilities rather than specific instructions of a particular ISA.
 inductive Capability where
   | cpu64
-  | privilegeSeparation       -- привилегированный и ограниченный режимы
-  | contextSwitch            -- сохранение и восстановление контекста
-  | virtualMemory            -- таблицы страниц и переключение адресных пространств
-  | pagePermissions          -- права чтения, записи и исполнения, включая NX/XN
+  | privilegeSeparation       -- privileged and restricted modes
+  | contextSwitch            -- saving and restoring context
+  | virtualMemory            -- page tables and address space switching
+  | pagePermissions          -- read, write and execute rights, including NX/XN
   | tlbInvalidation
-  | deviceAccessControl      -- ограничение MMIO и маршрутизации IRQ
-  | interrupts               -- обработка и маскирование прерываний
+  | deviceAccessControl      -- limiting MMIO and IRQ routing
+  | interrupts               -- interrupt processing and masking
   | timer
-  | atomicOperations         -- атомарные load/store, CAS и fetch-add или эквиваленты
-  | memoryOrdering           -- acquire/release и барьеры
+  | atomicOperations         -- atomic load/store, CAS and fetch-add or equivalents
+  | memoryOrdering           -- acquire/release and barriers
   | interProcessorInterrupts
-  | dmaIsolation             -- IOMMU или эквивалентная защита DMA
+  | dmaIsolation             -- IOMMU or equivalent DMA protection
   deriving Repr, BEq, DecidableEq, ReflBEq, LawfulBEq
 
 structure Capabilities where
   available : List Capability
   deriving Repr
 
--- Базовое однопроцессорное исполнение; W^X обеспечивается политикой ОС.
+-- Basic single-processor execution; W^X is enforced by OS policy.
 def baseRequirements : List Capability :=
   [.cpu64, .privilegeSeparation, .contextSwitch, .virtualMemory,
    .pagePermissions, .tlbInvalidation, .deviceAccessControl,
    .interrupts, .timer, .atomicOperations, .memoryOrdering]
 
--- Дополнительные требования зависят от выбранного сценария.
+-- Additional requirements depend on the selected scenario.
 def requirements (multipleCPUs untrustedDMA : Bool) : List Capability :=
   baseRequirements ++
     (if multipleCPUs then [.interProcessorInterrupts] else []) ++
