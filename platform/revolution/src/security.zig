@@ -36,14 +36,38 @@ pub fn verify(pk: PublicKey, msg: []const u8, signature: Signature) bool {
 }
 
 pub const Mode = enum(u8) { cluster = 1, private = 2 };
-/// The public path remains a raw Buddy page. Encrypted pages have a
-/// 64-byte authenticated header, a 16-byte tag and 4016 bytes of data.
+/// Kept by the kernel alongside the block, never prepended to its bytes.
+pub const BlockTag = struct { nonce: [12]u8, tag: [16]u8 };
+
 pub const Protection = struct {
     mode: Mode,
     resource: Identity,
     epoch: u64,
     key: Key,
 
+    fn aad(p: *const Protection, size: usize) [56]u8 {
+        return "BUDSEC2".* ++ [1]u8{@backingInt(p.mode)} ++ p.resource ++ be(p.epoch) ++ be(size);
+    }
+
+    /// The caller holds exclusive ownership of the entire Buddy buffer.
+    pub fn encryptBlock(p: *const Protection, bytes: []u8, nonce: [12]u8) !BlockTag {
+        if (!validSize(bytes.len)) return error.InvalidBlockSize;
+        var tag: [16]u8 = undefined;
+        AE.encrypt(bytes, &tag, bytes, &p.aad(bytes.len), nonce, p.key);
+        return .{ .nonce = nonce, .tag = tag };
+    }
+
+    pub fn decryptBlock(p: *const Protection, bytes: []u8, auth: BlockTag) !void {
+        if (!validSize(bytes.len)) return error.InvalidBlockSize;
+        errdefer crypto.secureZero(u8, bytes);
+        try AE.decrypt(bytes, bytes, auth.tag, &p.aad(bytes.len), auth.nonce, p.key);
+    }
+
+    fn validSize(size: usize) bool {
+        return size >= 4096 and size <= 1024 * 1024 and std.math.isPowerOfTwo(size);
+    }
+
+    // Compatibility with the separate BUDSEC1 page format.
     fn header(p: Protection, nonce: [12]u8) [64]u8 {
         return "BUDSEC1".* ++ [1]u8{@backingInt(p.mode)} ++ p.resource ++ be(p.epoch) ++ nonce ++ [4]u8{ 0, 0, 0, 0 };
     }
@@ -208,6 +232,31 @@ test "authenticated channel, key delivery, replay, removal and owner authorizati
     try t.expect(!access.authorize(owner, client.id, resource, 7, 10, null));
     access.operation = 8;
     try t.expect(!access.authorize(owner, client.id, resource, 8, 10, access.id()));
+}
+
+test "in-place Buddy encryption preserves all nine block sizes" {
+    const t = std.testing;
+    var p = Protection{ .mode = .private, .resource = hash("resource"), .epoch = 3, .key = hash("key") };
+    const buffer = try t.allocator.alloc(u8, 1024 * 1024);
+    defer t.allocator.free(buffer);
+    var size: usize = 4096;
+    while (size <= buffer.len) : (size *= 2) {
+        const block = buffer[0..size];
+        @memset(block, 12);
+        const auth = try p.encryptBlock(block, [4]u8{ 1, 2, 3, 4 } ++ be(size));
+        try t.expect(!std.mem.allEqual(u8, block, 12));
+        try p.decryptBlock(block, auth);
+        try t.expect(std.mem.allEqual(u8, block, 12));
+    }
+    const block = buffer[0..4096];
+    const auth = try p.encryptBlock(block, @splat(2));
+    block[100] ^= 1;
+    try t.expectError(error.AuthenticationFailed, p.decryptBlock(block, auth));
+    try t.expect(std.mem.allEqual(u8, block, 0));
+    const second = try p.encryptBlock(block, @splat(3));
+    p.epoch += 1;
+    try t.expectError(error.AuthenticationFailed, p.decryptBlock(block, second));
+    try t.expectError(error.InvalidBlockSize, p.encryptBlock(block[0..4016], @splat(4)));
 }
 
 test "protected pages commit ciphertext, resource, mode and epoch" {

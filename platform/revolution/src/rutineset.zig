@@ -1,6 +1,8 @@
+pub const buddy_crypto = @import("buddy_crypto.zig");
 pub const security = @import("security.zig");
 test {
     _ = security;
+    _ = buddy_crypto;
 }
 pub const hash_set = @import("hash_set.zig");
 pub const domains = @import("domains.zig");
