@@ -1,0 +1,12 @@
+{
+  "key": "workshop",
+  "sections": [
+    {
+      "id": "sales",
+      "commands": [
+        {"id": "orders", "examples": {"ru": ["покажи заказы"], "en": ["show orders"]}},
+        {"id": "clients", "examples": {"ru": ["открой клиентов"], "en": ["open customers"]}}
+      ]
+    }
+  ]
+}
