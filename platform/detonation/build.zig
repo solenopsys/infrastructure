@@ -203,6 +203,11 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "guest-heap", .module = guest_heap_mod },
                 },
             });
+            const volumes = b.addOptions();
+            const kv_mib = b.option(u32, "kv-mib", "Behemoth volume size in MiB for a new disk") orelse 128;
+            if (kv_mib < 16 or kv_mib > 1024) @panic("kv-mib must be between 16 and 1024");
+            volumes.addOption(u32, "kv_mib", kv_mib);
+            guest.addOptions("volumes", volumes);
             const trust = b.addOptions();
             var bytes: [64]u8 = @splat(0);
             if (pin) |hex| {

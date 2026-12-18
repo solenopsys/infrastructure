@@ -25,7 +25,8 @@ const client_mask: u128 = 0xffff_ff00_0000_0000_0000_0000_0000_00ff;
 const control = 0;
 const header_size = storage.min_block_size;
 const protocol_size = 64 * storage.max_block_size;
-const kv_size = 128 * storage.max_block_size;
+const kv_mib = @import("volumes").kv_mib;
+const kv_size = kv_mib * storage.max_block_size;
 const mosaic_base = header_size + protocol_size + kv_size;
 const legacy_reserve = 16 * storage.max_block_size;
 const data_size = protocol_size + kv_size + legacy_reserve;
@@ -112,6 +113,8 @@ pub fn init(options: struct {
         if (byte != 0) break false;
     } else true;
     reopened = !fresh;
+    const recorded_size = std.mem.readInt(u32, header[12..16], .little);
+    if (!fresh and kv_mib != (if (recorded_size == 0) @as(u32, 128) else recorded_size)) return error.UnexpectedReplicaDisk;
     const recorded_count = if (header[9] == 0) max_replicas else header[9];
     if (!fresh and (!std.mem.eql(u8, header[0..8], disk_magic) or
         header[8] != index or recorded_count != replica_count))
@@ -163,6 +166,7 @@ pub fn init(options: struct {
         @memcpy(header[0..8], disk_magic);
         header[8] = index;
         header[9] = replica_count;
+        std.mem.writeInt(u32, header[12..16], kv_mib, .little);
         try device.write(device.context, 0, &header);
         try device.flush(device.context);
     }

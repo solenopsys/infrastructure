@@ -30,6 +30,18 @@ export function match(row: Row, where: Row) {
 		if (typeof v === "object" && v !== null) {
 			for (const op of Object.keys(v)) {
 				const y = v[op];
+				if (op === "gt") {
+					if (!(x > y)) return false;
+					continue;
+				}
+				if (op === "lt") {
+					if (!(x < y)) return false;
+					continue;
+				}
+				if (op === "startsWith") {
+					if (typeof x !== "string" || !x.startsWith(y)) return false;
+					continue;
+				}
 				if (
 					op === "eq"
 						? x !== y

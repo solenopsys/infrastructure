@@ -240,7 +240,13 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     const create = try docs.packet(&buf, root, query);
     const original_op = try harness.request(create);
     try harness.waitApplied(original_op);
-    const added = try harness.request(&.{ @backingInt(kv.Command.order), 1, 0, 'a', '1' });
+    const rows_root = docs.prefix ++ "test/columns";
+    var rows_buf: [2048]u8 = undefined;
+    var row_arena = std.heap.ArenaAllocator.init(allocator);
+    defer row_arena.deinit();
+    const temp = row_arena.allocator();
+    var update = docs.Query{ .op = .commitRows, .entity = "columns", .key = "0", .schemas = try std.json.parseFromSliceLeaky(std.json.Value, temp, "{\"items\":{\"score\":\"int\"}}", .{}), .value = try std.json.parseFromSliceLeaky(std.json.Value, temp, "{\"r_items_0\":{\"score\":1}}", .{}) };
+    const added = try harness.request(try docs.packet(&rows_buf, rows_root, update));
     try harness.waitApplied(added);
     const primary = harness.nodes[0].replica.replica.primary_index(harness.nodes[0].replica.replica.view);
     harness.stop(primary);
@@ -250,7 +256,9 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     // Retry after losing the original reply and electing another leader.
     const replay = try harness.request(create);
     try harness.waitApplied(replay);
-    const changed = try harness.request(&.{ @backingInt(kv.Command.order), 1, 0, 'z', '2' });
+    update.key = try std.fmt.allocPrint(temp, "{d}", .{added});
+    update.value = try std.json.parseFromSliceLeaky(std.json.Value, temp, "{\"r_items_1\":{\"score\":2}}", .{});
+    const changed = try harness.request(try docs.packet(&rows_buf, rows_root, update));
     try harness.waitApplied(changed);
     const read = try harness.request(&.{ @backingInt(kv.Command.get), 1, 0, 'k' });
     try std.testing.expect(read > second);
@@ -264,8 +272,7 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
         defer allocator.free(value);
         try std.testing.expectEqualStrings("b", value);
     }
-    const db = @import("behemoth");
-    const expected = (try harness.nodes[0].kv_state.catalog()).?.snapshot;
+    const expected = (try harness.nodes[0].kv_state.get(temp, rows_root)).?;
     for (&harness.nodes) |*node| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -275,19 +282,18 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
         var conflict = query;
         conflict.key = "z";
         try std.testing.expectError(error.Conflict, docs.result(&node.kv_state, root, conflict, arena.allocator(), &output));
-        const cat = (try node.kv_state.catalog()).?;
-        try std.testing.expectEqual(expected, cat.snapshot);
-        var page = try db.Orders.listVisible(try cat.view(kv.scope), allocator, .{ .tags = &.{"team"} });
-        defer page.deinit();
-        try std.testing.expectEqual(2, page.total_count);
-        try std.testing.expectEqual(changed, page.items[0].updated_at);
-        try std.testing.expectEqualStrings("z", page.items[0].id);
-        try std.testing.expectEqual(added, page.items[1].updated_at);
+        try std.testing.expectEqualSlices(u8, expected, (try node.kv_state.get(temp, rows_root)).?);
+        try docs.verifyCommit(&node.kv_state, rows_root, changed, temp);
+        output = std.Io.Writer.fixed(&buf);
+        try docs.result(&node.kv_state, rows_root, .{ .op = .readRows, .entity = "columns" }, temp, &output);
+        const records = (try std.json.parseFromSliceLeaky(std.json.Value, temp, output.buffered(), .{})).object.get("records").?.object;
+        try std.testing.expectEqual(1, records.get("r_items_0").?.object.get("score").?.integer);
+        try std.testing.expectEqual(2, records.get("r_items_1").?.object.get("score").?.integer);
     }
     // Open the application from persisted blocks and its published head, with no replica context.
     harness.stop(primary);
     try harness.start(primary, false);
-    try std.testing.expectEqual(expected, (try harness.nodes[primary].kv_state.catalog()).?.snapshot);
+    try std.testing.expectEqualSlices(u8, expected, (try harness.nodes[primary].kv_state.get(temp, rows_root)).?);
     const recovered = (try harness.nodes[primary].kv_state.get(allocator, "k")) orelse return error.MissingValue;
     defer allocator.free(recovered);
     try std.testing.expectEqualStrings("b", recovered);
@@ -342,4 +348,83 @@ test "Buddy preserves opaque blocks byte for byte without crypto metadata" {
     try std.testing.expect(std.mem.allEqual(u8, &result, 7));
     bytes[1024] ^= 1;
     try std.testing.expectError(error.CorruptBlock, store.get(id, &result));
+}
+
+test "service schema validation and native column projection survive reopen" {
+    const tables = @import("service_tables.zig");
+    const db = @import("behemoth");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "[]",
+        "{\"a\":{\"x\":\"unknown\"}}",
+        "{\"a\":{\"document\":\"int\"}}",
+        "{\"a/b\":{}}",
+    }) |invalid| {
+        try std.testing.expectError(error.Invalid, tables.validate(try std.json.parseFromSliceLeaky(std.json.Value, a, invalid, .{})));
+    }
+    var store = db.Store.init(a);
+    var directory = try db.KV.create(&store, .{});
+    const spec = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"items\":{\"x\":\"int\",\"y\":\"text\"}}", .{});
+    const rows = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"r_items_0\":{\"x\":1780000000123,\"y\":\"sample\"}}", .{});
+    try tables.validate(spec);
+    try tables.stage(a, &directory, rows, .column, spec);
+    const ref = (try directory.get(a, "\x00titems")).?;
+    const table = try db.Table.open(&store, ref[0..32].*);
+    const Visitor = struct {
+        fn visit(ctx: ?*anyopaque, _: db.Table.Route, _: u64, values: []const db.Value) db.Error!bool {
+            const ok: *bool = @ptrCast(@alignCast(ctx.?));
+            ok.* = values[0].int == 1780000000123 and std.mem.eql(u8, values[1].text, "sample");
+            return true;
+        }
+    };
+    var ok = false;
+    _ = try table.scan(.{ .select = &.{ 2, 3 } }, &ok, Visitor.visit);
+    try std.testing.expect(ok);
+    const changed = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"items\":{\"x\":\"text\",\"y\":\"text\"}}", .{});
+    try std.testing.expectError(error.Invalid, tables.stage(a, &directory, rows, .column, changed));
+}
+
+test "explicit column creation, atomic append, snapshot reopen and receipt replay" {
+    const docs = @import("service_data.zig");
+    const cols = docs.columns;
+    const db = @import("behemoth");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var store = db.Store.init(allocator);
+    defer store.deinit();
+    var dir = try db.KV.create(&store, .{});
+    const create = docs.Query{ .op = .createColumns, .entity = "series", .key = "1", .schemas = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"series\":{\"n\":\"int\",\"label\":\"text\"}}", .{}) };
+    try create.validate();
+    var write = docs.Query{ .op = .appendColumns, .entity = "series", .key = "1", .operationId = "batch", .value = try std.json.parseFromSliceLeaky(std.json.Value, a, "[[1,\"a\"],[2,\"b\"],[9,\"c\"]]", .{}) };
+    try write.validate();
+    try std.testing.expect(!try cols.apply(a, &dir, write, 1));
+    try std.testing.expect(try cols.apply(a, &dir, create, 2));
+    try std.testing.expect(!try cols.apply(a, &dir, create, 3));
+    const initial = dir.snapshot;
+    var invalid = write;
+    invalid.value = try std.json.parseFromSliceLeaky(std.json.Value, a, "[[1,\"a\"],[2,3]]", .{});
+    try std.testing.expectError(error.Invalid, cols.apply(a, &dir, invalid, 4));
+    try std.testing.expectEqual(initial, dir.snapshot);
+    try std.testing.expect(try cols.apply(a, &dir, write, 5));
+    dir = try db.KV.open(&store, dir.snapshot);
+    try std.testing.expect(!try cols.apply(a, &dir, write, 6));
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try cols.result(a, dir, write, 6, &w);
+    try std.testing.expectEqualStrings("3", w.buffered());
+    try std.testing.expectError(error.Conflict, cols.result(a, dir, invalid, 7, &w));
+    var read = docs.Query{ .op = .scanColumns, .entity = "series", .key = "1", .prefix = "active", .offset = 1, .limit = 1, .value = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"desc\":\"n\",\"rules\":[[\"n\",\"gt\",1]]}", .{}) };
+    w = std.Io.Writer.fixed(&buf);
+    try cols.result(a, dir, read, null, &w);
+    try std.testing.expectEqualStrings("{\"totalCount\":2,\"count\":3,\"sealed\":0,\"groups\":{},\"items\":[{\"n\":2,\"label\":\"b\"}]}", w.buffered());
+    const seal = docs.Query{ .op = .sealColumns, .entity = "series", .key = "1" };
+    try std.testing.expect(try cols.apply(a, &dir, seal, 8));
+    read.prefix = "sealed";
+    read.offset = 0;
+    w = std.Io.Writer.fixed(&buf);
+    try cols.result(a, dir, read, null, &w);
+    try std.testing.expectEqualStrings("{\"totalCount\":2,\"count\":3,\"sealed\":3,\"groups\":{},\"items\":[{\"n\":9,\"label\":\"c\"}]}", w.buffered());
 }

@@ -9,13 +9,20 @@ import {
 } from "./orm";
 export type Handler = (tx: Tx, method: string, args: any[]) => any;
 export type Definition = {
+	handle?: never;
 	layout?: "tables" | "columns" | "kv";
 	block?: boolean;
+	schemas?: Record<
+		string,
+		Record<string, "text" | "int" | "float" | "boolean">
+	>;
 	migrations: Migration[];
 	run: Handler;
 };
-export function dispatch(input: Row, service: Definition) {
+export type QueryService = { handle: (input: Row) => Row };
+export function dispatch(input: Row, service: Definition | QueryService) {
 	try {
+		if (service.handle) return service.handle(input);
 		if (input.phase === "request") {
 			return {
 				state: {
@@ -71,6 +78,7 @@ export function dispatch(input: Row, service: Definition) {
 				op: service.block ? "commitBlock" : "commitRows",
 				entity: service.layout || "tables",
 				key: input.result.head,
+				schemas: service.schemas || null,
 				value: service.block ? db : changes(db, before),
 			},
 		};

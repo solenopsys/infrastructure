@@ -8,10 +8,10 @@ pub const config = @import("config_graph.zig");
 const block_store = @import("block-store");
 const documents = @import("service_data.zig");
 pub const catalog_key = "\x00behemoth/catalog/v1";
-pub const scope = db.Scope{ .tenant = "local", .module = "orders", .store = "main" };
 pub const mosaic_key_prefix = "mosaic/";
 
-pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, order = 6, insert_document = 7, mosaic_group = 8, security = 9 };
+// Retired command 6 remains reserved. Never reinterpret an old journal entry.
+pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, insert_document = 7, mosaic_group = 8, security = 9 };
 
 pub const Volume = @import("behemoth-revolution").Volume;
 
@@ -80,26 +80,6 @@ pub const State = struct {
         return self.volume.head.operation;
     }
 
-    pub fn catalog(self: *State) !?db.Catalog {
-        const bytes = (try self.get(self.volume.allocator, catalog_key)) orelse return null;
-        defer self.volume.allocator.free(bytes);
-        if (bytes.len != 32) return error.BadFormat;
-        return try db.Catalog.fromSnapshot(&self.store, bytes[0..32].*);
-    }
-
-    fn order(self: *State, id: []const u8, status: []const u8, op: u64) !void {
-        const saved = try self.kv.get(self.volume.allocator, catalog_key);
-        defer if (saved) |b| self.volume.allocator.free(b);
-        var cat = if (saved) |b| try db.Catalog.fromSnapshot(&self.store, b[0..32].*) else try db.Catalog.create(&self.store, null);
-        var tx = try cat.begin(scope);
-        defer tx.deinit();
-        if (saved == null) try db.Orders.install(&tx, .{ .shards = 2, .split_keys = &.{"m"} });
-        try db.Orders.putBatch(&tx, &.{.{ .id = id, .status = status, .updated_at = op }});
-        try db.Orders.grantBatch(&tx, &.{.{ .order_id = id, .tag = "team" }});
-        const root = try tx.commit();
-        try self.kv.put(catalog_key, &root);
-    }
-
     fn apply(context: ?*anyopaque, op: u64, payload: []const u8) bool {
         const self: *State = @ptrCast(@alignCast(context.?));
         if (payload.len < 4) return false;
@@ -116,10 +96,6 @@ pub const State = struct {
                 error.OutOfMemory => @panic("document write failed: out of memory"),
                 else => @panic("document write failed"),
             };
-        }
-        if (command == .order) {
-            if (payload.len == end or payload.len - end > 128 or key.len > 256) return false;
-            self.order(key, payload[end..], op) catch @panic("Behemoth catalog write failed");
         }
         if (command == .security) security.apply(self, payload) catch @panic("security state failed");
         if (command == .put) {

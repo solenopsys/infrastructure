@@ -68,6 +68,20 @@ pub const Table = struct {
         return .{ .store = store, .snapshot = snapshot, .state = try State.load(storage, snapshot) };
     }
 
+    /// Names and fields are owned by the caller's temporary arena.
+    pub fn readFields(self: Table, temp: Allocator) Error![]const schema.Field {
+        var file = self.store.fileSession();
+        defer if (file) |*session| session.deinit();
+        const storage = if (file) |*session| session else self.store;
+        const fields = (try schema.load(storage, temp, self.state.definition)).fields;
+        // Field names and variable defaults can borrow a session-owned block.
+        for (fields) |*field| {
+            field.name = try temp.dupe(u8, field.name);
+            if (field.default) |value| field.default = try schema.copyValue(temp, value);
+        }
+        return fields;
+    }
+
     pub fn layout(self: Table) Layout {
         return self.state.layout;
     }

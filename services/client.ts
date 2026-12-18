@@ -35,3 +35,17 @@ export function organic(call: Call) {
 		),
 	);
 }
+
+// Organic sends the group sequentially over one QUIC connection.
+export function organicBatch(requests: Call[]) {
+	return JSON.parse(
+		__host(
+			JSON.stringify({
+				op: "plugin.call",
+				plugin: "nrpc",
+				method: "callBatch",
+				payload: { requests },
+			}),
+		),
+	);
+}

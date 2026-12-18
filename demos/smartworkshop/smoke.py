@@ -6,10 +6,13 @@ import subprocess
 import sys
 import tempfile
 
-from cluster import Path, call, here, prepare_client, root
+from cluster import active, Path, call, here, prepare_client, root
 
 
 def check(profile, directory):
+    if "orders" not in active:
+        raise RuntimeError("Full workshop is inactive. Run verify.py for logs.")
+
     def rpc(*args, **kw):
         return call(directory, profile, *args, **kw)
 

@@ -13,7 +13,7 @@ pub const vm_endpoint = 26;
 pub const db_endpoint = 27;
 const gate = 12;
 const block_id = 52;
-const Status = enum(u32) { ok, not_found, conflict, unavailable, response_too_large, outcome_unknown, script_error };
+const Status = enum(u32) { ok, not_found, conflict, unavailable, response_too_large, outcome_unknown, script_error, invalid_arguments };
 pub const Service = struct {
     vm: vm_mod.Vm = .{},
     store: @import("revolution-abi").storage.BlockStore = undefined,
@@ -78,7 +78,7 @@ pub const Service = struct {
             year.year,                month.month.numeric(),      month.day_index + 1,            day.getHoursIntoDay(),
             day.getMinutesIntoHour(), day.getSecondsIntoMinute(), ns / std.time.ns_per_ms % 1000,
         });
-        std.json.Stringify.value(.{ .phase = "request", .method = name, .args = args, .time = iso, .epochMs = try std.fmt.allocPrint(fixed.allocator(), "{d}", .{ns / std.time.ns_per_ms}) }, .{}, &input) catch return "invalid_arguments";
+        std.json.Stringify.value(.{ .phase = "request", .method = name, .args = args, .time = iso, .epochMs = ns / std.time.ns_per_ms }, .{}, &input) catch return "invalid_arguments";
         self.queries = 0;
         self.serial +%= 1;
         ctx.send(.{ .target = vm_endpoint, .kind = 1, .request_id = self.serial, .block_id = block_id, .length = self.bytes.len, .aux = @intCast(input.end) }) catch return "unavailable";
@@ -170,6 +170,7 @@ pub const Service = struct {
         const block = ctx.block(reply) orelse return error.InvalidConfiguration;
         reply.target = vm_endpoint;
         const status = self.pollDb(&reply, block) catch |err| switch (err) {
+            error.Invalid => Status.invalid_arguments,
             error.NotFound => Status.not_found,
             error.Conflict => Status.conflict,
             error.BlockTooLarge, error.WriteFailed => Status.response_too_large,
@@ -208,7 +209,13 @@ pub const Service = struct {
         try writer.writeAll("{\"phase\":\"result\",\"state\":");
         try std.json.Stringify.value(action.state, .{}, &writer);
         try writer.writeAll(",\"result\":");
-        try data.result(self.state, root, q, a, &writer);
+        if (q.op == .sqlRead or q.op == .sqlWrite) {
+            const dir = try data.open(self.state, root, a) orelse return error.NotFound;
+            try data.sql.result(a, dir, q, self.revision, &writer);
+        } else if (q.columnQuery()) {
+            const dir = try data.open(self.state, root, a) orelse return error.NotFound;
+            try data.columns.result(a, dir, q, self.revision, &writer);
+        } else try data.result(self.state, root, q, a, &writer);
         try writer.writeByte('}');
         @memcpy(block[0..writer.end], writer.buffered());
         m.aux = @intCast(writer.end);

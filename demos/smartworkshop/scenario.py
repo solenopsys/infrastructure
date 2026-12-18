@@ -7,10 +7,13 @@ import os
 import sys
 import tempfile
 
-from cluster import Path, call, deploy, here, prepare_client
+from cluster import active, Path, call, deploy, here, prepare_client
 
 
 def scenario(profile, directory, restart=False):
+    if "orders" not in active:
+        raise RuntimeError("Full workshop is inactive. Run verify.py for logs.")
+
     def rpc(service, method, *args, **kw):
         return call(directory, profile, service, method, *args, **kw)
 
@@ -165,7 +168,7 @@ def scenario(profile, directory, restart=False):
     rpc("orders", "createOrder", dict(item, quantity=5), opts, error="conflict")
 
 
-names = sorted(p.stem for p in here.glob("*.ts") if p.stem not in ("build", "streams"))
+names = active
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         prepare_client(Path(tmp))

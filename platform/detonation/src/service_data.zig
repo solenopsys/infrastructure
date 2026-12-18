@@ -1,13 +1,15 @@
 //! One sharded KV root per (service, entity). The host supplies the service name.
 const std = @import("std");
 const db = @import("behemoth");
+pub const sql = @import("service_sql.zig");
+pub const columns = @import("service_columns.zig");
 const tables = @import("service_tables.zig");
 const kv = @import("replicated_kv.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 pub const prefix = "\x00service/";
 const Filter = struct { field: []const u8, equals: []const u8 = "", contains: []const u8 = "" };
-const Op = enum { insert, get, scan, readRows, commitRows, readBlock, commitBlock };
+pub const Op = enum { sqlRead, sqlWrite, createColumns, appendColumns, sealColumns, scanColumns, insert, get, scan, readRows, commitRows, readBlock, commitBlock };
 pub const Query = struct {
     entity: []const u8,
     op: Op,
@@ -15,17 +17,29 @@ pub const Query = struct {
     prefix: []const u8 = "",
     operationId: []const u8 = "",
     value: std.json.Value = .null,
+    schemas: std.json.Value = .null,
     filter: ?Filter = null,
+    now: i64 = 0,
     offset: u32 = 0,
     limit: u32 = 10,
 
+    pub fn columnQuery(q: Query) bool {
+        return switch (q.op) {
+            .createColumns, .appendColumns, .sealColumns, .scanColumns => true,
+            else => false,
+        };
+    }
+
     pub fn writes(q: Query) bool {
-        return q.op == .insert or q.op == .commitRows or q.op == .commitBlock;
+        return q.op == .sqlWrite or (q.columnQuery() and q.op != .scanColumns) or q.op == .insert or q.op == .commitRows or q.op == .commitBlock;
     }
 
     pub fn validate(q: Query) !void {
         if (!nameValid(q.entity)) return error.Invalid;
+        if (q.op == .sqlRead or q.op == .sqlWrite) return sql.validate(q);
+        if (q.columnQuery()) return columns.validate(q);
         if (q.op == .commitRows) {
+            try tables.validate(q.schemas);
             if (q.value != .object or q.value.object.count() == 0) return error.Invalid;
             for (q.value.object.keys()) |name| if (!nameValid(name)) return error.Invalid;
         }
@@ -58,7 +72,7 @@ pub fn packet(buf: []u8, root: []const u8, q: Query) ![]const u8 {
     if (q.writes()) try std.json.Stringify.value(q, .{}, &w);
     return buf[0 .. 3 + w.end];
 }
-fn open(state: *kv.State, root: []const u8, a: Allocator) !?db.KV {
+pub fn open(state: *kv.State, root: []const u8, a: Allocator) !?db.KV {
     const bytes = (try state.kv.get(a, root)) orelse return null;
     defer a.free(bytes);
     if (bytes.len != 32) return error.BadFormat;
@@ -105,6 +119,14 @@ pub fn apply(state: *kv.State, root: []const u8, payload: []const u8, op: u64) !
         return state.kv.put(try pointerKey(a, root), &pointer);
     }
     var table = (try open(state, root, a)) orelse try db.KV.create(&state.store, .{ .shards = 2, .split_keys = &.{"m"} });
+    if (q.op == .sqlWrite) {
+        if (try sql.apply(a, &table, q, op)) try state.kv.put(root, &table.snapshot);
+        return;
+    }
+    if (q.columnQuery()) {
+        if (try columns.apply(a, &table, q, op)) try state.kv.put(root, &table.snapshot);
+        return;
+    }
     if (q.op == .commitRows) {
         // The VSR apply order decides the winner of two writers on the same head.
         const current = (try table.get(a, head_key)) orelse "0";
@@ -112,7 +134,7 @@ pub fn apply(state: *kv.State, root: []const u8, payload: []const u8, op: u64) !
         const changes = try a.alloc(db.KV.Change, q.value.object.count() + 1);
         changes[0] = .{ .key = head_key, .value = try std.fmt.allocPrint(a, "{d}", .{op}) };
         const native = std.mem.eql(u8, q.entity, "tables") or std.mem.eql(u8, q.entity, "columns");
-        if (native) try tables.stage(a, &table, q.value, if (std.mem.eql(u8, q.entity, "columns")) .column else .row);
+        if (native) try tables.stage(a, &table, q.value, if (std.mem.eql(u8, q.entity, "columns")) .column else .row, q.schemas);
         var n: usize = 1;
         for (q.value.object.keys(), q.value.object.values()) |name, value| {
             if (native and std.mem.startsWith(u8, name, "r_")) continue;
@@ -250,9 +272,9 @@ test "service namespace excludes traversal and internal index keys" {
     try std.testing.expectError(error.Invalid, scope(&buf, "a/b", "c"));
     try std.testing.expectError(error.Invalid, (Query{ .entity = "x", .key = "\x00i", .op = .get }).validate());
     try std.testing.expectError(error.Invalid, (Query{ .entity = "x", .prefix = "\x00r", .op = .scan }).validate());
-    try (Query{ .entity = "datasheets", .prefix = "STM32", .op = .scan }).validate();
-    try std.testing.expect(containsAsciiIgnoreCase("CAP ALUM POLY 180UF", "poly"));
-    try std.testing.expect(!containsAsciiIgnoreCase("CAP ALUM", "stm32"));
+    try (Query{ .entity = "records", .prefix = "abc", .op = .scan }).validate();
+    try std.testing.expect(containsAsciiIgnoreCase("FIRST SECOND THIRD", "second"));
+    try std.testing.expect(!containsAsciiIgnoreCase("FIRST SECOND", "third"));
     try std.testing.expectEqualStrings(prefix ++ "a/b", try scope(&buf, "a", "b"));
 }
 
