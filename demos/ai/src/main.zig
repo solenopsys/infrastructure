@@ -52,12 +52,12 @@ fn verify(image: []align(64) const u8, weights: []align(64) u8, scratch: []align
     const raw: usize = std.mem.readInt(u32, image[80..84], .little);
     if (count > 184 or (size + mib - 1) / mib != count or raw > weights.len or (count + 7) * mib > compressed.len or raw % 4 != 0) return false;
     for (0..count + 7) |i| if (!valid(compressed[i * mib ..][0..mib], index[(i + 36) * 32 ..][0..32])) return false;
-    bpe = @ptrCast(@alignCast(compressed.ptr + count * mib));
     unpack(compressed[0..size], weights[0..raw], scratch) catch |err| {
         hal.print(@errorName(err));
         return false;
     };
     if (!valid(weights[0..raw], image[84..116])) return false;
+    bpe = @ptrCast(@alignCast(compressed.ptr + count * mib));
     engine.init(graph, weights[0..raw], scratch);
     return true;
 }
@@ -392,9 +392,15 @@ test "RutineSet drains invalid frames, returns the IPC block and accepts the nex
     try testing.expectEqual(Engine.node_count, reply.id);
 }
 
-test {
-    _ = Engine;
-    if (@import("test_options").with_model) _ = ModelTests;
+comptime {
+    if (is_test and @import("test_options").with_model) _ = ModelTests;
+}
+
+test "UART headers match guest.py little-endian request and reply layouts" {
+    const request = Request{ .op = @backingInt(Op.add), .len = 256, .context = 0x12345678, .id = 42 };
+    const reply = Reply{ .status = 5, .id = 42, .score = 0.5 };
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 1, 0x78, 0x56, 0x34, 0x12, 42, 0, 0, 0 }, std.mem.asBytes(&request));
+    try testing.expectEqualSlices(u8, &.{ 5, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0x3f }, std.mem.asBytes(&reply));
 }
 
 const ModelTests = struct {
@@ -408,7 +414,7 @@ const ModelTests = struct {
         try reader.interface.readSliceAll(dest);
     }
 
-    fn readImage(dest: []u8) ![]align(64) u8 {
+    fn readImage(dest: []align(64) u8) ![]align(64) u8 {
         var root: [65]u8 = undefined;
         const hex = try std.Io.Dir.cwd().readFile(testing.io, "zig-out/model/root", &root);
         try testing.expectEqualStrings(root_hex ++ "\n", hex);
@@ -425,7 +431,7 @@ const ModelTests = struct {
             try readBlock(index[i * 32 ..][0..32], dest[offset..][0..size]);
             offset += size;
         }
-        return @alignCast(dest[0..offset]);
+        return dest[0..offset];
     }
 
     test "CASE blocks to RutineSet, ONNX reference embedding, routing and drop" {
@@ -479,3 +485,15 @@ const ModelTests = struct {
         try testing.expectEqual(none, missing.id);
     }
 };
+
+test "one Zstandard frame restores four byte lanes and rejects trailing data" {
+    // Single-segment Zstandard frame containing one raw block of eight bytes.
+    const frame = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x20, 8, 0x41, 0, 0, 1, 5, 2, 6, 3, 7, 4, 8 };
+    const scratch = try testing.allocator.alloc(u8, 16 * mib + 2);
+    defer testing.allocator.free(scratch);
+    var raw: [8]u8 = undefined;
+    try unpack(&frame, &raw, scratch);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &raw);
+    try testing.expectError(error.UnexpectedWeightLength, unpack(&frame, raw[0..4], scratch));
+    try testing.expectError(error.UnexpectedWeightLength, unpack(&(frame ++ frame), &raw, scratch));
+}

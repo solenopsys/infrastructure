@@ -494,3 +494,202 @@ pub fn finish(self: *Engine, vector: *[384]f32) Error!void {
     const scale = 1 / @sqrt(sum);
     for (vector, first) |*dst, v| dst.* = v * scale;
 }
+
+const testing = std.testing;
+
+const Fixture = struct {
+    engine: Engine = undefined,
+    scratch: [4096]u8 align(64) = undefined,
+
+    fn init(self: *Fixture) *Engine {
+        self.engine.used = 0;
+        self.engine.scratch = &self.scratch;
+        return &self.engine;
+    }
+
+    fn put(e: *Engine, id: usize, dims: []const usize, comptime T: type, data: []const T) !void {
+        var t = Tensor{ .dtype = if (T == f32) .float else .int, .rank = dims.len };
+        @memcpy(t.d[0..dims.len], dims);
+        try e.allocate(&t);
+        try testing.expectEqual(data.len, t.n);
+        @memcpy(t.data, std.mem.sliceAsBytes(data));
+        e.values[id] = t;
+    }
+
+    fn node(op: Op, inputs: []const u32, out: u32, arg: i32) Node {
+        var n: Node = .{
+            .op = op,
+            .inputs = @intCast(inputs.len),
+            .outputs = 1,
+            .out = out,
+            .in = @splat(0),
+            .attr = @splat(0),
+        };
+        @memcpy(n.in[0..inputs.len], inputs);
+        n.attr[0] = arg;
+        return n;
+    }
+};
+
+test "MatMul handles vector columns and a scalar tail across rows" {
+    var out: [10]f32 = undefined;
+    multiply(&out, &.{ 2, -1, 0, 0, 1, 3 }, &.{
+        1, 2,  3, 4,  5,
+        6, 7,  8, 9,  10,
+        0, -1, 2, -3, 4,
+    }, 2, 3, 5);
+    try testing.expectEqualSlices(f32, &.{ -4, -3, -2, -1, 0, 6, 4, 14, 0, 22 }, &out);
+}
+
+test "Add broadcasts both axes and rejects incompatible trailing dimensions" {
+    var f: Fixture = .{};
+    const e = f.init();
+    try Fixture.put(e, 0, &.{3}, f32, &.{ 1, 2, 3 });
+    try Fixture.put(e, 1, &.{ 2, 1 }, f32, &.{ 10, 20 });
+    try e.execute(&Fixture.node(.Add, &.{ 0, 1 }, 2, 0));
+    try testing.expectEqualSlices(usize, &.{ 2, 3 }, e.values[2].dims());
+    try testing.expectEqualSlices(f32, &.{ 11, 12, 13, 21, 22, 23 }, e.values[2].floats());
+    try Fixture.put(e, 3, &.{2}, f32, &.{ 0, 1 });
+    try testing.expectError(error.InvalidGraph, e.execute(&Fixture.node(.Add, &.{ 2, 3 }, 4, 0)));
+}
+
+test "Softmax subtracts each row maximum and ReduceMean keeps the last dimension" {
+    var f: Fixture = .{};
+    const e = f.init();
+    try Fixture.put(e, 0, &.{ 2, 2 }, f32, &.{ 1000, 1001, -1000, -1000 });
+    try e.execute(&Fixture.node(.Softmax, &.{0}, 1, -1));
+    for (e.values[1].floats(), [_]f32{ 0.26894143, 0.7310586, 0.5, 0.5 }) |actual, expected|
+        try testing.expectApproxEqAbs(expected, actual, 1e-6);
+    try e.execute(&Fixture.node(.ReduceMean, &.{0}, 2, -1));
+    try testing.expectEqualSlices(usize, &.{ 2, 1 }, e.values[2].dims());
+    try testing.expectEqualSlices(f32, &.{ 1000.5, -1000 }, e.values[2].floats());
+}
+
+test "Reshape copies zero dimensions, infers -1 and rejects size changes" {
+    var f: Fixture = .{};
+    const e = f.init();
+    try Fixture.put(e, 0, &.{ 2, 1, 3 }, i64, &.{ 0, 1, 2, 3, 4, 5 });
+    try Fixture.put(e, 1, &.{2}, i64, &.{ 0, -1 });
+    const reshape_node = Fixture.node(.Reshape, &.{ 0, 1 }, 2, 0);
+    try e.execute(&reshape_node);
+    try testing.expectEqualSlices(usize, &.{ 2, 3 }, e.values[2].dims());
+    try testing.expectEqualSlices(i64, e.values[0].ints(), e.values[2].ints());
+    e.values[1].ints()[1] = 4;
+    try testing.expectError(error.InvalidGraph, e.execute(&reshape_node));
+}
+
+test "Split and Concat preserve row boundaries on a negative axis" {
+    var f: Fixture = .{};
+    const e = f.init();
+    try Fixture.put(e, 0, &.{ 2, 3 }, i64, &.{ 0, 1, 2, 3, 4, 5 });
+    try Fixture.put(e, 1, &.{2}, i64, &.{ 1, 2 });
+    var split = Fixture.node(.Split, &.{ 0, 1 }, 2, -1);
+    split.outputs = 2;
+    try e.execute(&split);
+    try testing.expectEqualSlices(i64, &.{ 0, 3 }, e.values[2].ints());
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 4, 5 }, e.values[3].ints());
+    try e.execute(&Fixture.node(.Concat, &.{ 3, 2 }, 4, -1));
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 0, 4, 5, 3 }, e.values[4].ints());
+}
+
+test "compact keeps values needed at the current step and releases dead storage" {
+    var f: Fixture = .{};
+    const e = f.init();
+    e.scratch = f.scratch[0..128];
+    try Fixture.put(e, 0, &.{1}, i64, &.{11});
+    try Fixture.put(e, 1, &.{1}, i64, &.{22});
+    try testing.expectError(error.WorkspaceFull, Fixture.put(e, 2, &.{1}, i64, &.{33}));
+    e.pc = 3;
+    e.last[0] = 2;
+    e.last[1] = 3;
+    e.compact(2);
+    try testing.expectEqual(64, e.used);
+    try Fixture.put(e, 2, &.{1}, i64, &.{33});
+    try testing.expectEqual(22, e.values[1].ints()[0]);
+}
+
+test "finish normalizes only the first token and rejects non-finite or zero vectors" {
+    var f: Fixture = .{};
+    const e = f.init();
+    var rows: [768]f32 = @splat(0);
+    rows[0] = 3;
+    rows[1] = 4;
+    rows[384] = 99;
+    try Fixture.put(e, value_count - 1, &.{ 1, 2, 384 }, f32, &rows);
+    var vector: [384]f32 = undefined;
+    e.pc = node_count - 1;
+    try testing.expectError(error.InvalidOutput, e.finish(&vector));
+    e.pc = node_count;
+    try e.finish(&vector);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), vector[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), vector[1], 1e-6);
+    const data = e.values[value_count - 1].floats();
+    @memset(data[0..384], 0);
+    try testing.expectError(error.InvalidOutput, e.finish(&vector));
+    data[0] = std.math.nan(f32);
+    try testing.expectError(error.InvalidOutput, e.finish(&vector));
+}
+
+test "begin and step execute Gather, MatMul and Softmax one node per call" {
+    var f: Fixture = .{};
+    const e = f.init();
+    var nodes: [node_count]Node = undefined;
+    nodes[0] = Fixture.node(.Gather, &.{ 2, 0 }, 4, 0);
+    nodes[1] = Fixture.node(.MatMul, &.{ 4, 3 }, 5, 0);
+    nodes[2] = Fixture.node(.Softmax, &.{5}, 6, -1);
+    e.nodes = &nodes;
+    @memset(&e.masks, 1);
+    try Fixture.put(e, 2, &.{ 3, 2 }, f32, &.{ 1, 0, 7, 7, 0, 1 });
+    try Fixture.put(e, 3, &.{ 2, 2 }, f32, &.{ 0, 0, 1, 0 });
+    // Keep both initializer matrices outside the region reset by begin().
+    e.scratch = @alignCast(e.scratch[e.used..]);
+    e.begin(&.{ -1, 0 });
+    try testing.expect(!try e.step());
+    try testing.expectEqual(1, e.pc);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 2 }, e.values[4].dims());
+    try testing.expectEqualSlices(f32, &.{ 0, 1, 1, 0 }, e.values[4].floats());
+    try testing.expect(!try e.step());
+    try testing.expectEqual(2, e.pc);
+    try testing.expectEqualSlices(f32, &.{ 1, 0, 0, 0 }, e.values[5].floats());
+    try testing.expect(!try e.step());
+    try testing.expectEqual(3, e.pc);
+    for (e.values[6].floats(), [_]f32{ 0.7310586, 0.26894143, 0.5, 0.5 }) |actual, expected|
+        try testing.expectApproxEqAbs(expected, actual, 1e-6);
+
+    e.begin(&.{3});
+    try testing.expectEqual(0, e.used);
+    try testing.expectEqualSlices(i64, &.{1}, e.values[1].ints());
+    try testing.expectError(error.InvalidGraph, e.step());
+    try testing.expectEqual(0, e.pc);
+}
+
+test "batched MatMul transposes keys and keeps attention heads independent" {
+    var f: Fixture = .{};
+    const e = f.init();
+    try Fixture.put(e, 0, &.{ 1, 2, 1, 2 }, f32, &.{ 1, 2, -1, 3 });
+    try Fixture.put(e, 1, &.{ 1, 2, 3, 2 }, f32, &.{
+        1, 0, 0, 1, 2, 3,
+        2, 1, 3, 0, 1, 2,
+    });
+    var transpose = Fixture.node(.Transpose, &.{1}, 2, 0);
+    transpose.attr[0..4].* = .{ 0, 1, 3, 2 };
+    try e.execute(&transpose);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 2, 3 }, e.values[2].dims());
+    try e.execute(&Fixture.node(.MatMul, &.{ 0, 2 }, 3, 0));
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 1, 3 }, e.values[3].dims());
+    try testing.expectEqualSlices(f32, &.{ 1, 2, 8, 1, -3, 5 }, e.values[3].floats());
+    try testing.expectError(error.InvalidGraph, e.execute(&Fixture.node(.MatMul, &.{ 0, 1 }, 4, 0)));
+}
+
+test "IsNaN and Where replace only masked values with a broadcast scalar" {
+    var f: Fixture = .{};
+    const e = f.init();
+    try Fixture.put(e, 0, &.{ 2, 2 }, f32, &.{ -1, std.math.nan(f32), 3, 0 });
+    try Fixture.put(e, 1, &.{}, f32, &.{42});
+    try e.execute(&Fixture.node(.IsNaN, &.{0}, 2, 0));
+    try testing.expectEqual(Type.boolean, e.values[2].dtype);
+    try testing.expectEqualSlices(i64, &.{ 0, 1, 0, 0 }, e.values[2].ints());
+    try e.execute(&Fixture.node(.Where, &.{ 2, 1, 0 }, 3, 0));
+    try testing.expectEqual(Type.float, e.values[3].dtype);
+    try testing.expectEqualSlices(f32, &.{ -1, 42, 3, 0 }, e.values[3].floats());
+}
