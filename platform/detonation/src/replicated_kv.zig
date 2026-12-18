@@ -21,6 +21,7 @@ pub const State = struct {
     store: db.Store,
     kv: db.KV,
     required: u64 = 0,
+    service_blocks: ?@import("revolution-abi").storage.BlockStore = null,
 
     pub fn open(self: *State, volume: Volume) !void {
         return self.openPinned(volume, null);

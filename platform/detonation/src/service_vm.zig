@@ -5,9 +5,9 @@ const BlockStore = @import("revolution-abi").storage.BlockStore;
 pub const Descriptor = struct { hash: []const u8, length: usize };
 pub const Vm = struct {
     program: z.vm.FunctionBytecode = undefined,
-    memory: [256 * 1024]u8 align(16) = undefined,
-    scratch: [1024 * 1024]u8 align(16) = undefined,
-    block: blocks.Block = undefined,
+    memory: [1024 * 1024]u8 align(16) = undefined,
+    scratch: [2048 * 1024]u8 align(16) = undefined,
+    block: [128 * 1024]u8 = undefined,
 
     cached: ?blocks.Hash = null,
     length: usize = 0,
@@ -20,8 +20,18 @@ pub const Vm = struct {
         _ = try std.fmt.hexToBytes(&hash, desc.hash);
         if (self.cached) |old| if (std.mem.eql(u8, &hash, &old) and self.length == desc.length) return;
         self.cached = null;
-        try store.get(store.context, hash, &self.block);
-        if (!std.mem.eql(u8, &hash, &blocks.digest(&self.block))) return error.BadHash;
+        // Artifact publication rounds up to the smallest Buddy allocation class.
+        const size = std.math.ceilPowerOfTwoAssert(usize, @max(4096, desc.length));
+        const bytes = self.block[0..size];
+        if (size == 4096) {
+            try store.get(store.context, hash, self.block[0..4096]);
+        } else {
+            const get = store.get_var orelse return error.InvalidArtifact;
+            try get(store.context, hash, bytes);
+        }
+        var digest: blocks.Hash = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        if (!std.mem.eql(u8, &hash, &digest)) return error.BadHash;
         var fixed = std.heap.FixedBufferAllocator.init(&self.memory);
         self.program = try z.artifact.load(fixed.allocator(), self.block[0..desc.length]);
         self.cached = hash;

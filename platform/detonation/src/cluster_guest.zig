@@ -137,6 +137,7 @@ pub fn init(options: struct {
         .size = kv_size,
         .allocator = allocator,
     }, if (pinned) .{ .id = trust.bytes[0..32].*, .key = trust.bytes[32..].* } else null);
+    state.service_blocks = options.blocks;
     configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
         .index = index,
@@ -678,7 +679,7 @@ pub fn jobRequest(id: u64, method: []const u8, body: []const u8, now: u64, write
 }
 
 pub const script_service = @import("script_service.zig");
-pub var script: script_service.Service = .{ .state = &state, .submit = submitScript, .clock = &clock_ns };
+pub var script: script_service.Service = .{ .state = &state, .submit = submitScript, .clock = &clock_ns, .epoch = &wall_ns };
 
 pub fn installScripts(ctx: rt.Context) !void {
     script.store = mosaic.store;

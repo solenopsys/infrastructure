@@ -1,12 +1,13 @@
 //! One sharded KV root per (service, entity). The host supplies the service name.
 const std = @import("std");
 const db = @import("behemoth");
+const tables = @import("service_tables.zig");
 const kv = @import("replicated_kv.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 pub const prefix = "\x00service/";
 const Filter = struct { field: []const u8, equals: []const u8 = "", contains: []const u8 = "" };
-const Op = enum { insert, get, scan };
+const Op = enum { insert, get, scan, readRows, commitRows, readBlock, commitBlock };
 pub const Query = struct {
     entity: []const u8,
     op: Op,
@@ -18,9 +19,17 @@ pub const Query = struct {
     offset: u32 = 0,
     limit: u32 = 10,
 
+    pub fn writes(q: Query) bool {
+        return q.op == .insert or q.op == .commitRows or q.op == .commitBlock;
+    }
+
     pub fn validate(q: Query) !void {
         if (!nameValid(q.entity)) return error.Invalid;
-        if (q.op != .scan and (q.key.len == 0 or q.key.len > 128 or q.key[0] == 0)) return error.Invalid;
+        if (q.op == .commitRows) {
+            if (q.value != .object or q.value.object.count() == 0) return error.Invalid;
+            for (q.value.object.keys()) |name| if (!nameValid(name)) return error.Invalid;
+        }
+        if (q.op != .readBlock and q.op != .readRows and q.op != .scan and (q.key.len == 0 or q.key.len > 128 or q.key[0] == 0)) return error.Invalid;
         if (q.prefix.len > 128 or (q.prefix.len != 0 and q.prefix[0] == 0)) return error.Invalid;
         if (q.op == .insert and (q.operationId.len == 0 or q.operationId.len > 128 or q.value != .object)) return error.Invalid;
         if (q.limit > 100 or q.offset > 1000000) return error.Invalid;
@@ -36,12 +45,17 @@ pub fn scope(buf: []u8, service: []const u8, entity: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, prefix ++ "{s}/{s}", .{ service, entity });
 }
 pub fn packet(buf: []u8, root: []const u8, q: Query) ![]const u8 {
-    const cmd: kv.Command = if (q.op == .insert) .insert_document else .get;
+    const cmd: kv.Command = if (q.writes()) .insert_document else .get;
     buf[0] = @backingInt(cmd);
     std.mem.writeInt(u16, buf[1..3], @intCast(root.len), .little);
     var w = Writer.fixed(buf[3..]);
     try w.writeAll(root);
-    if (q.op == .insert) try std.json.Stringify.value(q, .{}, &w);
+    if (q.op == .commitBlock) {
+        var bytes: [4096]u8 = undefined;
+        var bounded = Writer.fixed(&bytes);
+        try std.json.Stringify.value(q.value, .{}, &bounded);
+    }
+    if (q.writes()) try std.json.Stringify.value(q, .{}, &w);
     return buf[0 .. 3 + w.end];
 }
 fn open(state: *kv.State, root: []const u8, a: Allocator) !?db.KV {
@@ -58,14 +72,60 @@ fn hash(bytes: []const u8) [32]u8 {
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     return digest;
 }
+// Small document services share the replicated head registry. Only the
+// VSR revision and SHA-256 live in the registry. Each replica persists
+// the identical padded JSON block before publishing the new head.
+fn pointerKey(a: Allocator, root: []const u8) ![]const u8 {
+    return std.mem.concat(a, u8, &.{ root, "/block" });
+}
+pub fn blockHead(state: *kv.State, root: []const u8, a: Allocator) !u64 {
+    const pointer = (try state.kv.get(a, try pointerKey(a, root))) orelse return 0;
+    if (pointer.len != 40) return error.BadFormat;
+    return std.mem.readInt(u64, pointer[0..8], .little);
+}
 pub fn apply(state: *kv.State, root: []const u8, payload: []const u8, op: u64) !void {
     var arena = std.heap.ArenaAllocator.init(state.volume.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const q = try std.json.parseFromSliceLeaky(Query, a, payload, .{});
     try q.validate();
-    if (q.op != .insert or !std.mem.startsWith(u8, root, prefix)) return error.Invalid;
+    if (!q.writes() or !std.mem.startsWith(u8, root, prefix)) return error.Invalid;
+    if (q.op == .commitBlock) {
+        const expected = std.fmt.parseInt(u64, q.key, 10) catch return error.Invalid;
+        if (try blockHead(state, root, a) != expected) return;
+        const store = state.service_blocks orelse return error.Invalid;
+        var bytes: [4096]u8 = @splat(0);
+        var w = Writer.fixed(&bytes);
+        std.json.Stringify.value(q.value, .{}, &w) catch return error.Invalid;
+        const digest = hash(&bytes);
+        try store.put(store.context, digest, &bytes);
+        var pointer: [40]u8 = undefined;
+        std.mem.writeInt(u64, pointer[0..8], op, .little);
+        pointer[8..].* = digest;
+        return state.kv.put(try pointerKey(a, root), &pointer);
+    }
     var table = (try open(state, root, a)) orelse try db.KV.create(&state.store, .{ .shards = 2, .split_keys = &.{"m"} });
+    if (q.op == .commitRows) {
+        // The VSR apply order decides the winner of two writers on the same head.
+        const current = (try table.get(a, head_key)) orelse "0";
+        if (!std.mem.eql(u8, current, q.key)) return;
+        const changes = try a.alloc(db.KV.Change, q.value.object.count() + 1);
+        changes[0] = .{ .key = head_key, .value = try std.fmt.allocPrint(a, "{d}", .{op}) };
+        const native = std.mem.eql(u8, q.entity, "tables") or std.mem.eql(u8, q.entity, "columns");
+        if (native) try tables.stage(a, &table, q.value, if (std.mem.eql(u8, q.entity, "columns")) .column else .row);
+        var n: usize = 1;
+        for (q.value.object.keys(), q.value.object.values()) |name, value| {
+            if (native and std.mem.startsWith(u8, name, "r_")) continue;
+            changes[n] = .{
+                .key = try std.mem.concat(a, u8, &.{ row_prefix, name }),
+                .value = if (value == .null) null else try std.json.Stringify.valueAlloc(a, value, .{}),
+            };
+            n += 1;
+        }
+        try table.applyBatch(changes[0..n]);
+        try state.kv.put(root, &table.snapshot);
+        return;
+    }
     const receipt = try receiptKey(a, q);
     if (try table.get(a, receipt) != null or try table.get(a, q.key) != null) return;
     var record: [40]u8 = undefined;
@@ -120,8 +180,55 @@ const Scan = struct {
         return true;
     }
 };
+const head_key = "\x00h";
+const row_prefix = "\x00d";
+const Rows = struct {
+    out: *Writer,
+    first: bool = true,
+
+    fn visit(raw: ?*anyopaque, _: db.KV.Route, key: []const u8, value: []const u8) db.Error!bool {
+        const self: *Rows = @ptrCast(@alignCast(raw.?));
+        if (!self.first) self.out.writeByte(',') catch return error.BlockTooLarge;
+        self.first = false;
+        self.out.print("\"{s}\":{s}", .{ key[row_prefix.len..], value }) catch return error.BlockTooLarge;
+        return true;
+    }
+};
+
+pub fn verifyCommit(state: *kv.State, root: []const u8, op: u64, a: Allocator) !void {
+    const table = (try open(state, root, a)) orelse return error.Conflict;
+    const current = (try table.get(a, head_key)) orelse return error.Conflict;
+    if ((try std.fmt.parseInt(u64, current, 10)) != op) return error.Conflict;
+}
+
 pub fn result(state: *kv.State, root: []const u8, q: Query, a: Allocator, w: *Writer) !void {
+    if (q.op == .commitBlock) return w.writeAll("true");
+    if (q.op == .readBlock) {
+        const head = try blockHead(state, root, a);
+        try w.print("{{\"head\":\"{d}\",\"snapshot\":", .{head});
+        if (head == 0) return w.writeAll("null}");
+        const pointer = (try state.kv.get(a, try pointerKey(a, root))).?;
+        const store = state.service_blocks orelse return error.Invalid;
+        var bytes: [4096]u8 = undefined;
+        const digest = pointer[8..40].*;
+        try store.get(store.context, digest, &bytes);
+        if (!std.mem.eql(u8, &hash(&bytes), &digest)) return error.BadFormat;
+        try w.writeAll(std.mem.trimEnd(u8, &bytes, "\x00"));
+        return w.writeByte('}');
+    }
     const table = try open(state, root, a);
+    if (q.op == .readRows) {
+        const current = if (table) |t| (try t.get(a, head_key)) orelse "0" else "0";
+        try w.print("{{\"head\":\"{s}\",\"records\":{{", .{current});
+        var rows = Rows{ .out = w };
+        if (table) |t| {
+            _ = try t.scan(.{ .keys = .{ .prefix = row_prefix } }, &rows, Rows.visit);
+            try tables.read(t, w, rows.first);
+        }
+        try w.writeAll("}}");
+        return;
+    }
+    if (q.op == .commitRows) return w.writeAll("true");
     if (q.op == .scan) {
         var scan = Scan{ .w = w, .query = q };
         try w.writeAll("{\"items\":[");
@@ -147,4 +254,35 @@ test "service namespace excludes traversal and internal index keys" {
     try std.testing.expect(containsAsciiIgnoreCase("CAP ALUM POLY 180UF", "poly"));
     try std.testing.expect(!containsAsciiIgnoreCase("CAP ALUM", "stm32"));
     try std.testing.expectEqualStrings(prefix ++ "a/b", try scope(&buf, "a", "b"));
+}
+
+test "service records commit once per head across KV, row and column layouts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state: kv.State = undefined;
+    state.volume.allocator = a;
+    state.store = db.Store.init(a);
+    state.kv = try db.KV.create(&state.store, .{});
+    for ([_][]const u8{ "kv", "tables", "columns" }) |name| {
+        var path: [160]u8 = undefined;
+        const root = try scope(&path, "example", name);
+        var query = Query{ .entity = name, .op = .commitRows, .key = "0", .value = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"header\":{},\"r_hot_0\":{\"id\":\"a\",\"ts\":9,\"value\":2}}", .{}) };
+        var bytes: [4096]u8 = undefined;
+        const message = try packet(&bytes, root, query);
+        try apply(&state, root, message[3 + root.len ..], 7);
+        try apply(&state, root, message[3 + root.len ..], 8);
+        try verifyCommit(&state, root, 7, a);
+        try std.testing.expectError(error.Conflict, verifyCommit(&state, root, 8, a));
+        var out = Writer.fixed(&bytes);
+        try result(&state, root, .{ .entity = name, .op = .readRows }, a, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"r_hot_0\":{\"id\":\"a\"") != null);
+        query.key = "7";
+        query.value = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"r_hot_0\":null}", .{});
+        const deletion = try packet(&bytes, root, query);
+        try apply(&state, root, deletion[3 + root.len ..], 9);
+        out = Writer.fixed(&bytes);
+        try result(&state, root, .{ .entity = name, .op = .readRows }, a, &out);
+        try std.testing.expectEqualStrings("{\"head\":\"9\",\"records\":{\"header\":{}}}", out.buffered());
+    }
 }

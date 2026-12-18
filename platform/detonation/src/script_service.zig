@@ -24,6 +24,7 @@ pub const Service = struct {
     state: *kv.State,
     submit: *const fn (u32, []const u8) bool,
     clock: *const u64,
+    epoch: *const u64 = &0,
     // Gates currently allows one active stream. The block moves through all
     // three endpoints. Only its current owner may read or write the contents.
     bytes: [ipc_block_bytes]u8 = undefined,
@@ -67,7 +68,17 @@ pub const Service = struct {
         const args = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), body, .{}) catch return "invalid_arguments";
         if (args != .array) return "invalid_arguments";
         var input = Writer.fixed(&self.bytes);
-        std.json.Stringify.value(.{ .phase = "request", .method = name, .args = args }, .{}, &input) catch return "invalid_arguments";
+        const ns = self.epoch.* +| self.clock.*;
+        const epoch = std.time.epoch.EpochSeconds{ .secs = ns / std.time.ns_per_s };
+        const year = epoch.getEpochDay().calculateYearDay();
+        const month = year.calculateMonthDay();
+        const day = epoch.getDaySeconds();
+        var stamp: [32]u8 = undefined;
+        const iso = try std.fmt.bufPrint(&stamp, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+            year.year,                month.month.numeric(),      month.day_index + 1,            day.getHoursIntoDay(),
+            day.getMinutesIntoHour(), day.getSecondsIntoMinute(), ns / std.time.ns_per_ms % 1000,
+        });
+        std.json.Stringify.value(.{ .phase = "request", .method = name, .args = args, .time = iso, .epochMs = try std.fmt.allocPrint(fixed.allocator(), "{d}", .{ns / std.time.ns_per_ms}) }, .{}, &input) catch return "invalid_arguments";
         self.queries = 0;
         self.serial +%= 1;
         ctx.send(.{ .target = vm_endpoint, .kind = 1, .request_id = self.serial, .block_id = block_id, .length = self.bytes.len, .aux = @intCast(input.end) }) catch return "unavailable";
@@ -161,7 +172,7 @@ pub const Service = struct {
         const status = self.pollDb(&reply, block) catch |err| switch (err) {
             error.NotFound => Status.not_found,
             error.Conflict => Status.conflict,
-            error.WriteFailed => Status.response_too_large,
+            error.BlockTooLarge, error.WriteFailed => Status.response_too_large,
             else => Status.unavailable,
         };
         reply.status = @backingInt(status orelse return);
@@ -176,12 +187,12 @@ pub const Service = struct {
         const action = try std.json.parseFromSliceLeaky(Action, a, block[0..m.aux], .{});
         const q = action.query orelse return error.Invalid;
         try q.validate();
-        if (self.clock.* >= self.deadline) return if (self.submitted and q.op == .insert) .outcome_unknown else .unavailable;
+        if (self.clock.* >= self.deadline) return if (self.submitted and q.writes()) .outcome_unknown else .unavailable;
         var root_buf: [160]u8 = undefined;
         const root = try data.scope(&root_buf, self.service[0..self.service_len], q.entity);
         // Read-only queries (.get / .scan) read directly from the locally committed
         // Behemoth snapshot instead of paying a full 3-node VSR write round-trip.
-        if (q.op == .insert) {
+        if (q.writes()) {
             if (!self.submitted) {
                 var packet: [4608]u8 = undefined;
                 self.submitted = self.submit(m.request_id, try data.packet(&packet, root, q));
@@ -190,6 +201,8 @@ pub const Service = struct {
             const op = self.revision.?;
             if (op == 0) return .unavailable;
             if (self.state.operation() < op) return null;
+            if (q.op == .commitRows) try data.verifyCommit(self.state, root, op, a);
+            if (q.op == .commitBlock and try data.blockHead(self.state, root, a) != op) return .conflict;
         }
         var writer = Writer.fixed(&self.work);
         try writer.writeAll("{\"phase\":\"result\",\"state\":");

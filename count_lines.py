@@ -7,24 +7,18 @@ import argparse
 from pathlib import Path
 
 
-SOURCE_SUFFIXES = {
-    ".c", ".cc", ".cpp", ".cs", ".css", ".go", ".h", ".hpp", ".html",
-    ".java", ".js", ".json", ".jsx", ".lean", ".lua", ".php",
-    ".py", ".rb", ".rs", ".sh", ".sql", ".swift", ".toml", ".ts",
-    ".tsx", ".xml", ".yaml", ".yml", ".zig",
-}
+SOURCE_SUFFIXES = {".zig"}
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", ".zig-cache", "zig-cache", "zig-out",
-    "node_modules", "__pycache__", "target", "build", "dist",
+    "zig-pkg", "node_modules", "__pycache__", "target", "build", "dist",
 }
+MAX_DEPTH = 3
 
 
 def format_count(value: int) -> str:
     """Format counts with k/M suffixes (for example, 10k)."""
-    if value < 1_000:
-        return str(value)
     if value < 1_000_000:
-        return f"{value / 1_000:.0f}k"
+        return f"{value / 1_000:.1f}k"
     return f"{value / 1_000_000:.1f}M"
 
 
@@ -65,15 +59,17 @@ def main() -> None:
     print(f"{root.name or root}: {format_count(totals[root])}")
     children: dict[Path, list[Path]] = {}
     for directory in directories:
-        if directory != root:
+        if directory != root and totals[directory] >= 100:
             children.setdefault(directory.parent, []).append(directory)
 
-    def print_tree(parent: Path, prefix: str = "") -> None:
+    def print_tree(parent: Path, prefix: str = "", depth: int = 2) -> None:
+        if depth > MAX_DEPTH:
+            return
         siblings = sorted(children.get(parent, []), key=lambda p: p.name.lower())
         for index, directory in enumerate(siblings):
             last = index == len(siblings) - 1
             print(f"{prefix}{'└── ' if last else '├── '}{directory.name}: {format_count(totals[directory])}")
-            print_tree(directory, prefix + ("    " if last else "│   "))
+            print_tree(directory, prefix + ("    " if last else "│   "), depth + 1)
 
     print_tree(root)
 

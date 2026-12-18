@@ -204,7 +204,7 @@ const Builder = struct {
 
     fn build(self: *Builder, value: std.json.Value, depth: usize) !Hash {
         self.value_count += 1;
-        if (depth >= 32 or self.value_count > 128) return error.ConfigurationTooComplex;
+        if (depth >= 32 or self.value_count > 512) return error.ConfigurationTooComplex;
         var bytes: std.ArrayList(u8) = .empty;
         const a = self.allocator;
         switch (value) {
@@ -341,3 +341,17 @@ pub const Object = struct {
         return std.fmt.parseInt(u64, bytes[1..], 10) catch error.InvalidConfiguration;
     }
 };
+
+test "settings allow at least 43 service descriptors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var services: std.json.Value = .{ .object = .{} };
+    for (0..43) |i| {
+        const name = try std.fmt.allocPrint(a, "service-{d}", .{i});
+        const value = try parseJson(a, "{\"hash\":\"demo\",\"length\":8192}");
+        try services.object.put(a, name, value);
+    }
+    var builder: Builder = .{ .allocator = a };
+    _ = try builder.build(services, 0);
+}
