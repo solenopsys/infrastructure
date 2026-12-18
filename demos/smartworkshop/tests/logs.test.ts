@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { dispatch } from "../../../services/nrpc";
-import { service } from "../logs";
+import { service } from "../modules/analytics/logs/service";
 
 const now = 1780000000123;
 const entry = { level: 2, code: 0, source: "machine", message: "work started" };

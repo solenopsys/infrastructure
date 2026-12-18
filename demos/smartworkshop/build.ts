@@ -1,5 +1,4 @@
-import { compileSql } from "../../services/sql-compiler";
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
 import { generateClient } from "../../services/generator";
 
 import { execFileSync } from "node:child_process";
@@ -11,17 +10,19 @@ const active: string[] = JSON.parse(
 );
 if (!Array.isArray(active) || new Set(active).size !== active.length)
 	throw Error("Expected an array of unique service names");
-const schemas = new Map<string, ReturnType<typeof compileSql>>();
+function modulePath(name: string) {
+	const matches = readdirSync(resolve(dir, "modules")).filter((group) => existsSync(resolve(dir, "modules", group, name, "service.ts")));
+	if (matches.length !== 1) throw Error("Invalid or ambiguous service: " + name);
+	return "modules/" + matches[0] + "/" + name;
+}
 for (const name of active) {
 	if (
 		typeof name !== "string" ||
 		!/^[a-z]+$/.test(name) ||
-		!existsSync(resolve(dir, name + ".ts")) ||
-		!existsSync(resolve(dir, "commands", name + ".ts"))
+		!existsSync(resolve(dir, modulePath(name), "service.ts")) ||
+		!existsSync(resolve(dir, modulePath(name), "command.ts"))
 	)
 		throw Error("Invalid service or missing entrypoint: " + name);
-	const ddl = resolve(dir, name + ".sql");
-	if (existsSync(ddl)) schemas.set(name, compileSql(readFileSync(ddl, "utf8")));
 }
 if (process.argv[2] === "validate" || process.argv[2] === "plan") {
 	if (process.argv[2] === "plan")
@@ -29,10 +30,9 @@ if (process.argv[2] === "validate" || process.argv[2] === "plan") {
 			JSON.stringify(
 				active.map((name) => ({
 					service: name,
-					source: name + ".ts",
-					command: "commands/" + name + ".ts",
+					source: modulePath(name) + "/service.ts",
+					command: modulePath(name) + "/command.ts",
 					transport: "Organic NRPC/WT",
-					sql: schemas.has(name) ? name + ".sql" : undefined,
 				})),
 				null,
 				2,
@@ -54,16 +54,7 @@ for (const name of names.length ? names : active) {
 		output,
 		name,
 	);
-	const plans = schemas.get(name);
-	if (plans) {
-		writeFileSync(
-			resolve(output, name + ".plans.ts"),
-			"export const plans=JSON.parse(" +
-				JSON.stringify(JSON.stringify(plans)) +
-				")\n",
-		);
-	}
-	await compile(name, name);
+	await compile(name, modulePath(name) + "/service");
 	await command(name);
 	artifacts["demo/" + name] = {};
 }
@@ -96,7 +87,7 @@ print(JSON.stringify(dispatch(JSON.parse(__host("")),service)))`,
 }
 async function command(name: string) {
 	const bundle = await Bun.build({
-		entrypoints: [resolve(dir, "commands/" + name + ".ts")],
+		entrypoints: [resolve(dir, modulePath(name) + "/command.ts")],
 		target: "browser",
 		format: "esm",
 	});

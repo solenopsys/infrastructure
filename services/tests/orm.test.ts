@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { dispatch, type Definition } from "../nrpc";
 import { restore, type Row } from "../orm";
-import { service } from "../../demos/smartworkshop/orders";
+import { service } from "../../demos/smartworkshop/modules/business/orders";
 
 function evaluate(
 	def: Definition,

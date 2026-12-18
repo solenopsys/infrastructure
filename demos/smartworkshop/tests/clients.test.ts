@@ -1,14 +1,11 @@
 import { expect, test } from "bun:test";
-import { compileSql } from "../../../services/sql-compiler";
 import { dispatch } from "../../../services/nrpc";
-import { service } from "../clients";
-import { readFileSync } from "node:fs";
+import { service } from "../modules/business/clients/service";
 
-const ddl = readFileSync(import.meta.dir + "/../clients.sql", "utf8");
 function query(method: string, ...args: any[]) {
 	return dispatch({ phase: "request", method, args }, service);
 }
-test("SQL migration declares primary and covering secondary keys and cascading references", () => {
+test("Object migration declares primary and covering secondary keys and cascading references", () => {
 	const schema = query("migrate").query.value.plan;
 	expect(schema.kind).toBe("create");
 	expect(schema.tables[0].fields).toEqual(["id", "name"]);
@@ -17,13 +14,9 @@ test("SQL migration declares primary and covering secondary keys and cascading r
 		parent: "clients",
 	});
 	expect(schema.tables[1].indexes[0].fields).toEqual(["clientId", "id"]);
-	expect(() =>
-		compileSql(ddl.replace("clients(id)", "clients(name)")),
-	).toThrow();
-	expect(() => compileSql(ddl.replace("SET name", "SET unknown"))).toThrow();
-	expect(() => compileSql(ddl + "DROP TABLE clients;")).toThrow();
+
 });
-test("SQL binds values separately and rejects malformed input", () => {
+test("Object queries bind values separately and rejects malformed input", () => {
 	const name = "O'Neil; SELECT * FROM contacts";
 	const stmt = query("createClient", { id: " a ", name }).query;
 	expect(stmt.value.rows).toEqual([["a", name]]);
