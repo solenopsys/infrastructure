@@ -8,7 +8,8 @@ pub const core_count: u8 = 1;
 fn out8(port: u16, value: u8) void {
     asm volatile ("outb %al, %dx"
         :
-        : [port] "{dx}" (port), [value] "{al}" (value),
+        : [port] "{dx}" (port),
+          [value] "{al}" (value),
     );
 }
 
@@ -27,8 +28,12 @@ fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
     var ecx: u32 = undefined;
     var edx: u32 = undefined;
     asm volatile ("cpuid"
-        : [eax] "={eax}" (eax), [ebx] "={ebx}" (ebx), [ecx] "={ecx}" (ecx), [edx] "={edx}" (edx),
-        : [leaf] "{eax}" (leaf), [subleaf] "{ecx}" (subleaf),
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [leaf] "{eax}" (leaf),
+          [subleaf] "{ecx}" (subleaf),
     );
     return .{ eax, ebx, ecx, edx };
 }
@@ -37,7 +42,8 @@ pub fn readCounter() u64 {
     var low: u32 = undefined;
     var high: u32 = undefined;
     asm volatile ("lfence\nrdtsc"
-        : [low] "={eax}" (low), [high] "={edx}" (high),
+        : [low] "={eax}" (low),
+          [high] "={edx}" (high),
         :
         : .{ .memory = true });
     return (@as(u64, high) << 32) | low;
@@ -255,4 +261,22 @@ test "IdtGate encodes 64-bit interrupt gate fields cleanly" {
     try std.testing.expectEqual(@as(u16, 0x08), gate.selector);
     try std.testing.expectEqual(@as(u4, 0xE), gate.gate_type);
     try std.testing.expectEqual(@as(u1, 1), gate.present);
+}
+
+/// Check guest-visible features and enabled XMM/YMM state independently.
+pub fn cryptoFeatures(comptime Features: type) Features {
+    const max = cpuid(0, 0)[0];
+    if (max < 1) return .{};
+    const ecx = cpuid(1, 0)[2];
+    const avx = (1 << 26) | (1 << 27) | (1 << 28);
+    if (ecx & avx != avx) return .{};
+    const xcr0 = asm volatile ("xgetbv"
+        : [lo] "={eax}" (-> u32),
+        : [index] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
+    if (xcr0 & 6 != 6) return .{};
+    const ebx = if (max >= 7) cpuid(7, 0)[1] else 0;
+    const aes = (1 << 25) | (1 << 1);
+    const sha = (1 << 29) | (1 << 5);
+    return .{ .aes = ecx & aes == aes, .sha256 = ebx & sha == sha };
 }

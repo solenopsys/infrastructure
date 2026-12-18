@@ -4,7 +4,7 @@ var ready_mask: u32 = 0;
 var idle_mask: u32 = 0;
 var wake_mask: u32 = 0;
 var serial_lock: u32 = 0;
-var current_hart: u32 = 0;
+extern const boot_hart: usize;
 
 const uart_base: usize = 0x1000_0000;
 const sbi_hsm: usize = 0x4853_4d;
@@ -34,7 +34,17 @@ fn sbiCall(extension: usize, function: usize, arg0: usize, arg1: usize, arg2: us
 }
 
 fn cpuId() u8 {
-    return @truncate(@atomicLoad(u32, &current_hart, .acquire));
+    const logical = asm volatile ("csrr %[id], sscratch"
+        : [id] "=r" (-> usize),
+    );
+    return @truncate(logical);
+}
+
+// Swap the boot hart with physical hart 0 for SBI calls. Secondary entry
+// receives the logical ID through the SBI opaque argument.
+fn physicalHart(logical: u8) usize {
+    if (logical == 0) return boot_hart;
+    return if (logical == boot_hart) 0 else logical;
 }
 
 fn out8(address: usize, value: u8) void {
@@ -77,7 +87,7 @@ pub fn print(bytes: []const u8) void {
 
 pub fn startSecondary(core_id: u8) i64 {
     if (core_id >= core_count) return -1;
-    const result = sbiCall(sbi_hsm, 0, core_id, @intFromPtr(&secondary_entry), core_id);
+    const result = sbiCall(sbi_hsm, 0, physicalHart(core_id), @intFromPtr(&secondary_entry), core_id);
     return result.error_code;
 }
 
@@ -103,8 +113,7 @@ pub fn idleMask() u32 {
 
 pub fn initDistributor() void {}
 
-pub fn initCpuInterface(core_id: u8) void {
-    @atomicStore(u32, &current_hart, core_id, .release);
+pub fn initCpuInterface(_: u8) void {
     const trap_vector = @intFromPtr(&supervisor_trap_vector);
     asm volatile ("csrw stvec, %[trap_vector]"
         :
@@ -119,7 +128,7 @@ pub fn initCpuInterface(core_id: u8) void {
 
 pub fn sendWakeIpi(core_id: u8) void {
     if (core_id >= core_count) return;
-    const mask: usize = @as(usize, 1) << @intCast(core_id);
+    const mask: usize = @as(usize, 1) << @intCast(physicalHart(core_id));
     _ = sbiCall(sbi_ipi, 0, mask, 0, 0);
 }
 

@@ -98,8 +98,9 @@ test "Expansion verifies ciphertext and placement before replica confirmation" {
     var dir = storage.BlockDirectory.init(std.testing.allocator);
     defer dir.deinit();
     const p = sec.Protection{ .mode = .cluster, .epoch = 1, .key = sec.hash("secret"), .resource = sec.hash("resource") };
-    var page: [4096]u8 = undefined;
-    const id = p.seal(&page, &@as([4016]u8, @splat(1)), @splat(1));
+    var page: [4096]u8 = @splat(1);
+    _ = try p.encryptBlock(&page, @splat(1));
+    const id = sec.hash(&page);
     try dir.registerBlock(id, 4096, 1, 2, 3, .regional_only, 2);
     var node = types.ClusterNode{ .id = 4, .region = 1, .owner = 1, .total = .{}, .free = .{} };
     try std.testing.expectError(error.PlacementDenied, dir.confirmPage(id, &page, node));

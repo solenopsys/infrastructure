@@ -66,8 +66,16 @@ _start:
     addl $0x200000, %ebx
     loop 1b
 
+    // A VM may expose neither XSAVE nor AVX.
+    movl $1, %eax
+    cpuid
     movl %cr4, %eax
-    orl $((1 << 5) | (1 << 9) | (1 << 10) | (1 << 18)), %eax
+    orl $((1 << 5) | (1 << 9) | (1 << 10)), %eax
+    andl $((1 << 26) | (1 << 28)), %ecx
+    cmpl $((1 << 26) | (1 << 28)), %ecx
+    jne 3f
+    orl $(1 << 18), %eax
+3:
     movl %eax, %cr4
     movl $page_map_l4, %eax
     movl %eax, %cr3
@@ -93,10 +101,16 @@ long_mode_start:
     movq $stack_top, %rsp
     xorq %rbp, %rbp
     // Enable x87 + SSE + AVX in XCR0 so host-accelerated VSR/AES/SHA instructions work.
+    movl $1, %eax
+    cpuid
+    andl $((1 << 27) | (1 << 28)), %ecx
+    cmpl $((1 << 27) | (1 << 28)), %ecx
+    jne 4f
     xorl %ecx, %ecx
     xgetbv
     orl $7, %eax
     xsetbv
+4:
     xorq %rdi, %rdi
     fninit
     call baremetal_main

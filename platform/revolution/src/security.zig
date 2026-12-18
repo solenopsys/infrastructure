@@ -1,7 +1,8 @@
 //! Shared Revolution primitives. All wire integers are big endian.
 //! Entropy comes from the host or the platform CSPRNG, never from the clock.
 const std = @import("std");
-const builtin = @import("builtin");
+pub const driver = @import("hal/crypto.zig");
+pub const Algorithm = driver.Algorithm;
 const crypto = std.crypto;
 const AE = crypto.aead.aes_gcm_siv.Aes256GcmSiv;
 const X = crypto.dh.X25519;
@@ -12,18 +13,7 @@ pub const PublicKey = [32]u8;
 pub const Identity = [32]u8;
 pub const Key = [32]u8;
 pub const Signature = [64]u8;
-pub const hardware_aes = crypto.core.aes.has_hardware_support;
-pub const hardware_sha256 = builtin.zig_backend != .stage2_c and switch (builtin.cpu.arch) {
-    .x86_64 => builtin.cpu.hasAll(.x86, &.{ .sha, .avx2 }),
-    .aarch64 => builtin.cpu.has(.aarch64, .sha2),
-    else => false,
-};
-
-pub fn hash(bytes: []const u8) Key {
-    var out: Key = undefined;
-    crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
-    return out;
-}
+pub const hash = driver.hash;
 pub fn be(n: u64) [8]u8 {
     var out: [8]u8 = undefined;
     std.mem.writeInt(u64, &out, n, .big);
@@ -36,8 +26,21 @@ pub fn verify(pk: PublicKey, msg: []const u8, signature: Signature) bool {
 }
 
 pub const Mode = enum(u8) { cluster = 1, private = 2 };
-/// Kept by the kernel alongside the block, never prepended to its bytes.
-pub const BlockTag = struct { nonce: [12]u8, tag: [16]u8 };
+/// Detached result of a crypto operation. The resource owner decides how
+/// to persist these fields. Buddy only gets the transformed bytes.
+pub const BlockTag = struct {
+    algorithm: Algorithm = .aes256_gcm_siv,
+    nonce: [12]u8,
+    tag: [16]u8,
+    pub const encoded_size = 29;
+    pub fn encode(self: BlockTag) [encoded_size]u8 {
+        return [1]u8{@backingInt(self.algorithm)} ++ self.nonce ++ self.tag;
+    }
+    pub fn decode(bytes: []const u8) !BlockTag {
+        if (bytes.len != encoded_size) return error.InvalidCryptoMetadata;
+        return .{ .algorithm = std.enums.fromInt(Algorithm, bytes[0]) orelse return error.UnsupportedAlgorithm, .nonce = bytes[1..13].*, .tag = bytes[13..29].* };
+    }
+};
 
 pub const Protection = struct {
     mode: Mode,
@@ -45,43 +48,30 @@ pub const Protection = struct {
     epoch: u64,
     key: Key,
 
+    // Associated data for the cipher only. No bytes are written to the block.
     fn aad(p: *const Protection, size: usize) [56]u8 {
         return "BUDSEC2".* ++ [1]u8{@backingInt(p.mode)} ++ p.resource ++ be(p.epoch) ++ be(size);
     }
 
     /// The caller holds exclusive ownership of the entire Buddy buffer.
     pub fn encryptBlock(p: *const Protection, bytes: []u8, nonce: [12]u8) !BlockTag {
+        return p.encryptWith(driver.preferred(), bytes, nonce);
+    }
+    /// Nonces must be unique for a given key, including across nodes/reboots.
+    pub fn encryptWith(p: *const Protection, algorithm: Algorithm, bytes: []u8, nonce: [12]u8) !BlockTag {
         if (!validSize(bytes.len)) return error.InvalidBlockSize;
         var tag: [16]u8 = undefined;
-        AE.encrypt(bytes, &tag, bytes, &p.aad(bytes.len), nonce, p.key);
-        return .{ .nonce = nonce, .tag = tag };
+        driver.encrypt(algorithm, bytes, &tag, &p.aad(bytes.len), nonce, &p.key);
+        return .{ .algorithm = algorithm, .nonce = nonce, .tag = tag };
     }
 
     pub fn decryptBlock(p: *const Protection, bytes: []u8, auth: BlockTag) !void {
         if (!validSize(bytes.len)) return error.InvalidBlockSize;
-        errdefer crypto.secureZero(u8, bytes);
-        try AE.decrypt(bytes, bytes, auth.tag, &p.aad(bytes.len), auth.nonce, p.key);
+        try driver.decrypt(auth.algorithm, bytes, auth.tag, &p.aad(bytes.len), auth.nonce, &p.key);
     }
 
     fn validSize(size: usize) bool {
         return size >= 4096 and size <= 1024 * 1024 and std.math.isPowerOfTwo(size);
-    }
-
-    // Compatibility with the separate BUDSEC1 page format.
-    fn header(p: Protection, nonce: [12]u8) [64]u8 {
-        return "BUDSEC1".* ++ [1]u8{@backingInt(p.mode)} ++ p.resource ++ be(p.epoch) ++ nonce ++ [4]u8{ 0, 0, 0, 0 };
-    }
-    /// Supply a fresh random nonce for every write.
-    pub fn seal(p: Protection, page: *[4096]u8, data: *const [4016]u8, nonce: [12]u8) Key {
-        page[0..64].* = p.header(nonce);
-        AE.encrypt(page[80..], page[64..80], data, page[0..64], nonce, p.key);
-        return hash(page);
-    }
-    pub fn open(p: Protection, data: *[4016]u8, page: *const [4096]u8, expected: Key) !void {
-        const nonce = page[48..60].*;
-        if (!std.mem.eql(u8, &expected, &hash(page)) or !std.mem.eql(u8, page[0..64], &p.header(nonce))) return error.InvalidPage;
-        errdefer crypto.secureZero(u8, data);
-        try AE.decrypt(data, page[80..], page[64..80].*, page[0..64], nonce, p.key);
     }
 };
 
@@ -256,23 +246,19 @@ test "in-place Buddy encryption preserves all nine block sizes" {
     const second = try p.encryptBlock(block, @splat(3));
     p.epoch += 1;
     try t.expectError(error.AuthenticationFailed, p.decryptBlock(block, second));
-    try t.expectError(error.InvalidBlockSize, p.encryptBlock(block[0..4016], @splat(4)));
+    try t.expectError(error.InvalidBlockSize, p.encryptBlock(block[0..4095], @splat(4)));
 }
 
-test "protected pages commit ciphertext, resource, mode and epoch" {
+test "detached authentication binds resource and mode" {
     const t = std.testing;
     var p = Protection{ .mode = .private, .resource = hash("resource"), .epoch = 3, .key = hash("key") };
-    var page: [4096]u8 = undefined;
-    const data: [4016]u8 = @splat(12);
-    var out: [4016]u8 = undefined;
-    const id = p.seal(&page, &data, @splat(1));
-    try t.expect(!std.mem.eql(u8, page[80..], &data));
-    try p.open(&out, &page, id);
-    try t.expectEqualSlices(u8, &data, &out);
-    page[100] ^= 1;
-    try t.expectError(error.AuthenticationFailed, p.open(&out, &page, hash(&page)));
+    var block: [4096]u8 = @splat(12);
+    const auth = try p.encryptBlock(&block, @splat(1));
     p.mode = .cluster;
-    try t.expectError(error.InvalidPage, p.open(&out, &page, hash(&page)));
+    try t.expectError(error.AuthenticationFailed, p.decryptBlock(&block, auth));
+    const other = try p.encryptBlock(&block, @splat(2));
+    p.resource = hash("other");
+    try t.expectError(error.AuthenticationFailed, p.decryptBlock(&block, other));
 }
 
 /// One challenge per QUIC request. The owner delegates one service method.
@@ -325,10 +311,48 @@ pub fn selfTest() bool {
     nonce[0] = 3;
     var tag: [16]u8 = undefined;
     var empty: [0]u8 = .{};
-    AE.encrypt(&empty, &tag, "", "", nonce, key);
-    return std.mem.eql(u8, &std.fmt.bytesToHex(tag, .lower), "07f5f4169bbf55a8400cd47ea6fd400f") and
+    driver.encrypt(.aes256_gcm_siv, &empty, &tag, "", nonce, &key);
+    return blockKnownAnswers() and std.mem.eql(u8, &std.fmt.bytesToHex(tag, .lower), "07f5f4169bbf55a8400cd47ea6fd400f") and
         std.mem.eql(u8, &std.fmt.bytesToHex(hash("abc"), .lower), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 test "boot cryptographic known answers" {
     try std.testing.expect(selfTest());
+}
+
+// Cross-implementation vectors generated with Python cryptography. Exercise
+// the actual in-place data path, including its CPU-selected implementation.
+fn blockKnownAnswers() bool {
+    var key: Key = undefined;
+    for (&key, 0..) |*byte, i| byte.* = @intCast(i);
+    const p = Protection{ .mode = .private, .resource = @splat(0x33), .epoch = 7, .key = key };
+    const nonce = [12]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    const Vector = struct { algorithm: Algorithm, digest: []const u8, tag: []const u8 };
+    var block: [4096]u8 = @splat(0x55);
+    for ([_]Vector{
+        .{ .algorithm = .aes256_gcm_siv, .digest = "98061f0852ab0552a92f6b36c3ab4d6909a486f71a0db9815faa4edde921179c", .tag = "b7ca87440b9e5d6440432033372e9370" },
+        .{ .algorithm = .chacha20_poly1305, .digest = "c15f6f7e9b5867ae966844253bab3996cea6e62c2f4af8ce32e8deb629daf457", .tag = "67fa49be6f0e293c346c9784c228c81c" },
+    }) |v| {
+        const auth = p.encryptWith(v.algorithm, &block, nonce) catch return false;
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash(&block), .lower), v.digest) or
+            !std.mem.eql(u8, &std.fmt.bytesToHex(auth.tag, .lower), v.tag)) return false;
+        const stored = BlockTag.decode(&auth.encode()) catch return false;
+        p.decryptBlock(&block, stored) catch return false;
+        if (!std.mem.allEqual(u8, &block, 0x55)) return false;
+    }
+    return true;
+}
+
+test "unknown, truncated and substituted Buddy algorithm" {
+    const t = std.testing;
+    const p = Protection{ .mode = .cluster, .resource = @splat(1), .epoch = 3, .key = @splat(2) };
+    var block: [4096]u8 = @splat(5);
+    const tag = try p.encryptWith(.aes256_gcm_siv, &block, @splat(1));
+    var bytes = tag.encode();
+    try t.expectEqual(1, bytes[0]);
+    try t.expectError(error.InvalidCryptoMetadata, BlockTag.decode(bytes[0..28]));
+    bytes[0] = 0xff;
+    try t.expectError(error.UnsupportedAlgorithm, BlockTag.decode(&bytes));
+    bytes[0] = 2;
+    try t.expectError(error.AuthenticationFailed, p.decryptBlock(&block, try BlockTag.decode(&bytes)));
+    try t.expect(std.mem.allEqual(u8, &block, 0));
 }

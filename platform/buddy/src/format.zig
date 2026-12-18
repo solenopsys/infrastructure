@@ -172,6 +172,8 @@ pub fn classForLength(len: usize) !u4 {
 }
 
 pub fn hash(bytes: []const u8) [hash_len]u8 {
+    const root = @import("root");
+    if (@hasDecl(root, "revolutionBlockHash")) return root.revolutionBlockHash(bytes);
     var digest: [hash_len]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     return digest;

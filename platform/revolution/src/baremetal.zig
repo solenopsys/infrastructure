@@ -4,6 +4,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("hal");
 const abi = @import("revolution-abi");
+const crypto_driver = @import("rutineset").security.driver;
+pub const crypto_acceleration = @import("crypto_options").accelerated;
+pub const revolutionBlockHash = crypto_driver.hash;
+
+pub fn cryptoFeatures() crypto_driver.Features {
+    if (!crypto_acceleration) return .{};
+    return hal.cryptoFeatures(crypto_driver.Features);
+}
 comptime {
     abi.hal.check(hal);
 }
@@ -1377,6 +1385,7 @@ fn eqlBytes(left: []const u8, right: []const u8) bool {
 export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
     if (core_id == 0) {
         hal.initSerial();
+        crypto_driver.init();
         if (!@import("rutineset").security.selfTest()) @panic("Revolution crypto self-test failed");
         hal.initDistributor();
         setupDemoRegions();
@@ -1540,7 +1549,8 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
             if (eqlBytes(&sql_pages_header.magic, "MCB1")) runSqlPagesBlock();
             const sql_header: *const BlockHeader = @ptrFromInt(sql_frontend_block_address);
             if (eqlBytes(&sql_header.magic, "MCB1")) runSqlFrontendBlock();
-            if (hasVirtioBlockDevice()) runStoragePrograms();
+            // The ARM MMIO probe faults on RISC-V virt, which has no matching driver here.
+            if (!riscv64 and hasVirtioBlockDevice()) runStoragePrograms();
             const driver_header: *const BlockHeader = @ptrFromInt(driver_block_address);
             if (eqlBytes(&driver_header.magic, "MCB1")) runNetworkPrograms();
             const zrun_header: *const BlockHeader = @ptrFromInt(zrun_vm_block_address);

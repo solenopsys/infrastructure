@@ -159,3 +159,13 @@ pub fn systemOff() noreturn {
 pub fn irqHandler() void {
     gic.irqHandler();
 }
+
+pub fn cryptoFeatures(comptime Features: type) Features {
+    const isar = asm volatile ("mrs %[value], id_aa64isar0_el1"
+        : [value] "=r" (-> u64),
+    );
+    // The accelerated POLYVAL implementation needs PMULL as well as AES.
+    const aes = (isar >> 4) & 15;
+    const sha2 = (isar >> 12) & 15;
+    return .{ .aes = aes == 2, .sha256 = sha2 == 1 or sha2 == 2 };
+}

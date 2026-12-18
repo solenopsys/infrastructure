@@ -110,41 +110,22 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tcp_tests.step);
 
     const baremetal_arch = b.option(BaremetalArch, "baremetal-arch", "Bare-metal target: aarch64, x86_64, or riscv64") orelse .aarch64;
-    const accelerated = b.option(bool, "hardware-crypto", "Require AES and SHA CPU extensions (default on x86_64 and Cortex-A53)") orelse (baremetal_arch != .riscv64);
-    if (accelerated and baremetal_arch == .riscv64) @panic("RISC-V uses portable crypto");
+    const allow_crypto = b.option(bool, "hardware-crypto", "Include runtime-selected AES and SHA acceleration") orelse true;
+    const accelerated = allow_crypto and baremetal_arch != .riscv64;
+    // Optional instructions must remain confined to the accelerated objects.
     const qemu_target = switch (baremetal_arch) {
         .aarch64 => b.resolveTargetQuery(.{
             .cpu_arch = .aarch64,
             .os_tag = .freestanding,
             .abi = .none,
-            .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a53 },
-            .cpu_features_sub = if (accelerated) .empty else std.Target.aarch64.featureSet(&.{ .aes, .sha2 }),
-            .cpu_features_add = blk: {
-                var features = std.Target.Cpu.Feature.Set.empty;
-                if (accelerated) {
-                    features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.aes)));
-                    features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.sha2)));
-                }
-                features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.strict_align)));
-                break :blk features;
-            },
+            .cpu_model = .baseline,
+            .cpu_features_add = std.Target.aarch64.featureSet(&.{.strict_align}),
         }),
         .x86_64 => b.resolveTargetQuery(.{
             .cpu_arch = .x86_64,
             .os_tag = .freestanding,
             .abi = .none,
-            .cpu_features_add = blk: {
-                var features = std.Target.Cpu.Feature.Set.empty;
-                if (!accelerated) break :blk features;
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.aes)));
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.pclmul)));
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sha)));
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sse4_1)));
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.sse4_2)));
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.avx)));
-                features.addFeature(@intCast(@backingInt(std.Target.x86.Feature.avx2)));
-                break :blk features;
-            },
+            .cpu_model = .baseline,
         }),
         .riscv64 => b.resolveTargetQuery(.{
             .cpu_arch = .riscv64,
@@ -165,6 +146,29 @@ pub fn build(b: *std.Build) void {
         .optimize = kernel_opt,
         .code_model = if (baremetal_arch == .riscv64) .medium else .default,
     });
+    const crypto_options = b.addOptions();
+    crypto_options.addOption(bool, "accelerated", accelerated);
+    qemu_module.addOptions("crypto_options", crypto_options);
+    if (accelerated) {
+        inline for (.{ "aes", "sha" }, 0..) |name, index| {
+            const features = switch (baremetal_arch) {
+                .x86_64 => if (index == 0) std.Target.x86.featureSet(&.{ .avx, .aes, .pclmul }) else std.Target.x86.featureSet(&.{ .avx2, .sha }),
+                .aarch64 => if (index == 0) std.Target.aarch64.featureSet(&.{ .strict_align, .aes }) else std.Target.aarch64.featureSet(&.{ .strict_align, .sha2 }),
+                .riscv64 => unreachable,
+            };
+            const cpu_target = b.resolveTargetQuery(.{
+                .cpu_arch = qemu_target.result.cpu.arch,
+                .os_tag = .freestanding,
+                .abi = .none,
+                .cpu_model = .baseline,
+                .cpu_features_add = features,
+            });
+            qemu_module.addObject(b.addObject(.{
+                .name = "rev_" ++ name,
+                .root_module = b.createModule(.{ .root_source_file = b.path("src/hal/" ++ name ++ "_accel.zig"), .target = cpu_target, .optimize = kernel_opt }),
+            }));
+        }
+    }
     const hal_module = b.createModule(.{
         .root_source_file = switch (baremetal_arch) {
             .aarch64 => b.path("src/hal/qemu_aarch64/hal.zig"),
@@ -240,7 +244,7 @@ pub fn build(b: *std.Build) void {
     }));
     const sector_store = b.addModule("block-store", .{
         .root_source_file = buddy.path("src/revolution/sector_store.zig"),
-        .imports = &.{ .{ .name = "rutineset", .module = owner_runtime }, .{ .name = "revolution-abi", .module = abi } },
+        .imports = &.{.{ .name = "revolution-abi", .module = abi }},
     });
     qemu_module.addImport("block-store", sector_store);
     const qemu_sql_abi_module = b.createModule(.{
@@ -282,7 +286,7 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .aarch64,
             .os_tag = .linux,
             .abi = .gnu,
-            .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a53 },
+            .cpu_model = .baseline,
             .cpu_features_add = blk: {
                 var features = std.Target.Cpu.Feature.Set.empty;
                 features.addFeature(@intCast(@backingInt(std.Target.aarch64.Feature.strict_align)));

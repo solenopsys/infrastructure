@@ -321,22 +321,25 @@ test {
     _ = @import("service_vm.zig");
 }
 
-test "Buddy sector store persists only the protected page" {
+test "Buddy preserves opaque blocks byte for byte without crypto metadata" {
     const sec = @import("rutineset").security;
     const blocks = @import("block-store");
     var bytes: [4608]u8 = @splat(0);
     var disk = Disk{ .bytes = &bytes };
     const store = blocks.Store{ .device = disk.device(), .base = 0, .size = bytes.len };
-    var protection = sec.Protection{ .mode = .private, .key = sec.hash("secret"), .epoch = 1, .resource = sec.hash("owner") };
-    const data: [4016]u8 = @splat(7);
-    const id = try store.putProtected(protection, &data, @splat(1));
-    try std.testing.expectEqual(id, sec.hash(bytes[512..]));
-    try std.testing.expect(std.mem.indexOf(u8, &bytes, &data) == null);
-    var result: [4016]u8 = undefined;
-    try store.getProtected(protection, id, &result);
-    try std.testing.expectEqualSlices(u8, &data, &result);
-    protection.key[0] ^= 1;
-    try std.testing.expectError(error.AuthenticationFailed, store.getProtected(protection, id, &result));
+    const protection = sec.Protection{ .mode = .private, .key = sec.hash("secret"), .epoch = 1, .resource = sec.hash("owner") };
+    var block: blocks.Block = @splat(7);
+    const auth = try protection.encryptBlock(&block, @splat(1));
+    const id = sec.hash(&block);
+    try store.put(id, &block);
+    try std.testing.expectEqualSlices(u8, &block, bytes[512..]);
+    // The existing sector index contains only MOSAIC01 and the address.
+    try std.testing.expect(std.mem.allEqual(u8, bytes[40..512], 0));
+    var result: blocks.Block = undefined;
+    try store.get(id, &result);
+    try std.testing.expectEqualSlices(u8, &block, &result);
+    try protection.decryptBlock(&result, auth);
+    try std.testing.expect(std.mem.allEqual(u8, &result, 7));
     bytes[1024] ^= 1;
-    try std.testing.expectError(error.CorruptBlock, store.getProtected(protection, id, &result));
+    try std.testing.expectError(error.CorruptBlock, store.get(id, &result));
 }

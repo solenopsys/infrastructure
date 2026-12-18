@@ -3,8 +3,9 @@
 .global _start
 .type _start, @function
 _start:
-    mv s0, a0                    // OpenSBI supplies hart ID in a0.
-    bnez s0, setup_hart
+    // OpenSBI may select any boot hart. It must run the logical CPU 0
+    // initialization (including crypto self-tests) before secondary entry.
+    li s0, 0
     la t0, __bss_start
     la t1, __bss_end
 1:
@@ -13,6 +14,8 @@ _start:
     addi t0, t0, 8
     j 1b
 2:
+    la t0, boot_hart
+    sd a0, 0(t0)
     fence rw, rw
     la t0, bss_ready
     li t1, 1
@@ -36,6 +39,7 @@ setup_hart:
     add sp, sp, t0
     li t0, 65536
     add sp, sp, t0
+    csrw sscratch, s0
     mv a0, s0
     call baremetal_main
 4:
@@ -114,6 +118,9 @@ supervisor_trap_vector:
 
 .section .bss, "aw", @nobits
 .balign 8
+.global boot_hart
+boot_hart:
+    .skip 8
 .global bss_ready
 bss_ready:
     .skip 8

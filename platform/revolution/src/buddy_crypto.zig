@@ -14,6 +14,8 @@ pub const Job = struct {
     request: u32,
     length: u32,
     protection: *const sec.Protection,
+    /// Optional write policy. Reads always use the authenticated block metadata.
+    write_algorithm: ?sec.Algorithm = null,
     operation: union(enum) {
         encrypt: [12]u8, // fresh Owner-supplied nonce
         decrypt: sec.BlockTag,
@@ -41,7 +43,7 @@ pub const Service = struct {
         self.pending = null;
         const bytes = ctx.block(msg) orelse return error.InvalidBlock;
         switch (job.operation) {
-            .encrypt => |nonce| self.result = try job.protection.encryptBlock(bytes, nonce),
+            .encrypt => |nonce| self.result = try job.protection.encryptWith(job.write_algorithm orelse sec.driver.preferred(), bytes, nonce),
             .decrypt => |auth| try job.protection.decryptBlock(bytes, auth),
         }
     }
