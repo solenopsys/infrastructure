@@ -502,6 +502,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
     contour_mode = !cluster.enabled and std.mem.eql(u8, config[0..8], "MEMB0001");
     http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
+    if (cluster.enabled and cluster.pinned and http_enabled) return error.InsecureTransport;
     const standalone_wt = cluster.enabled and std.mem.eql(u8, config[0..8], "NODE0001");
     const standalone = standalone_wt or http_enabled;
     gate_enabled = cluster.enabled and (standalone_wt or test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
@@ -625,6 +626,9 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
                 .udp = udp_endpoint,
                 .timer = udp_endpoint,
             },
+            .authorize = if (cluster.enabled and cluster.pinned) cluster.authorize else null,
+            .submit_security = if (cluster.enabled and cluster.pinned) cluster.submitSecurity else null,
+            .entropy = &random,
             .key = key,
             .snapshot = gatewaySnapshot,
             .hw = gatewayHw,

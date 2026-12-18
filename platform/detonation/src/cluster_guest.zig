@@ -83,7 +83,6 @@ const Region = struct {
 };
 
 pub fn init(options: struct {
-    trust: ?rt.security.Principal = null,
     index: u8,
     count: u8,
     nonce: u128,
@@ -137,7 +136,7 @@ pub fn init(options: struct {
         .base = header_size + protocol_size,
         .size = kv_size,
         .allocator = allocator,
-    }, options.trust);
+    }, if (pinned) .{ .id = trust.bytes[0..32].*, .key = trust.bytes[32..].* } else null);
     configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
         .index = index,
@@ -694,3 +693,19 @@ fn submitScript(id: u32, command: []const u8) bool {
 fn onScriptReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
     script.committed(@intCast(token), if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0);
 }
+
+const trust = @import("trust");
+pub const pinned = trust.enabled;
+
+pub fn authorize(challenge: rt.security.Key, service: []const u8, method: []const u8, request_id: []const u8, payload: []const u8, auth: []const u8) bool {
+    return kv.security.authorizeRpc(&state, challenge, service, method, request_id, payload, auth, (wall_ns + clock_ns) / std.time.ns_per_s) catch false;
+}
+
+pub fn submitSecurity(payload: []const u8) bool {
+    if (!registered or client.request_inflight != null or payload.len != @sizeOf(kv.security.Change.Packet) or payload[0] != @backingInt(kv.Command.security)) return false;
+    const pin = state.trust orelse return false;
+    if (!std.mem.eql(u8, payload[11..43], &pin.id) or !rt.security.verify(pin.key, payload[3..148], payload[148..][0..64].*)) return false;
+    embedded.request(&client, securityReply, 0, payload) catch return false;
+    return true;
+}
+fn securityReply(_: u128, _: vsr.Operation, _: u64, _: []align(vsr.constants.cache_line_size) const u8) void {}

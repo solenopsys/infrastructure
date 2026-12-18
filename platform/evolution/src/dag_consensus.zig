@@ -12,7 +12,7 @@ pub const DagVertex = struct {
     author: ValidatorId,
     parents: []const VertexHash,
     txs: []const state.TxBody,
-    /// Optional commitment to pruned user auth proofs (not a replacement for validator QC).
+    /// Commitment to pruned user auth proofs (not a replacement for validator QC).
     detached_proofs_digest: state.Hash32,
 
     pub fn hash(self: *const DagVertex) VertexHash {
@@ -20,7 +20,10 @@ pub const DagVertex = struct {
         var hdr: [10]u8 = undefined;
         std.mem.writeInt(u64, hdr[0..8], self.round, .little);
         std.mem.writeInt(u16, hdr[8..10], self.author, .little);
+        hasher.update("Evolution/vertex/v2");
         hasher.update(&hdr);
+        hasher.update(&@import("rutineset").security.be(self.parents.len));
+        hasher.update(&@import("rutineset").security.be(self.txs.len));
         for (self.parents) |p| hasher.update(&p);
         for (self.txs) |*tx| {
             const d = tx.digest();

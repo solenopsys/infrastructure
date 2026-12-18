@@ -185,11 +185,46 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     }
     try std.testing.expect(harness.registered);
     const subject = sec.hash("node");
-    const access = sec.hash("access");
+    const device_key = sec.PrivateKey.generate(std.testing.io);
+    const rotated = sec.PrivateKey.generate(std.testing.io);
+    var grant = sec.Access{ .issuer = cluster, .subject = subject, .resource = sec.Rpc.resource("config", "get"), .operation = 1, .expires = 100 };
+    try grant.sign(signer);
+    const access = grant.id();
+    const challenge = sec.hash("challenge");
+    const proof = try sec.Rpc.prove(device_key, challenge, grant, "1", "body");
+    var distributor = kv.security.Distributor{};
+    defer distributor.clear();
     for ([_]kv.security.Action{ .join, .grant, .revoke, .grant, .update_key, .rotate_key, .leave, .join }, 1..) |action, seq| {
-        const change = kv.security.Change{ .action = action, .sequence = seq, .subject = subject, .value = if (action == .join or action == .update_key) signer.public_key.toBytes() else access, .membership = sec.hash("member") };
+        const change = kv.security.Change{ .action = action, .sequence = seq, .subject = subject, .value = if (action == .join) device_key.public_key.toBytes() else if (action == .update_key) rotated.public_key.toBytes() else access, .membership = sec.hash("member") };
         var packet = try change.packet(cluster, signer);
+        if (seq == 1) {
+            packet[160] ^= 1;
+            try harness.waitApplied(try harness.request(&packet));
+            try std.testing.expectEqual(0, (try kv.security.version(&harness.nodes[0].kv_state)).sequence);
+            packet[160] ^= 1;
+        }
         try harness.waitApplied(try harness.request(&packet));
+        const state = &harness.nodes[0].kv_state;
+        try std.testing.expectEqual(seq == 2 or seq == 4, try kv.security.authorizeRpc(state, challenge, "config", "get", "1", "body", &proof, 99));
+        if (seq == 2) {
+            try std.testing.expect(!try kv.security.authorizeRpc(state, challenge, "config", "get", "1", "forged", &proof, 99));
+            try std.testing.expect(!try kv.security.authorizeRpc(state, sec.hash("next"), "config", "get", "1", "body", &proof, 99));
+            const node = (try kv.security.member(state, subject)).?;
+            const pin = harness.trust.?;
+            var local = sec.Handshake.init(.source, node, @splat(1));
+            var remote = sec.Handshake.init(.target, pin, @splat(2));
+            const a = try local.identify(remote.local, 1, device_key);
+            const b = try remote.identify(local.local, 1, signer);
+            var client = try local.finish(remote.local, pin, 1, b);
+            defer client.close();
+            var server = try remote.finish(local.local, node, 1, a);
+            defer server.close();
+            var m = sec.Membership{ .node = node, .cluster = pin };
+            const frame = try distributor.deliver(std.testing.io, state, &server);
+            try m.install(&client, node, 1, &frame);
+            try std.testing.expectEqual(distributor.key, (try m.protection(node, 1, access)).key);
+            try std.testing.expectError(error.Revoked, m.protection(null, 2, access));
+        }
         for (&harness.nodes) |*n| {
             const v = try kv.security.version(&n.kv_state);
             try std.testing.expectEqual(seq, v.sequence);
@@ -284,4 +319,24 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
 test {
     _ = @import("script_service.zig");
     _ = @import("service_vm.zig");
+}
+
+test "Buddy sector store persists only the protected page" {
+    const sec = @import("rutineset").security;
+    const blocks = @import("block-store");
+    var bytes: [4608]u8 = @splat(0);
+    var disk = Disk{ .bytes = &bytes };
+    const store = blocks.Store{ .device = disk.device(), .base = 0, .size = bytes.len };
+    var protection = sec.Protection{ .mode = .private, .key = sec.hash("secret"), .epoch = 1, .resource = sec.hash("owner") };
+    const data: [4016]u8 = @splat(7);
+    const id = try store.putProtected(protection, &data, @splat(1));
+    try std.testing.expectEqual(id, sec.hash(bytes[512..]));
+    try std.testing.expect(std.mem.indexOf(u8, &bytes, &data) == null);
+    var result: [4016]u8 = undefined;
+    try store.getProtected(protection, id, &result);
+    try std.testing.expectEqualSlices(u8, &data, &result);
+    protection.key[0] ^= 1;
+    try std.testing.expectError(error.AuthenticationFailed, store.getProtected(protection, id, &result));
+    bytes[1024] ^= 1;
+    try std.testing.expectError(error.CorruptBlock, store.getProtected(protection, id, &result));
 }

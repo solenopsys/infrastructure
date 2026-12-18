@@ -30,6 +30,10 @@ var response_payload_buf: [max_payload + json_rpc_overhead]u8 = undefined;
 pub const Gateway = struct {
     protocol: quic.State,
     key: [64]u8,
+    authorize: ?*const fn (rt.security.Key, []const u8, []const u8, []const u8, []const u8, []const u8) bool,
+    submit_security: ?*const fn ([]const u8) bool,
+    entropy: *std.Random.ChaCha,
+    challenge: ?rt.security.Key = null,
     snapshot: *const fn (*std.Io.Writer) anyerror!void,
     hw: *const fn (*std.Io.Writer) anyerror!void,
     mosaic: Request,
@@ -123,6 +127,7 @@ pub const Gateway = struct {
         // The server assigns an independently generated connection ID.
         const entry_tag = entry.id;
         if (self.connection_tag != entry_tag) {
+            self.challenge = null;
             self.connection_tag = entry_tag;
             self.stream_id = 0;
             self.length = 0;
@@ -153,7 +158,7 @@ pub const Gateway = struct {
             }
             while (stream.recv.read()) |bytes| {
                 defer conn.allocator.free(bytes);
-                if (self.length == 0 and bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "ECHO")) {
+                if (self.authorize == null and self.length == 0 and bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "ECHO")) {
                     self.echo_mode = true;
                     stream.send.writeData(bytes) catch {
                         stream.send.reset(1);
@@ -190,7 +195,23 @@ pub const Gateway = struct {
         const env = try codec.envelope.decode(request.message.envelope);
         if (env.kind != .request or env.request_id.len == 0) return error.InvalidRequest;
         var writer = std.Io.Writer.fixed(&response_payload_buf);
-        const code: []const u8 = if (env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))
+        const security = self.authorize != null and std.mem.eql(u8, env.to.service, "security");
+        const challenge = security and std.mem.eql(u8, env.method, "challenge");
+        // A pending asynchronous call retains its challenge only on this stream.
+        const code: []const u8 = if (challenge) blk: {
+            var nonce: rt.security.Key = undefined;
+            self.entropy.fill(&nonce);
+            self.challenge = nonce;
+            try writer.print("\"{s}\"", .{std.fmt.bytesToHex(nonce, .lower)});
+            break :blk "";
+        } else if (security and std.mem.eql(u8, env.method, "change")) blk: {
+            if (!self.submit_security.?(request.message.payload)) break :blk "rejected";
+            try writer.writeAll("{\"queued\":true}");
+            break :blk "";
+        } else if (if (self.authorize) |check|
+            self.challenge == null or !check(self.challenge.?, env.to.service, env.method, env.request_id, request.message.payload, env.auth)
+        else
+            env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))
             "unauthorized"
         else if (std.mem.eql(u8, env.to.service, "ptah"))
             (try self.ptah(call_id, env.method, request.message.payload, &writer)) orelse return false
@@ -208,6 +229,7 @@ pub const Gateway = struct {
             self.snapshot(&writer) catch break :blk "response_too_large";
             break :blk "";
         } else (try self.script(call_id, env.to.service, env.method, request.message.payload, &writer)) orelse return false;
+        if (!challenge) self.challenge = null;
         const response: codec.envelope.Envelope = .{
             .kind = if (code.len == 0) .response else .@"error",
             .request_id = env.request_id,

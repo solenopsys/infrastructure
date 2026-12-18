@@ -35,9 +35,15 @@ pub const State = struct {
         errdefer self.store.deinit();
         if (self.volume.head.generation == 0) {
             self.kv = try db.KV.create(&self.store, .{});
+            if (trust) |pin| try self.kv.put(security.prefix ++ "pin", &(pin.id ++ pin.key));
             try self.volume.publish(self.kv.snapshot, 0);
         } else {
             self.kv = try db.KV.open(&self.store, self.volume.head.root);
+            const stored = try self.kv.get(volume.allocator, security.prefix ++ "pin");
+            defer if (stored) |s| volume.allocator.free(s);
+            if (trust) |pin| {
+                if (!std.mem.eql(u8, stored orelse return error.ClusterPinMismatch, &(pin.id ++ pin.key))) return error.ClusterPinMismatch;
+            } else if (stored != null) return error.ClusterPinMismatch;
         }
     }
 

@@ -1,6 +1,14 @@
 const std = @import("std");
 
-pub const AccountId = u64;
+pub const AccountId = u256;
+pub fn accountId(identity_block: []const u8) AccountId {
+    return std.mem.readInt(u256, &@import("rutineset").security.hash(identity_block), .big);
+}
+pub fn encode(id: AccountId) [32]u8 {
+    var bytes: [32]u8 = undefined;
+    std.mem.writeInt(u256, &bytes, id, .big);
+    return bytes;
+}
 
 /// Versioned cryptographic signature schemes (Crypto-Agility per `evolution/postquantum.md`).
 pub const SigAlgorithm = enum(u16) {

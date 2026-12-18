@@ -4,10 +4,11 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const kvm_x86 = b.option(bool, "kvm-x86", "Build Detonation guest for x86_64 KVM microvm") orelse false;
+    const hardware_crypto = b.option(bool, "hardware-crypto", "Use CPU AES and SHA extensions") orelse true;
     const revolution = if (kvm_x86)
-        b.dependency("revolution", .{ .@"baremetal-arch" = .x86_64 })
+        b.dependency("revolution", .{ .@"baremetal-arch" = .x86_64, .@"hardware-crypto" = hardware_crypto })
     else
-        b.dependency("revolution", .{});
+        b.dependency("revolution", .{ .@"hardware-crypto" = hardware_crypto });
     const boot_stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)");
     if (boot_stack_kib) |stack_kib| {
         if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
@@ -16,7 +17,9 @@ pub fn build(b: *std.Build) void {
         revolution.module("qemu_kernel").import_table.get("hal").?.addOptions("boot_stack_options", stack_options);
     }
     const shared = revolution.module("revolution-abi");
+    const pin = b.option([]const u8, "cluster-pin", "Hex cluster identity followed by Ed25519 public key");
     const with_kv = b.option(bool, "vsr-kv", "Build the VSR and Behemoth integration") orelse false;
+    if (pin != null and !with_kv) @panic("cluster-pin requires -Dvsr-kv=true");
     if (with_kv) {
         const vsr = b.lazyDependency("vsr", .{ .target = target, .optimize = optimize }) orelse return;
         const behemoth = b.lazyDependency("behemoth", .{ .target = target, .optimize = optimize }) orelse return;
@@ -200,6 +203,16 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "guest-heap", .module = guest_heap_mod },
                 },
             });
+            const trust = b.addOptions();
+            var bytes: [64]u8 = @splat(0);
+            if (pin) |hex| {
+                if (hex.len != 128) @panic("expected 128 hex digits");
+                _ = std.fmt.hexToBytes(&bytes, hex) catch @panic("invalid cluster pin");
+                if (std.mem.allEqual(u8, bytes[32..], 0)) @panic("empty signing key");
+            }
+            trust.addOption(bool, "enabled", pin != null);
+            trust.addOption([64]u8, "bytes", bytes);
+            guest.addOptions("trust", trust);
             guest.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
             break :blk guest;
         } else b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") });
@@ -299,6 +312,8 @@ pub fn build(b: *std.Build) void {
     }
 
     revolution.module("qemu_kernel").addImport("boot_rutines", app);
+    const image_install = b.addInstallFile(revolution.namedLazyPath("qemu_kernel"), "bin/detonation-kernel");
+    b.step("kernel", "Build the Detonation guest kernel").dependOn(&image_install.step);
     const qemu = b.addSystemCommand(&.{
         "qemu-system-aarch64", "-machine", "virt,gic-version=2", "-cpu",  "cortex-a53",
         "-smp",                "4",        "-m",                 "256M",  "-nographic",

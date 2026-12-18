@@ -111,7 +111,7 @@ pub const BlockDirectory = struct {
 
         for (rec.replicas.items) |r| {
             const node = clusters.get(r.cluster_id) orelse continue;
-            if (node.status == .offline or !isPlacementAllowed(rec, node)) continue;
+            if (node.status == .offline or !isPlacementAllowed(rec, &node)) continue;
             try out_sources.append(self.allocator, .{
                 .cluster_id = node.id,
                 .endpoint = node.endpoint,
