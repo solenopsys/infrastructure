@@ -1,0 +1,1225 @@
+//! This module implements an ICE (Interactive Connectivity Establishment) agent that can be used to establish a peer-to-peer connection.
+//!
+//! The implementation is based on RFC 8445.
+
+const std = @import("std");
+const stun = @import("../stun/stun.zig");
+const ice = @import("ice.zig");
+const CandidatePair = @import("candidate_pair.zig");
+const Messages = @import("messages.zig");
+const common = @import("common.zig");
+
+const Candidate = ice.Candidate;
+const CandidateIndex = CandidatePair.CandidateIndex;
+const IpAddress = std.Io.net.IpAddress;
+const Logger = std.log.scoped(.ice);
+const AllocError = std.mem.Allocator.Error;
+const LocalCredentials = common.LocalCredentials;
+const Response = common.Response;
+
+pub const SetRemoteCredentialsError = common.SetRemoteCredentialsError;
+pub const NominatedPair = common.NominatedPair;
+pub const RemoteCandidate = common.RemoteCandidate;
+pub const Event = common.Event;
+pub const ReadResult = common.ReadResult;
+pub const keep_alive_interval = common.keep_alive_interval;
+pub const Config = common.Config;
+
+pub const AddServerError = AllocError || error{
+    GatheringDone,
+    /// The TURN username exceeds `stun.turn.max_username_len`.
+    UsernameTooLong,
+};
+
+/// A resolved STUN or TURN server.
+pub const Server = union(enum) {
+    stun: IpAddress,
+    turn: struct { address: IpAddress, username: []const u8, password: []const u8 },
+};
+
+const PendingRequest = struct {
+    transaction_id: [12]u8,
+    pair: u16,
+};
+
+/// The maximum number of binding requests sent on a pair before it is
+/// considered failed.
+pub const max_binding_requests: usize = 7;
+
+/// Compare addresses by IP only, ignoring port.
+fn ipEql(a: *const IpAddress, b: *const IpAddress) bool {
+    return switch (a.*) {
+        .ip4 => |a_ip4| switch (b.*) {
+            .ip4 => |b_ip4| std.mem.eql(u8, &a_ip4.bytes, &b_ip4.bytes),
+            else => false,
+        },
+        .ip6 => |a_ip6| switch (b.*) {
+            .ip6 => |b_ip6| std.mem.eql(u8, &a_ip6.bytes, &b_ip6.bytes),
+            else => false,
+        },
+    };
+}
+
+fn calculatePairPriority(l: u32, r: u32, role: ice.Role) u64 {
+    var g = l;
+    var d = r;
+    if (role == .controlled) g, d = .{ d, g };
+
+    const last_part: u8 = if (g > d) 1 else 0;
+    return (@as(u64, 1) << 32) * @min(g, d) + 2 * @max(g, d) + last_part;
+}
+
+pub fn Agent(comptime config: struct {
+    auth_info_size: u8 = 64,
+    max_candidates: CandidateIndex = 16,
+    max_remote_candidates: CandidateIndex = 16,
+    max_responses: u8 = 16,
+    stun_config: stun.Client.ClientConfig = .{ .max_transactions = 1 },
+    turn_config: stun.turn.Config = .{},
+}) type {
+    const StunClient = stun.Client.Client(config.stun_config);
+    const TurnClient = stun.turn.TurnClient(config.turn_config);
+
+    const Timers = struct {
+        failed_timeout: u32,
+        disconnected_timeout: u32,
+        connectivity_check_interval: u16,
+    };
+
+    return struct {
+        const Self = @This();
+
+        const max_events: u8 = 8;
+        const initial_pairs_capacity: usize = @as(usize, config.max_candidates) * config.max_remote_candidates / 2;
+        const initial_pending_requests_capacity: usize = 16;
+
+        allocator: std.mem.Allocator,
+        random: std.Random,
+
+        credentials: LocalCredentials(config.auth_info_size),
+        remote_credentials: ?LocalCredentials(config.auth_info_size),
+        connection_state: ice.ConnectionState,
+        gathering_state: ice.GatheringState,
+        /// Set once addLocalAddrs is called with no addresses.
+        gathering_done: bool,
+        role: ice.Role,
+        tie_breaker: u64,
+
+        // Candidates and sockets
+        candidates: [config.max_candidates]Candidate = undefined,
+        candidates_len: CandidateIndex = 0,
+        remote_candidates: [config.max_remote_candidates]RemoteCandidate = undefined,
+        remote_candidates_len: CandidateIndex = 0,
+        pairs: std.ArrayList(CandidatePair) = .empty,
+        pending_requests: std.ArrayList(PendingRequest) = .empty,
+        stun_clients: std.ArrayList(StunClient) = .empty,
+        turn_clients: std.ArrayList(TurnClient) = .empty,
+        // This is a peer for which a use-candidate request is sent, but we didn't
+        // receive response yet.
+        selected_pair: ?u8 = null,
+        // This the final pair selected by this agent or the remote one.
+        nominated_pair: ?NominatedPair = null,
+
+        timers: Timers,
+
+        connectivity_check_deadline: i64,
+        disconnected_connection_deadline: i64, // used for both disconnected and failed states
+        keep_alive_deadline: i64,
+
+        events_out: stun.BoundedDeque(Event, max_events),
+        responses: stun.BoundedDeque(Response, config.max_responses) = .empty,
+
+        connectivity_check: ConnectivityChecks = .init_done,
+        consent_freshness: bool,
+        /// Only the response to this request refreshes consent (RFC 7675).
+        consent_tx_id: ?[12]u8 = null,
+
+        const ConnectivityChecks = struct {
+            index: u16,
+            nomination_done: bool,
+            done: bool,
+
+            pub const init = ConnectivityChecks{ .index = 0, .nomination_done = false, .done = false };
+            pub const init_done = ConnectivityChecks{ .index = 0, .nomination_done = false, .done = true };
+        };
+
+        const DataPath = struct {
+            local: *const IpAddress,
+            remote: *const IpAddress,
+            turn_client: ?*TurnClient,
+        };
+
+        pub fn init(allocator: std.mem.Allocator, agent_config: Config) error{ OutOfMemory, CredentialsTooLong }!Self {
+            std.debug.assert(agent_config.connectivity_check_interval > 0);
+
+            var pairs: std.ArrayList(CandidatePair) = try .initCapacity(allocator, initial_pairs_capacity);
+            errdefer pairs.deinit(allocator);
+
+            var pending_requests: std.ArrayList(PendingRequest) = try .initCapacity(allocator, initial_pending_requests_capacity);
+            errdefer pending_requests.deinit(allocator);
+
+            return .{
+                .allocator = allocator,
+                .random = agent_config.random,
+                .role = agent_config.role,
+                .connection_state = .new,
+                .gathering_state = .new,
+                .gathering_done = false,
+                .credentials = try .init(agent_config.credentials.username, agent_config.credentials.password),
+                .remote_credentials = null,
+                .tie_breaker = agent_config.random.int(u64),
+                .connectivity_check_deadline = std.math.maxInt(i64),
+                .keep_alive_deadline = std.math.maxInt(i64),
+                .disconnected_connection_deadline = std.math.maxInt(i64),
+                .events_out = .empty,
+                .pairs = pairs,
+                .pending_requests = pending_requests,
+                .consent_freshness = false,
+                .timers = .{
+                    .failed_timeout = agent_config.failed_timeout,
+                    .disconnected_timeout = agent_config.disconnected_timeout,
+                    .connectivity_check_interval = agent_config.connectivity_check_interval,
+                },
+            };
+        }
+
+        pub fn deinit(agent: *Self) void {
+            agent.close();
+            agent.events_out.clear();
+            agent.responses.clear();
+        }
+
+        pub fn close(agent: *Self) void {
+            if (agent.connection_state == .closed) return;
+            agent.connection_state = .closed;
+            agent.credentials.clear();
+            if (agent.remote_credentials) |*rc| rc.clear();
+            agent.events_out.clear();
+            agent.responses.clear();
+            agent.events_out.pushBack(.{ .connection_state = .closed }) catch unreachable;
+
+            agent.pairs.clearAndFree(agent.allocator);
+            agent.pending_requests.clearAndFree(agent.allocator);
+            agent.stun_clients.clearAndFree(agent.allocator);
+            agent.turn_clients.clearAndFree(agent.allocator);
+            agent.candidates_len = 0;
+            agent.remote_candidates_len = 0;
+        }
+
+        pub fn getLocalCredentials(agent: *const Self) ice.Credentials {
+            return agent.credentials.toIceCredentials();
+        }
+
+        /// Add local addresses to the agent. The first call starts gathering.
+        ///
+        /// Adding an empty list of addresses signals the end of gathering.
+        pub fn addLocalAddrs(agent: *Self, addrs: []const IpAddress, now: i64) (AllocError || error{GatheringDone})!void {
+            if (agent.gathering_done) return error.GatheringDone;
+            const prev_state = agent.gathering_state;
+            if (agent.gathering_state == .new) {
+                agent.gathering_state = .gathering;
+                try agent.events_out.pushBack(.{ .gathering_state = agent.gathering_state });
+            }
+
+            var min_index: ?CandidateIndex = null;
+            var max_index: ?CandidateIndex = null;
+            for (addrs) |addr| {
+                const candidate = Candidate.initHost(addr);
+                if (try agent.addLocalCandidate(candidate)) |idx| {
+                    if (min_index == null) min_index = idx;
+                    max_index = idx;
+                }
+            }
+
+            if (min_index) |min| try agent.events_out.pushBack(.{ .candidate = .{ min, max_index.? } });
+
+            // Send binding requests for all stun servers and create allocations for all turn servers
+            // only if this is the first call
+            if (prev_state == .new) {
+                for (agent.stun_clients.items) |*stun_client| {
+                    try stun_client.bindingRequest(now);
+                }
+
+                for (agent.turn_clients.items) |*turn_client| try startAllocation(turn_client, now);
+            }
+
+            if (addrs.len == 0) {
+                agent.gathering_done = true;
+                try agent.setGatheringCompleted();
+            }
+        }
+
+        /// Add a server queried from the `local` socket. Servers added while gathering
+        /// is in progress are queried immediately.
+        ///
+        /// `local` must be a dedicated socket: host, server reflexive and relay candidates
+        /// never share the same base.
+        pub fn addServer(agent: *Self, local: IpAddress, server: Server, now: i64) AddServerError!void {
+            if (agent.gathering_done) return error.GatheringDone;
+            const started = agent.gathering_state == .gathering;
+            switch (server) {
+                .stun => |address| {
+                    const stun_client = try agent.stun_clients.addOne(agent.allocator);
+                    errdefer _ = agent.stun_clients.pop();
+                    stun_client.* = StunClient.init(.{
+                        .local_addr = local,
+                        .remote_addr = address,
+                        .random = agent.random,
+                    });
+                    if (started) try stun_client.bindingRequest(now);
+                },
+                .turn => |turn| {
+                    if (turn.username.len > stun.turn.max_username_len) return error.UsernameTooLong;
+                    const turn_client = try agent.turn_clients.addOne(agent.allocator);
+                    errdefer _ = agent.turn_clients.pop();
+                    turn_client.* = TurnClient.init(.{
+                        .local_addr = local,
+                        .remote_addr = turn.address,
+                        .random = agent.random,
+                        .username = turn.username,
+                        .password = turn.password,
+                    });
+                    if (started) try startAllocation(turn_client, now);
+                },
+            }
+        }
+
+        pub fn setRemoteCredentials(agent: *Self, credentials: ice.Credentials, now: i64) SetRemoteCredentialsError!void {
+            if (agent.remote_credentials) |*rc| {
+                const same_user = std.mem.eql(u8, rc.getUsername(), credentials.username);
+                const same_pass = std.mem.eql(u8, rc.getPassword(), credentials.password);
+                if (same_user and same_pass) return;
+                if (same_user or same_pass) return error.InvalidCredentials;
+                return error.InvalidCredentials;
+            }
+
+            agent.remote_credentials = try .init(credentials.username, credentials.password);
+            switch (agent.connection_state) {
+                .new, .failed => try agent.setConnectionState(.checking, now),
+                .checking => {
+                    agent.connectivity_check = .init;
+                    agent.connectivity_check_deadline = now + agent.timers.connectivity_check_interval;
+                    agent.disconnected_connection_deadline = now + agent.timers.failed_timeout;
+                },
+                else => {},
+            }
+        }
+
+        pub fn addServerReflexiveCandidate(agent: *Self, base: IpAddress, mapped: IpAddress) AllocError!?CandidateIndex {
+            for (agent.candidates[0..agent.candidates_len]) |candidate|
+                if (candidate.candidate_type == .host and ipEql(&candidate.base, &mapped)) return null;
+
+            const candidate = Candidate.initServerReflexive(base, mapped);
+            return try agent.addLocalCandidate(candidate);
+        }
+
+        pub fn addRemoteCandidate(agent: *Self, remote_candidate: Candidate, now: i64) AllocError!void {
+            const remote_idx = try agent.appendRemoteCandidate(remote_candidate);
+
+            outer_loop: for (agent.candidates[0..agent.candidates_len], 0..) |candidate, local_idx| {
+                if (std.meta.activeTag(remote_candidate.address) != std.meta.activeTag(candidate.base)) continue;
+                for (agent.pairs.items) |*pair| {
+                    const local = agent.getPairLocal(pair);
+                    const remote = agent.getPairRemote(pair);
+                    if (local.base.eql(&candidate.base) and remote.address.eql(&remote_candidate.address))
+                        continue :outer_loop;
+                }
+
+                try agent.pairs.append(agent.allocator, .{
+                    .local = @intCast(local_idx),
+                    .remote = remote_idx,
+                    .priority = calculatePairPriority(candidate.priority, remote_candidate.priority, agent.role),
+                });
+
+                if (candidate.candidate_type == .relay) {
+                    if (agent.findTurnClient(&candidate.base)) |turn_client| {
+                        turn_client.createPermission(remote_candidate.address, now) catch |err| {
+                            Logger.warn("Cannot create permissions for {f}: {}\n", .{ remote_candidate.address, err });
+                        };
+                    }
+                }
+            }
+
+            agent.resumeConnectivityChecks();
+        }
+
+        /// Returns `false` if an identical candidate already exists.
+        pub fn addLocalCandidate(agent: *Self, candidate: Candidate) AllocError!?CandidateIndex {
+            for (agent.candidates[0..agent.candidates_len]) |*existing| if (existing.eql(&candidate)) return null;
+
+            const idx = try agent.appendCandidate(candidate);
+
+            outer_loop: for (agent.remote_candidates[0..agent.remote_candidates_len], 0..) |remote_candidate, remote_idx| {
+                if (std.meta.activeTag(remote_candidate.address) != std.meta.activeTag(candidate.base)) continue;
+
+                for (agent.pairs.items) |*pair| {
+                    const local = agent.getPairLocal(pair);
+                    const remote = agent.getPairRemote(pair);
+                    if (local.base.eql(&candidate.base) and remote.address.eql(&remote_candidate.address))
+                        continue :outer_loop;
+                }
+
+                try agent.pairs.append(agent.allocator, .{
+                    .local = idx,
+                    .remote = @intCast(remote_idx),
+                    .priority = calculatePairPriority(candidate.priority, remote_candidate.priority, agent.role),
+                });
+            }
+
+            agent.resumeConnectivityChecks();
+            return idx;
+        }
+
+        pub fn handleTimeout(agent: *Self, now: i64) AllocError!void {
+            if (agent.connection_state == .closed) return;
+
+            var stun_idx: usize = 0;
+            while (stun_idx < agent.stun_clients.items.len) {
+                const stun_server = &agent.stun_clients.items[stun_idx];
+                stun_server.handleTimeout(now) catch continue;
+                if (!try agent.handleStunClientEvents(stun_idx)) stun_idx += 1;
+            }
+
+            var turn_idx: usize = 0;
+            while (turn_idx < agent.turn_clients.items.len) {
+                const turn_server = &agent.turn_clients.items[turn_idx];
+                turn_server.handleTimeout(now) catch continue;
+                if (!try agent.handleTurnClientEvents(turn_idx, now)) turn_idx += 1;
+            }
+
+            if (now >= agent.connectivity_check_deadline) {
+                agent.connectivity_check_deadline = now + agent.timers.connectivity_check_interval;
+                if (agent.nominated_pair == null) agent.connectivity_check = .init;
+                if (agent.role == .controlling and agent.nominated_pair == null and agent.selected_pair == null) {
+                    agent.selected_pair = agent.selectBestPair();
+                }
+            }
+
+            if (now >= agent.keep_alive_deadline) {
+                agent.keep_alive_deadline = now + keep_alive_interval;
+                if (agent.connection_state == .connected) {
+                    try agent.setConnectionState(.completed, now);
+                }
+                agent.consent_freshness = true;
+            }
+
+            if (now >= agent.disconnected_connection_deadline) {
+                switch (agent.connection_state) {
+                    .checking, .disconnected => try agent.setConnectionState(.failed, now),
+                    else => try agent.setConnectionState(.disconnected, now),
+                }
+            }
+        }
+
+        pub fn handleRead(agent: *Self, message: stun.TransportMessage, now: i64) !ReadResult {
+            if (!stun.isMessage(message.data)) {
+                return agent.handleAppData(message.from, null, message.data);
+            }
+
+            // Ignore malformed stun messages.
+            var msg = stun.Message.parse(message.data) catch return .consumed;
+
+            if (msg.isDataIndication()) {
+                for (agent.turn_clients.items) |*client| {
+                    if (client.local_addr.eql(message.to) and client.remote_addr.eql(message.from)) break;
+                } else return .consumed;
+            }
+            const peer, const data = if (msg.isDataIndication())
+                msg.parseDataIndication() catch return .consumed
+            else
+                .{ message.from.*, message.data };
+            if (!stun.isMessage(data)) return agent.handleAppData(&peer, message.from, data);
+
+            const new_message = stun.TransportMessage{
+                .from = &peer,
+                .to = message.to,
+                .data = data,
+            };
+
+            if (try agent.maybeHandleTurnMessage(&new_message, now)) return .consumed;
+
+            if (try agent.maybeHandleConsentResponse(&new_message, now)) return .consumed;
+
+            switch (agent.connection_state) {
+                .completed, .disconnected, .failed => {
+                    msg = stun.Message.parse(new_message.data) catch return .consumed;
+                    if (try agent.handleConsentFreshness(&msg, new_message.to, new_message.from)) |resp| {
+                        agent.queueResponse(resp);
+                    }
+
+                    return .consumed;
+                },
+                else => {},
+            }
+
+            for (agent.stun_clients.items, 0..) |*stun_server, i| {
+                if (stun_server.local_addr.eql(new_message.to)) if (try stun_server.handleRead(new_message.data)) {
+                    _ = try agent.handleStunClientEvents(i);
+                    return .consumed;
+                };
+            }
+
+            return agent.handleStunMessage(new_message, now);
+        }
+
+        /// Frames application data for the nominated pair. Must be called after nomination.
+        ///
+        /// The payload must already be at `buffer[header_size..]`, see `getDataFrameSize`.
+        pub fn handleWrite(agent: *Self, buffer: []u8, payload_len: usize) error{WriteFailed}!stun.TransportMessage {
+            std.debug.assert(agent.nominated_pair != null);
+            const path = agent.activePath();
+
+            if (path.turn_client) |turn_client| {
+                const header_size, const size = turn_client.getDataFrameSize(path.remote, payload_len);
+                if (size > buffer.len) return error.WriteFailed;
+                turn_client.writeDataHeader(path.remote, buffer, payload_len);
+                const padding = buffer[header_size + payload_len .. size];
+                switch (padding.len) {
+                    inline 0...3 => |len| padding[0..len].* = @splat(0),
+                    else => unreachable,
+                }
+                return .{ .data = buffer[0..size], .from = path.local, .to = &turn_client.remote_addr };
+            }
+
+            if (payload_len > buffer.len) return error.WriteFailed;
+            return .{ .data = buffer[0..payload_len], .from = path.local, .to = path.remote };
+        }
+
+        pub fn pollEvent(agent: *Self) ?Event {
+            return agent.events_out.popFront();
+        }
+
+        pub fn pollTransmit(agent: *Self, buffer: []u8) error{WriteFailed}!?stun.TransportMessage {
+            while (agent.responses.peekFront()) |resp| {
+                const active_path = DataPath{
+                    .local = &agent.candidates[resp.pair.local].base,
+                    .remote = &agent.remote_candidates[resp.pair.remote].address,
+                    .turn_client = agent.findTurnClient(&agent.candidates[resp.pair.local].base),
+                };
+
+                const password = agent.credentials.getPassword();
+                const payload = switch (resp.kind) {
+                    .success => try Messages.buildSuccessResponse(resp.tx_id, password, active_path.remote, buffer),
+                    .role_conflict => try Messages.buildRoleConflictErrorMessage(resp.tx_id, password, buffer),
+                    .bad_request => try Messages.buildAuthErrorResponse(resp.tx_id, error.BadRequest, buffer),
+                    .unauthorized => try Messages.buildAuthErrorResponse(resp.tx_id, error.Unauthorized, buffer),
+                };
+
+                const result: stun.TransportMessage = blk: {
+                    if (active_path.turn_client) |turn_client| {
+                        const size = try wrapInTurnMessage(turn_client, active_path.remote, buffer, payload.len);
+                        break :blk .{
+                            .from = active_path.local,
+                            .to = &turn_client.remote_addr,
+                            .data = buffer[0..size],
+                        };
+                    }
+
+                    break :blk .{ .from = active_path.local, .to = active_path.remote, .data = buffer[0..payload.len] };
+                };
+
+                _ = agent.responses.popFront();
+                return result;
+            }
+
+            for (agent.stun_clients.items) |*stun_client| if (try stun_client.pollTransmit(buffer)) |msg| {
+                return msg;
+            };
+
+            for (agent.turn_clients.items) |*turn_client| if (try turn_client.pollTransmit(buffer)) |msg| {
+                return msg;
+            };
+
+            if (agent.consent_freshness) {
+                const path = agent.activePath();
+                const local_credentials, const remote_credentials = agent.consentCredentials();
+                const tx_id = agent.newTransactionId();
+
+                const payload = try Messages.buildAuthenticatedBindingRequest(buffer, .{
+                    .tx_id = tx_id,
+                    .username = local_credentials.getUsername(),
+                    .remote_username = remote_credentials.getUsername(),
+                    .remote_password = remote_credentials.getPassword(),
+                    .use_candidate = false,
+                    .role = agent.role,
+                    .tie_breaker = agent.tie_breaker,
+                });
+
+                const result: stun.TransportMessage = if (path.turn_client) |turn_client| .{
+                    .from = path.local,
+                    .to = &turn_client.remote_addr,
+                    .data = buffer[0..try wrapInTurnMessage(turn_client, path.remote, buffer, payload.len)],
+                } else .{ .from = path.local, .to = path.remote, .data = payload };
+
+                agent.consent_freshness = false;
+                agent.consent_tx_id = tx_id;
+                return result;
+            }
+
+            return try agent.nextConnectivityCheck(buffer);
+        }
+
+        pub fn pollTimeout(agent: *Self) ?i64 {
+            if (agent.connection_state == .closed) return null;
+            var deadline: i64 = std.math.maxInt(i64);
+
+            for (agent.stun_clients.items) |*stun_client| if (stun_client.pollTimeout()) |d| {
+                deadline = @min(deadline, d);
+            };
+
+            for (agent.turn_clients.items) |*turn_client| if (turn_client.pollTimeout()) |d| {
+                deadline = @min(deadline, d);
+            };
+
+            for (&[_]i64{
+                agent.connectivity_check_deadline,
+                agent.keep_alive_deadline,
+                agent.disconnected_connection_deadline,
+            }) |d| deadline = @min(deadline, d);
+
+            return if (deadline == std.math.maxInt(i64)) null else deadline;
+        }
+
+        pub fn detectNominatedPair(agent: *Self) void {
+            if (agent.role == .controlling or agent.nominated_pair != null) return;
+            for (agent.pairs.items) |pair| if (pair.nominated) {
+                agent.nominated_pair = .{ .local = pair.local, .remote = pair.remote };
+                return;
+            };
+        }
+
+        pub fn toggleRole(agent: *Self) void {
+            switch (agent.role) {
+                .controlling => agent.role = .controlled,
+                .controlled => agent.role = .controlling,
+            }
+            agent.tie_breaker = agent.random.int(u64);
+            agent.pending_requests.clearRetainingCapacity();
+
+            for (agent.pairs.items) |*pair| {
+                const local = agent.getPairLocal(pair);
+                const remote = agent.getPairRemote(pair);
+                pair.priority = calculatePairPriority(local.priority, remote.priority, agent.role);
+            }
+        }
+
+        /// Returns the header size and total frame size of a payload sent on the nominated pair.
+        /// The header size is non-zero only for relay candidates. Must be called after nomination.
+        pub fn getDataFrameSize(agent: *Self, payload_len: usize) struct { u32, usize } {
+            std.debug.assert(agent.nominated_pair != null);
+            const path = agent.activePath();
+            const turn_client = path.turn_client orelse return .{ 0, payload_len };
+            return turn_client.getDataFrameSize(path.remote, payload_len);
+        }
+
+        fn newTransactionId(agent: *Self) [12]u8 {
+            var id: [12]u8 = undefined;
+            agent.random.bytes(&id);
+            return id;
+        }
+
+        fn startAllocation(turn_client: *TurnClient, now: i64) AllocError!void {
+            turn_client.createAllocation(now) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.AllocationAlreadyExists => {},
+            };
+        }
+
+        fn appendCandidate(agent: *Self, candidate: Candidate) error{OutOfMemory}!CandidateIndex {
+            if (agent.candidates_len >= config.max_candidates) return error.OutOfMemory;
+            const idx = agent.candidates_len;
+            agent.candidates[idx] = candidate;
+            agent.candidates_len += 1;
+            return idx;
+        }
+
+        fn appendRemoteCandidate(agent: *Self, candidate: Candidate) AllocError!CandidateIndex {
+            if (agent.remote_candidates_len >= config.max_remote_candidates) return error.OutOfMemory;
+            const idx = agent.remote_candidates_len;
+            agent.remote_candidates[idx] = .{ .address = candidate.address, .candidate_type = candidate.candidate_type, .priority = candidate.priority };
+            agent.remote_candidates_len += 1;
+            return idx;
+        }
+
+        fn setConnectionState(agent: *Self, state: ice.ConnectionState, now: i64) !void {
+            agent.connection_state = state;
+            switch (agent.connection_state) {
+                .checking => {
+                    agent.connectivity_check = .init; // start connectivity checks immediately
+                    agent.connectivity_check_deadline = now + agent.timers.connectivity_check_interval;
+                    agent.disconnected_connection_deadline = now + agent.timers.failed_timeout;
+                },
+                .connected => {
+                    agent.keep_alive_deadline = now + keep_alive_interval;
+                    agent.disconnected_connection_deadline = now + agent.timers.disconnected_timeout;
+                },
+                .completed => {
+                    agent.connectivity_check_deadline = std.math.maxInt(i64);
+                    agent.connectivity_check = .init_done;
+                    agent.disconnected_connection_deadline = now + agent.timers.disconnected_timeout;
+                    agent.pairs.clearAndFree(agent.allocator);
+                    agent.pending_requests.clearAndFree(agent.allocator);
+                    agent.stun_clients.clearAndFree(agent.allocator);
+
+                    const local_candidate = &agent.candidates[agent.nominated_pair.?.local];
+                    if (agent.findTurnClient(&local_candidate.base)) |turn_client| {
+                        const client = turn_client.*;
+                        agent.turn_clients.shrinkAndFree(agent.allocator, 1);
+                        agent.turn_clients.items[0] = client;
+                    } else agent.turn_clients.clearAndFree(agent.allocator);
+                },
+                .disconnected => agent.disconnected_connection_deadline = now + agent.timers.failed_timeout,
+                .failed => {
+                    agent.connectivity_check_deadline = std.math.maxInt(i64);
+                    agent.disconnected_connection_deadline = std.math.maxInt(i64);
+                    agent.keep_alive_deadline = std.math.maxInt(i64);
+                },
+                else => {},
+            }
+
+            try agent.events_out.pushBack(.{ .connection_state = agent.connection_state });
+        }
+
+        fn handleStunMessage(agent: *Self, message: stun.TransportMessage, now: i64) !ReadResult {
+            const was_nominated = agent.nominated_pair != null;
+            const msg = try stun.Message.parse(message.data);
+
+            switch (msg.header.message_type.class()) {
+                .request => {
+                    if (try agent.handleRequest(&msg, message.to, message.from)) |resp| agent.queueResponse(resp);
+                    agent.detectNominatedPair();
+                },
+                .success_response => {
+                    try agent.handleSuccessResponse(&msg, message.to, message.from);
+                    agent.detectNominatedPair();
+                },
+                .error_response => agent.handleErrorResponse(&msg) catch {},
+                else => {},
+            }
+
+            if (!was_nominated) if (agent.nominated_pair) |nominated| {
+                try agent.events_out.pushBack(.{ .nominated = nominated });
+                try agent.setConnectionState(.connected, now);
+            };
+
+            return .consumed;
+        }
+
+        fn handleStunClientEvents(agent: *Self, idx: usize) !bool {
+            const stun_client = &agent.stun_clients.items[idx];
+            // There's only one event
+            const event = stun_client.pollEvent() orelse return false;
+            switch (event) {
+                .mapped_address => {
+                    const mapped_address = event.mapped_address;
+                    if (try agent.addServerReflexiveCandidate(
+                        stun_client.local_addr,
+                        mapped_address,
+                    )) |index| try agent.events_out.pushBack(.{ .candidate = .{ index, index } });
+
+                    _ = agent.stun_clients.swapRemove(idx);
+                },
+                .err => {
+                    Logger.debug("Stun server error for {f}: {}", .{ stun_client.remote_addr, event.err });
+                    _ = agent.stun_clients.swapRemove(idx);
+                },
+            }
+
+            try agent.setGatheringCompleted();
+            return true;
+        }
+
+        fn handleTurnClientEvents(agent: *Self, idx: usize, now: i64) !bool {
+            const turn_client = &agent.turn_clients.items[idx];
+            var delete_entry: bool = false;
+            while (turn_client.pollEvent()) |event| switch (event) {
+                .allocated => |allocation| {
+                    const relayed_address = allocation.relayed_address;
+                    const index = try agent.addLocalCandidate(.initRelay(
+                        turn_client.local_addr,
+                        relayed_address,
+                    )) orelse {
+                        delete_entry = true;
+                        break;
+                    };
+                    try agent.events_out.pushBack(.{ .candidate = .{ index, index } });
+
+                    for (agent.pairs.items) |*pair| {
+                        if (pair.local != index) continue;
+                        const remote_addr = agent.getPairRemote(pair).address;
+                        turn_client.createPermission(remote_addr, now) catch |err| {
+                            Logger.warn("Cannot create permissions for {f}: {}\n", .{ remote_addr, err });
+                        };
+                    }
+                },
+                .allocation_failed => |err| {
+                    Logger.debug("Turn server allocation failed for {f}: {}", .{ turn_client.remote_addr, err });
+                    delete_entry = true;
+                    break;
+                },
+                .allocation_refresh_failed => {},
+                .permission_created => |addr| {
+                    Logger.debug("Turn server permission created for {f}: {f}", .{ turn_client.remote_addr, addr });
+                },
+                .permission_failed => |err| {
+                    Logger.debug("Turn server permission failed for {f}: {}", .{ err.address, err.err });
+                    for (agent.pairs.items) |*pair| {
+                        const local_addr = agent.getPairLocal(pair).base;
+                        const remote_addr = agent.getPairRemote(pair).address;
+                        if (local_addr.eql(&turn_client.local_addr) and remote_addr.eql(&err.address)) {
+                            pair.status = .failed;
+                            continue;
+                        }
+                    }
+                },
+                else => {},
+            };
+
+            if (delete_entry) _ = agent.turn_clients.swapRemove(idx);
+            try agent.setGatheringCompleted();
+            return delete_entry;
+        }
+
+        fn setGatheringCompleted(agent: *Self) !void {
+            if (agent.gathering_state == .complete) return;
+            if (!agent.gathering_done) return;
+            const stun_completed = agent.stun_clients.items.len == 0;
+            const turn_completed = blk: {
+                for (agent.turn_clients.items) |*turn_client| if (!turn_client.hasAllocation()) break :blk false;
+                break :blk true;
+            };
+
+            if (stun_completed and turn_completed) {
+                agent.gathering_state = .complete;
+                try agent.events_out.pushBack(.{ .gathering_state = agent.gathering_state });
+            }
+        }
+
+        /// Check pairs added after the current round finished without waiting for the next interval.
+        fn resumeConnectivityChecks(agent: *Self) void {
+            const checking = agent.connection_state == .checking;
+            if (checking and agent.nominated_pair == null) agent.connectivity_check.done = false;
+        }
+
+        fn nextConnectivityCheck(agent: *Self, buffer: []u8) !?stun.TransportMessage {
+            const check = &agent.connectivity_check;
+            if (check.done or agent.remote_credentials == null) return null;
+
+            if (!check.nomination_done) {
+                const msg = if (agent.selected_pair) |idx|
+                    try agent.buildConnectivityCheckBindingRequest(&agent.pairs.items[idx], idx, buffer)
+                else
+                    null;
+                check.nomination_done = true;
+                if (msg) |m| return m;
+            }
+
+            while (check.index < agent.pairs.items.len) {
+                const msg = try agent.checkPair(check.index, buffer);
+                check.index += 1;
+                if (msg) |m| return m;
+            }
+
+            check.done = true;
+            return null;
+        }
+
+        /// Builds the next binding request for the pair, or null if it's not checkable.
+        fn checkPair(agent: *Self, idx: u16, buffer: []u8) !?stun.TransportMessage {
+            const pair = &agent.pairs.items[idx];
+            if (pair.status != .waiting and pair.status != .in_progress) return null;
+            if (pair.conn_check_count >= max_binding_requests) {
+                pair.status = .failed;
+                return null;
+            }
+
+            const msg = (try agent.buildConnectivityCheckBindingRequest(pair, idx, buffer)) orelse return null;
+            pair.conn_check_count += 1;
+            return msg;
+        }
+
+        fn buildConnectivityCheckBindingRequest(agent: *Self, pair: *const CandidatePair, idx: u16, buffer: []u8) !?stun.TransportMessage {
+            const tx_id = agent.newTransactionId();
+            const local = agent.getPairLocal(pair);
+            const remote = &agent.getPairRemote(pair).address;
+
+            const payload = try Messages.buildAuthenticatedBindingRequest(buffer, .{
+                .tx_id = tx_id,
+                .username = agent.credentials.getUsername(),
+                .remote_username = agent.remote_credentials.?.getUsername(),
+                .remote_password = agent.remote_credentials.?.getPassword(),
+                .use_candidate = agent.selected_pair != null and agent.selected_pair.? == idx,
+                .role = agent.role,
+                .tie_breaker = agent.tie_breaker,
+            });
+
+            const msg = try agent.maybeWrapInTurnMessage(
+                &local.base,
+                remote,
+                buffer,
+                payload.len,
+            );
+
+            agent.pending_requests.append(agent.allocator, .{
+                .transaction_id = tx_id,
+                .pair = idx,
+            }) catch return null;
+
+            return msg;
+        }
+
+        fn findTurnClient(agent: *Self, addr: *const IpAddress) ?*TurnClient {
+            for (agent.turn_clients.items) |*turn_client| if (turn_client.local_addr.eql(addr)) return turn_client;
+            return null;
+        }
+
+        fn activePath(agent: *Self) DataPath {
+            const nominated = agent.nominated_pair.?;
+            return .{
+                .local = &agent.candidates[nominated.local].base,
+                .remote = &agent.remote_candidates[nominated.remote].address,
+                .turn_client = agent.nominatedTurnClient(),
+            };
+        }
+
+        fn maybeHandleTurnMessage(agent: *Self, message: *const stun.TransportMessage, now: i64) !bool {
+            for (agent.turn_clients.items, 0..) |*turn_client, i| {
+                if (turn_client.local_addr.eql(message.to) and turn_client.remote_addr.eql(message.from)) {
+                    // ignore malformed messages
+                    turn_client.handleRead(message.data, now) catch return true;
+                    _ = try agent.handleTurnClientEvents(i, now);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        fn nominatedTurnClient(agent: *Self) ?*TurnClient {
+            const local = &agent.candidates[agent.nominated_pair.?.local];
+            if (local.candidate_type != .relay) return null;
+            return agent.findTurnClient(&local.base) orelse unreachable;
+        }
+
+        fn handleAppData(agent: *Self, sender: *const IpAddress, relay: ?*const IpAddress, data: []const u8) ReadResult {
+            if (agent.nominated_pair == null) return .consumed;
+            const path = agent.activePath();
+            if (!path.remote.eql(sender)) return .consumed;
+            if (path.turn_client) |client| {
+                if (!client.remote_addr.eql(relay orelse return .consumed)) return .consumed;
+            } else if (relay != null) return .consumed;
+            return .{ .app_data = data };
+        }
+
+        fn handleRequest(
+            agent: *Self,
+            msg: *const stun.Message,
+            base_addr: *const IpAddress,
+            from: *const IpAddress,
+        ) !?Response {
+            const stun_req = Messages.parseAndValidateStunRequest(
+                msg,
+                agent.credentials.toIceCredentials(),
+                agent.role,
+                agent.tie_breaker,
+            ) catch |err| switch (err) {
+                error.RoleConflict => return .{
+                    .kind = .role_conflict,
+                    .tx_id = msg.header.transaction_id,
+                    .pair = .{
+                        .local = agent.findLocalBase(base_addr) orelse return error.NoLocalCandidate,
+                        .remote = agent.findRemoteCandidate(from) orelse return null,
+                    },
+                },
+                error.SwitchRole => blk: {
+                    agent.toggleRole();
+                    break :blk try Messages.parseAndValidateStunRequest(
+                        msg,
+                        agent.credentials.toIceCredentials(),
+                        agent.role,
+                        agent.tie_breaker,
+                    );
+                },
+                error.BadRequest, error.Unauthorized => return .{
+                    .kind = Response.authErrorKind(err).?,
+                    .tx_id = msg.header.transaction_id,
+                    .pair = .{
+                        .local = agent.findLocalBase(base_addr) orelse return null,
+                        .remote = agent.findRemoteCandidate(from) orelse return null,
+                    },
+                },
+                else => |e| return e,
+            };
+
+            var local_candidate: CandidateIndex = undefined;
+            var remote_candidate: CandidateIndex = undefined;
+            if (agent.findCandidatePair(base_addr, from)) |candidate_pair| {
+                local_candidate = candidate_pair.local;
+                remote_candidate = candidate_pair.remote;
+                switch (candidate_pair.status) {
+                    .succeeded => candidate_pair.nominated |= stun_req.use_candidate,
+                    else => candidate_pair.nominate_on_binding |= stun_req.use_candidate,
+                }
+            } else {
+                const local_idx = agent.findLocalCandidate(base_addr, base_addr) orelse return error.NoLocalCandidate;
+                local_candidate = local_idx;
+
+                const remote_idx = agent.findRemoteCandidate(from) orelse blk: {
+                    const candidate = Candidate{
+                        .base = from.*,
+                        .address = from.*,
+                        .candidate_type = .prflx,
+                        .priority = stun_req.priority,
+                    };
+                    break :blk try agent.appendRemoteCandidate(candidate);
+                };
+
+                try agent.pairs.append(agent.allocator, .{
+                    .local = local_idx,
+                    .remote = remote_idx,
+                    .priority = calculatePairPriority(agent.candidates[local_idx].priority, stun_req.priority, agent.role),
+                    .status = .in_progress,
+                    .nominate_on_binding = stun_req.use_candidate,
+                });
+                remote_candidate = remote_idx;
+            }
+
+            return .{
+                .tx_id = msg.header.transaction_id,
+                .pair = .{ .local = local_candidate, .remote = remote_candidate },
+            };
+        }
+
+        fn queueResponse(agent: *Self, resp: Response) void {
+            // Drop on overflow, the peer will retransmit.
+            agent.responses.pushBack(resp) catch {};
+        }
+
+        fn maybeWrapInTurnMessage(
+            agent: *Self,
+            local: *const IpAddress,
+            remote: *const IpAddress,
+            buffer: []u8,
+            data_len: usize,
+        ) error{WriteFailed}!stun.TransportMessage {
+            const turn_client = agent.findTurnClient(local) orelse return .{
+                .data = buffer[0..data_len],
+                .from = local,
+                .to = remote,
+            };
+
+            const size = try wrapInTurnMessage(turn_client, remote, buffer, data_len);
+            return .{
+                .data = buffer[0..size],
+                .from = local,
+                .to = &turn_client.remote_addr,
+            };
+        }
+
+        fn wrapInTurnMessage(turn_client: *TurnClient, addr: *const IpAddress, buffer: []u8, payload_len: usize) error{WriteFailed}!usize {
+            const offset, const size = turn_client.getDataFrameSize(addr, payload_len);
+            if (size > buffer.len) return error.WriteFailed;
+            @memmove(buffer[offset .. offset + payload_len], buffer[0..payload_len]);
+            turn_client.writeDataHeader(addr, buffer, payload_len);
+            @memset(buffer[offset + payload_len .. size], 0);
+            return size;
+        }
+
+        fn handleSuccessResponse(agent: *Self, msg: *const stun.Message, base_addr: *const IpAddress, from: *const IpAddress) !void {
+            const pending_request = agent.takePendingRequest(msg) orelse return;
+
+            const expected_pair = agent.pairs.items[pending_request.pair];
+            if (!agent.getPairLocal(&expected_pair).base.eql(base_addr) or !agent.getPairRemote(&expected_pair).address.eql(from)) return;
+
+            if (agent.findCandidatePair(base_addr, from)) |candidate_pair| {
+                const mapped_address = try Messages.parseAndValidateStunResponse(msg, agent.remote_credentials.?.getPassword());
+
+                if (mapped_address.eql(base_addr)) {
+                    candidate_pair.status = .succeeded;
+                    agent.maybeSetNominatedField(candidate_pair);
+                    return;
+                }
+                candidate_pair.status = .failed;
+
+                const local_idx = agent.findLocalCandidate(base_addr, &mapped_address) orelse blk: {
+                    const prflx_candidate: Candidate = .initPeerReflexive(base_addr.*, mapped_address);
+                    break :blk try agent.appendCandidate(prflx_candidate);
+                };
+                const local_candidate = agent.candidates[local_idx];
+                const remote_candidate = agent.getPairRemote(candidate_pair);
+
+                if (agent.findCandidatePairByLocalAndRemote(&local_candidate, from)) |existing_candidate_pair| {
+                    existing_candidate_pair.status = .succeeded;
+                    agent.maybeSetNominatedField(existing_candidate_pair);
+                    return;
+                }
+
+                try agent.pairs.append(agent.allocator, .{
+                    .local = local_idx,
+                    .remote = candidate_pair.remote,
+                    .priority = calculatePairPriority(local_candidate.priority, remote_candidate.priority, agent.role),
+                    .status = .succeeded,
+                });
+            }
+        }
+
+        fn handleErrorResponse(agent: *Self, msg: *const stun.Message) !void {
+            _ = agent.takePendingRequest(msg) orelse return;
+
+            var stun_error: ?stun.StunError = null;
+            var integrity: bool = false;
+            var it = msg.iterateAttributes(agent.remote_credentials.?.getPassword());
+            while (try it.next()) |attr| switch (attr) {
+                .error_code => |err| stun_error = err,
+                .message_integrity => integrity = true,
+                else => {},
+            };
+
+            if (!integrity or stun_error == null) return;
+            if (stun_error.?.code == .role_conflict) agent.toggleRole();
+        }
+
+        fn takePendingRequest(agent: *Self, msg: *const stun.Message) ?PendingRequest {
+            const tx_id = msg.header.transaction_id;
+            for (agent.pending_requests.items, 0..) |pr, i| {
+                if (std.mem.eql(u8, &pr.transaction_id, &tx_id)) {
+                    return agent.pending_requests.swapRemove(i);
+                }
+            }
+
+            return null;
+        }
+
+        fn maybeHandleConsentResponse(agent: *Self, message: *const stun.TransportMessage, now: i64) !bool {
+            const tx_id = agent.consent_tx_id orelse return false;
+            const msg = stun.Message.parse(message.data) catch return false;
+            if (msg.header.message_type.class() != .success_response) return false;
+            if (!std.mem.eql(u8, &tx_id, &msg.header.transaction_id)) return false;
+
+            _, const remote_credentials = agent.consentCredentials();
+            _ = Messages.parseAndValidateStunResponse(&msg, remote_credentials.getPassword()) catch return true;
+            agent.consent_tx_id = null;
+
+            switch (agent.connection_state) {
+                .failed => return true,
+                .disconnected => try agent.setConnectionState(.completed, now),
+                else => {},
+            }
+
+            agent.disconnected_connection_deadline = now + agent.timers.disconnected_timeout;
+            return true;
+        }
+
+        fn consentCredentials(agent: *Self) struct { *LocalCredentials(config.auth_info_size), *LocalCredentials(config.auth_info_size) } {
+            return .{ &agent.credentials, &agent.remote_credentials.? };
+        }
+
+        fn handleConsentFreshness(agent: *Self, msg: *const stun.Message, to: *const IpAddress, from: *const IpAddress) !?Response {
+            switch (msg.header.message_type.class()) {
+                .request => {
+                    const kind: Response.Kind = if (Messages.validateConsentFreshnessRequest(msg, agent.credentials.toIceCredentials()))
+                        .success
+                    else |err|
+                        Response.authErrorKind(err) orelse return null;
+
+                    return .{
+                        .kind = kind,
+                        .tx_id = msg.header.transaction_id,
+                        .pair = .{
+                            .local = agent.findLocalBase(to) orelse return null,
+                            .remote = agent.findRemoteCandidate(from) orelse return null,
+                        },
+                    };
+                },
+                else => {},
+            }
+
+            return null;
+        }
+
+        fn pairsEql(agent: *Self, pair1: *const CandidatePair, pair2: *const CandidatePair) bool {
+            const local1 = agent.getPairLocal(pair1);
+            const remote1 = agent.getPairRemote(pair1);
+
+            const local2 = agent.getPairLocal(pair2);
+            const remote2 = agent.getPairRemote(pair2);
+
+            return local1.base.eql(&local2.base) and local1.address.eql(&local2.address) and
+                remote1.address.eql(&remote2.address);
+        }
+
+        fn selectBestPair(agent: *Self) ?u8 {
+            var selected_idx: ?u8 = null;
+            var best_priority: u64 = 0;
+            for (agent.pairs.items, 0..) |candidate_pair, idx| if (candidate_pair.status == .succeeded) {
+                if (selected_idx == null or candidate_pair.priority > best_priority) {
+                    selected_idx = @intCast(idx);
+                    best_priority = candidate_pair.priority;
+                }
+            };
+
+            return selected_idx;
+        }
+
+        fn findCandidatePair(agent: *Self, local: *const IpAddress, remote: *const IpAddress) ?*CandidatePair {
+            var pair: ?*CandidatePair = null;
+            for (agent.pairs.items) |*candidate| {
+                const local_c = agent.getPairLocal(candidate);
+                const remote_c = agent.getPairRemote(candidate);
+                if (local_c.base.eql(local) and remote_c.address.eql(remote)) {
+                    if (pair == null or candidate.status != .failed and pair.?.status == .failed) pair = candidate;
+                }
+            }
+
+            return pair;
+        }
+
+        fn maybeSetNominatedField(agent: *Self, candidate_pair: *CandidatePair) void {
+            if (candidate_pair.nominate_on_binding) {
+                candidate_pair.nominate_on_binding = false;
+                candidate_pair.nominated = true;
+            } else if (agent.selected_pair) |selected_idx| {
+                if (agent.pairsEql(&agent.pairs.items[selected_idx], candidate_pair)) {
+                    agent.nominated_pair = .{ .local = candidate_pair.local, .remote = candidate_pair.remote };
+                    candidate_pair.nominated = true;
+                    agent.selected_pair = null;
+                }
+            }
+        }
+
+        fn findLocalCandidate(agent: *Self, base: *const IpAddress, addr: *const IpAddress) ?CandidateIndex {
+            for (agent.candidates[0..agent.candidates_len], 0..) |candidate, idx| {
+                if (candidate.base.eql(base) and candidate.address.eql(addr)) return @intCast(idx);
+            }
+            return null;
+        }
+
+        fn findLocalBase(agent: *Self, base: *const IpAddress) ?CandidateIndex {
+            for (agent.candidates[0..agent.candidates_len], 0..) |candidate, idx| if (candidate.base.eql(base)) return @intCast(idx);
+            return null;
+        }
+
+        fn findRemoteCandidate(agent: *Self, addr: *const IpAddress) ?CandidateIndex {
+            for (agent.remote_candidates[0..agent.remote_candidates_len], 0..) |candidate, idx| if (candidate.address.eql(addr)) return @intCast(idx);
+            return null;
+        }
+
+        fn findCandidatePairByLocalAndRemote(agent: *Self, local: *const Candidate, remote: *const IpAddress) ?*CandidatePair {
+            for (agent.pairs.items) |*candidate| {
+                if (agent.getPairLocal(candidate).eql(local) and agent.getPairRemote(candidate).address.eql(remote))
+                    return candidate;
+            }
+            return null;
+        }
+
+        fn getPairLocal(agent: *Self, pair: *const CandidatePair) *const Candidate {
+            return &agent.candidates[pair.local];
+        }
+
+        fn getPairRemote(agent: *Self, pair: *const CandidatePair) *const RemoteCandidate {
+            return &agent.remote_candidates[pair.remote];
+        }
+    };
+}
+
+var rand = std.Random.DefaultPrng.init(0xDEADBEEF);

@@ -1,0 +1,8 @@
+.{
+    .name = .media_gateway,
+    .fingerprint = 0x75295b361a287a09,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{ .revolution = .{ .path = "../../platform/revolution" } },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}
