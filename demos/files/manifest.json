@@ -1,0 +1,1 @@
+{"name":"files","version":"0.1.0","description":"Streaming compressed file storage with a Behemoth index","services":[{"name":"files","runtime":"zrun","source":"service/files.ts"}],"static_spa":{"dir":"web/dist","index":"index.html","storage":"buddyblocks","compression":"lz4"}}
