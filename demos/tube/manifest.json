@@ -1,0 +1,1 @@
+{"name":"tube","version":"0.1.0","description":"Media feed with block-addressed video and image playback","services":[{"name":"tube","runtime":"zrun","source":"service/tube.ts"}],"static_spa":{"dir":"web/dist","index":"index.html","storage":"buddyblocks","compression":"lz4"}}
