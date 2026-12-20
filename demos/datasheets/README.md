@@ -1,6 +1,6 @@
 # Datasheets
 
-The TypeScript service runs in zRun. Behemoth indexes parts and maps each PDF SHA-256 to a `datasheet_meta` record. The React application and PDF contents live in Mosaic. The Python utilities in `tools/` run on the host.
+The TypeScript service runs in zRun. Behemoth indexes parts and maps each PDF SHA-256 to a `datasheet_meta` record. The React application, shared Converged WASM and PDF contents live in Mosaic. The Python utilities in `tools/` run on the host. Rebuild and reimport the SPA to publish `converged-core.wasm` alongside existing assets.
 
 ## Storage format
 

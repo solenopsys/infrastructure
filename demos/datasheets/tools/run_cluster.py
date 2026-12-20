@@ -29,7 +29,7 @@ class DetonationNodeClient:
             return read_pdf(self.profile, sha, row["value"])
 
     def get_spa_asset(self, path: str) -> tuple[str, bytes] | None:
-        key_map = {"/": "index", "/index.html": "index", "/styles.css": "styles", "/main.js": "main"}
+        key_map = {"/": "index", "/index.html": "index", "/styles.css": "styles", "/main.js": "main", "/converged-core.wasm": "wasm"}
         key = key_map.get(path)
         if not key:
             return None

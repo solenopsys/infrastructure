@@ -4,6 +4,8 @@ zig-cache/
 zig-out/
 zig-pkg/
 
+.ruff_chache/
+
 # Python bytecode
 __pycache__/
 *.py[cod]

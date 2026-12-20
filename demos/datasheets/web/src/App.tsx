@@ -1,4 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { createInfinity } from "../../../../platform/converged/core/src/infinity";
+import { createInfinityView } from "../../../../platform/converged/core/src/react";
+import { createRegistry, defineSurface } from "../../../../platform/converged/core/src/surface";
+
+const InfinityView = createInfinityView(React);
 
 interface PartRecord {
   mpn: string;
@@ -31,44 +36,45 @@ function formatBytes(n: number): string {
 export function App() {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<"prefix" | "description" | "manufacturer">("prefix");
-  const [items, setItems] = useState<SearchItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [selected, setSelected] = useState<PartRecord | null>(null);
-  const [cluster, setCluster] = useState<ClusterInfo | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  async function runSearch(q: string, m: string) {
-    setLoading(true);
-    setError(null);
-    const t0 = performance.now();
-    try {
-      const params = new URLSearchParams({ q, mode: m, limit: "30", offset: "0" });
-      const res = await fetch(`/api/search?${params.toString()}`);
+  const table = useMemo(() => createInfinity<SearchItem>({
+    id: "datasheets.parts", key: row => row.key, pageSize: 30,
+    columns: [
+      { id: "mpn", title: "MPN", value: row => row.value.mpn },
+      { id: "manufacturer", title: "Manufacturer", value: row => row.value.manufacturer },
+      { id: "category", title: "Category", value: row => row.value.category || "—" },
+      { id: "description", title: "Description", value: row => row.value.description },
+      { id: "pdf", title: "PDF", value: row => formatBytes(row.value.pdf_size) },
+    ],
+    async load({offset, limit, filters}) {
+      const params = new URLSearchParams({q: filters.q || "", mode: filters.mode || "prefix", limit: String(limit), offset: String(offset)});
+      const res = await fetch(`/api/search?${params}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setItems(data.items || []);
-      setTotal(data.total || 0);
-      setElapsedMs(Math.round((performance.now() - t0) * 10) / 10);
-    } catch (e: any) {
-      setError(e?.message || "Search failed");
-    } finally {
-      setLoading(false);
-    }
-  }
+      return {items: data.items || [], total: data.total || 0};
+    },
+  }), []);
+  const surface = useMemo(() => {
+    const definition = defineSurface({id: "datasheets", title: "Datasheets", components: {InfinityView}, projections: {parts: table}});
+    const registry = createRegistry();
+    registry.register(definition);
+    return registry.get(definition.id) as typeof definition;
+  }, [table]);
+  const {items, total, loading, error} = useSyncExternalStore(table.state.subscribe, table.state.get, table.state.get);
+  const [selected, setSelected] = useState<PartRecord | null>(null);
+  const [cluster, setCluster] = useState<ClusterInfo | null>(null);
 
   useEffect(() => {
     fetch("/api/cluster")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => d && setCluster(d))
       .catch(() => {});
-    runSearch("", "prefix");
+    void table.refresh();
+    return () => table.dispose();
   }, []);
 
   function onSubmit(e: React.FormEvent) {
     e.preventDefault();
-    runSearch(query, mode);
+    void table.setFilters({ q: query, mode });
   }
 
   const pdfUrl = selected?.pdf_sha256 ? `/api/datasheet/${selected.pdf_sha256}.pdf` : null;
@@ -93,7 +99,7 @@ export function App() {
         )}
       </div>
 
-      <form className="search-bar" onSubmit={onSubmit}>
+      <form className="search-bar rounded" onSubmit={onSubmit}>
         <input
           type="text"
           value={query}
@@ -114,49 +120,13 @@ export function App() {
       <div className="meta-row">
         <span>
           Showing {items.length} of {total} matches
-          {elapsedMs !== null ? ` · ${elapsedMs} ms` : ""}
+
         </span>
         {error && <span style={{ color: "#f87171" }}>{error}</span>}
       </div>
 
       <div className={`grid ${selected ? "with-preview" : ""}`}>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>MPN</th>
-                <th>Manufacturer</th>
-                <th>Category</th>
-                <th>Description</th>
-                <th>PDF</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map(({ key, value }) => (
-                <tr
-                  key={key}
-                  className={`clickable ${selected?.mpn === value.mpn ? "selected" : ""}`}
-                  onClick={() => setSelected(value)}
-                >
-                  <td className="mpn">{value.mpn}</td>
-                  <td>{value.manufacturer}</td>
-                  <td>
-                    <span className="pill">{value.category || "—"}</span>
-                  </td>
-                  <td>{value.description}</td>
-                  <td>{formatBytes(value.pdf_size)}</td>
-                </tr>
-              ))}
-              {items.length === 0 && !loading && (
-                <tr>
-                  <td colSpan={5} style={{ textAlign: "center", color: "#8b9bb4", padding: 28 }}>
-                    No matching datasheets
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <surface.components.InfinityView controller={surface.projections.parts} selectedKey={items.find(row => row.value === selected)?.key} onSelect={row => setSelected(row.value)} />
 
         {selected && pdfUrl && (
           <div className="preview">

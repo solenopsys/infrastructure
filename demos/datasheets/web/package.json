@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "build": "bun build ./src/main.tsx --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ./src/styles.css ./dist/styles.css"
+    "build": "zig build --build-file ../../../platform/converged/core/wasm/build.zig && bun build ./src/main.tsx --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ./src/styles.css ./dist/styles.css && cp ../../../platform/converged/core/wasm/zig-out/bin/converged-core.wasm ./dist/converged-core.wasm"
   },
   "dependencies": {
     "react": "^19.0.0",

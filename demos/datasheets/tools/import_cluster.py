@@ -37,6 +37,7 @@ def upload_static_spa(profile: dict, node_counts: dict[int, int]):
         ("index", "index.html", "text/html; charset=utf-8"),
         ("styles", "styles.css", "text/css; charset=utf-8"),
         ("main", "main.js", "application/javascript; charset=utf-8"),
+        ("wasm", "converged-core.wasm", "application/wasm"),
     ]:
         raw = (dist / fname).read_bytes()
         node_count = len(profile.get("nodes") or [profile])

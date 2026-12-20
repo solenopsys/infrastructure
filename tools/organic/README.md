@@ -24,6 +24,25 @@ cd tools/organic
 zig build -Doptimize=small
 ```
 
+To install the `code` command and its native plugin alongside Organic, build
+the zRun compiler and run the local command builder from the workspace root:
+
+```sh
+(cd libs/zRun && zig build)
+(cd tools/organic && zig build)
+bun tools/organic/scripts/build-code.ts
+tools/organic/zig-out/bin/organic code --help
+```
+
+The builder compiles `tools/organic/commands/code.ts`, builds the plugin from
+`tools/code`, and adds `bl/code` to the existing command index. Set
+`ORGANIC_BUILD_DIR` to install into another Organic build directory, or
+`ZRUN_COMPILER` to select a different compiler. The index and plugin directory
+must be writable. Commands accept ordinary positional arguments or JSON, e.g.
+`organic code commit -m "Initial import"` and `organic code status
+'{"workdir":"/path/to/repo"}'`. CODE uses the Ptah block socket by default;
+see `../code/README.md` for storage and configuration.
+
 Running `organic <section>` prints that section's commands and descriptions;
 `organic <section> <command> --help` prints command-specific usage. `organic
 list` lists all available sections. Organic looks for `organic.json` and
