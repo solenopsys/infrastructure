@@ -55,9 +55,9 @@ def main():
                     raw = b''.join(chunks)
                     if len(raw) != file['size'] or 'sha256:' + hashlib.sha256(raw).hexdigest() != file['digest']: raise ValueError('file digest mismatch')
                     self.send({'content': raw.decode('utf-8', errors='replace'), 'size': len(raw)}); return
-                asset = {'/':'index.html', '/index.html':'index.html', '/main.js':'main.js', '/styles.css':'styles.css'}.get(url.path)
+                asset = {'/':'index.html', '/index.html':'index.html', '/main.js':'main.js', '/styles.css':'styles.css', '/converged-core.wasm':'converged-core.wasm'}.get(url.path)
                 if asset:
-                    mime = {'index.html':'text/html', 'main.js':'application/javascript', 'styles.css':'text/css'}[asset]
+                    mime = {'index.html':'text/html', 'main.js':'application/javascript', 'styles.css':'text/css', 'converged-core.wasm':'application/wasm'}[asset]
                     self.send((dist / asset).read_bytes(), mime); return
                 self.send({'error':'not_found'}, status=404)
             except (ValueError, KeyError) as exc: self.send({'error':str(exc)}, status=400)

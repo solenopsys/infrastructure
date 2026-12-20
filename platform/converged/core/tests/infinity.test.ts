@@ -1,6 +1,9 @@
-import { expect, test } from 'bun:test';
+import { beforeAll, expect, test } from 'bun:test';
 import { createInfinity, visibleRows } from '../src/infinity';
 import { createRegistry } from '../src/surface';
+import { initCore } from '../src/wasm';
+
+beforeAll(async () => initCore(await Bun.file(new URL('../wasm/zig-out/bin/converged-core.wasm', import.meta.url)).arrayBuffer()));
 
 test('pages and filters a projection', async () => {
   const table = createInfinity({ id: 'parts', columns: [], key: (x: number) => String(x), pageSize: 2, load: async ({offset, limit, filters}) => {

@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useState, useSyncExternalStore} from 'react';
 import {createRoot} from 'react-dom/client';
 import {createInfinity} from '../../../../platform/converged/core/src/infinity';
 import {createInfinityView} from '../../../../platform/converged/core/src/react';
+import {initCore, generateCSS} from '../../../../platform/converged/core/src/wasm';
 import {createRegistry, defineSurface} from '../../../../platform/converged/core/src/surface';
 const Infinity = createInfinityView(React);
 type Commit = {id:string; repository:string; parent:string; tree:string; author:string; message:string; time_ns:string};
@@ -36,9 +37,14 @@ function App() {
     catch(e) { setError(String(e)); }
   }
   return <main><header><div><small>CONVERGED / CODE</small><h1>Repository browser</h1></div><form onSubmit={e=>{e.preventDefault();setRepository(input)}}><input aria-label="Repository" value={input} onChange={e=>setInput(e.target.value)}/><button>Open</button></form></header>
-    <section><h2>{repository} <span>Commit history</span></h2><p>{state.total} commits</p><surface.components.Infinity controller={surface.projections.commits} selectedKey={commit?.id} onSelect={select}/></section>
+    <section className="rounded"><h2>{repository} <span>Commit history</span></h2><p>{state.total} commits</p><surface.components.Infinity controller={surface.projections.commits} selectedKey={commit?.id} onSelect={select}/></section>
     {commit && <section><h2>{commit.message}</h2><p>{commit.id}</p><nav>{path.map((p,i)=><button key={p.hash} onClick={()=>void openTree(p.name,p.hash,path.slice(0,i))}>{p.name}</button>)}</nav>
       {error && <p role="alert">{error}</p>}{file ? <><h3>{file.name}</h3><pre>{file.content}</pre></> : <ul>{entries.map(e=><li key={e.name}><button onClick={()=>void openEntry(e)}>{e.kind === 'dir' ? '▸' : '·'} {e.name}</button></li>)}</ul>}</section>}
   </main>;
 }
-createRoot(document.getElementById('root')!).render(<App/>);
+async function start() {
+  await initCore();
+  const style = document.createElement('style'); style.textContent = generateCSS('rounded'); document.head.append(style);
+  createRoot(document.getElementById('root')!).render(<App/>);
+}
+start().catch(error => { document.getElementById('root')!.textContent = `Cannot start Converged: ${error.message}`; });
