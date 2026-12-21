@@ -1,6 +1,6 @@
 //! Local Detonation node with VSR, Behemoth, Ptah and Mosaic.
 const std = @import("std");
-const vsr = @import("vsr");
+const core = @import("vsr-core");
 const kv = @import("replicated_kv.zig");
 const Configuration = @import("config_api.zig").Controller;
 const Mosaic = @import("mosaic_controller.zig").Controller;
@@ -15,13 +15,10 @@ const SectorDevice = storage.SectorDevice;
 pub const enabled = true;
 pub const max_replicas = 3;
 pub const managed_set = ptah.set_id;
-pub const wire_limit = vsr.constants.message_size_max;
+pub const wire_limit = core.wire.frame_size_max;
 pub const WireSend = *const fn (index: u8, channel: u2, bytes: []const u8) void;
 
-const embedded = vsr.embedded;
 const cluster_id: u128 = 0x4445544f4e4154494f4e;
-const client_prefix: u128 = 0x44545600000000000000000000000000;
-const client_mask: u128 = 0xffff_ff00_0000_0000_0000_0000_0000_00ff;
 const control = 0;
 const header_size = storage.min_block_size;
 const protocol_size = 64 * storage.max_block_size;
@@ -35,8 +32,8 @@ pub const block_layout: storage.BlockLayout = .{
     .legacy_base = mosaic_base,
     .legacy_size = data_size - mosaic_base,
 };
-const disk_magic = "DTVSR001";
-const tick_ns = vsr.constants.tick_ms * std.time.ns_per_ms;
+const disk_magic = "DTCORE01";
+const tick_ns = 10 * std.time.ns_per_ms;
 
 var mosaic: Mosaic = undefined;
 var configuration: Configuration = undefined;
@@ -46,9 +43,13 @@ var volume: Region = undefined;
 var state: kv.State = undefined;
 var allocator: std.mem.Allocator = undefined;
 var heap: GuestHeap = undefined;
-var node: embedded.Node = undefined;
-var pool: vsr.message_pool.MessagePool = undefined;
-var client: embedded.Client = undefined;
+var node: core.Replica = undefined;
+var client: core.Messaging = undefined;
+const ReplyCallback = *const fn (u128, u64) void;
+var pending_callback: ?ReplyCallback = null;
+var pending_token: u128 = 0;
+var request_nonce: u128 = 0;
+var request_sequence: u32 = 0;
 var index: u8 = undefined;
 var replica_count: u8 = undefined;
 var wire_send: WireSend = undefined;
@@ -58,15 +59,39 @@ var next_tick: u64 = 0;
 var registered = false;
 var step: enum { register_pending, registering, first, wait_view, second, reading, done } = .register_pending;
 var client_commit: u64 = 0;
-var first_view: ?u32 = null;
+var first_view: ?u64 = null;
+var logged_term: u64 = std.math.maxInt(u64);
+var logged_leader: ?u8 = null;
+var network_ready = false;
+var logged_sends: u8 = 0;
+var logged_receives: u8 = 0;
 var seen: u64 = 0;
-var loopback: vsr.stdx.RingBufferType(Packet, .{ .array = 32 }) = .init();
-
-const Packet = struct { client: bool, bytes: []u8 };
+const Packet = struct { bytes: []u8 };
+const PacketQueue = struct {
+    items: [32]Packet = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    fn full(self: *const PacketQueue) bool {
+        return self.count == self.items.len;
+    }
+    fn push_assume_capacity(self: *PacketQueue, packet: Packet) void {
+        std.debug.assert(!self.full());
+        self.items[(self.head + self.count) % self.items.len] = packet;
+        self.count += 1;
+    }
+    fn pop(self: *PacketQueue) ?Packet {
+        if (self.count == 0) return null;
+        const packet = self.items[self.head];
+        self.head = (self.head + 1) % self.items.len;
+        self.count -= 1;
+        return packet;
+    }
+};
+var loopback: PacketQueue = .{};
 const Region = struct {
     device: SectorDevice,
     base: u64,
-    fn interface(self: *Region) embedded.Device {
+    fn interface(self: *Region) core.Device {
         return .{ .context = self, .read = read, .write = write, .flush = flush };
     }
     fn read(context: *anyopaque, offset: u64, bytes: []u8) !void {
@@ -120,10 +145,6 @@ pub fn init(options: struct {
         header[8] != index or recorded_count != replica_count))
         return error.UnexpectedReplicaDisk;
 
-    const time: vsr.stdx.Time = .{
-        .context = @constCast(&{}),
-        .vtable = &.{ .monotonic = monotonic, .realtime = realtime },
-    };
     wall_ns = options.epoch;
     clock_ns = options.now;
     volume = .{ .device = device, .base = header_size };
@@ -151,17 +172,21 @@ pub fn init(options: struct {
         .send = wire_send,
         .submit = submitMosaic,
     };
+    request_nonce = options.nonce;
+    request_sequence = 0;
+    pending_callback = null;
     try node.open(allocator, .{
         .cluster = identity,
-        .count = replica_count,
-        .index = index,
-        .nonce = options.nonce,
+        .membership = try core.Membership.init(replica_count, index),
         .format = fresh,
-        .storage = .{ .device = volume.interface(), .size = protocol_size },
-        .clock = time,
+        .device = volume.interface(),
+        .size = protocol_size,
+        .application = .{ .context = &state, .apply = applyCommand, .restore_through = restoreCommands },
         .transport = .{ .context = @constCast(&{}), .send = onSend },
-        .application = state.application(),
+        .applied = state.operation(),
+        .election_timeout = 30 + @as(u32, (index + 2) % max_replicas) * 13,
     });
+    client = .init(&node, .{ .context = @constCast(&{}), .send = onSend });
     if (fresh) {
         @memcpy(header[0..8], disk_magic);
         header[8] = index;
@@ -170,101 +195,125 @@ pub fn init(options: struct {
         try device.write(device.context, 0, &header);
         try device.flush(device.context);
     }
-    {
-        pool = try vsr.message_pool.MessagePool.init(allocator, .client);
-        client = try embedded.Client.init(allocator, time, &pool, .{
-            .cluster = identity,
-            .id = client_prefix | (options.nonce & ~client_mask) | index,
-            .replica_count = replica_count,
-            .aof_recovery = false,
-            .message_bus_options = .{ .context = @constCast(&{}), .send = onSend },
-        });
-    }
     try hw.install(mosaic.store);
 
     std.log.warn("KV REPLICA READY index={} reopened={} op={}", .{ index, !fresh, state.operation() });
 }
 
-fn monotonic(_: *anyopaque) vsr.stdx.Instant {
-    return .{ .ns = clock_ns };
+fn applyCommand(context: *anyopaque, operation: u64, payload: []const u8) bool {
+    const application = state.application();
+    return application.apply.?(context, operation, payload);
 }
-fn realtime(_: *anyopaque) vsr.stdx.InstantUnix {
-    return .{ .ns = wall_ns + clock_ns };
+fn restoreCommands(context: *anyopaque, operation: u64) void {
+    const application = state.application();
+    application.restore_through.?(context, operation);
 }
-
-fn onSend(_: *anyopaque, destination: embedded.Transport.Destination, bytes: []const u8) void {
-    const remote = switch (destination) {
-        .replica => |peer| peer,
-        .client => |id| if (id & (client_mask & ~@as(u128, 0xff)) == client_prefix and @as(u8, @truncate(id)) < replica_count) @as(u8, @truncate(id)) else return,
-    };
-    const to_client = destination == .client;
+fn onSend(_: *anyopaque, remote: u8, bytes: []const u8) void {
+    if (testing_kv and logged_sends < 6) {
+        logged_sends += 1;
+        std.log.warn("VSR SEND node={} peer={} length={}", .{ index, remote, bytes.len });
+    }
     if (remote != index) {
-        wire_send(remote, @intFromBool(to_client), bytes);
+        wire_send(remote, 0, bytes);
         return;
     }
     if (loopback.full()) return;
     const copy = allocator.dupe(u8, bytes) catch return;
-    loopback.push_assume_capacity(.{ .client = to_client, .bytes = copy });
+    loopback.push_assume_capacity(.{ .bytes = copy });
 }
 
-pub fn receive(to_client: bool, bytes: []const u8) void {
-    if (to_client) {
-        client.message_bus.receive(bytes);
+pub fn receive(peer: u8, _: bool, bytes: []const u8) void {
+    if (testing_kv and logged_receives < 6) {
+        logged_receives += 1;
+        std.log.warn("VSR RECEIVE node={} peer={} length={}", .{ index, peer, bytes.len });
+    }
+    if (core.Messaging.isFrame(bytes)) {
+        client.receive(peer, bytes) catch |err| std.log.err("VSR request: {s}", .{@errorName(err)});
     } else {
-        node.replica.message_bus.receive(bytes);
+        node.receive(peer, bytes) catch |err| std.log.err("VSR receive: {s}", .{@errorName(err)});
+    }
+}
+
+pub fn setNetworkReady(ready: bool) void {
+    network_ready = ready;
+}
+
+fn submitCommand(callback: ReplyCallback, token: u128, payload: []const u8) !void {
+    if (pending_callback != null or request_sequence == std.math.maxInt(u32)) return error.ClientBusy;
+    request_sequence += 1;
+    const id = (request_nonce & (~@as(u128, std.math.maxInt(u32)))) | request_sequence;
+    if (id == 0) return error.InvalidRequestId;
+    try client.submit(id, payload);
+    pending_callback = callback;
+    pending_token = token;
+}
+
+fn pumpClient() !void {
+    try client.tick();
+    if (client.take()) |reply| {
+        const callback = pending_callback orelse return error.UnexpectedReply;
+        const token = pending_token;
+        pending_callback = null;
+        callback(token, if (reply.accepted) reply.operation else 0);
     }
 }
 
 pub fn tick(now: u64) !void {
     clock_ns = now;
     mosaic.pumpFetch(now);
+    if (replica_count > 1 and !network_ready) return;
     // Drain local VSR loopback packets immediately (request -> prepare -> commit -> reply)
     // without stalling on the 10 ms periodic heartbeat timer.
     for (0..4) |_| {
         if (loopback.count == 0) break;
         while (loopback.count > 0) {
             const packet = loopback.pop().?;
-            receive(packet.client, packet.bytes);
+            receive(index, false, packet.bytes);
             allocator.free(packet.bytes);
         }
-        node.tick();
-        client.tick();
+        try node.tick();
+        try pumpClient();
     }
     // I/O completions may enqueue further WAL operations without loopback traffic.
-    if (now < next_tick) return node.pumpStorage();
+    if (now < next_tick) return;
     next_tick = now + tick_ns;
-    node.tick();
+    try node.tick();
 
-    client.tick();
-    if (step == .register_pending and node.replica.status == .normal and node.replica.clock.realtime_synchronized() != null) {
-        client.register(onRegister, 0);
+    try pumpClient();
+    if (testing_kv and (logged_term != node.node.term or logged_leader != node.node.leader)) {
+        logged_term = node.node.term;
+        logged_leader = node.node.leader;
+        std.log.warn("VSR NODE index={} term={} role={s} leader={any}", .{ index, node.node.term, @tagName(node.node.role), node.node.leader });
+    }
+    if (step == .register_pending and node.node.leader != null) {
+        registered = true;
         step = .registering;
     }
-    if (index == control and testing_kv and pending_api == null and client.request_inflight == null) {
+    if (index == control and testing_kv and pending_api == null and pending_callback == null) {
         switch (step) {
             .register_pending => {},
             .registering => if (registered) {
-                try embedded.request(&client, onReply, 0, &.{ @backingInt(kv.Command.put), 1, 0, 'k', 'a' });
+                try submitCommand(onReply, 0, &.{ @backingInt(kv.Command.put), 1, 0, 'k', 'a' });
                 step = .first;
             },
             .first => if (client_commit != 0) {
-                first_view = client.view;
+                first_view = node.node.term;
                 std.log.warn("KV CLIENT COMMIT value=a op={} primary={}", .{
-                    client_commit, node.replica.primary_index(first_view.?),
+                    client_commit, node.node.leader orelse index,
                 });
                 client_commit = 0;
                 step = .wait_view;
             },
-            .wait_view => if (node.replica.status == .normal and node.replica.view > first_view.?) {
-                try embedded.request(&client, onReply, 0, &.{ @backingInt(kv.Command.put), 1, 0, 'k', 'b' });
+            .wait_view => if (node.node.leader != null and node.node.term > first_view.?) {
+                try submitCommand(onReply, 0, &.{ @backingInt(kv.Command.put), 1, 0, 'k', 'b' });
                 step = .second;
             },
             .second => if (client_commit != 0) {
                 std.log.warn("KV CLIENT COMMIT value=b op={} primary={}", .{
-                    client_commit, node.replica.primary_index(client.view),
+                    client_commit, node.node.leader orelse index,
                 });
                 client_commit = 0;
-                try embedded.request(&client, onReply, 0, &.{ @backingInt(kv.Command.get), 1, 0, 'k' });
+                try submitCommand(onReply, 0, &.{ @backingInt(kv.Command.get), 1, 0, 'k' });
                 step = .reading;
             },
             .reading => if (client_commit != 0 and state.operation() >= client_commit) {
@@ -281,7 +330,7 @@ pub fn tick(now: u64) !void {
     const pending = loopback.count;
     for (0..pending) |_| {
         const packet = loopback.pop().?;
-        receive(packet.client, packet.bytes);
+        receive(index, false, packet.bytes);
         allocator.free(packet.bytes);
     }
     if (testing_kv and state.operation() > seen) {
@@ -295,11 +344,7 @@ pub fn tick(now: u64) !void {
     }
 }
 
-fn onRegister(_: u128, _: *const vsr.RegisterResult) void {
-    registered = true;
-}
-fn onReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
-    const op = if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0;
+fn onReply(token: u128, op: u64) void {
     if (token == recovery_token) {
         recovery_op = op;
         recovery_requested = false;
@@ -374,8 +419,8 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
         const key = assignmentKey(index);
         const desired = readAssignment(key) catch return;
         if (desired and reopened and (recovery_op == 0 or state.operation() < recovery_op)) {
-            if (recovery_op == 0 and !recovery_requested and registered and client.request_inflight == null) {
-                embedded.request(&client, onReply, recovery_token, &(.{ @backingInt(kv.Command.get), key.len, 0 } ++ key)) catch return;
+            if (recovery_op == 0 and !recovery_requested and registered and pending_callback == null) {
+                submitCommand(onReply, recovery_token, &(.{ @backingInt(kv.Command.get), key.len, 0 } ++ key)) catch return;
                 recovery_requested = true;
             }
             return;
@@ -406,7 +451,7 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
             const flags: u8 = if (reopened) ptah.reopened_flag else 0;
             sendApi(request.peer, .response, request.request, @backingInt(result) | flags);
             queued_api = null;
-        } else if (registered and client.request_inflight == null and pending_api == null) {
+        } else if (registered and pending_callback == null and pending_api == null) {
             const key = assignmentKey(index);
             var buffer: [96]u8 = undefined;
             const json = std.fmt.bufPrint(&buffer, "{{\"node\":{d},\"rutineSet\":{d},\"running\":{s}}}", .{
@@ -415,7 +460,7 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
             var command: [3 + key.len + buffer.len]u8 = undefined;
             command[0 .. 3 + key.len].* = .{ @backingInt(kv.Command.config_publish), key.len, 0 } ++ key;
             @memcpy(command[3 + key.len ..][0..json.len], json);
-            embedded.request(&client, onReply, 0, command[0 .. 3 + key.len + json.len]) catch return;
+            submitCommand(onReply, 0, command[0 .. 3 + key.len + json.len]) catch return;
             if (testing_ptah) std.log.warn("PTAH {s} queued node={}", .{ @tagName(request.request.method), index });
             pending_api = request;
             queued_api = null;
@@ -494,13 +539,12 @@ pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
 }
 
 fn submitMosaic(id: u64, command: []const u8) bool {
-    if (!registered or client.request_inflight != null) return false;
-    embedded.request(&client, onMosaicReply, id, command) catch return false;
+    if (!registered or pending_callback != null) return false;
+    submitCommand(onMosaicReply, id, command) catch return false;
     return true;
 }
 
-fn onMosaicReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
-    const op = if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0;
+fn onMosaicReply(token: u128, op: u64) void {
     mosaic.committed(@intCast(token), op);
 }
 
@@ -520,13 +564,12 @@ pub fn receiveMosaic(peer: u8, bytes: []const u8) void {
 }
 
 fn submitConfig(id: u64, command: []const u8) bool {
-    if (!registered or client.request_inflight != null) return false;
-    embedded.request(&client, onConfigReply, id, command) catch return false;
+    if (!registered or pending_callback != null) return false;
+    submitCommand(onConfigReply, id, command) catch return false;
     return true;
 }
 
-fn onConfigReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
-    const op = if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0;
+fn onConfigReply(token: u128, op: u64) void {
     configuration.committed(@intCast(token), op);
 }
 
@@ -691,12 +734,12 @@ pub fn installScripts(ctx: rt.Context) !void {
 }
 
 fn submitScript(id: u32, command: []const u8) bool {
-    if (!registered or client.request_inflight != null) return false;
-    embedded.request(&client, onScriptReply, id, command) catch return false;
+    if (!registered or pending_callback != null) return false;
+    submitCommand(onScriptReply, id, command) catch return false;
     return true;
 }
-fn onScriptReply(token: u128, _: vsr.Operation, _: u64, body: []align(vsr.constants.cache_line_size) const u8) void {
-    script.committed(@intCast(token), if (body.len == 8) std.mem.readInt(u64, body[0..8], .little) else 0);
+fn onScriptReply(token: u128, op: u64) void {
+    script.committed(@intCast(token), op);
 }
 
 const trust = @import("trust");
@@ -707,10 +750,10 @@ pub fn authorize(challenge: rt.security.Key, service: []const u8, method: []cons
 }
 
 pub fn submitSecurity(payload: []const u8) bool {
-    if (!registered or client.request_inflight != null or payload.len != @sizeOf(kv.security.Change.Packet) or payload[0] != @backingInt(kv.Command.security)) return false;
+    if (!registered or pending_callback != null or payload.len != @sizeOf(kv.security.Change.Packet) or payload[0] != @backingInt(kv.Command.security)) return false;
     const pin = state.trust orelse return false;
     if (!std.mem.eql(u8, payload[11..43], &pin.id) or !rt.security.verify(pin.key, payload[3..148], payload[148..][0..64].*)) return false;
-    embedded.request(&client, securityReply, 0, payload) catch return false;
+    submitCommand(securityReply, 0, payload) catch return false;
     return true;
 }
-fn securityReply(_: u128, _: vsr.Operation, _: u64, _: []align(vsr.constants.cache_line_size) const u8) void {}
+fn securityReply(_: u128, _: u64) void {}

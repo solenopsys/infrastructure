@@ -1,5 +1,10 @@
 # Detonation
 
+The `-Dvsr-kv=true` guest is being switched to the experimental `vsr-core`.
+Its disk format is different: disks created by the old VSR are rejected, and
+there is no data migration yet. The new guest has not passed the three-node
+QEMU failover test; use it only on disposable disks while integration is in progress.
+
 A single-node prototype of services built on Revolution, including bootstrap, monitoring, routing, and block placement.
 
 Run `zig build test` for host tests or `zig build qemu-test` for the QEMU integration test. The latter requires `qemu-system-aarch64`.

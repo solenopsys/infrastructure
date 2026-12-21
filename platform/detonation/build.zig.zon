@@ -7,7 +7,7 @@
         .revolution = .{ .path = "../../platform/revolution" },
         .quic_transport = .{ .path = "../../rutines/quic-transport", .lazy = true },
         .wt = .{ .path = "../../rutines/wt", .lazy = true },
-        .vsr = .{ .path = "../../rutines/vsr", .lazy = true },
+        .vsr_core = .{ .path = "../../rutines/vsr-core", .lazy = true },
         .behemoth = .{ .path = "../behemoth", .lazy = true },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "README.md" },

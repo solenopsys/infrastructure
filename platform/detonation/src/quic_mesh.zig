@@ -164,9 +164,15 @@ const Application = if (cluster.enabled) struct {
 
     fn release(self: *@This(), peer: u8, direction: Direction, id: u32) rt.Error!void {
         const first_id = blockId(peer, direction, 0);
-        if (id < first_id or id - first_id >= shared_count) return error.InvalidConfiguration;
+        if (id < first_id or id - first_id >= shared_count) {
+            std.log.err("VSR buffer release invalid peer={} direction={s} id={} first={}", .{ peer, @tagName(direction), id, first_id });
+            return error.InvalidConfiguration;
+        }
         const buffer = &self.shared(direction)[id - first_id];
-        if (!buffer.busy) return error.InvalidConfiguration;
+        if (!buffer.busy) {
+            std.log.err("VSR buffer released twice peer={} direction={s} id={}", .{ peer, @tagName(direction), id });
+            return error.InvalidConfiguration;
+        }
         buffer.busy = false;
     }
 
@@ -463,16 +469,32 @@ fn replicaContext() rt.Context {
 
 fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
     if (!cluster.enabled) return;
-    if (message.flags & rt.delivery_error != 0) return error.InvalidConfiguration;
+    if (message.flags & rt.delivery_error != 0) {
+        std.log.err("VSR message delivery failed source={} kind={} status={}", .{ message.source, message.kind, message.status });
+        return error.InvalidConfiguration;
+    }
     if (message.source == udp_endpoint and message.kind == @backingInt(ClusterKind.tick)) {
+        var connected: u8 = 0;
+        for (1..@as(usize, member_count) + 1) |peer_id| {
+            if (peer_id == local) continue;
+            const peer = &peers[peer_id - 1];
+            const ready = switch (peer.protocol.role) {
+                .client => |connection| connection.isEstablished(),
+                .server => |server| server.entries.items.len != 0 and server.entries.items[0].conn.isEstablished(),
+            };
+            if (ready) connected += 1;
+        }
+        cluster.setNetworkReady(connected >= member_count / 2);
         cluster.tick(@intCast(wt_monotonic_ns())) catch |err| {
             std.log.err("VSR KV tick: {s}", .{@errorName(err)});
             return error.Unsupported;
         };
         return;
     }
-    if (message.source <= udp_endpoint or message.source > udp_endpoint + @as(rt.Endpoint, member_count))
+    if (message.source <= udp_endpoint or message.source > udp_endpoint + @as(rt.Endpoint, member_count)) {
+        std.log.err("VSR invalid message source={} kind={}", .{ message.source, message.kind });
         return error.InvalidConfiguration;
+    }
     const id: u8 = @intCast(message.source - udp_endpoint);
     if (id == local) return error.InvalidConfiguration;
     switch (message.kind) {
@@ -489,7 +511,7 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
             } else if (message.aux == 2) {
                 cluster.receiveApi(id - 1, bytes);
             } else {
-                cluster.receive(message.aux == 1, bytes);
+                cluster.receive(id - 1, message.aux == 1, bytes);
             }
         },
         @backingInt(ClusterKind.outbound_released) => try peers[id - 1].application.release(id, .outbound, message.block_id),

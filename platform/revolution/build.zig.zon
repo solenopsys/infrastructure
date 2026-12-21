@@ -6,7 +6,7 @@
     .dependencies = .{
         .buddy = .{ .path = "../buddy" },
         .abi = .{ .path = "../../libs/revolution-abi" },
-        .sql = .{ .path = "../../libs/sql" },
+        .sql = .{ .path = "../../donors/sql" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "programs", "tools" },
 }

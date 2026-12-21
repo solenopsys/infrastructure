@@ -1,0 +1,8 @@
+.{
+    .name = .vsr_core,
+    .version = "0.1.0",
+    .fingerprint = 0x64fd234bd4d0fa8b,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{ .donor = .{ .path = "../../donors/vsr" } },
+    .paths = .{ "build.zig", "build.zig.zon", "README.md", "src", "tests" },
+}

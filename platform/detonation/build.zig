@@ -21,14 +21,15 @@ pub fn build(b: *std.Build) void {
     const with_kv = b.option(bool, "vsr-kv", "Build the VSR and Behemoth integration") orelse false;
     if (pin != null and !with_kv) @panic("cluster-pin requires -Dvsr-kv=true");
     if (with_kv) {
-        const vsr = b.lazyDependency("vsr", .{ .target = target, .optimize = optimize }) orelse return;
+        const vsr_core = b.lazyDependency("vsr_core", .{ .target = target, .optimize = optimize }) orelse return;
         const behemoth = b.lazyDependency("behemoth", .{ .target = target, .optimize = optimize }) orelse return;
         const kv_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/replicated_kv_test.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "vsr", .module = vsr.module("vsr") },
+                .{ .name = "vsr", .module = vsr_core.module("vsr-core") },
+                .{ .name = "vsr-core", .module = vsr_core.module("vsr-core") },
                 .{ .name = "behemoth", .module = behemoth.module("behemoth") },
                 .{ .name = "block-store", .module = revolution.module("block-store") },
                 .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
@@ -38,6 +39,22 @@ pub fn build(b: *std.Build) void {
         kv_tests.root_module.addImport("rutineset", revolution.module("rutineset"));
         kv_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
+        const core_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/vsr_core_kv_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "vsr", .module = vsr_core.module("vsr-core") },
+                .{ .name = "vsr-core", .module = vsr_core.module("vsr-core") },
+                .{ .name = "behemoth", .module = behemoth.module("behemoth") },
+                .{ .name = "block-store", .module = revolution.module("block-store") },
+                .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
+                .{ .name = "revolution-abi", .module = shared },
+                .{ .name = "rutineset", .module = revolution.module("rutineset") },
+                .{ .name = "zrun", .module = b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }) },
+            },
+        }) });
+        b.step("test-vsr-core-kv", "Test VSR core against Detonation Behemoth state").dependOn(&b.addRunArtifact(core_tests).step);
     }
     if (!kvm_x86) addDiskBoot(b, revolution, false, false);
     const runtime = revolution.module("rutineset");
@@ -183,7 +200,7 @@ pub fn build(b: *std.Build) void {
             .optimize = options.optimize,
         });
         const cluster = if (with_kv) blk: {
-            const vsr = b.lazyDependency("vsr", options) orelse return;
+            const vsr_core = b.lazyDependency("vsr_core", options) orelse return;
             const behemoth = b.lazyDependency("behemoth", options) orelse return;
             if (!kvm_x86) addDiskBoot(b, revolution, true, boot_stack_kib == 256);
             const guest = b.createModule(.{
@@ -194,7 +211,8 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quic-codec", .module = transport.module("quic-codec") },
                     .{ .name = "rutineset", .module = runtime },
                 .{ .name = "guest-heap", .module = guest_heap_mod },
-                    .{ .name = "vsr", .module = vsr.module("vsr") },
+                    .{ .name = "vsr", .module = vsr_core.module("vsr-core") },
+                    .{ .name = "vsr-core", .module = vsr_core.module("vsr-core") },
                     .{ .name = "behemoth", .module = behemoth.module("behemoth") },
                     .{ .name = "block-store", .module = revolution.module("block-store") },
                     .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
