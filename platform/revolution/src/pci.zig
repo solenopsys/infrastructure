@@ -1,5 +1,60 @@
 const std = @import("std");
 
+const page_table_entries = 512;
+const two_mib: u64 = 2 * 1024 * 1024;
+const one_gib: u64 = 1024 * 1024 * 1024;
+const physical_address_mask: u64 = 0x000f_ffff_ffff_f000;
+var extra_pdpt: [8][page_table_entries]u64 align(4096) = @splat(@splat(0));
+var extra_pd: [8][page_table_entries]u64 align(4096) = @splat(@splat(0));
+var extra_pdpt_used: [8]bool = @splat(false);
+var extra_pd_count: usize = 0;
+
+/// Identity-map the 1 GiB window containing a PCI BAR using 2 MiB leaves.
+/// UEFI may assign 64-bit PCI BARs above the low 4 GiB identity map.
+pub fn mapMmio(address: u64) bool {
+    if (address >= (1 << 47)) return false;
+    const cr3 = asm volatile ("mov %%cr3, %[value]"
+        : [value] "=r" (-> u64),
+    );
+    const pml4: [*]volatile u64 = @ptrFromInt(@as(usize, @intCast(cr3 & physical_address_mask)));
+    const pml4_index: usize = @intCast((address >> 39) & 0x1ff);
+    const pdpt_index: usize = @intCast((address >> 30) & 0x1ff);
+    const window_base = address & ~(@as(u64, one_gib) - 1);
+
+    var pdpt_entry = pml4[pml4_index];
+    if (pdpt_entry & 1 == 0) {
+        var table: ?*align(4096) [page_table_entries]u64 = null;
+        for (&extra_pdpt, 0..) |*candidate, index| {
+            if (!extra_pdpt_used[index]) {
+                table = candidate;
+                extra_pdpt_used[index] = true;
+                break;
+            }
+        }
+        const allocated = table orelse return false;
+        @memset(allocated, 0);
+        pdpt_entry = @intFromPtr(allocated) | 3;
+        pml4[pml4_index] = pdpt_entry;
+    }
+    const pdpt: [*]volatile u64 = @ptrFromInt(@as(usize, @intCast(pdpt_entry & physical_address_mask)));
+    const current = pdpt[pdpt_index];
+    if (current & 1 != 0) return true;
+    if (extra_pd_count >= extra_pd.len) return false;
+
+    const directory = &extra_pd[extra_pd_count];
+    extra_pd_count += 1;
+    for (directory, 0..) |*entry, index| {
+        const physical = window_base + @as(u64, index) * two_mib;
+        entry.* = physical | 0x9b; // present, writable, PWT, PCD, 2 MiB page
+    }
+    pdpt[pdpt_index] = @intFromPtr(directory) | 3;
+    asm volatile ("mov %[value], %%cr3"
+        :
+        : [value] "r" (cr3),
+        : .{ .memory = true });
+    return true;
+}
+
 pub const Region = struct {
     base: u64,
     segment: u16,

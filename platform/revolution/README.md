@@ -74,3 +74,9 @@ application memory with `--heap-mib`.
 
 The application recognizes its own boot profile. The kernel supplies the
 profile bytes and device handles through the application boot interface.
+
+The x86 `boot-disk` image contains only the UEFI boot partition, Revolution
+kernel, and static Buddy/driver blocks. It has no writable data partition and
+does not write to an attached NVMe device during normal boot. The disposable
+`qemu-boot-disk-test` image is built separately and requests an explicit
+write/flush/readback check on a separate blank test disk.

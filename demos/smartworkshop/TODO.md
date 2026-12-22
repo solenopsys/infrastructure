@@ -5,7 +5,7 @@ Checkboxes track implementation or verification progress. `Status` records the c
 ## ai
 
 - [ ] `assistant` — Status: Not in `active.json`
-- [ ] `contexts` — Status: Not in `active.json`
+- [ ] `contexts` — Status: Active; KV layout implemented; integration verification pending
 
 ## analytics
 
@@ -73,11 +73,11 @@ Checkboxes track implementation or verification progress. `Status` records the c
 
 ## Database Type Summary
 
-Counts describe the current storage implementation in the service modules.
+Counts describe the current storage layout of the service entries above. `analytics` re-exports the `streams` service and is counted as a separate service name.
 
 | Database type | Services in this TODO | Active services |
 | --- | ---: | ---: |
-| Column | 1 | 1 |
-| SQL | 3 | 3 |
-| KV | 40 | 0 |
-| **Total** | **44** | **4** |
+| Column | 4 | 1 |
+| SQL / Tables | 35 | 3 |
+| KV | 5 | 1 |
+| **Total** | **44** | **5** |

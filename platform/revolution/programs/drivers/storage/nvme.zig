@@ -173,6 +173,7 @@ fn initializeDevice(device: pci.Device) u32 {
     if (!device.enableMemoryAndBusMaster()) return 3;
     const bar = device.bar(0) orelse return 4;
     if (bar == 0 or bar > std.math.maxInt(usize) or bar + 0x1000 > std.math.maxInt(usize)) return 5;
+    if (!pci.mapMmio(bar)) return 16;
     registers = @intCast(bar);
 
     const capabilities = reg64(0x00).*;

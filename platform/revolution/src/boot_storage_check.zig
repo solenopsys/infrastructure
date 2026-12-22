@@ -15,5 +15,8 @@ pub fn check(device: SectorDevice) ![]const u8 {
     @memcpy(bytes[0..marker.len], marker);
     try device.write(device.context, 0, &bytes);
     try device.flush(device.context);
+    var readback: [block_size]u8 align(64) = undefined;
+    try device.read(device.context, 0, &readback);
+    if (!std.mem.eql(u8, &bytes, &readback)) return error.StorageReadbackMismatch;
     return "[revolution] BOOT DISK WRITE+FLUSH PASS\r\n";
 }
