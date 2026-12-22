@@ -117,16 +117,17 @@ fn submitAdmin(command: Command) ?u32 {
     var attempts: u32 = 0;
     while (attempts < 20_000_000) : (attempts += 1) {
         const head = cq_head[admin_qid];
-        const completion = admin_cq[head];
+        const completion: *volatile Completion = &admin_cq[head];
         if (completion.status & 1 == cq_phase[admin_qid]) {
-            if (completion.command_id != id) return null;
-            const status_code = completion.status >> 1;
+            asm volatile ("lfence" ::: .{ .memory = true });
+            const result = completion.result;
+            const status_code = if (completion.command_id == id and completion.submission_id == admin_qid) completion.status >> 1 else @as(u16, 0xfffe);
             last_admin_status = status_code;
             cq_head[admin_qid] = (head + 1) % queue_depth;
             if (cq_head[admin_qid] == 0) cq_phase[admin_qid] ^= 1;
             barrier();
             writeDoorbell(admin_qid, true, cq_head[admin_qid]);
-            return if (status_code == 0) completion.result else null;
+            return if (status_code == 0) result else null;
         }
         asm volatile ("pause");
     }
@@ -145,14 +146,15 @@ fn submitIo(command: Command) bool {
     var attempts: u32 = 0;
     while (attempts < 20_000_000) : (attempts += 1) {
         const head = cq_head[io_qid];
-        const completion = io_cq[head];
+        const completion: *volatile Completion = &io_cq[head];
         if (completion.status & 1 == cq_phase[io_qid]) {
-            if (completion.command_id != id or completion.status >> 1 != 0) return false;
+            asm volatile ("lfence" ::: .{ .memory = true });
+            const ok = completion.command_id == id and completion.submission_id == io_qid and completion.status >> 1 == 0;
             cq_head[io_qid] = (head + 1) % queue_depth;
             if (cq_head[io_qid] == 0) cq_phase[io_qid] ^= 1;
             barrier();
             writeDoorbell(io_qid, true, cq_head[io_qid]);
-            return true;
+            return ok;
         }
         asm volatile ("pause");
     }
@@ -170,6 +172,7 @@ fn identify(cns: u32, nsid: u32) bool {
 }
 
 fn initializeDevice(device: pci.Device) u32 {
+    last_admin_status = 0;
     if (!device.enableMemoryAndBusMaster()) return 3;
     const bar = device.bar(0) orelse return 4;
     if (bar == 0 or bar > std.math.maxInt(usize) or bar + 0x1000 > std.math.maxInt(usize)) return 5;
@@ -178,8 +181,8 @@ fn initializeDevice(device: pci.Device) u32 {
 
     const capabilities = reg64(0x00).*;
     const max_entries: u16 = @truncate(capabilities);
-    const minimum_page_shift: u6 = @truncate(capabilities >> 48);
-    if (max_entries < queue_depth or minimum_page_shift != 0) return 6;
+    const minimum_page_shift: u4 = @truncate(capabilities >> 48);
+    if (max_entries < queue_depth - 1 or minimum_page_shift != 0) return 6;
     const stride: u4 = @truncate(capabilities >> 32);
     doorbell_stride = @as(usize, 4) << stride;
     if (read32(0x08) == 0) return 7;
@@ -202,6 +205,11 @@ fn initializeDevice(device: pci.Device) u32 {
     if (!pollReady(true)) return 9;
 
     if (!identify(1, 0)) return 10; // Identify Controller.
+    // Nitro stores the EC2 attachment name in the vendor-specific field.
+    if (device.vendor == 0x1d0f) {
+        const name = std.mem.trim(u8, identify_buffer[3072..3104], " \x00");
+        if (!std.mem.eql(u8, name, "sdf") and !std.mem.eql(u8, name, "/dev/sdf")) return 28;
+    }
     if (!identify(0, namespace_id)) return 11; // Identify Namespace 1.
     namespace_lbas = std.mem.readInt(u64, identify_buffer[0..8], .little);
     const format_index = identify_buffer[26] & 0x0f;
@@ -233,17 +241,23 @@ fn initializeDevice(device: pci.Device) u32 {
 
 fn initializeBlankDevice(acpi_rsdp: u64) u32 {
     const host = pci.Host.openWithRsdp(acpi_rsdp) orelse return 1;
-    var found = false;
+    var failure: u32 = 2;
     var index: usize = 0;
     while (host.findClassAt(0x01, 0x08, index)) |device| : (index += 1) {
-        found = true;
         const status = initializeDevice(device);
+        if (status == 28) {
+            if (failure == 2) failure = status;
+            continue;
+        }
+        failure = status | (@as(u32, last_admin_status) << 16);
         if (status != 0) continue;
+        failure = 26;
         @memset(&data_buffer, 0xff);
         if (!transfer(false, 0, &data_buffer)) continue;
         if (std.mem.allEqual(u8, &data_buffer, 0)) return 0;
+        failure = 27;
     }
-    return if (found) 27 else 2; // No blank NVMe namespace was found.
+    return failure;
 }
 
 fn transfer(write: bool, lba: u64, bytes: []u8) bool {
@@ -263,6 +277,9 @@ fn transfer(write: bool, lba: u64, bytes: []u8) bool {
 
 fn transferBytes(write: bool, lba512: u64, data: []u8) bool {
     if (data.len == 0 or data.len % 512 != 0) return false;
+    const sectors = namespace_lbas * (namespace_lba_bytes / 512);
+    if (lba512 >= sectors or data.len / 512 > sectors - lba512 or
+        lba512 % (namespace_lba_bytes / 512) != 0 or data.len % namespace_lba_bytes != 0) return false;
     var byte_offset: usize = 0;
     while (byte_offset < data.len) {
         const amount = @min(page_bytes, data.len - byte_offset);
@@ -402,7 +419,9 @@ fn handoffAcpiRsdp() u64 {
 }
 
 fn handleNative(call: *const abi.rutine.Call) usize {
+    if (!call.valid() or call.endpoint != ipc.Program.disk) return 0;
     const message = call.message;
+    if (message.flags & ipc.delivery_error != 0) return 1;
     if (!initialized) {
         initialized = true;
         init_error = initializeBlankDevice(handoffAcpiRsdp());

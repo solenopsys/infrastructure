@@ -426,6 +426,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
     pack.addFileArg(revolution.namedLazyPath(if (aws_x86) "nvme_mcb" else "virtio_blk_mcb"));
     const install = b.addInstallFile(image, image_name);
     if (aws_x86) {
+        kernel.addAssemblyFile(b.addWriteFiles().add("efi_layout.S", ".global large_uefi_guest\n.set large_uefi_guest, 1\n"));
         pack.addArg("--network-driver");
         pack.addFileArg(revolution.namedLazyPath("ena_mcb"));
         pack.addArgs(&.{ "--data-mib", "0", "--heap-mib", "64" });

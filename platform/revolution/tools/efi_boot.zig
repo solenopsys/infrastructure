@@ -64,12 +64,16 @@ fn start() !noreturn {
     @memcpy(std.mem.asBytes(&manifest), encoded[0..@sizeOf(boot.Manifest)]);
     try validate(manifest);
 
-    const pages = std.mem.alignForward(usize, manifest.kernel_end - kernel_base, page_size) / page_size;
-    const kernel = try services.allocatePages(.{ .address = @ptrFromInt(kernel_base) }, .loader_code, pages);
+    const load_base = manifest.records[0].address;
+    if (manifest.records[0].kind != .kernel or load_base % page_size != 0) return error.InvalidKernelRange;
+    const pages = std.mem.alignForward(usize, manifest.kernel_end - load_base, page_size) / page_size;
+    log("[efi] allocating kernel\r\n");
+    const kernel = try services.allocatePages(.{ .address = @ptrFromInt(load_base) }, .loader_code, pages);
     errdefer services.freePages(kernel) catch {};
     @memset(std.mem.sliceAsBytes(kernel), 0);
 
     const handoff_page_count: usize = if (builtin.cpu.arch == .x86_64) 129 else 1;
+    log("[efi] allocating handoff\r\n");
     const handoff_pages = try services.allocatePages(.{ .address = @ptrFromInt(boot.address) }, .loader_data, handoff_page_count);
     errdefer services.freePages(handoff_pages) catch {};
     const handoff: *boot.Handoff = @ptrCast(handoff_pages.ptr);
@@ -116,6 +120,7 @@ fn start() !noreturn {
         @memcpy(destination[0..record.size], block[0..record.size]);
     }
     if (handoff.network_driver.address != 0) {
+        log("[efi] loading NODECFG.BIN\r\n");
         const node_config = try root.open(std.unicode.utf8ToUtf16LeStringLiteral("NODECFG.BIN"), .read, .{});
         defer node_config.close() catch {};
         try (FileSource{ .file = node_config }).readAt(0, &handoff.application_config);
@@ -123,6 +128,7 @@ fn start() !noreturn {
     const application_heap = blk: {
         const heap_size = @as(usize, manifest.options.application_heap_mib) * boot.mib;
         if (heap_size == 0) break :blk null;
+        log("[efi] allocating application heap\r\n");
         const pages_for_heap = try services.allocatePages(.any, .loader_data, heap_size / page_size);
         handoff.application_heap = .{ .address = @intFromPtr(pages_for_heap.ptr), .size = heap_size };
         break :blk pages_for_heap;

@@ -35,7 +35,11 @@ pub const Storage = struct {
         try self.owner.installImages(&.{driver});
         if (!ipc.register(&self.owner.bus, client)) return error.DiskRegistration;
         const capacity = try self.request(ipc.Program.disk, ipc.Kind.disk_capacity, ipc.Kind.disk_complete, 0, null);
-        if (capacity.status != 0) return error.DiskOperation;
+        if (capacity.status != 0) {
+            std.log.err("disk capacity failed status={d}", .{capacity.status});
+            return error.DiskOperation;
+        }
+        std.log.warn("disk capacity sectors={d}", .{capacity.aux});
         const sector_count = (@as(u64, capacity.connection_id) << 32) | capacity.aux;
         if (sector_count < @as(u64, buddy_lba) + abi.storage.max_block_size / sector_size) return error.BuddyExtentTooSmall;
         self.legacy = .{ .device = self.device(), .base = layout.legacy_base, .size = layout.legacy_size };

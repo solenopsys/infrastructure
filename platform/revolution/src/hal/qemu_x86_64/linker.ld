@@ -1,7 +1,8 @@
 ENTRY(_start)
 SECTIONS
 {
-    . = 0x00100000;
+    /* Leave low firmware reservations free for large UEFI guests. */
+    . = DEFINED(large_uefi_guest) ? 0x01800000 : 0x00100000;
     .multiboot : ALIGN(8) { KEEP(*(.multiboot)) }
     .text : ALIGN(4096) {
         KEEP(*(.text.boot))

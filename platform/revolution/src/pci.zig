@@ -109,6 +109,17 @@ pub const Host = struct {
     }
 
     pub fn openWithRsdp(address: u64) ?Host {
+        if (fromAcpi(address)) |host| {
+            if (host.count != 0) return host;
+        }
+        // Some x86 firmware exposes PCI configuration mechanism 1 only.
+        if (@import("builtin").cpu.arch != .x86_64) return null;
+        var host = Host{ .regions = undefined, .count = 1 };
+        host.regions[0] = .{ .base = 0, .segment = 0, .first_bus = 0, .last_bus = 255 };
+        return host;
+    }
+
+    fn fromAcpi(address: u64) ?Host {
         const rsdp = if (address == 0) findRsdp() orelse return null else blk: {
             if (address > std.math.maxInt(usize)) return null;
             const candidate: usize = @intCast(address);
@@ -204,7 +215,20 @@ pub const Host = struct {
     }
 };
 
+fn portWrite(port: u16, value: u32) void {
+    asm volatile ("outl %%eax, %%dx" : : [port] "{dx}" (port), [value] "{eax}" (value));
+}
+
+fn selectConfig(bus: u8, slot: u5, function: u3, offset: u16) void {
+    portWrite(0xcf8, 0x80000000 | (@as(u32, bus) << 16) | (@as(u32, slot) << 11) | (@as(u32, function) << 8) | offset);
+}
+
 fn configRead(region: Region, bus: u8, slot: u5, function: u3, offset: u16) ?u32 {
+    if (region.base == 0) {
+        if (offset >= 256 or offset & 3 != 0) return null;
+        selectConfig(bus, slot, function, offset);
+        return asm volatile ("inl %%dx, %%eax" : [value] "={eax}" (-> u32) : [port] "{dx}" (@as(u16, 0xcfc)));
+    }
     if (bus < region.first_bus or bus > region.last_bus or offset >= 4096 or offset & 3 != 0) return null;
     const address = region.base + (@as(u64, bus - region.first_bus) << 20) + (@as(u64, slot) << 15) + (@as(u64, function) << 12) + offset;
     if (address + 4 > std.math.maxInt(usize)) return null;
@@ -212,6 +236,12 @@ fn configRead(region: Region, bus: u8, slot: u5, function: u3, offset: u16) ?u32
 }
 
 fn configWrite(region: Region, bus: u8, slot: u5, function: u3, offset: u16, value: u32) bool {
+    if (region.base == 0) {
+        if (offset >= 256 or offset & 3 != 0) return false;
+        selectConfig(bus, slot, function, offset);
+        portWrite(0xcfc, value);
+        return true;
+    }
     if (bus < region.first_bus or bus > region.last_bus or offset >= 4096 or offset & 3 != 0) return false;
     const address = region.base + (@as(u64, bus - region.first_bus) << 20) + (@as(u64, slot) << 15) + (@as(u64, function) << 12) + offset;
     if (address + 4 > std.math.maxInt(usize)) return false;
