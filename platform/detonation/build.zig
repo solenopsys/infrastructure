@@ -148,18 +148,16 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(eth_bridge_tests).step);
 
-    const host_wt = b.lazyDependency("wt", .{ .target = target, .optimize = optimize }) orelse return;
-    const h3_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/h3_gateway.zig"),
+    const http_app_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/http_app.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "wt-core", .module = host_wt.module("wt-core") },
             .{ .name = "rutineset", .module = runtime },
             .{ .name = "revolution-abi", .module = shared },
         },
     }) });
-    test_step.dependOn(&b.addRunArtifact(h3_tests).step);
+    test_step.dependOn(&b.addRunArtifact(http_app_tests).step);
 
     const guest_heap_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/guest_heap.zig"),

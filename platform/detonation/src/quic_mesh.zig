@@ -9,6 +9,7 @@ const wt = @import("wt-core");
 const hw_http = @import("hw_http_state.zig");
 const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
+const http_app = @import("http_app.zig");
 const http1_gateway = @import("http1_gateway.zig");
 const GuestHeap = @import("guest-heap").GuestHeap;
 const cluster = @import("cluster-guest");
@@ -40,6 +41,7 @@ const management_source_port: u16 = 4435;
 const gates_rx_block = 50;
 const gates_tx_block = 51;
 var gate: gates.Gateway = undefined;
+var http_engine: http_app.Engine = undefined;
 var http1: http1_gateway.Server = undefined;
 var ext_mac: [6]u8 = .{ 0x52, 0x54, 0x00, 0x44, 0x54, management_peer };
 var ext_ip: [4]u8 = .{ 10, 44, 0, management_peer };
@@ -645,6 +647,16 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .initial_max_streams_uni = 16,
         }, retry_key, reset_key);
         server.max_connections = gates.quic_max_connections;
+        http_engine = .{
+            .callbacks = .{
+                .read_setting = h3ReadSetting,
+                .mosaic = gatewayMosaic,
+                .script = gatewayScripts,
+                .hw = h3ReadHw,
+                .node_number = h3NodeNumber,
+                .fresh_nodes = h3FreshNodes,
+            },
+        };
         gate = .{
             .protocol = .{
                 .role = .{ .server = server },
@@ -663,21 +675,10 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .configuration = gatewayConfig,
             .ptah = gatewayPtah,
             .script = gatewayScripts,
-            .h3 = .{
-                .callbacks = .{
-                    .read_setting = h3ReadSetting,
-                    .mosaic = gatewayMosaic,
-                    .script = gatewayScripts,
-                    .hw = h3ReadHw,
-                    .node_number = h3NodeNumber,
-                    .fresh_nodes = h3FreshNodes,
-                },
-            },
+            .h3 = .{ .engine = &http_engine },
         };
         ext_local_ip = ip(local);
-        http1 = .{
-            .callbacks = gate.h3.?.callbacks,
-        };
+        http1 = .{ .engine = &http_engine };
         gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate };
         sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
     }
@@ -794,8 +795,9 @@ pub fn tick() !bool {
         }
         gate.pollDirect();
         var tx_burst: usize = 0;
+        const tx_cap: usize = if (ext_ip[0] == 10 and ext_ip[1] == 0) 1200 else gate.tx.len;
         while (tx_burst < 64) : (tx_burst += 1) {
-            const tx = gate.transmitDirect(&gate.tx) orelse break;
+            const tx = gate.transmitDirect(gate.tx[0..tx_cap]) orelse break;
             sendFramePort(management_peer, tx.port, gate.tx[0..tx.len]);
         }
     }

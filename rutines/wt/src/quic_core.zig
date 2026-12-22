@@ -4,6 +4,7 @@ pub const connection_manager = @import("quic/connection_manager.zig");
 pub const tls13 = @import("quic/tls13.zig");
 pub const address = @import("quic/address.zig");
 pub const h0_connection = @import("h0/connection.zig");
+pub const http1_parser = @import("http1/parser.zig");
 pub const h2_root = @import("h2/root.zig");
 pub const h3_capsule = @import("h3/capsule.zig");
 pub const h3_connection = @import("h3/connection.zig");

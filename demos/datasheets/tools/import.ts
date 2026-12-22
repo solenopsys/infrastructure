@@ -229,25 +229,61 @@ function deployService(profile: Profile, replicas: number): void {
 
 function uploadSpa(profile: Profile, replicas: number): void {
   const dist = join(DEMO_DIR, "web/dist");
-  const files: Array<[string, string, string]> = [
-    ["index", "index.html", "text/html; charset=utf-8"],
-    ["styles", "styles.css", "text/css; charset=utf-8"],
-    ["main", "main.js", "application/javascript; charset=utf-8"],
-    ["wasm", "converged-core.wasm", "application/wasm"],
+  const fileSpecs: Array<[string[], string, string]> = [
+    [["/", "/index.html"], "index.html", "text/html; charset=utf-8"],
+    [["/styles.css"], "styles.css", "text/css; charset=utf-8"],
+    [["/main.js"], "main.js", "application/javascript; charset=utf-8"],
+    [["/converged-core.wasm"], "converged-core.wasm", "application/wasm"],
   ];
-  const assets: Record<string, any> = {};
-  for (const [key, fname, mime] of files) {
+  const files: Record<string, any> = {};
+  for (const [paths, fname, mime] of fileSpecs) {
     const raw = new Uint8Array(readFileSync(join(dist, fname)));
     const { items, meta } = prepareBlob(raw);
     publishBlocks(profile, items, replicas);
-    assets[key] = { mime, ...meta };
-    console.log(`[import] Uploaded SPA asset '${key}' (${fname}, ${raw.length} B -> ${meta.blocks.length} block(s))`);
+    const entry = { mime, ...meta };
+    for (const p of paths) files[p] = entry;
+    console.log(`[import] Uploaded SPA asset '${fname}' (${raw.length} B -> ${meta.blocks.length} block(s))`);
   }
-  rpc(profile, [
-    ["config", "set", ["/apps/datasheets/spa", assets]],
-    ["config", "set", ["/http/default_app", "datasheets"]],
-  ]);
-  console.log(`[import] Published /apps/datasheets/spa and /http/default_app`);
+
+  const siteRoot = {
+    schema: "site/v1",
+    files,
+    routes: [
+      { method: "GET", path: "/api/cluster", kind: "cluster_info" },
+      {
+        method: "GET",
+        path: "/api/search",
+        kind: "script",
+        service: "datasheets",
+        script_method: "search",
+        args: [
+          { query: "q", default: "" },
+          { query: "limit", type: "int", default: 30 },
+          { query: "offset", type: "int", default: 0 },
+          { query: "mode", default: "prefix" },
+        ],
+      },
+      {
+        method: "GET",
+        prefix: "/api/datasheet/",
+        suffix: ".pdf",
+        kind: "script_blob",
+        service: "datasheets",
+        script_method: "manifest",
+        meta_field: "meta",
+        mime: "application/pdf",
+        disposition: "inline",
+        param_hex: true,
+        param_lower: true,
+      },
+    ],
+  };
+
+  const siteBlock = padBuddy(new TextEncoder().encode(JSON.stringify(siteRoot)));
+  const siteHash = sha256Hex(siteBlock);
+  publishBlocks(profile, [[siteHash, siteBlock]], replicas);
+  rpc(profile, [["config", "set", ["/http/site", siteHash]]]);
+  console.log(`[import] Published site root block /http/site=${siteHash.slice(0, 12)}... (${siteBlock.length} B)`);
 }
 
 function readZipMember(archivePath: string, member: string): Uint8Array {
