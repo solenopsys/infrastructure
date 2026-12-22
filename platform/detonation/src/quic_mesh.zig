@@ -27,7 +27,8 @@ pub fn accepts(config: *const [48]u8) bool {
     if (std.mem.eql(u8, mode, "QMSH0001") or std.mem.eql(u8, mode, "MEMB0001")) return true;
     return cluster.enabled and (std.mem.eql(u8, mode, "PTAH0001") or
         std.mem.eql(u8, mode, "MGMT0001") or std.mem.eql(u8, mode, "MGMTEST1") or
-        std.mem.eql(u8, mode, "NODE0001") or std.mem.eql(u8, mode, "NODEHTTP"));
+        std.mem.eql(u8, mode, "NODE0001") or std.mem.eql(u8, mode, "EBSNODE1") or
+        std.mem.eql(u8, mode, "NODEHTTP"));
 }
 
 const port: u16 = 4433;
@@ -532,7 +533,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     contour_mode = !cluster.enabled and std.mem.eql(u8, config[0..8], "MEMB0001");
     http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
     if (cluster.enabled and cluster.pinned and http_enabled) return error.InsecureTransport;
-    const standalone_wt = cluster.enabled and std.mem.eql(u8, config[0..8], "NODE0001");
+    const standalone_wt = cluster.enabled and (std.mem.eql(u8, config[0..8], "NODE0001") or
+        std.mem.eql(u8, config[0..8], "EBSNODE1"));
     const standalone = standalone_wt or http_enabled;
     gate_enabled = cluster.enabled and (standalone_wt or test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
     member_count = if (standalone) 1 else net.mesh_nodes;

@@ -165,7 +165,7 @@ pub fn init(options: struct {
         .base = header_size + protocol_size,
         .size = kv_size,
         .allocator = allocator,
-    }, if (pinned) .{ .id = trust.bytes[0..32].*, .key = trust.bytes[32..].* } else null);
+    }, if (pinned) .{ .id = trust.bytes[0..32].*, .key = trust.bytes[32..].* } else null, fresh);
     state.service_blocks = options.blocks;
     configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
@@ -193,6 +193,11 @@ pub fn init(options: struct {
     });
     client = .init(&node, .{ .context = @constCast(&{}), .send = onSend });
     if (fresh) {
+        // Mark the fresh Buddy extent before committing the disk header.
+        // An unwritten EBS extent may not read as a zero-filled Buddy root.
+        const empty_buddy_root: [storage.min_block_size]u8 = @splat(0);
+        try device.write(device.context, block_layout.buddy_offset, &empty_buddy_root);
+        try device.flush(device.context);
         @memcpy(header[0..8], disk_magic);
         header[8] = index;
         header[9] = replica_count;

@@ -15,6 +15,7 @@ pub const Storage = struct {
     buddy: Buddy,
     base_lba: u32,
     request_id: u32 = 0,
+    diagnostic_reads: u8 = 0,
     legacy: Legacy = undefined,
     allocator: std.heap.FixedBufferAllocator = undefined,
 
@@ -79,7 +80,14 @@ pub const Storage = struct {
         if (!LegacyFormat.valid(hash, bytes)) return error.InvalidHash;
         // The synchronous write path only reads the registered page.
         const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_put, ipc.Kind.buddy_complete, 0, @constCast(bytes));
-        if (reply.status != 0 or !std.mem.eql(u8, &self.buddy.page_hash, &hash)) return error.BuddyWrite;
+        if (reply.status != 0) {
+            std.log.err("Buddy page put failed status={d}", .{reply.status});
+            return error.BuddyWrite;
+        }
+        if (!std.mem.eql(u8, &self.buddy.page_hash, &hash)) {
+            std.log.err("Buddy page put hash mismatch", .{});
+            return error.BuddyWrite;
+        }
     }
 
     fn getVar(context: *anyopaque, hash: [32]u8, bytes: []u8) !void {
@@ -98,7 +106,14 @@ pub const Storage = struct {
             return error.InvalidBlockSize;
         const self: *Storage = @ptrCast(@alignCast(context));
         const reply = try self.request(ipc.Program.buddy, ipc.Kind.buddy_page_put, ipc.Kind.buddy_complete, 0, @constCast(bytes));
-        if (reply.status != 0 or !std.mem.eql(u8, &self.buddy.page_hash, &hash)) return error.BuddyWrite;
+        if (reply.status != 0) {
+            std.log.err("Buddy variable page put failed status={d}", .{reply.status});
+            return error.BuddyWrite;
+        }
+        if (!std.mem.eql(u8, &self.buddy.page_hash, &hash)) {
+            std.log.err("Buddy variable page put hash mismatch", .{});
+            return error.BuddyWrite;
+        }
     }
 
     const LegacyFormat = @import("block-store");
@@ -185,6 +200,16 @@ pub const Storage = struct {
             const count = @min(remaining.len, abi.storage.max_block_size);
             const reply = try self.request(ipc.Program.disk, kind, ipc.Kind.disk_complete, std.math.cast(u32, lba) orelse return error.DiskRange, remaining[0..count]);
             if (reply.status != 0) return error.DiskOperation;
+            if (kind == ipc.Kind.disk_read and self.diagnostic_reads < 4 and count >= 8) {
+                self.diagnostic_reads += 1;
+                const driver_word = (@as(u64, reply.connection_id) << 32) | reply.aux;
+                std.log.warn("storage read lba={d} bytes={d} driver=0x{x} owner=0x{x}", .{
+                    lba,
+                    count,
+                    driver_word,
+                    std.mem.readInt(u64, remaining[0..8], .little),
+                });
+            }
             lba += count / sector_size;
             remaining = remaining[count..];
         }

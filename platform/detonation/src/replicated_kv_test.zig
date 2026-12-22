@@ -73,7 +73,7 @@ const Harness = struct {
             .base = protocol_size,
             .size = kv_size,
             .allocator = heap,
-        }, self.trust);
+        }, self.trust, false);
         try node.replica.open(heap, .{
             .cluster = cluster_id,
             .format = format,

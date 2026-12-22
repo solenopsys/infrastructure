@@ -40,7 +40,7 @@ pub const Store = struct {
     ) !Store {
         var self: Store = .{
             .allocator = allocator,
-            .journal = try wal.Journal.open(device, size),
+            .journal = if (format) try wal.Journal.format(device, size) else try wal.Journal.open(device, size),
             .requests = std.AutoHashMap(u128, u64).init(allocator),
             .context = context,
             .apply_fn = apply_fn,

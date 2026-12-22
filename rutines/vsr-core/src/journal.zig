@@ -134,6 +134,23 @@ pub const Journal = struct {
         };
     }
 
+    /// Format a fresh region without scanning sectors whose contents are undefined.
+    /// A zero record at the ring head makes the first reopen stop before stale tail data.
+    pub fn format(device: Device, size: u64) !Journal {
+        if (size % sector_size != 0 or size / sector_size < checkpoint_sectors + 2) return error.InvalidSize;
+        const capacity = size / sector_size - checkpoint_sectors;
+        var zero: [sector_size]u8 = @splat(0);
+        try device.write(device.context, checkpoint_sectors * sector_size, &zero);
+        try device.flush(device.context);
+        return .{
+            .device = device,
+            .size = size,
+            .capacity = capacity,
+            .checkpoint = .{},
+            .head = 0,
+        };
+    }
+
     pub fn isFormatted(self: *const Journal) bool {
         return self.checkpoint.generation > 0;
     }

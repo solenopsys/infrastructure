@@ -124,6 +124,12 @@ fn start() !noreturn {
         const node_config = try root.open(std.unicode.utf8ToUtf16LeStringLiteral("NODECFG.BIN"), .read, .{});
         defer node_config.close() catch {};
         try (FileSource{ .file = node_config }).readAt(0, &handoff.application_config);
+        if (std.mem.eql(u8, handoff.application_config[0..8], "EBSNODE1")) {
+            // The NVMe driver selects the separate Nitro EBS device. Its data starts
+            // at LBA 0; the embedded boot image's Buddy offset does not apply.
+            handoff.scratch_lba = 0;
+            log("[efi] EBS data volume base LBA=0\r\n");
+        }
     }
     const application_heap = blk: {
         const heap_size = @as(usize, manifest.options.application_heap_mib) * boot.mib;

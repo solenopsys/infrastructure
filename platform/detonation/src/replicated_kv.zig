@@ -24,17 +24,17 @@ pub const State = struct {
     service_blocks: ?@import("revolution-abi").storage.BlockStore = null,
 
     pub fn open(self: *State, volume: Volume) !void {
-        return self.openPinned(volume, null);
+        return self.openPinned(volume, null, false);
     }
-    pub fn openPinned(self: *State, volume: Volume, trust: ?@import("rutineset").security.Principal) !void {
+    pub fn openPinned(self: *State, volume: Volume, trust: ?@import("rutineset").security.Principal, format: bool) !void {
         self.trust = trust;
         self.volume = volume;
         self.required = 0;
-        try self.volume.recover();
+        if (!format) try self.volume.recover();
         errdefer self.volume.deinit();
         self.store = db.Store.initBacked(volume.allocator, self.volume.backing());
         errdefer self.store.deinit();
-        if (self.volume.head.generation == 0) {
+        if (format or self.volume.head.generation == 0) {
             self.kv = try db.KV.create(&self.store, .{});
             if (trust) |pin| try self.kv.put(security.prefix ++ "pin", &(pin.id ++ pin.key));
             try self.volume.publish(self.kv.snapshot, 0);

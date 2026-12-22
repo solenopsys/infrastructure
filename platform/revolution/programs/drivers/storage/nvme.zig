@@ -50,6 +50,7 @@ var doorbell_stride: usize = 4;
 var namespace_id: u32 = 1;
 var namespace_lba_bytes: u32 = 0;
 var namespace_lbas: u64 = 0;
+var last_read_word: u64 = 0;
 var sq_tail: [2]u16 = @splat(0);
 var cq_head: [2]u16 = @splat(0);
 var cq_phase: [2]u1 = @splat(1);
@@ -239,23 +240,19 @@ fn initializeDevice(device: pci.Device) u32 {
     return 0;
 }
 
-fn initializeBlankDevice(acpi_rsdp: u64) u32 {
+fn initializeConfiguredDevice(acpi_rsdp: u64) u32 {
     const host = pci.Host.openWithRsdp(acpi_rsdp) orelse return 1;
     var failure: u32 = 2;
     var index: usize = 0;
     while (host.findClassAt(0x01, 0x08, index)) |device| : (index += 1) {
         const status = initializeDevice(device);
         if (status == 28) {
-            if (failure == 2) failure = status;
+            if (failure == 2 or failure == 28) failure = status;
             continue;
         }
         failure = status | (@as(u32, last_admin_status) << 16);
         if (status != 0) continue;
-        failure = 26;
-        @memset(&data_buffer, 0xff);
-        if (!transfer(false, 0, &data_buffer)) continue;
-        if (std.mem.allEqual(u8, &data_buffer, 0)) return 0;
-        failure = 27;
+        return 0;
     }
     return failure;
 }
@@ -281,6 +278,7 @@ fn transferBytes(write: bool, lba512: u64, data: []u8) bool {
     if (lba512 >= sectors or data.len / 512 > sectors - lba512 or
         lba512 % (namespace_lba_bytes / 512) != 0 or data.len % namespace_lba_bytes != 0) return false;
     var byte_offset: usize = 0;
+    if (!write) last_read_word = 0;
     while (byte_offset < data.len) {
         const amount = @min(page_bytes, data.len - byte_offset);
         if (amount % namespace_lba_bytes != 0) return false;
@@ -288,7 +286,10 @@ fn transferBytes(write: bool, lba512: u64, data: []u8) bool {
         const device_lba = current_lba512 * 512 / namespace_lba_bytes;
         if (write) @memcpy(data_buffer[0..amount], data[byte_offset..][0..amount]);
         if (!transfer(write, device_lba, data_buffer[0..amount])) return false;
-        if (!write) @memcpy(data[byte_offset..][0..amount], data_buffer[0..amount]);
+        if (!write) {
+            if (byte_offset == 0 and amount >= 8) last_read_word = std.mem.readInt(u64, data_buffer[0..8], .little);
+            @memcpy(data[byte_offset..][0..amount], data_buffer[0..amount]);
+        }
         byte_offset += amount;
     }
     return true;
@@ -301,7 +302,7 @@ pub fn probeReadWrite() bool {
 }
 
 pub fn probeStatus() u32 {
-    const init_status = initializeBlankDevice(0);
+    const init_status = initializeConfiguredDevice(0);
     if (init_status != 0) return init_status;
     if (namespace_lbas * namespace_lba_bytes < 16 * 512) return 20;
     for (&data_buffer, 0..) |*byte, index| byte.* = @truncate(index *% 37 +% 11);
@@ -323,7 +324,7 @@ fn initializeStorage(bus: *storage.StorageBus) bool {
         return init_error == 0;
     }
     initialized = true;
-    init_error = initializeBlankDevice(0);
+    init_error = initializeConfiguredDevice(0);
     bus.driver_error = @intCast(init_error);
     bus.driver_ready = init_error == 0;
     bus.driver_failed = init_error != 0;
@@ -360,7 +361,7 @@ fn routerReply(bus: *storage.BuddyBlocksSystemBus, request: ipc.Message, status:
 fn runRouter(bus: *storage.BuddyBlocksSystemBus) usize {
     if (!initialized) {
         initialized = true;
-        init_error = initializeBlankDevice(bus.acpi_rsdp);
+        init_error = initializeConfiguredDevice(bus.acpi_rsdp);
         if (init_error != 0) {
             bus.error_code = init_error;
             return 0;
@@ -424,7 +425,7 @@ fn handleNative(call: *const abi.rutine.Call) usize {
     if (message.flags & ipc.delivery_error != 0) return 1;
     if (!initialized) {
         initialized = true;
-        init_error = initializeBlankDevice(handoffAcpiRsdp());
+        init_error = initializeConfiguredDevice(handoffAcpiRsdp());
     }
     if (init_error != 0) return nativeReply(call, message, init_error, 0);
     if (message.kind == ipc.Kind.disk_capacity) {
@@ -442,7 +443,7 @@ fn handleNative(call: *const abi.rutine.Call) usize {
     }
     const block = call.operations.block(call.token, &message) orelse return nativeReply(call, message, 1, 0);
     const ok = transferBytes(message.kind == ipc.Kind.disk_write, message.aux, block[0..message.length]);
-    return nativeReply(call, message, @intFromBool(!ok), 0);
+    return nativeReply(call, message, @intFromBool(!ok), if (message.kind == ipc.Kind.disk_read and ok) last_read_word else 0);
 }
 
 export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
