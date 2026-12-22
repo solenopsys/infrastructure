@@ -538,6 +538,25 @@ pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
     try monitor_samples.writeJson(now, replica_count, writer);
 }
 
+pub fn nodeNumber() u8 {
+    return index + 1;
+}
+
+pub fn freshNodes(now: u64) u8 {
+    var count: u8 = 0;
+    for (monitor_samples.entries[0..replica_count]) |entry| {
+        if (entry) |sample| {
+            if (now -| sample.received_ns < monitor.stale_ns) count += 1;
+        }
+    }
+    return @max(1, count);
+}
+
+pub fn readSetting(pointer: []const u8, writer: *std.Io.Writer) !bool {
+    const path = try kv.config.Path.parse(pointer);
+    return state.writeSettings(&path, writer);
+}
+
 fn submitMosaic(id: u64, command: []const u8) bool {
     if (!registered or pending_callback != null) return false;
     submitCommand(onMosaicReply, id, command) catch return false;

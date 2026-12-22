@@ -2,11 +2,13 @@
 const std = @import("std");
 const codec = @import("quic-codec");
 const quic = @import("quic-routine");
+const wt = @import("wt-core");
 const rt = @import("rutineset");
 const storage = @import("revolution-abi").storage;
+pub const h3_gateway = @import("h3_gateway.zig");
 
 pub const port: u16 = 4434;
-pub const alpn = [_][]const u8{"solenopsys-rpc/1"};
+pub const alpn = [_][]const u8{ "solenopsys-rpc/1", h3_gateway.alpn_h3 };
 pub const max_datagram: usize = 8 * storage.kib;
 
 const max_block_b64: usize = std.base64.standard.Encoder.calcSize(storage.max_block_size);
@@ -40,6 +42,8 @@ pub const Gateway = struct {
     configuration: Request,
     ptah: Request,
     script: *const fn (u64, []const u8, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8,
+    h3: ?h3_gateway.Server = null,
+    control_port: u16 = 0,
     rx: [max_datagram]u8 = undefined,
     tx: [max_datagram]u8 = undefined,
     rx_busy: bool = false,
@@ -53,15 +57,27 @@ pub const Gateway = struct {
 
     const Request = *const fn (u64, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8;
 
-    pub fn receiveDirect(self: *Gateway, bytes: []const u8) void {
+    fn peerPort(addr: *const quic.address.layout.sockaddr.storage) u16 {
+        const in: *const quic.address.layout.sockaddr.in = @ptrCast(@alignCast(addr));
+        return std.mem.bigToNative(u16, in.port);
+    }
+
+    pub const DirectTx = struct {
+        len: usize,
+        port: u16,
+    };
+
+    pub fn receiveDirect(self: *Gateway, bytes: []const u8, src_port: u16) void {
         if (bytes.len > self.rx.len) return;
         @memcpy(self.rx[0..bytes.len], bytes);
         const server = self.protocol.role.server;
         var scratch: [max_datagram + 64]u8 = undefined;
-        switch (server.recvDatagram(self.rx[0..bytes.len], self.protocol.remote, self.protocol.local, 0, &scratch)) {
+        const remote = quic.address.ipv4(.{ 10, 44, 0, 254 }, src_port);
+        switch (server.recvDatagram(self.rx[0..bytes.len], remote, self.protocol.local, 0, &scratch)) {
             .send_response => |packet| if (self.protocol.control_length == 0 and packet.len <= self.protocol.control_packet.len) {
                 @memcpy(self.protocol.control_packet[0..packet.len], packet);
                 self.protocol.control_length = packet.len;
+                self.control_port = src_port;
             },
             else => {},
         }
@@ -73,21 +89,21 @@ pub const Gateway = struct {
         };
     }
 
-    pub fn transmitDirect(self: *Gateway, buffer: []u8) usize {
+    pub fn transmitDirect(self: *Gateway, buffer: []u8) ?DirectTx {
         if (self.protocol.control_length != 0) {
             const length = self.protocol.control_length;
-            if (buffer.len < length) return 0;
+            if (buffer.len < length) return null;
             @memcpy(buffer[0..length], self.protocol.control_packet[0..length]);
             self.protocol.control_length = 0;
-            return length;
+            return .{ .len = length, .port = self.control_port };
         }
         const server = self.protocol.role.server;
         for (server.entries.items) |entry| {
             if (entry.conn.isClosed()) continue;
             const n = entry.conn.send(buffer) catch 0;
-            if (n != 0) return n;
+            if (n != 0) return .{ .len = n, .port = peerPort(&entry.conn.paths[0].peer_addr) };
         }
-        return 0;
+        return null;
     }
 
     pub fn handle(context: rt.Context, message: rt.Message) rt.Error!void {
@@ -103,13 +119,11 @@ pub const Gateway = struct {
 
     fn poll(self: *Gateway) !void {
         const server = self.protocol.role.server;
-        // Evict closed or superseded connections so fresh clients are never blocked by stale slots.
+        // Evict closed connections so fresh clients are never blocked by stale slots.
         var idx: usize = 0;
         var evicted = false;
         while (idx < server.entries.items.len) {
-            if (server.entries.items[idx].conn.isClosed() or
-                (server.entries.items.len > 1 and idx + 1 < server.entries.items.len))
-            {
+            if (server.entries.items[idx].conn.isClosed()) {
                 server.removeConnection(server.entries.items[idx]);
                 evicted = true;
             } else {
@@ -122,7 +136,22 @@ pub const Gateway = struct {
             self.connection_tag = null;
             return;
         }
-        const entry = entries[entries.len - 1];
+
+        // Poll native HTTP/3 connections (ALPN "h3").
+        if (self.h3) |*h3| h3.poll(entries);
+
+        // Find the latest established NRPC connection (ALPN "solenopsys-rpc/1").
+        var rpc_entry: ?*wt.connection_manager.ConnEntry = null;
+        var ri = entries.len;
+        while (ri > 0) {
+            ri -= 1;
+            const e = entries[ri];
+            if (!e.conn.isEstablished()) continue;
+            if (std.mem.eql(u8, e.conn.negotiatedAlpn(), h3_gateway.alpn_h3)) continue;
+            rpc_entry = e;
+            break;
+        }
+        const entry = rpc_entry orelse return;
         const conn = entry.conn;
         // The server assigns an independently generated connection ID.
         const entry_tag = entry.id;

@@ -10,6 +10,44 @@ The JSON contains `schema`, `type` (datasheet), `mime` (application/pdf), `filen
 
 Each chunk holds two little-endian u32 lengths (compressed and original), a raw LZ4 block and zero padding. The input chunk limit is 960 KiB. The importer compresses before transport. The metadata stays readable during offline scans. Reads verify the metadata address, every chunk address, lengths and the reconstructed PDF digest.
 
-## Runtime status
+## Running (native WT + HTTP/3 directly from the VM)
 
-The host-side Python import, QEMU launch and HTTP serving tools have been removed. The Detonation guest does not yet serve the Datasheets SPA and API, so this project currently has no browser launch path.
+The Detonation guest serves the Datasheets SPA, cluster status, zRun search service, and LZ4-compressed PDFs directly over its built-in WT HTTP/3 server (`ALPN: h3`) on the same UDP ingress port as NRPC (`ALPN: solenopsys-rpc/1`) — no host HTTP proxy or Python scripts are needed.
+
+### 1. Start a Detonation KVM node
+
+```sh
+cd platform/detonation
+zig build qemu-node-kvm -Dkvm-x86=true -Dvsr-kv=true \
+  -Dnode-dir=/tmp/detonation-datasheets -Dwt-port=4434
+```
+
+This starts the native Zig `detonation-kvm` launcher and `eth-bridge`, boots the Detonation VM on QEMU KVM microvm, writes `/tmp/detonation-datasheets/management.json`, and exposes WT (NRPC + HTTP/3) on `https://127.0.0.1:4434/`.
+
+### 2. Import the zRun service, SPA assets, and PDFs
+
+```sh
+bun demos/datasheets/tools/import.ts \
+  --profile /tmp/detonation-datasheets/management.json \
+  --max-pdfs 20 --replicas 1
+```
+
+### 3. Open directly from the VM over HTTP/3
+
+In Chromium (using the built-in test certificate SPKI):
+
+```sh
+chromium \
+  --enable-quic --quic-version=h3 \
+  --origin-to-force-quic-on=127.0.0.1:4434 \
+  --ignore-certificate-errors-spki-list=TM70r45gfPPoDNIRdQOa4oBMBQxUl5hMEUEo87W2KzA= \
+  https://127.0.0.1:4434/
+```
+
+Or verify with `curl`:
+
+```sh
+curl --http3-only -k https://127.0.0.1:4434/
+curl --http3-only -k https://127.0.0.1:4434/api/cluster
+curl --http3-only -k "https://127.0.0.1:4434/api/search?q=A700&mode=prefix&limit=5"
+```

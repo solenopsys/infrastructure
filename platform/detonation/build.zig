@@ -141,6 +141,26 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(lz4_tests).step);
 
+    const eth_bridge_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/eth_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(eth_bridge_tests).step);
+
+    const host_wt = b.lazyDependency("wt", .{ .target = target, .optimize = optimize }) orelse return;
+    const h3_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/h3_gateway.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "wt-core", .module = host_wt.module("wt-core") },
+            .{ .name = "rutineset", .module = runtime },
+            .{ .name = "revolution-abi", .module = shared },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(h3_tests).step);
+
     const guest_heap_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/guest_heap.zig"),
         .target = target,
@@ -318,9 +338,19 @@ pub fn build(b: *std.Build) void {
                     .optimize = .ReleaseFast,
                 }),
             });
+            const kvm_launcher = b.addExecutable(.{
+                .name = "detonation-kvm",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/detonation_kvm.zig"),
+                    .target = b.graph.host,
+                    .optimize = .ReleaseFast,
+                }),
+            });
+            b.installArtifact(eth_bridge);
+            b.installArtifact(kvm_launcher);
             const node_dir = b.option([]const u8, "node-dir", "Directory for x86_64 KVM standalone node state") orelse ".zig-cache/detonation-kvm-node";
-            const run_kvm = b.addSystemCommand(&.{"python3"});
-            run_kvm.addFileArg(b.path("tools/qemu_x86_kvm.py"));
+            const wt_port = b.option(u16, "wt-port", "Host UDP port for WT + HTTP/3 ingress (0 = ephemeral)") orelse 0;
+            const run_kvm = b.addRunArtifact(kvm_launcher);
             run_kvm.addFileArg(revolution.namedLazyPath("qemu_kernel"));
             run_kvm.addFileArg(revolution.namedLazyPath("disk_boot_owner"));
             run_kvm.addFileArg(revolution.namedLazyPath("virtio_blk_mcb"));
@@ -329,7 +359,8 @@ pub fn build(b: *std.Build) void {
             run_kvm.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
             run_kvm.addArtifactArg(eth_bridge);
             run_kvm.addArg(node_dir);
-            b.step("qemu-node-kvm", "Run 1 Detonation node on x86_64 KVM microvm").dependOn(&run_kvm.step);
+            run_kvm.addArg(b.fmt("{d}", .{wt_port}));
+            b.step("qemu-node-kvm", "Run Detonation node(s) on x86_64 KVM microvm with WT + HTTP/3").dependOn(&run_kvm.step);
         }
     } else {
         app.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }));
@@ -349,6 +380,7 @@ pub fn build(b: *std.Build) void {
 }
 
 fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, small_stack: bool) void {
+    _ = small_stack;
     const kernel = revolution.module("qemu_kernel");
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "rutineset", .module = revolution.module("rutineset") },

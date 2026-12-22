@@ -9,6 +9,7 @@ const wt = @import("wt-core");
 const hw_http = @import("hw_http_state.zig");
 const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
+const http1_gateway = @import("http1_gateway.zig");
 const GuestHeap = @import("guest-heap").GuestHeap;
 const cluster = @import("cluster-guest");
 const contour = @import("membrane-contour");
@@ -39,6 +40,10 @@ const management_source_port: u16 = 4435;
 const gates_rx_block = 50;
 const gates_tx_block = 51;
 var gate: gates.Gateway = undefined;
+var http1: http1_gateway.Server = undefined;
+var ext_mac: [6]u8 = .{ 0x52, 0x54, 0x00, 0x44, 0x54, management_peer };
+var ext_ip: [4]u8 = .{ 10, 44, 0, management_peer };
+var ext_local_ip: [4]u8 = .{ 10, 44, 0, 1 };
 var gate_enabled = false;
 var http_enabled = false;
 var http_ready = false;
@@ -637,7 +642,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .initial_max_data = gates.quic_connection_window,
             .initial_max_stream_data_bidi_remote = gates.quic_stream_window,
             .initial_max_streams_bidi = gates.quic_max_streams_bidi,
-            .initial_max_streams_uni = 0,
+            .initial_max_streams_uni = 16,
         }, retry_key, reset_key);
         server.max_connections = gates.quic_max_connections;
         gate = .{
@@ -658,6 +663,20 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .configuration = gatewayConfig,
             .ptah = gatewayPtah,
             .script = gatewayScripts,
+            .h3 = .{
+                .callbacks = .{
+                    .read_setting = h3ReadSetting,
+                    .mosaic = gatewayMosaic,
+                    .script = gatewayScripts,
+                    .hw = h3ReadHw,
+                    .node_number = h3NodeNumber,
+                    .fresh_nodes = h3FreshNodes,
+                },
+            },
+        };
+        ext_local_ip = ip(local);
+        http1 = .{
+            .callbacks = gate.h3.?.callbacks,
         };
         gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate };
         sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
@@ -734,6 +753,11 @@ pub fn tick() !bool {
         }
     } else {
         rx_count = receiveDatagrams(context);
+        if (cluster.enabled and gate_enabled) {
+            ipc.dispatch(&bus.router, ipc.queue_capacity);
+            _ = tcp.poll(bus);
+            http1.poll(bus);
+        }
     }
 
     var complete = true;
@@ -771,9 +795,8 @@ pub fn tick() !bool {
         gate.pollDirect();
         var tx_burst: usize = 0;
         while (tx_burst < 64) : (tx_burst += 1) {
-            const n = gate.transmitDirect(&gate.tx);
-            if (n == 0) break;
-            sendFrame(management_peer, gate.tx[0..n]);
+            const tx = gate.transmitDirect(&gate.tx) orelse break;
+            sendFramePort(management_peer, tx.port, gate.tx[0..tx.len]);
         }
     }
     // Drain a full batch of routine/IPC completions in one reactor pass.
@@ -785,11 +808,26 @@ pub fn tick() !bool {
 
 fn receiveDatagrams(context: rt.Context) usize {
     var count: usize = 0;
-    while (bus.rx.pop()) |frame| {
-        const datagram = parseFrame(frame) orelse continue;
+    const pending: usize = (bus.rx.tail +% net.ring_capacity -% bus.rx.head) % net.ring_capacity;
+    var processed: usize = 0;
+    while (processed < pending) : (processed += 1) {
+        const frame = bus.rx.pop() orelse break;
+        const datagram = parseFrame(frame) orelse {
+            // Preserve non-mesh/non-gate frames (ARP, TCP) for tcp_stack.
+            if (cluster.enabled and gate_enabled) {
+                var copy: [net.max_frame_size]u8 = undefined;
+                const flen = @min(frame.len, copy.len);
+                @memcpy(copy[0..flen], frame[0..flen]);
+                _ = bus.rx.push(copy[0..flen]);
+            }
+            continue;
+        };
         count += 1;
         if (datagram.source == management_peer) {
-            gate.receiveDirect(datagram.bytes);
+            ext_mac = frame[6..12].*;
+            ext_ip = frame[26..30].*;
+            ext_local_ip = frame[30..34].*;
+            gate.receiveDirect(datagram.bytes, datagram.src_port);
             continue;
         }
         const peer = &peers[datagram.source - 1];
@@ -917,44 +955,55 @@ fn ip(node: u8) [4]u8 {
     return .{ 10, 44, 0, node };
 }
 
-fn parseFrame(frame: []const u8) ?struct { source: u8, bytes: []const u8 } {
+fn parseFrame(frame: []const u8) ?struct { source: u8, src_port: u16, bytes: []const u8 } {
     if (frame.len < header_len or frame[14] != 0x45 or frame[23] != 17 or
         std.mem.readInt(u16, frame[12..14], .big) != 0x0800 or
         std.mem.readInt(u16, frame[20..22], .big) & 0x3fff != 0 or
-        !std.mem.eql(u8, frame[0..6], &bus.local_mac) or
-        !std.mem.eql(u8, frame[30..34], &ip(local))) return null;
-    const external = gate_enabled and frame[11] == management_peer and std.mem.eql(u8, frame[6..11], &net.mesh_mac_prefix);
-    const source = if (external) management_peer else net.meshNode(frame[6..12].*) orelse return null;
-    if ((!external and source > member_count) or source == local or !std.mem.eql(u8, frame[26..30], &ip(source))) return null;
+        !std.mem.eql(u8, frame[0..6], &bus.local_mac)) return null;
     const ip_len = std.mem.readInt(u16, frame[16..18], .big);
     const udp_len = std.mem.readInt(u16, frame[38..40], .big);
+    const src_port = std.mem.readInt(u16, frame[34..36], .big);
+    const dst_port = std.mem.readInt(u16, frame[36..38], .big);
     if (udp_len < 8 or udp_len > max_datagram + 8 or ip_len != udp_len + 20 or
-        @as(usize, ip_len) + 14 > frame.len or
-        std.mem.readInt(u16, frame[34..36], .big) != (if (external) management_source_port else port) or
-        std.mem.readInt(u16, frame[36..38], .big) != (if (external) gates.port else port)) return null;
-    return .{ .source = source, .bytes = frame[header_len..][0 .. udp_len - 8] };
+        @as(usize, ip_len) + 14 > frame.len) return null;
+    if (gate_enabled and dst_port == gates.port and src_port != 0) {
+        return .{ .source = management_peer, .src_port = src_port, .bytes = frame[header_len..][0 .. udp_len - 8] };
+    }
+    if (!std.mem.eql(u8, frame[30..34], &ip(local))) return null;
+    const source = net.meshNode(frame[6..12].*) orelse return null;
+    if (source > member_count or source == local or !std.mem.eql(u8, frame[26..30], &ip(source))) return null;
+    if (src_port != port or dst_port != port) return null;
+    return .{ .source = source, .src_port = src_port, .bytes = frame[header_len..][0 .. udp_len - 8] };
 }
 
 fn sendFrame(remote: u8, data: []const u8) void {
+    sendFramePort(remote, if (remote == management_peer) management_source_port else port, data);
+}
+
+fn sendFramePort(remote: u8, dst_port: u16, data: []const u8) void {
     var frame: [header_len + max_datagram]u8 = undefined;
     @memset(frame[0..header_len], 0);
-    frame[0..5].* = net.mesh_mac_prefix;
-    frame[5] = remote;
+    if (remote == management_peer) {
+        frame[0..6].* = ext_mac;
+    } else {
+        frame[0..5].* = net.mesh_mac_prefix;
+        frame[5] = remote;
+    }
     frame[6..12].* = bus.local_mac;
     std.mem.writeInt(u16, frame[12..14], 0x0800, .big);
     frame[14] = 0x45;
     std.mem.writeInt(u16, frame[16..18], @intCast(data.len + 28), .big);
     frame[22] = 64;
     frame[23] = 17;
-    frame[26..30].* = ip(local);
-    frame[30..34].* = ip(remote);
+    frame[26..30].* = if (remote == management_peer) ext_local_ip else ip(local);
+    frame[30..34].* = if (remote == management_peer) ext_ip else ip(remote);
     var sum: u32 = 0;
     var index: usize = 14;
     while (index < 34) : (index += 2) sum += std.mem.readInt(u16, frame[index..][0..2], .big);
     while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
     std.mem.writeInt(u16, frame[24..26], ~@as(u16, @truncate(sum)), .big);
     std.mem.writeInt(u16, frame[34..36], if (remote == management_peer) gates.port else port, .big);
-    std.mem.writeInt(u16, frame[36..38], if (remote == management_peer) management_source_port else port, .big);
+    std.mem.writeInt(u16, frame[36..38], dst_port, .big);
     std.mem.writeInt(u16, frame[38..40], @intCast(data.len + 8), .big);
     @memcpy(frame[header_len..][0..data.len], data);
     _ = bus.tx.push(frame[0 .. header_len + data.len]);
@@ -1023,4 +1072,20 @@ fn gateHandler(ctx: rt.Context, m: rt.Message) rt.Error!void {
 }
 fn gatewayScripts(id: u64, service: []const u8, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     return cluster.script.request(gateContext(), id, service, method, body, writer);
+}
+fn h3ReadSetting(pointer: []const u8, writer: *std.Io.Writer) anyerror!bool {
+    if (comptime !cluster.enabled) return false;
+    return cluster.readSetting(pointer, writer);
+}
+fn h3ReadHw(buf: *[storage.min_block_size]u8) anyerror!usize {
+    if (comptime !cluster.enabled) return error.Unavailable;
+    return cluster.readHw(buf);
+}
+fn h3NodeNumber() u8 {
+    if (comptime !cluster.enabled) return local;
+    return cluster.nodeNumber();
+}
+fn h3FreshNodes() u8 {
+    if (comptime !cluster.enabled) return 1;
+    return cluster.freshNodes(@intCast(wt_monotonic_ns()));
 }
