@@ -17,6 +17,8 @@ comptime {
 }
 const boot_rutines = @import("boot_rutines");
 const disk_boot = @import("disk_boot_abi.zig");
+const pci_probe_options = @import("pci_probe_options");
+pub export var multiboot_info_address: usize = 0;
 const Disk = @import("disk-client").Disk;
 const SectorDevice = abi.storage.SectorDevice;
 const Message = @import("core/message.zig").Message;
@@ -316,7 +318,11 @@ fn openBootDisk(handoff: *const disk_boot.Handoff, disk: *Disk) !SectorDevice {
     const driver = loadBlockSized(handoff.disk_driver.address, handoff.disk_driver.size) orelse
         return error.MissingDiskDriver;
     disk.* = .{ .driver = driver, .base = @as(u64, handoff.scratch_lba) * 512 };
-    try disk.initialize();
+    disk.bus.acpi_rsdp = handoff.acpi_rsdp;
+    disk.initialize() catch |err| {
+        printNumber("[microcore] storage driver initialization error=", disk.bus.error_code, "\r\n");
+        return err;
+    };
     return disk.device();
 }
 
@@ -1385,6 +1391,10 @@ fn eqlBytes(left: []const u8, right: []const u8) bool {
 export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
     if (core_id == 0) {
         hal.initSerial();
+        if (pci_probe_options.enabled) {
+            @import("pci_probe.zig").run(multiboot_info_address);
+            hal.systemOff();
+        }
         crypto_driver.init();
         if (!@import("rutineset").security.selfTest()) @panic("Revolution crypto self-test failed");
         hal.initDistributor();

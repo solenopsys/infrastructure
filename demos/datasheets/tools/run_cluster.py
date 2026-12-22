@@ -3,6 +3,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -111,6 +112,7 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=ROOT / "rd/datasheets-tools/cluster-state")
     parser.add_argument("--disk-mib", type=int, default=16384, help="Disk size per VM in MiB (default 16384 = 16 GiB)")
     parser.add_argument("--base-http-port", type=int, default=8081, help="HTTP ports for Node 1, 2, 3 (8081, 8082, 8083)")
+    parser.add_argument("--host", default=os.environ.get("DATASHEETS_HOST", "127.0.0.1"), help="HTTP bind address")
     args = parser.parse_args()
 
     args.state_dir.mkdir(parents=True, exist_ok=True)
@@ -130,11 +132,11 @@ def main():
     for idx, np in enumerate(node_profiles):
         port = args.base_http_port + idx
         client = DetonationNodeClient(np["node"], np)
-        srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(client))
+        srv = ThreadingHTTPServer((args.host, port), make_handler(client))
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         servers.append((srv, t))
-        print(f"[cluster] Node #{np['node']} Datasheets SPA & API live on http://127.0.0.1:{port}", flush=True)
+        print(f"[cluster] Node #{np['node']} Datasheets SPA & API live on http://{args.host}:{port}", flush=True)
 
     try:
         while True:

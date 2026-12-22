@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the AArch64 EFI disk from the kernel and a graph of Buddy program blocks."""
+"""Build an x86-64 or AArch64 EFI disk from the kernel and Buddy program blocks."""
 import argparse
 import ctypes
 from pathlib import Path
@@ -13,15 +13,38 @@ SECTOR = 512
 FAT_SIZE = 64 * 1024 * 1024
 MAX_BLOCK = 1024 * 1024
 MAX_RECORDS = 16
-KERNEL_BASE = 0x40080000
-HANDOFF = 0x42800000
+def elf_symbol(elf, name):
+    section_offset, = struct.unpack_from("<Q", elf, 40)
+    section_size, section_count = struct.unpack_from("<HH", elf, 58)
+    for index in range(section_count):
+        offset = section_offset + index * section_size
+        kind = struct.unpack_from("<I", elf, offset + 4)[0]
+        if kind != 2:  # SHT_SYMTAB
+            continue
+        table_offset, table_size = struct.unpack_from("<QQ", elf, offset + 24)
+        string_index = struct.unpack_from("<I", elf, offset + 40)[0]
+        string_header = section_offset + string_index * section_size
+        string_offset, string_size = struct.unpack_from("<QQ", elf, string_header + 24)
+        strings = elf[string_offset:string_offset + string_size]
+        entry_size, = struct.unpack_from("<Q", elf, offset + 56)
+        for position in range(table_offset, table_offset + table_size, entry_size):
+            string_name, _, _, _, value, _ = struct.unpack_from("<IBBHQQ", elf, position)
+            end = strings.find(b"\0", string_name)
+            if strings[string_name:end].decode(errors="replace") == name:
+                return value
+    raise ValueError(f"kernel is missing symbol {name}")
 
 
 def kernel_records(path):
     elf = path.read_bytes()
-    if elf[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", elf, 18)[0] != 183:
-        raise ValueError("expected a little-endian AArch64 ELF64 kernel")
+    machine = struct.unpack_from("<H", elf, 18)[0]
+    if elf[:6] != b"\x7fELF\x02\x01" or machine not in (62, 183):
+        raise ValueError("expected a little-endian x86-64 or AArch64 ELF64 kernel")
     entry, headers = struct.unpack_from("<QQ", elf, 24)
+    kernel_base = 0x00100000 if machine == 62 else 0x40080000
+    handoff = 0x04000000 if machine == 62 else 0x42800000
+    if machine == 62:
+        entry = elf_symbol(elf, "efi_kernel_entry")
     header_size, count = struct.unpack_from("<HH", elf, 54)
     segments = []
     for i in range(count):
@@ -33,10 +56,10 @@ def kernel_records(path):
                 raise ValueError("invalid kernel load segment")
             segments.append((address, memory_size, elf[offset:offset + size]))
     segments.sort()
-    end = KERNEL_BASE
+    end = kernel_base
     records = []
     for address, memory_size, data in segments:
-        if address < end or address + memory_size > HANDOFF:
+        if address < end or address + memory_size > handoff:
             raise ValueError("kernel segments overlap or cross the boot handoff")
         end = address + memory_size
         for start in range(0, len(data), MAX_BLOCK):
@@ -45,6 +68,8 @@ def kernel_records(path):
 
 
 def write_buddy(library, container, root, kernel, owner, routines, disk_driver, network_driver, options):
+    machine = struct.unpack_from("<H", kernel.read_bytes(), 18)[0]
+    volume_offset = 1024 * 1024 if machine == 62 else 0
     lib = ctypes.CDLL(str(library.resolve()))
     lib.buddy_store_open.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p)]
     lib.buddy_store_put.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
@@ -69,7 +94,7 @@ def write_buddy(library, container, root, kernel, owner, routines, disk_driver, 
         entry, end, records = kernel_records(kernel)
         records.append((0, 2, owner.read_bytes(), 0, 0, 0))
         if disk_driver:
-            records.append((FAT_SIZE // SECTOR, 4, disk_driver.read_bytes(), 0, 0, 0))
+            records.append(((volume_offset + FAT_SIZE) // SECTOR, 4, disk_driver.read_bytes(), 0, 0, 0))
         if network_driver:
             records.append((0, 5, network_driver.read_bytes(), 0, 0, 0))
         for argument in routines:
@@ -125,17 +150,29 @@ def main():
         root = directory / "BOOTROOT.BIN"
         write_buddy(args.library, container, root, args.kernel, args.owner, args.routines, args.disk_driver, args.network_driver, options)
         image = directory / "revolution.img"
-        with image.open("wb") as file:
-            file.truncate(FAT_SIZE)
-        subprocess.run(["mformat", "-i", image, "-F", "::"], check=True)
-        subprocess.run(["mmd", "-i", image, "::/EFI", "::/EFI/BOOT"], check=True)
-        subprocess.run(["mcopy", "-i", image, args.efi, "::/EFI/BOOT/BOOTAA64.EFI"], check=True)
-        subprocess.run(["mcopy", "-i", image, container, root, "::/"], check=True)
+        machine = struct.unpack_from("<H", args.kernel.read_bytes(), 18)[0]
+        volume_offset = 1024 * 1024 if machine == 62 else 0
+        data_size = 0
         if args.disk_driver:
-            # Leave the FAT volume intact and reserve one raw block for the reboot probe.
-            with image.open("r+b") as file:
-                data_size = PAGE if args.data_mib is None else args.data_mib * 1024 * 1024
-                file.truncate(FAT_SIZE + data_size)
+            data_size = PAGE if args.data_mib is None else args.data_mib * 1024 * 1024
+        gpt_tail = 34 * SECTOR if machine == 62 else 0
+        with image.open("wb") as file:
+            file.truncate(volume_offset + FAT_SIZE + data_size + gpt_tail)
+        if machine == 62:
+            partition = subprocess.run(
+                ["sfdisk", "--label", "gpt", "--unit", "S", str(image)],
+                input=f"start={volume_offset // SECTOR}, size={FAT_SIZE // SECTOR}, type=U\n",
+                text=True,
+                capture_output=True,
+            )
+            if partition.returncode:
+                raise RuntimeError(f"could not create the EFI System Partition: {partition.stderr}")
+        volume = f"{image}@@{volume_offset}" if volume_offset else str(image)
+        subprocess.run(["mformat", "-i", volume, "-F", "::"], check=True)
+        subprocess.run(["mmd", "-i", volume, "::/EFI", "::/EFI/BOOT"], check=True)
+        boot_name = "BOOTAA64.EFI" if machine == 183 else "BOOTX64.EFI"
+        subprocess.run(["mcopy", "-i", volume, args.efi, f"::/EFI/BOOT/{boot_name}"], check=True)
+        subprocess.run(["mcopy", "-i", volume, container, root, "::/"], check=True)
         with args.output.open("wb") as output, image.open("rb") as source:
             shutil.copyfileobj(source, output)
 

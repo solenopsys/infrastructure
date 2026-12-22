@@ -14,6 +14,23 @@ Each chunk holds two little-endian u32 lengths (compressed and original), a raw 
 
 Build the native gateway from the repository root. The host needs Python 3.10+, liblz4, Bun, the built zRun compiler and the SPA in `web/dist`.
 
+### Single-node QEMU volume
+
+Start a one-node Detonation cluster from the boot image with a persistent QEMU
+VirtIO block volume (the local EBS analogue):
+
+```sh
+cd platform/detonation
+DETONATION_QEMU_RAM_MIB=512 DETONATION_QEMU_DISK_MIB=2048 \
+  zig build qemu-datasheets-node -Dvsr-kv=true
+```
+
+The launcher creates `rd/datasheets-tools/single-node-state/node-0.raw` from
+`zig-out/detonation-kv.img` on first run and attaches that raw disk to QEMU.
+Later starts reuse the same volume, so data survives guest restarts. The
+management profile is written to `rd/datasheets-tools/single-node-state/management.json`.
+Change the directory with `-Ddatasheets-node-dir=PATH`.
+
 ```sh
 (cd rutines/quic-transport && zig build -Dhost-sockets=true -Doptimize=ReleaseFast gateway-ffi)
 python3 demos/datasheets/tools/import_cluster.py --profile "$STATE/management.json" \

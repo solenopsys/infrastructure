@@ -174,17 +174,24 @@ pub fn maskInterrupts() void {
 
 pub fn unmaskInterrupts() void {}
 
+fn codeSelector() u16 {
+    return asm volatile ("mov %cs, %[selector]"
+        : [selector] "=r" (-> u16),
+    );
+}
+
 pub fn enableVirtualTimer() void {
     if (lapic_ready) return;
     // Mask legacy 8259 PIC IRQs (SeaBIOS leaves PIC mapped to vectors 0x08..0x0F).
     out8(0xa1, 0xff);
     out8(0x21, 0xff);
+    const selector = codeSelector();
     // Populate all external IRQ vectors (0x20..0xFF) so VirtIO / APIC interrupts
     // cleanly wake HLT and EOI the LAPIC without ever triple-faulting.
     for (0x20..256) |vec| {
-        idt[vec] = IdtGate.interrupt(@intFromPtr(&lapic_timer_isr), 0x08);
+        idt[vec] = IdtGate.interrupt(@intFromPtr(&lapic_timer_isr), selector);
     }
-    idt[lapic_spurious_vector] = IdtGate.interrupt(@intFromPtr(&lapic_spurious_isr), 0x08);
+    idt[lapic_spurious_vector] = IdtGate.interrupt(@intFromPtr(&lapic_spurious_isr), selector);
     const std = @import("std");
     std.mem.writeInt(u16, idtr_bytes[0..2], @sizeOf(@TypeOf(idt)) - 1, .little);
     std.mem.writeInt(u64, idtr_bytes[2..10], @intFromPtr(&idt), .little);

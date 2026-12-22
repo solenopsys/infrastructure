@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const net = @import("net_abi");
+const device_config = @import("device_config");
 
 var mmio_base: usize = 0;
 const queue_size: usize = net.ring_capacity;
@@ -68,11 +69,8 @@ fn configureQueue(index: u32, descriptors: u64, available: u64, used: u64) bool 
 }
 
 fn initialize(bus: *net.NetworkBus) bool {
-    for (0..32) |slot| {
-        const candidate = if (builtin.cpu.arch == .x86_64)
-            0xfeb0_0000 + slot * 0x200
-        else
-            0x0a00_0000 + slot * 0x200;
+    for (0..device_config.mmio_slot_count) |slot| {
+        const candidate = device_config.mmio_base + slot * device_config.mmio_stride;
         const magic: *volatile u32 = @ptrFromInt(candidate);
         const version: *volatile u32 = @ptrFromInt(candidate + 4);
         const device_id: *volatile u32 = @ptrFromInt(candidate + 8);

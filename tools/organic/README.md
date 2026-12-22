@@ -43,6 +43,22 @@ must be writable. Commands accept ordinary positional arguments or JSON, e.g.
 '{"workdir":"/path/to/repo"}'`. CODE uses the Ptah block socket by default;
 see `../code/README.md` for storage and configuration.
 
+Install the Revolution image command bytecode with:
+
+```sh
+bun tools/organic/scripts/build-revolution-image.ts
+tools/organic/zig-out/bin/organic revolution-image build
+```
+
+`revolution-image build` forwards `zig build boot-disk` to the Revolution
+project through Organic's `execute` plugin. The raw boot disk is installed at
+`platform/revolution/zig-out/revolution.img`. To build and verify it with two
+cold boots in QEMU, run `organic revolution-image verify`. To check the HTTP
+server separately, run `organic revolution-image http`; it boots the HTTP stack
+in QEMU and requests a page on localhost:18080. Pass an alternate workspace
+root as JSON, for example
+`organic revolution-image build '{"root":"/path/to/infrastructure"}'`.
+
 Running `organic <section>` prints that section's commands and descriptions;
 `organic <section> <command> --help` prints command-specific usage. `organic
 list` lists all available sections. Organic looks for `organic.json` and

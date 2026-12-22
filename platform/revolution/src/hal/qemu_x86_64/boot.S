@@ -36,6 +36,9 @@ _start:
     xorl %eax, %eax
     rep stosb
 
+    // Preserve the Multiboot2 information block for ACPI/MCFG PCI discovery.
+    movl %ebx, multiboot_info_address
+
     // Identity map 0..4 GiB using 2 MiB pages.
     movl $page_directories, %edi
     movl $page_directory_pointers, %eax
@@ -119,6 +122,73 @@ long_mode_start:
     hlt
     jmp 2b
 
+// UEFI enters in 64-bit mode. Keep this path separate from Multiboot's 32-bit
+// entry and rebuild the same low 4 GiB identity map before starting Revolution.
+.global efi_kernel_entry
+.type efi_kernel_entry, @function
+.balign 16
+efi_kernel_entry:
+    cli
+    cld
+    movq %rdi, %rsp
+    andq $-16, %rsp
+    xorq %rbp, %rbp
+
+    movq $page_directory_pointers, %rax
+    orq $3, %rax
+    movq %rax, page_map_l4
+    movq $page_directories, %rax
+    orq $3, %rax
+    movq %rax, page_directory_pointers
+    movq $page_directories + 4096, %rax
+    orq $3, %rax
+    movq %rax, page_directory_pointers + 8
+    movq $page_directories + 8192, %rax
+    orq $3, %rax
+    movq %rax, page_directory_pointers + 16
+    movq $page_directories + 12288, %rax
+    orq $3, %rax
+    movq %rax, page_directory_pointers + 24
+
+    movq $page_directories, %rdi
+    xorl %ebx, %ebx
+    movl $2048, %ecx
+6:
+    movl %ebx, %eax
+    orl $0x83, %eax
+    movl %eax, (%rdi)
+    movl $0, 4(%rdi)
+    addq $8, %rdi
+    addl $0x200000, %ebx
+    loop 6b
+
+    movq %cr4, %rax
+    orq $((1 << 5) | (1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
+    movq $page_map_l4, %rax
+    movq %rax, %cr3
+
+    movl $1, %eax
+    cpuid
+    andl $((1 << 27) | (1 << 28)), %ecx
+    cmpl $((1 << 27) | (1 << 28)), %ecx
+    jne 7f
+    movq %cr4, %rax
+    orq $(1 << 18), %rax
+    movq %rax, %cr4
+    xorl %ecx, %ecx
+    xgetbv
+    orl $7, %eax
+    xsetbv
+7:
+    xorl %edi, %edi
+    fninit
+    call baremetal_main
+8:
+    cli
+    hlt
+    jmp 8b
+
 .global lapic_timer_isr
 .type lapic_timer_isr, @function
 .balign 16
@@ -144,6 +214,9 @@ gdt_end:
 gdt_pointer:
     .word gdt_end - gdt - 1
     .long gdt
+gdt_pointer64:
+    .word gdt_end - gdt - 1
+    .quad gdt
 
 .section .bss, "aw", @nobits
 .balign 16

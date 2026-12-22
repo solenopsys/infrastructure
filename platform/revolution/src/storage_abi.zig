@@ -5,6 +5,7 @@ const ipc = @import("ipc_abi");
 
 pub const BuddyBlocksSystemBus = struct {
     magic: u32 = buddy_system_magic,
+    acpi_rsdp: u64 = 0,
     router: ipc.RouterBus = .{},
     status: u32 = 0,
     progress: u32 = 0,

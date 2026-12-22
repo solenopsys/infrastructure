@@ -110,6 +110,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tcp_tests.step);
 
     const baremetal_arch = b.option(BaremetalArch, "baremetal-arch", "Bare-metal target: aarch64, x86_64, or riscv64") orelse .aarch64;
+    const device_config_path = b.option([]const u8, "device-config", "Zig config file defining MMIO discovery base, stride, and slot count") orelse switch (baremetal_arch) {
+        .x86_64 => "platforms/qemu_x86_64.zig",
+        .aarch64 => "platforms/qemu_aarch64.zig",
+        .riscv64 => "platforms/qemu_aarch64.zig",
+    };
     const allow_crypto = b.option(bool, "hardware-crypto", "Include runtime-selected AES and SHA acceleration") orelse true;
     const accelerated = allow_crypto and baremetal_arch != .riscv64;
     // Optional instructions must remain confined to the accelerated objects.
@@ -139,6 +144,17 @@ pub fn build(b: *std.Build) void {
             },
         }),
     };
+    const device_config_module = b.createModule(.{
+        .root_source_file = b.path(device_config_path),
+        .target = qemu_target,
+        .optimize = .ReleaseSmall,
+    });
+    const pci_module = b.createModule(.{
+        .root_source_file = b.path("src/pci.zig"),
+        .target = qemu_target,
+        .optimize = .ReleaseSmall,
+    });
+    const pci_probe_enabled = b.option(bool, "pci-probe", "Boot the x86 kernel directly into the Q35 PCI discovery probe") orelse false;
     const kernel_opt: std.builtin.OptimizeMode = if (baremetal_arch == .x86_64) .ReleaseFast else .ReleaseSmall;
     const qemu_module = b.addModule("qemu_kernel", .{
         .root_source_file = b.path("src/baremetal.zig"),
@@ -146,9 +162,13 @@ pub fn build(b: *std.Build) void {
         .optimize = kernel_opt,
         .code_model = if (baremetal_arch == .riscv64) .medium else .default,
     });
+    if (baremetal_arch == .x86_64) qemu_module.addImport("pci", pci_module);
     const crypto_options = b.addOptions();
     crypto_options.addOption(bool, "accelerated", accelerated);
     qemu_module.addOptions("crypto_options", crypto_options);
+    const pci_probe_options = b.addOptions();
+    pci_probe_options.addOption(bool, "enabled", pci_probe_enabled);
+    qemu_module.addOptions("pci_probe_options", pci_probe_options);
     if (accelerated) {
         inline for (.{ "aes", "sha" }, 0..) |name, index| {
             const features = switch (baremetal_arch) {
@@ -226,6 +246,18 @@ pub fn build(b: *std.Build) void {
     });
     qemu_storage_module.addImport("ipc_abi", qemu_ipc_module);
     qemu_module.addImport("storage_abi", qemu_storage_module);
+    if (baremetal_arch == .x86_64) {
+        const qemu_nvme_module = b.createModule(.{
+            .root_source_file = b.path("programs/drivers/storage/nvme.zig"),
+            .target = qemu_target,
+            .optimize = .ReleaseSmall,
+        });
+        qemu_nvme_module.addImport("revolution-abi", abi);
+        qemu_nvme_module.addImport("storage_abi", qemu_storage_module);
+        qemu_nvme_module.addImport("ipc_abi", qemu_ipc_module);
+        qemu_nvme_module.addImport("pci", pci_module);
+        qemu_module.addImport("nvme", qemu_nvme_module);
+    }
     const disk_client = b.addModule("disk-client", .{
         .root_source_file = b.path("src/disk_client.zig"),
         .target = qemu_target,
@@ -350,9 +382,10 @@ pub fn build(b: *std.Build) void {
 
     const virtio_driver_block = native_block.add(b, .{
         .name = "virtio-net",
-        .source = b.path("programs/virtio_net.zig"),
+        .source = b.path("programs/drivers/network/virtio_net.zig"),
         .target = qemu_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{.{ .name = "device_config", .module = device_config_module }},
     });
     b.addNamedLazyPath("virtio_net_mcb", virtio_driver_block);
     const install_virtio_driver = b.addInstallFile(virtio_driver_block, "blocks/virtio-net.mcb");
@@ -412,8 +445,22 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     const install_zrun_http_handler = b.addInstallFile(zrun_http_handler_block, "blocks/zrun-http-handler.mcb");
+    var install_ena_driver: ?*std.Build.Step = null;
+    if (baremetal_arch == .x86_64) {
+        const ena_driver_block = native_block.add(b, .{
+            .name = "ena",
+            .source = b.path("programs/drivers/network/ena.zig"),
+            .target = qemu_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "pci", .module = pci_module }},
+        });
+        b.addNamedLazyPath("ena_mcb", ena_driver_block);
+        const install = b.addInstallFile(ena_driver_block, "blocks/ena.mcb");
+        install_ena_driver = &install.step;
+    }
     const network_blocks_step = b.step("network-blocks", "Build native virtio-net, UDP, TCP, and HTTP blocks");
     network_blocks_step.dependOn(&install_virtio_driver.step);
+    if (install_ena_driver) |step| network_blocks_step.dependOn(step);
     network_blocks_step.dependOn(&install_pingpong.step);
     network_blocks_step.dependOn(&install_tcp_stack.step);
     network_blocks_step.dependOn(&install_http_server.step);
@@ -586,33 +633,41 @@ pub fn build(b: *std.Build) void {
         .target = qemu_target,
         .optimize = .ReleaseSmall,
     });
+    if (baremetal_arch == .x86_64 and pci_probe_enabled) {
+        const pci_probe = b.addSystemCommand(&.{"python3"});
+        pci_probe.addFileArg(b.path("tools/qemu_pci_probe.py"));
+        pci_probe.addFileArg(qemu_kernel.getEmittedBin());
+        b.step("qemu-pci-probe", "Boot Q35 with emulated NVMe and PCIe NIC and enumerate their PCI IDs/BARs").dependOn(&pci_probe.step);
+    }
     const virtio_blk_driver_block = native_block.add(b, .{
         .name = "virtio-blk",
-        .source = b.path("programs/virtio_blk.zig"),
+        .source = b.path("programs/drivers/storage/virtio_blk.zig"),
         .target = qemu_target,
         .optimize = .ReleaseSmall,
         .imports = &.{
             .{ .name = "dma_ring", .module = qemu_dma_ring_module },
+            .{ .name = "device_config", .module = device_config_module },
         },
     });
     b.addNamedLazyPath("virtio_blk_mcb", virtio_blk_driver_block);
     if (baremetal_arch == .aarch64) {
         addDiskBoot(b, qemu_target, qemu_kernel.getEmittedBin(), hw_block, virtio_blk_driver_block);
-    } else if (baremetal_arch == .x86_64) {
-        const owner = native_block.add(b, .{
-            .name = "disk-owner",
-            .source = b.path("programs/disk_owner.zig"),
-            .target = qemu_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "disk_boot_abi", .module = b.createModule(.{ .root_source_file = b.path("src/disk_boot_abi.zig"), .imports = &.{.{ .name = "revolution-abi", .module = b.modules.get("revolution-abi").? }} }) },
-                .{ .name = "rutineset", .module = b.modules.get("rutineset").? },
-                .{ .name = "ipc_abi", .module = b.modules.get("rutineset").?.import_table.get("ipc_abi").? },
-            },
-        });
-        b.addNamedLazyPath("disk_boot_owner", owner);
     }
     const install_virtio_blk = b.addInstallFile(virtio_blk_driver_block, "blocks/virtio-blk.mcb");
+    var install_nvme: ?*std.Build.Step = null;
+    if (baremetal_arch == .x86_64) {
+        const nvme_driver_block = native_block.add(b, .{
+            .name = "nvme",
+            .source = b.path("programs/drivers/storage/nvme.zig"),
+            .target = qemu_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "pci", .module = pci_module }},
+        });
+        b.addNamedLazyPath("nvme_mcb", nvme_driver_block);
+        addDiskBoot(b, qemu_target, qemu_kernel.getEmittedBin(), hw_block, nvme_driver_block);
+        const install = b.addInstallFile(nvme_driver_block, "blocks/nvme.mcb");
+        install_nvme = &install.step;
+    }
     const disk_reader_block = native_block.add(b, .{
         .name = "disk-read-probe",
         .source = b.path("programs/disk_read_probe.zig"),
@@ -650,6 +705,7 @@ pub fn build(b: *std.Build) void {
     const install_buddy_store = b.addInstallFile(buddy_store_block, "blocks/buddy-store.mcb");
     const storage_blocks_step = b.step("storage-blocks", "Build storage driver, disk probe, and BuddyBlocks RAM programs");
     storage_blocks_step.dependOn(&install_virtio_blk.step);
+    if (install_nvme) |step| storage_blocks_step.dependOn(step);
     storage_blocks_step.dependOn(&install_disk_reader.step);
     storage_blocks_step.dependOn(&install_buddy_memory.step);
     storage_blocks_step.dependOn(&install_buddy_store.step);
@@ -849,7 +905,7 @@ fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Buil
             .link_libc = true,
         }),
     });
-    const efi_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .uefi });
+    const efi_target = b.resolveTargetQuery(.{ .cpu_arch = target.result.cpu.arch, .os_tag = .uefi });
     const efi = b.addExecutable(.{
         .name = "revolution-boot",
         .root_module = b.createModule(.{
@@ -891,18 +947,44 @@ fn addDiskBoot(b: *std.Build, target: std.Build.ResolvedTarget, kernel: std.Buil
     const disk = pack.addOutputFileArg("revolution.img");
     pack.addFileArg(hw);
     pack.addFileArg(probe);
-    const install = b.addInstallFile(disk, "revolution.img");
-    b.step("boot-disk", "Build a bootable AArch64 Revolution disk with Buddy program blocks").dependOn(&install.step);
+    var test_disk = disk;
+    if (target.result.cpu.arch == .x86_64) {
+        pack.addArg("--disk-driver");
+        pack.addFileArg(disk_driver);
+        pack.addArgs(&.{ "--data-mib", "0" });
 
+        // Keep the normal AMI boot image immutable at startup. The destructive
+        // storage persistence probe belongs only in the disposable QEMU image.
+        const pack_test = b.addSystemCommand(&.{"python3"});
+        pack_test.addFileArg(b.path("tools/make_boot_disk.py"));
+        pack_test.addFileArg(writer.getEmittedBin());
+        pack_test.addFileArg(efi.getEmittedBin());
+        pack_test.addFileArg(kernel);
+        pack_test.addFileArg(owner);
+        test_disk = pack_test.addOutputFileArg("revolution-qemu-storage-test.img");
+        pack_test.addFileArg(hw);
+        pack_test.addFileArg(probe);
+        pack_test.addArg("--disk-driver");
+        pack_test.addFileArg(disk_driver);
+        pack_test.addArg("--probe-storage");
+        pack_test.addArgs(&.{ "--data-mib", "0" });
+    }
+    const install = b.addInstallFile(disk, "revolution.img");
+    b.step("boot-disk", "Build a bootable UEFI Revolution disk with Buddy program blocks").dependOn(&install.step);
+
+    const x86_64 = target.result.cpu.arch == .x86_64;
     const verify = b.addSystemCommand(&.{"python3"});
-    verify.addFileArg(b.path("tools/qemu_boot_disk_test.py"));
-    verify.addFileArg(disk);
-    verify.addArgs(&.{
+    verify.addFileArg(b.path(if (x86_64) "tools/qemu_x86_efi_boot_test.py" else "tools/qemu_boot_disk_test.py"));
+    verify.addFileArg(test_disk);
+    if (x86_64) verify.addArgs(&.{ "--disk-bus", "sata" });
+    if (!x86_64) verify.addArgs(&.{
         "--expect", "Hello from native hw!",
         "--expect", "[disk-routine] Second Buddy program started",
         "--expect", "[microcore] BUDDY DISK BOOT PASS routines=2",
     });
-    const firmware = b.option([]const u8, "aavmf-firmware", "AArch64 UEFI firmware used for disk boot tests");
+    const firmware_option = if (x86_64) "ovmf-firmware" else "aavmf-firmware";
+    const firmware_help = if (x86_64) "x86-64 OVMF firmware used for disk boot tests" else "AArch64 UEFI firmware used for disk boot tests";
+    const firmware = b.option([]const u8, firmware_option, firmware_help);
     if (firmware) |path| {
         verify.addArg("--firmware");
         verify.addFileArg(.{ .cwd_relative = path });

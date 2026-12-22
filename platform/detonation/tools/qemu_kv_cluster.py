@@ -166,7 +166,7 @@ def verify(template, directory, ptah=False, management=None, serve=False, mosaic
 
     try:
         if serve:
-            disks = [directory / f"node-{index}.raw" for index in range(3)]
+            disks = [directory / f"node-{index}.raw" for index in range(node_count)]
             existing = [disk for disk in disks if disk.exists()]
             if existing and len(existing) != len(disks):
                 raise RuntimeError("Persistent disk set is incomplete")

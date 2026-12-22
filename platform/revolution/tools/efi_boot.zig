@@ -1,9 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const uefi = std.os.uefi;
 const boot = @import("disk_boot_abi");
 const buddy = @import("boot_buddy.zig");
 
-const kernel_base = 0x4008_0000;
+const kernel_base: usize = if (builtin.cpu.arch == .x86_64) 0x0010_0000 else 0x4008_0000;
 const page_size = 4096;
 var read_buffer: [1024 * 1024]u8 align(4096) = undefined;
 var memory_map: [64 * 1024]u8 align(8) = undefined;
@@ -67,10 +68,12 @@ fn start() !noreturn {
     errdefer services.freePages(kernel) catch {};
     @memset(std.mem.sliceAsBytes(kernel), 0);
 
-    const handoff_pages = try services.allocatePages(.{ .address = @ptrFromInt(boot.address) }, .loader_data, 1);
+    const handoff_page_count: usize = if (builtin.cpu.arch == .x86_64) 129 else 1;
+    const handoff_pages = try services.allocatePages(.{ .address = @ptrFromInt(boot.address) }, .loader_data, handoff_page_count);
     errdefer services.freePages(handoff_pages) catch {};
     const handoff: *boot.Handoff = @ptrCast(handoff_pages.ptr);
     handoff.* = .{ .magic = boot.magic, .count = 0, .images = @splat(.{}), .options = manifest.options };
+    handoff.acpi_rsdp = acpiRsdp();
 
     const Page = uefi.Page;
     var program_pages: [boot.max_images][]align(page_size) Page = undefined;
@@ -131,9 +134,22 @@ fn start() !noreturn {
             error.InvalidParameter => continue,
             else => return err,
         };
-        jump(manifest.entry);
+        jump(manifest.entry, @intFromPtr(handoff_pages.ptr) + handoff_page_count * page_size);
     }
     return error.MemoryMapChanged;
+}
+
+fn acpiRsdp() u64 {
+    const tables = uefi.system_table.configuration_table[0..uefi.system_table.number_of_table_entries];
+    for (tables) |table| {
+        if (table.vendor_guid.eql(uefi.tables.ConfigurationTable.acpi_20_table_guid))
+            return @intFromPtr(table.vendor_table);
+    }
+    for (tables) |table| {
+        if (table.vendor_guid.eql(uefi.tables.ConfigurationTable.acpi_10_table_guid))
+            return @intFromPtr(table.vendor_table);
+    }
+    return 0;
 }
 
 fn validate(manifest: boot.Manifest) !void {
@@ -184,22 +200,34 @@ fn validate(manifest: boot.Manifest) !void {
     if (manifest.options.application_heap_mib != 0 and !network_driver and !manifest.options.probe_buddy) return error.InvalidNetworkDriver;
 }
 
-fn jump(entry: u64) noreturn {
-    // AAVMF and QEMU virt run this EFI application in EL1 with identity-mapped RAM.
-    // Restore the bare-metal entry environment after ExitBootServices.
-    asm volatile (
-        \\msr daifset, #15
-        \\dsb sy
-        \\ic iallu
-        \\dsb sy
-        \\isb
-        \\mrs x9, sctlr_el1
-        \\bic x9, x9, #1
-        \\msr sctlr_el1, x9
-        \\isb
-        \\br %[entry]
-        :
-        : [entry] "r" (entry),
-        : .{ .x9 = true, .memory = true });
+fn jump(entry: u64, stack_top: usize) noreturn {
+    if (builtin.cpu.arch == .x86_64) {
+        // Keep the allocated handoff pages as a private kernel stack after
+        // ExitBootServices; efi_kernel_entry installs the Revolution GDT/map.
+        asm volatile (
+            \\cli
+            \\cld
+            \\jmp *%[entry]
+            :
+            : [entry] "{rax}" (entry), [stack] "{rdi}" (stack_top),
+            : .{ .memory = true });
+    } else {
+        // AAVMF and QEMU virt run this EFI application in EL1 with identity-mapped RAM.
+        // Restore the bare-metal entry environment after ExitBootServices.
+        asm volatile (
+            \\msr daifset, #15
+            \\dsb sy
+            \\ic iallu
+            \\dsb sy
+            \\isb
+            \\mrs x9, sctlr_el1
+            \\bic x9, x9, #1
+            \\msr sctlr_el1, x9
+            \\isb
+            \\br %[entry]
+            :
+            : [entry] "r" (entry),
+            : .{ .x9 = true, .memory = true });
+    }
     unreachable;
 }

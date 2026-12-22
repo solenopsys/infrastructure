@@ -4,9 +4,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const kvm_x86 = b.option(bool, "kvm-x86", "Build Detonation guest for x86_64 KVM microvm") orelse false;
+    const device_config = b.option([]const u8, "device-config", "Revolution guest device discovery config file") orelse "platforms/qemu_x86_64.zig";
     const hardware_crypto = b.option(bool, "hardware-crypto", "Use CPU AES and SHA extensions") orelse true;
     const revolution = if (kvm_x86)
-        b.dependency("revolution", .{ .@"baremetal-arch" = .x86_64, .@"hardware-crypto" = hardware_crypto })
+        b.dependency("revolution", .{ .@"baremetal-arch" = .x86_64, .@"hardware-crypto" = hardware_crypto, .@"device-config" = device_config })
     else
         b.dependency("revolution", .{ .@"hardware-crypto" = hardware_crypto });
     const boot_stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)");
@@ -414,6 +415,15 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
         serve.addArg(b.option([]const u8, "management-dir", "Persistent QEMU management state directory") orelse ".zig-cache/management");
         serve.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
         b.step("qemu-management", "Run the local WT management endpoint and keep the guest disks").dependOn(&serve.step);
+        const datasheets_node_dir = b.option([]const u8, "datasheets-node-dir", "Persistent one-node QEMU volume directory for the Datasheets demo") orelse "../../rd/datasheets-tools/single-node-state";
+        const datasheets_node = b.addSystemCommand(&.{"python3"});
+        datasheets_node.addFileArg(b.path("tools/qemu_kv_cluster.py"));
+        datasheets_node.addFileInput(b.path("tools/qemu_wt_forward.py"));
+        datasheets_node.addFileArg(image);
+        datasheets_node.addArg("--serve-node");
+        datasheets_node.addArg(datasheets_node_dir);
+        datasheets_node.addFileArg(b.path("../../rutines/wt/src/tls/test_certs.zig"));
+        b.step("qemu-datasheets-node", "Run one persistent Detonation QEMU node for the Datasheets demo").dependOn(&datasheets_node.step);
         const node_dir = b.option([]const u8, "node-dir", "Persistent QEMU single-node state directory") orelse ".zig-cache/node";
         const http_port = b.option(u16, "http-port", "Loopback port for the node's HTTP service") orelse 8080;
         const serve_node = b.addSystemCommand(&.{"python3"});

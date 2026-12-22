@@ -4,6 +4,7 @@ const storage = @import("storage_abi");
 const ipc = @import("ipc_abi");
 const abi = @import("revolution-abi");
 const dma_ring = @import("dma_ring");
+const device_config = @import("device_config");
 
 const max_in_flight: usize = 32;
 const descriptors_per_slot: usize = 3;
@@ -88,11 +89,8 @@ fn deviceWriteBarrier() void {
 }
 
 fn findDevice() bool {
-    for (0..32) |slot| {
-        const candidate = if (builtin.cpu.arch == .x86_64)
-            0xfeb0_0000 + slot * 0x200
-        else
-            0x0a00_0000 + slot * 0x200;
+    for (0..device_config.mmio_slot_count) |slot| {
+        const candidate = device_config.mmio_base + slot * device_config.mmio_stride;
         const magic: *volatile u32 = @ptrFromInt(candidate);
         const version: *volatile u32 = @ptrFromInt(candidate + 4);
         const device_id: *volatile u32 = @ptrFromInt(candidate + 8);

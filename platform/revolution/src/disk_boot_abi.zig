@@ -46,6 +46,7 @@ pub const Handoff = extern struct {
     images: [max_images]Image,
     disk_driver: Image = .{},
     scratch_lba: u32 = 0,
+    acpi_rsdp: u64 = 0,
     options: Options = .{},
     network_driver: Image = .{},
     application_config: [48]u8 = @splat(0),
