@@ -12,7 +12,8 @@ const admin_depth: usize = 32;
 const io_depth: usize = 64;
 const admin_entry_bytes: usize = 64;
 const io_desc_bytes: usize = 16;
-const io_cdesc_bytes: usize = 16;
+const tx_cdesc_bytes = 8;
+const rx_cdesc_bytes = 16;
 const reg_version: usize = 0x00;
 const reg_controller_version: usize = 0x04;
 const reg_caps: usize = 0x08;
@@ -65,9 +66,9 @@ var admin_sq: [admin_depth][admin_entry_bytes]u8 align(4096) = @splat(@splat(0))
 var admin_cq: [admin_depth][admin_entry_bytes]u8 align(4096) = @splat(@splat(0));
 var aenq: [16][admin_entry_bytes]u8 align(4096) = @splat(@splat(0));
 var tx_sq: [io_depth][io_desc_bytes]u8 align(4096) = @splat(@splat(0));
-var tx_cq: [io_depth][io_cdesc_bytes]u8 align(4096) = @splat(@splat(0));
+var tx_cq: [io_depth][tx_cdesc_bytes]u8 align(4096) = @splat(@splat(0));
 var rx_sq: [io_depth][io_desc_bytes]u8 align(4096) = @splat(@splat(0));
-var rx_cq: [io_depth][io_cdesc_bytes]u8 align(4096) = @splat(@splat(0));
+var rx_cq: [io_depth][rx_cdesc_bytes]u8 align(4096) = @splat(@splat(0));
 var tx_buffers: [io_depth][net.max_frame_size]u8 align(4096) = @splat(@splat(0));
 var rx_buffers: [io_depth][net.max_frame_size]u8 align(4096) = @splat(@splat(0));
 
@@ -128,7 +129,7 @@ fn adminCommand(command: *[admin_entry_bytes]u8, response: *[admin_entry_bytes]u
     var attempt: u32 = 0;
     while (attempt < 10_000_000) : (attempt += 1) {
         const completion = &admin_cq[admin_cq_head % admin_depth];
-        if (completion[3] & 1 != admin_cq_phase) {
+        if (@as(*const volatile u8, &completion[3]).* & 1 != admin_cq_phase) {
             asm volatile ("pause");
             continue;
         }
@@ -193,11 +194,11 @@ fn getDeviceAttributes(bus: *net.NetworkBus) bool {
     return bus.local_mac[0] & 1 == 0 and !std.mem.allEqual(u8, &bus.local_mac, 0);
 }
 
-fn createCompletionQueue(descriptors: usize) ?u16 {
+fn createCompletionQueue(descriptors: usize, comptime entry_bytes: usize) ?u16 {
     var command: [admin_entry_bytes]u8 = @splat(0);
     var response: [admin_entry_bytes]u8 = @splat(0);
     command[2] = opcode_create_cq;
-    command[5] = 4; // Four 32-bit words per completion (16-byte format).
+    command[5] = entry_bytes / 4;
     put16(&command, 6, io_depth);
     if (!putDmaAddress(&command, 12, descriptors)) return null;
     if (!adminCommand(&command, &response)) return null;
@@ -226,7 +227,7 @@ fn postReceive(req_id: usize) void {
     const descriptor = &rx_sq[slot];
     @memset(descriptor, 0);
     put16(descriptor, 0, net.max_frame_size);
-    descriptor[3] = @as(u8, rx_sq_phase) | 0x1c; // First, last, completion requested.
+    descriptor[3] = @as(u8, rx_sq_phase) | 0x3c; // First, last, completion requested, mandatory bit 5.
     put16(descriptor, 4, @intCast(req_id));
     put32(descriptor, 8, @truncate(address));
     put16(descriptor, 12, @truncate(address >> 32));
@@ -302,7 +303,7 @@ fn initialize(bus: *net.NetworkBus) bool {
         bus.driver_error = 10;
         return false;
     }
-    const tx_cq_id = createCompletionQueue(@intFromPtr(&tx_cq)) orelse {
+    const tx_cq_id = createCompletionQueue(@intFromPtr(&tx_cq), tx_cdesc_bytes) orelse {
         bus.driver_error = 11;
         return false;
     };
@@ -310,7 +311,7 @@ fn initialize(bus: *net.NetworkBus) bool {
         bus.driver_error = 12;
         return false;
     };
-    const rx_cq_id = createCompletionQueue(@intFromPtr(&rx_cq)) orelse {
+    const rx_cq_id = createCompletionQueue(@intFromPtr(&rx_cq), rx_cdesc_bytes) orelse {
         bus.driver_error = 13;
         return false;
     };
@@ -330,9 +331,10 @@ fn initialize(bus: *net.NetworkBus) bool {
     tx_in_flight = 0;
     tx_busy = @splat(false);
     tx_next_slot = 0;
-    for (0..io_depth) |slot| postReceive(slot);
+    for (0..io_depth - 1) |slot| postReceive(slot);
     barrier();
     @as(*volatile u32, @ptrFromInt(registers + rx_doorbell)).* = rx_sq_tail;
+    bus.eni = true;
     bus.link_ready = true;
     return true;
 }
@@ -340,7 +342,7 @@ fn initialize(bus: *net.NetworkBus) bool {
 fn pollTransmit(bus: *net.NetworkBus) void {
     while (true) {
         const completion = &tx_cq[tx_cq_head % io_depth];
-        if (completion[3] & 1 != tx_cq_phase) break;
+        if (@as(*const volatile u8, &completion[3]).* & 1 != tx_cq_phase) break;
         barrier();
         const req_id = get16(completion, 0);
         if (req_id < io_depth and tx_busy[req_id]) {
@@ -355,7 +357,7 @@ fn pollTransmit(bus: *net.NetworkBus) void {
     }
 
     var submitted = false;
-    while (tx_in_flight < io_depth) {
+    while (tx_in_flight < io_depth - 1) {
         var found: ?usize = null;
         for (0..io_depth) |delta| {
             const slot = (tx_next_slot + delta) % io_depth;
@@ -400,7 +402,7 @@ fn pollReceive(bus: *net.NetworkBus) void {
     var reposted = false;
     while (true) {
         const completion = &rx_cq[rx_cq_head % io_depth];
-        const status = get32(completion, 0);
+        const status = @as(*align(1) const volatile u32, @ptrCast(completion)).*;
         if ((status >> 24) & 1 != rx_cq_phase) break;
         barrier();
         const length: usize = get16(completion, 4);

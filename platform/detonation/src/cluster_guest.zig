@@ -139,6 +139,11 @@ pub fn init(options: struct {
     } else true;
     reopened = !fresh;
     const recorded_size = std.mem.readInt(u32, header[12..16], .little);
+    if (!fresh) {
+        std.log.warn("replica header magic_ok={} index={d} count={d} kv_mib={d} expected={d}/{d}/{d}", .{
+            std.mem.eql(u8, header[0..8], disk_magic), header[8], header[9], recorded_size, index, replica_count, kv_mib,
+        });
+    }
     if (!fresh and kv_mib != (if (recorded_size == 0) @as(u32, 128) else recorded_size)) return error.UnexpectedReplicaDisk;
     const recorded_count = if (header[9] == 0) max_replicas else header[9];
     if (!fresh and (!std.mem.eql(u8, header[0..8], disk_magic) or

@@ -19,6 +19,7 @@ const Connection = struct {
     id: u32 = 0,
     state: State = .free,
     remote_mac: [6]u8 = @splat(0),
+    local_ip: [4]u8 = guest_ip,
     remote_ip: [4]u8 = @splat(0),
     remote_port: u16 = 0,
     local_port: u16 = 0,
@@ -143,7 +144,7 @@ fn sendTcpSequence(bus: *net.NetworkBus, connection: *Connection, flags: u8, pay
     write16(ip, 6, 0x4000);
     ip[8] = 64;
     ip[9] = 6;
-    @memcpy(ip[12..16], &guest_ip);
+    @memcpy(ip[12..16], &connection.local_ip);
     @memcpy(ip[16..20], &connection.remote_ip);
     write16(ip, 10, checksum(ip));
     write16(tcp, 0, connection.local_port);
@@ -185,7 +186,11 @@ fn sendArpReply(bus: *net.NetworkBus, input: []const u8) bool {
 fn processSegment(bus: *net.NetworkBus, frame: []const u8) void {
     if (frame.len < ethernet_len + ip_len + tcp_len or read16(frame, 12) != 0x0800) return;
     const ip = frame[ethernet_len..];
-    if (ip[0] >> 4 != 4 or ip[9] != 6 or !std.mem.eql(u8, ip[16..20], &guest_ip)) return;
+    if (ip[0] >> 4 != 4 or ip[9] != 6) return;
+    // An ENI receives traffic for its assigned private address after VPC NAT.
+    if (bus.eni) {
+        if (!std.mem.eql(u8, frame[0..6], &bus.local_mac) or ip[16] == 0 or ip[16] >= 224) return;
+    } else if (!std.mem.eql(u8, ip[16..20], &guest_ip)) return;
     const ihl: usize = @as(usize, ip[0] & 0x0f) * 4;
     if (ihl < ip_len or ip.len < ihl or checksum(ip[0..ihl]) != 0) return;
     const total: usize = read16(ip, 2);
@@ -202,7 +207,7 @@ fn processSegment(bus: *net.NetworkBus, frame: []const u8) void {
     var index: ?usize = null;
     for (&connections, 0..) |*candidate, i| {
         if (candidate.state != .free and candidate.local_port == destination_port and candidate.remote_port == source_port and
-            std.mem.eql(u8, &candidate.remote_ip, ip[12..16]))
+            std.mem.eql(u8, &candidate.remote_ip, ip[12..16]) and std.mem.eql(u8, &candidate.local_ip, ip[16..20]))
         {
             index = i;
             break;
@@ -221,6 +226,7 @@ fn processSegment(bus: *net.NetworkBus, frame: []const u8) void {
         if (next_connection_id == 0) next_connection_id = 1;
         next_initial_sequence +%= 0x1_0001;
         @memcpy(&connection.remote_mac, frame[6..12]);
+        @memcpy(&connection.local_ip, ip[16..20]);
         @memcpy(&connection.remote_ip, ip[12..16]);
         // Only MSS is needed for our unscaled, bounded send window.
         var option: usize = tcp_len;
