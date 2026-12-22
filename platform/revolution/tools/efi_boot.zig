@@ -72,7 +72,8 @@ fn start() !noreturn {
     errdefer services.freePages(kernel) catch {};
     @memset(std.mem.sliceAsBytes(kernel), 0);
 
-    const handoff_page_count: usize = if (builtin.cpu.arch == .x86_64) 129 else 1;
+    // The first page holds Handoff. Keep the x86 stack above it.
+    const handoff_page_count: usize = if (builtin.cpu.arch == .x86_64) 1 + 2 * 1024 * 1024 / page_size else 1;
     log("[efi] allocating handoff\r\n");
     const handoff_pages = try services.allocatePages(.{ .address = @ptrFromInt(boot.address) }, .loader_data, handoff_page_count);
     errdefer services.freePages(handoff_pages) catch {};

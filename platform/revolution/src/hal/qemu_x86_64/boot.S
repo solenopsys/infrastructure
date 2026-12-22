@@ -221,7 +221,8 @@ gdt_pointer64:
 .section .bss, "aw", @nobits
 .balign 16
 stack_bottom:
-    .skip 524288
+    // Nested QUIC/TLS and application calls exceed 512 KiB on x86.
+    .skip 2 * 1024 * 1024
 stack_top:
 .balign 4096
 page_map_l4:

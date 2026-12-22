@@ -13,6 +13,8 @@ const tcp_flags_rst: u8 = 0x04;
 const tcp_flags_syn: u8 = 0x02;
 const tcp_flags_fin: u8 = 0x01;
 const retransmit_half_seconds: u64 = 2;
+const max_in_flight_segments: u32 = 128;
+const tcp_syn_options = [_]u8{ 2, 4, @truncate(mss >> 8), @truncate(mss), 3, 3, 0, 1 };
 const State = enum { free, syn_received, established, closing, draining };
 
 const Connection = struct {
@@ -25,7 +27,9 @@ const Connection = struct {
     local_port: u16 = 0,
     send_next: u32 = 0,
     receive_next: u32 = 0,
-    remote_window: u16 = 0,
+    remote_window: u32 = 0,
+    remote_window_scale: u8 = 0,
+    window_scaling: bool = false,
     remote_mss: u16 = mss,
     ip_id: u16 = 1,
     retry_at: u64 = 0,
@@ -129,7 +133,9 @@ fn sendTcp(bus: *net.NetworkBus, connection: *Connection, flags: u8, payload: []
     return sendTcpSequence(bus, connection, flags, payload, remember, connection.send_next);
 }
 fn sendTcpSequence(bus: *net.NetworkBus, connection: *Connection, flags: u8, payload: []const u8, remember: bool, sequence: u32) bool {
-    const frame_len = ethernet_len + ip_len + tcp_len + payload.len;
+    const tcp_header_len = tcp_len + if (flags & tcp_flags_syn != 0) tcp_syn_options.len else 0;
+    const segment_len = tcp_header_len + payload.len;
+    const frame_len = ethernet_len + ip_len + segment_len;
     if (frame_len > net.max_frame_size) return false;
     var frame: [net.max_frame_size]u8 = @splat(0);
     const ip = frame[ethernet_len .. ethernet_len + ip_len];
@@ -138,7 +144,7 @@ fn sendTcpSequence(bus: *net.NetworkBus, connection: *Connection, flags: u8, pay
     @memcpy(frame[6..12], &bus.local_mac);
     write16(frame[12..], 0, 0x0800);
     ip[0] = 0x45;
-    write16(ip, 2, @intCast(ip_len + tcp_len + payload.len));
+    write16(ip, 2, @intCast(ip_len + segment_len));
     write16(ip, 4, connection.ip_id);
     connection.ip_id +%= 1;
     write16(ip, 6, 0x4000);
@@ -151,10 +157,11 @@ fn sendTcpSequence(bus: *net.NetworkBus, connection: *Connection, flags: u8, pay
     write16(tcp, 2, connection.remote_port);
     write32(tcp, 4, sequence);
     write32(tcp, 8, connection.receive_next);
-    tcp[12] = 5 << 4;
+    tcp[12] = @as(u8, @intCast(tcp_header_len / 4)) << 4;
     tcp[13] = flags;
     write16(tcp, 14, if (connection.rx_loaned) 0 else @intCast(net.tcp_message_data_size));
-    if (payload.len > 0) @memcpy(tcp[tcp_len..], payload);
+    if (flags & tcp_flags_syn != 0) @memcpy(tcp[tcp_len..][0..tcp_syn_options.len], &tcp_syn_options);
+    if (payload.len > 0) @memcpy(tcp[tcp_header_len..][0..payload.len], payload);
     write16(tcp, 16, tcpChecksum(ip, tcp));
     if (!pushFrame(bus, frame[0..frame_len])) return false;
     if (remember) {
@@ -228,7 +235,7 @@ fn processSegment(bus: *net.NetworkBus, frame: []const u8) void {
         @memcpy(&connection.remote_mac, frame[6..12]);
         @memcpy(&connection.local_ip, ip[16..20]);
         @memcpy(&connection.remote_ip, ip[12..16]);
-        // Only MSS is needed for our unscaled, bounded send window.
+        // Parse the peer's MSS and receive-window scale from SYN options.
         var option: usize = tcp_len;
         while (option < header_len) {
             const kind = tcp[option];
@@ -241,6 +248,10 @@ fn processSegment(bus: *net.NetworkBus, frame: []const u8) void {
             const length: usize = tcp[option + 1];
             if (length < 2 or option + length > header_len) break;
             if (kind == 2 and length == 4) connection.remote_mss = @min(@as(u16, mss), @max(read16(tcp, option + 2), 1));
+            if (kind == 3 and length == 3) {
+                connection.remote_window_scale = @min(tcp[option + 2], 14);
+                connection.window_scaling = true;
+            }
             option += length;
         }
         if (sendTcp(bus, connection, tcp_flags_syn | tcp_flags_ack, &.{}, true)) connection.send_next +%= 1;
@@ -263,7 +274,13 @@ fn processSegment(bus: *net.NetworkBus, frame: []const u8) void {
     if (flags & tcp_flags_ack != 0) {
         const ack_offset = acknowledgement -% connection.operation_sequence;
         const valid_data_ack = if (connection.operation != null) ack_offset >= connection.acknowledged and ack_offset <= connection.sent else false;
-        if (acknowledgement == connection.send_next or valid_data_ack) connection.remote_window = read16(tcp, 14);
+        if (acknowledgement == connection.send_next or valid_data_ack) {
+            const advertised_window: u32 = read16(tcp, 14);
+            connection.remote_window = if (connection.window_scaling and flags & tcp_flags_syn == 0)
+                advertised_window << @intCast(connection.remote_window_scale)
+            else
+                advertised_window;
+        }
         if (valid_data_ack and ack_offset > connection.acknowledged) {
             connection.acknowledged = ack_offset;
             connection.outstanding = connection.acknowledged < connection.sent;
@@ -402,11 +419,11 @@ fn pumpConnection(bus: *net.NetworkBus, connection: *Connection, index: usize) v
         return;
     }
     if (connection.operation) |operation| {
-        // A bounded two-segment window avoids waiting on delayed ACK for every
-        // segment. The application still submits exactly one whole-block SEND.
-        for (0..2) |_| {
+        // Honor negotiated TCP window scaling and keep enough data in flight
+        // to use high-latency links. Cap bursts to 128 MSS per connection.
+        const window: u32 = @min(connection.remote_window, max_in_flight_segments * @as(u32, connection.remote_mss));
+        for (0..max_in_flight_segments) |_| {
             const in_flight = connection.sent - connection.acknowledged;
-            const window: u32 = @min(connection.remote_window, 2 * @as(u32, connection.remote_mss));
             if (window == 0 and in_flight == 0 and bus.clock_ticks >= connection.retry_at) {
                 _ = sendTcpSequence(bus, connection, tcp_flags_ack, &.{0}, false, connection.send_next -% 1);
                 connection.retry_at = bus.clock_ticks +% timeoutTicks(bus);
@@ -462,26 +479,37 @@ pub fn poll(bus: *net.NetworkBus) bool {
 }
 
 fn testPacket(bus: *net.NetworkBus, flags: u8, sequence: u32, acknowledgement: u32, window: u16) !void {
-    var frame: [54]u8 = @splat(0);
+    try testPacketWithWindowScale(bus, flags, sequence, acknowledgement, window, null);
+}
+
+fn testPacketWithWindowScale(bus: *net.NetworkBus, flags: u8, sequence: u32, acknowledgement: u32, window: u16, scale: ?u8) !void {
+    const option_len: usize = if (scale != null) 8 else 0;
+    const tcp_header_len = tcp_len + option_len;
+    const frame_len = ethernet_len + ip_len + tcp_header_len;
+    var frame: [ethernet_len + ip_len + tcp_len + 8]u8 = @splat(0);
     write16(&frame, 12, 0x0800);
     const ip = frame[14..34];
     ip[0] = 0x45;
-    write16(ip, 2, 40);
+    write16(ip, 2, @intCast(ip_len + tcp_header_len));
     ip[8] = 64;
     ip[9] = 6;
     @memcpy(ip[12..16], &[_]u8{ 10, 0, 2, 2 });
     @memcpy(ip[16..20], &guest_ip);
     write16(ip, 10, checksum(ip));
-    const tcp = frame[34..];
+    const tcp = frame[ethernet_len + ip_len .. frame_len];
     write16(tcp, 0, 12345);
     write16(tcp, 2, 80);
     write32(tcp, 4, sequence);
     write32(tcp, 8, acknowledgement);
-    tcp[12] = 5 << 4;
+    tcp[12] = @as(u8, @intCast(tcp_header_len / 4)) << 4;
     tcp[13] = flags;
     write16(tcp, 14, window);
+    if (scale) |shift| {
+        const options = [_]u8{ 2, 4, 0x05, 0xb4, 3, 3, shift, 1 };
+        @memcpy(tcp[tcp_len..][0..options.len], &options);
+    }
     write16(tcp, 16, tcpChecksum(ip, tcp));
-    try std.testing.expect(bus.rx.push(&frame));
+    try std.testing.expect(bus.rx.push(frame[0..frame_len]));
     _ = microcore_entry(@ptrCast(bus), @sizeOf(net.NetworkBus));
 }
 
@@ -497,10 +525,14 @@ test "one 1 MiB SEND retains the original block through retransmission and final
     try std.testing.expect(ipc.send(&bus.router, .{ .source = ipc.Program.http, .target = ipc.Program.tcp, .kind = ipc.Kind.tcp_listen, .aux = 80 }));
     ipc.dispatch(&bus.router, 16);
     _ = microcore_entry(@ptrCast(&bus), @sizeOf(net.NetworkBus));
-    try testPacket(&bus, tcp_flags_syn, 100, 0, 65535);
+    try testPacketWithWindowScale(&bus, tcp_flags_syn, 100, 0, 65535, 7);
     const syn_ack = bus.tx.pop().?;
+    try std.testing.expectEqual(@as(u8, 7 << 4), syn_ack[46]);
+    try std.testing.expectEqualSlices(u8, &tcp_syn_options, syn_ack[54..62]);
     const initial = read32(syn_ack, 38) +% 1;
     try testPacket(&bus, tcp_flags_ack, 101, initial, 65535);
+    try std.testing.expect(connections[0].window_scaling);
+    try std.testing.expectEqual(@as(u32, 65535) << 7, connections[0].remote_window);
     ipc.dispatch(&bus.router, 16);
     const connected = ipc.receive(&bus.router, ipc.Program.http).?;
     try std.testing.expectEqual(ipc.Kind.tcp_connected, connected.kind);
@@ -512,12 +544,22 @@ test "one 1 MiB SEND retains the original block through retransmission and final
     try std.testing.expect(ipc.send(&bus.router, .{ .source = ipc.Program.http, .target = ipc.Program.tcp, .kind = ipc.Kind.tcp_send, .connection_id = connected.connection_id, .request_id = 777, .block_id = 99, .offset = 17, .length = net.max_send_size }));
     ipc.dispatch(&bus.router, 16);
     _ = microcore_entry(@ptrCast(&bus), @sizeOf(net.NetworkBus));
-    // Drop the first segment and retain the second out of order. Retransmission
-    // must restart at the oldest unacknowledged byte, not the last sent segment.
+    // Drop the first segment and retain the second out of order. The initial
+    // flight should fill the bounded TCP window, and retransmission must restart
+    // at the oldest unacknowledged byte rather than the last segment sent.
     _ = bus.tx.pop().?;
     const second_frame = bus.tx.pop().?;
     var second_payload: [mss]u8 = undefined;
     @memcpy(&second_payload, second_frame[54..]);
+    var queued_offset: u32 = 2 * @as(u32, mss);
+    var queued_segments: u32 = 0;
+    while (bus.tx.pop()) |frame| {
+        try std.testing.expectEqual(queued_offset, read32(frame, 38) -% initial);
+        queued_offset += @intCast(frame.len - 54);
+        queued_segments += 1;
+    }
+    try std.testing.expectEqual(max_in_flight_segments - 2, queued_segments);
+    try std.testing.expectEqual(max_in_flight_segments * @as(u32, mss), queued_offset);
     bus.clock_ticks += 501;
     _ = microcore_entry(@ptrCast(&bus), @sizeOf(net.NetworkBus));
     const retransmission = bus.tx.pop().?;
@@ -528,7 +570,8 @@ test "one 1 MiB SEND retains the original block through retransmission and final
     try std.testing.expect(ipc.getBlock(&bus.router, 99, ipc.Program.tcp, 17, net.max_send_size) != null);
     try std.testing.expect(ipc.receive(&bus.router, ipc.Program.http) == null);
     try std.testing.expectEqualSlices(u8, body[mss..][0..mss], &second_payload);
-    var received: u32 = 2 * mss;
+    try testPacket(&bus, tcp_flags_ack, 101, initial +% max_in_flight_segments * @as(u32, mss), 65535);
+    var received: u32 = max_in_flight_segments * @as(u32, mss);
     for (0..3000) |_| {
         while (bus.tx.pop()) |frame| {
             const offset = read32(frame, 38) -% initial;

@@ -426,6 +426,25 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
     pack.addFileArg(revolution.namedLazyPath(if (aws_x86) "nvme_mcb" else "virtio_blk_mcb"));
     const install = b.addInstallFile(image, image_name);
     if (aws_x86) {
+        const config_path = b.option([]const u8, "aws-node-config", "48-byte NODECFG.BIN for the AWS EBS-backed node image") orelse {
+            b.step("aws-disk", "Build the x86_64 UEFI GPT Detonation disk with NVMe + ENA for AWS Nitro").dependOn(&b.addFail("aws-disk requires -Daws-node-config=/path/to/NODECFG.BIN").step);
+            return;
+        };
+        const extract_esp = b.addSystemCommand(&.{"dd"});
+        extract_esp.addPrefixedFileArg("if=", image);
+        const esp = extract_esp.addPrefixedOutputFileArg("of=", "detonation-aws-esp.fat");
+        extract_esp.addArgs(&.{ "bs=512", "skip=2048", "count=131072" });
+        const inject_config = b.addSystemCommand(&.{ "mcopy", "-o", "-i" });
+        inject_config.addFileArg(esp);
+        inject_config.addFileArg(.{ .cwd_relative = config_path });
+        inject_config.addArg("::/NODECFG.BIN");
+        inject_config.step.dependOn(&extract_esp.step);
+        const writeback_esp = b.addSystemCommand(&.{"dd"});
+        writeback_esp.addPrefixedFileArg("if=", esp);
+        writeback_esp.addPrefixedFileArg("of=", image);
+        writeback_esp.addArgs(&.{ "bs=512", "seek=2048", "count=131072", "conv=notrunc" });
+        writeback_esp.step.dependOn(&inject_config.step);
+        install.step.dependOn(&writeback_esp.step);
         kernel.addAssemblyFile(b.addWriteFiles().add("efi_layout.S", ".global large_uefi_guest\n.set large_uefi_guest, 1\n"));
         pack.addArg("--network-driver");
         pack.addFileArg(revolution.namedLazyPath("ena_mcb"));

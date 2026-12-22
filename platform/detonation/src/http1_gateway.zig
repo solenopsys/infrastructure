@@ -40,6 +40,7 @@ pub const Server = struct {
     tx_in_flight: bool = false,
     pending_close: bool = false,
     queued_body_len: u32 = 0,
+    header_len: usize = 0,
 
     pub fn poll(self: *Server, bus: *net.NetworkBus) void {
         if (!self.initialized) {
@@ -230,6 +231,7 @@ pub const Server = struct {
 
         self.active_idx = idx;
         self.active_id = c.id;
+        self.header_len = 0;
         self.tx_in_flight = false;
         self.queued_body_len = 0;
         self.pending_close = false;
@@ -282,6 +284,14 @@ fn sinkSendHeaders(raw: *anyopaque, head: app.ResponseHead) bool {
             head.status_code, statusReason(head.status_code), head.content_type, head.content_length,
         }) catch return false;
 
+    // Stage the header until the first chunk so a small response needs
+    // only one TCP SEND. HEAD and empty responses flush in sinkFinish.
+    s.header_len = hdr.len;
+    return true;
+}
+
+fn flushHeader(ctx: *TcpSinkCtx) bool {
+    const s = ctx.server;
     s.tx_in_flight = ipc.send(&ctx.bus.router, .{
         .source = ipc.Program.http,
         .target = ipc.Program.tcp,
@@ -290,8 +300,9 @@ fn sinkSendHeaders(raw: *anyopaque, head: app.ResponseHead) bool {
         .request_id = s.active_id,
         .block_id = tx_hdr_block,
         .offset = 0,
-        .length = @intCast(hdr.len),
+        .length = @intCast(s.header_len),
     });
+    s.header_len = 0;
     if (!s.tx_in_flight) s.closeConn(ctx.bus, s.active_idx);
     return s.tx_in_flight;
 }
@@ -301,7 +312,11 @@ fn sinkSendChunk(raw: *anyopaque, data: []const u8) bool {
     const s = ctx.server;
     if (data.len == 0) return true;
     if (data.len > tx_body_buf.len) return false;
-    @memcpy(tx_body_buf[0..data.len], data);
+    if (s.header_len + data.len > tx_body_buf.len and !flushHeader(ctx)) return false;
+    const prefix = s.header_len;
+    @memcpy(tx_body_buf[0..prefix], tx_hdr_buf[0..prefix]);
+    @memcpy(tx_body_buf[prefix..][0..data.len], data);
+    s.header_len = 0;
     // If headers are still in flight (inline response), queue body for immediate send on hdr completion.
     if (s.tx_in_flight) {
         s.queued_body_len = @intCast(data.len);
@@ -315,7 +330,7 @@ fn sinkSendChunk(raw: *anyopaque, data: []const u8) bool {
         .request_id = s.active_id,
         .block_id = tx_body_block,
         .offset = 0,
-        .length = @intCast(data.len),
+        .length = @intCast(prefix + data.len),
     });
     if (!s.tx_in_flight) s.closeConn(ctx.bus, s.active_idx);
     return s.tx_in_flight;
@@ -324,6 +339,7 @@ fn sinkSendChunk(raw: *anyopaque, data: []const u8) bool {
 fn sinkFinish(raw: *anyopaque) void {
     const ctx: *TcpSinkCtx = @ptrCast(@alignCast(raw));
     const s = ctx.server;
+    if (s.header_len != 0 and !flushHeader(ctx)) return;
     if (s.tx_in_flight or s.queued_body_len > 0) {
         s.pending_close = true;
     } else {
