@@ -1,6 +1,6 @@
 //! High-throughput native Zig ReleaseFast UDP <-> QEMU TCP-framed Ethernet bridge.
-//! Replaces the slow Python `qemu_wt_forward.py` packet loop with zero-alloc
-//! batched forwarding (`TCP_NODELAY`, 4 MiB socket buffers, 64 KiB read chunks).
+//! Provides zero-alloc batched Ethernet forwarding for the QEMU node
+//! (`TCP_NODELAY`, 4 MiB socket buffers, 64 KiB read chunks).
 const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
