@@ -1194,6 +1194,7 @@ fn runStoragePrograms() noreturn {
 
 fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, images: []const disk_boot.RoutineImage, device: ?SectorDevice, blocks: ?abi.storage.BlockStore, heap: ?[]u8) noreturn {
     hal.print("[microcore] network application boot\r\n");
+    network_bus.acpi_rsdp = if (handoff) |boot| boot.acpi_rsdp else 0;
     const driver = (if (handoff) |boot| loadBlockSized(boot.network_driver.address, boot.network_driver.size) else loadBlock(driver_block_address)) orelse {
         hal.print("[microcore] network application: driver missing\r\n");
         hal.systemOff();
@@ -1236,7 +1237,8 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
         network_bus.ticks_per_second = counter_frequency;
         _ = driver(bus_bytes, @sizeOf(NetworkBus));
         if (network_bus.driver_failed) {
-            hal.print("[microcore] network application: driver failure\r\n");
+            printNumber("[microcore] network application: driver failure error=", network_bus.driver_error, " ");
+            printNumber("value=", network_bus.driver_value, "\r\n");
             hal.systemOff();
         }
         if (network_bus.link_ready) {

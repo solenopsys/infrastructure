@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
         }) });
         b.step("test-vsr-core-kv", "Test VSR core against Detonation Behemoth state").dependOn(&b.addRunArtifact(core_tests).step);
     }
-    if (!kvm_x86) addDiskBoot(b, revolution, false, false);
+    if (!kvm_x86) addDiskBoot(b, revolution, false, false, false);
     const runtime = revolution.module("rutineset");
     const app = b.addModule("detonation", .{
         .root_source_file = b.path("src/root.zig"),
@@ -221,7 +221,7 @@ pub fn build(b: *std.Build) void {
         const cluster = if (with_kv) blk: {
             const vsr_core = b.lazyDependency("vsr_core", options) orelse return;
             const behemoth = b.lazyDependency("behemoth", options) orelse return;
-            if (!kvm_x86) addDiskBoot(b, revolution, true, boot_stack_kib == 256);
+            if (!kvm_x86) addDiskBoot(b, revolution, true, boot_stack_kib == 256, false) else addDiskBoot(b, revolution, true, false, true);
             const guest = b.createModule(.{
                 .root_source_file = b.path("src/cluster_guest.zig"),
                 .target = options.target,
@@ -377,7 +377,7 @@ pub fn build(b: *std.Build) void {
     b.step("qemu-test", "Boot Detonation RutineSets on Revolution").dependOn(&qemu.step);
 }
 
-fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, small_stack: bool) void {
+fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, small_stack: bool, aws_x86: bool) void {
     _ = small_stack;
     const kernel = revolution.module("qemu_kernel");
     const imports: []const std.Build.Module.Import = &.{
@@ -390,7 +390,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
     pack.addFileArg(revolution.namedLazyPath("disk_boot_efi"));
     pack.addFileArg(revolution.namedLazyPath("qemu_kernel"));
     pack.addFileArg(revolution.namedLazyPath("disk_boot_owner"));
-    const image_name = if (cluster) "detonation-kv.img" else "detonation.img";
+    const image_name = if (aws_x86) "detonation-aws.img" else if (cluster) "detonation-kv.img" else "detonation.img";
     const image = pack.addOutputFileArg(image_name);
     const services = .{
         .{ "bootstrap", 20, 1 },
@@ -407,13 +407,15 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
         options.addOption(usize, "index", 8);
         const worker = nativeProgram(b, revolution, kernel, "ptah-worker", "src/native_service_entry.zig", imports, options);
         pack.addPrefixedFileArg("40:40:4=", worker);
-        pack.addPrefixedFileArg("40:41:4=", worker);
-        const http = nativeProgram(b, revolution, kernel, "hw-http", "src/hw_http.zig", &.{
-            .{ .name = "rutineset", .module = revolution.module("rutineset") },
-            .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
-            .{ .name = "http-service", .module = revolution.module("http-service") },
-        }, null);
-        pack.addPrefixedFileArg("42:42:0=", http);
+        if (!aws_x86) {
+            pack.addPrefixedFileArg("40:41:4=", worker);
+            const http = nativeProgram(b, revolution, kernel, "hw-http", "src/hw_http.zig", &.{
+                .{ .name = "rutineset", .module = revolution.module("rutineset") },
+                .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
+                .{ .name = "http-service", .module = revolution.module("http-service") },
+            }, null);
+            pack.addPrefixedFileArg("42:42:0=", http);
+        }
     } else inline for (services, 0..) |service, index| {
         const options = b.addOptions();
         options.addOption(usize, "index", index);
@@ -421,8 +423,15 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
         pack.addPrefixedFileArg(b.fmt("{d}:{d}=", .{ service[1], service[2] }), program);
     }
     pack.addArg("--disk-driver");
-    pack.addFileArg(revolution.namedLazyPath("virtio_blk_mcb"));
+    pack.addFileArg(revolution.namedLazyPath(if (aws_x86) "nvme_mcb" else "virtio_blk_mcb"));
     const install = b.addInstallFile(image, image_name);
+    if (aws_x86) {
+        pack.addArg("--network-driver");
+        pack.addFileArg(revolution.namedLazyPath("ena_mcb"));
+        pack.addArgs(&.{ "--data-mib", "0", "--heap-mib", "64" });
+        b.step("aws-disk", "Build the x86_64 UEFI GPT Detonation disk with NVMe + ENA for AWS Nitro").dependOn(&install.step);
+        return;
+    }
     if (cluster) {
         pack.addArg("--network-driver");
         pack.addFileArg(revolution.namedLazyPath("virtio_net_mcb"));

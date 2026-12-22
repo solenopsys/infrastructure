@@ -537,7 +537,10 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     gate_enabled = cluster.enabled and (standalone_wt or test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
     member_count = if (standalone) 1 else net.mesh_nodes;
     bus = network;
-    local = net.meshNode(bus.local_mac) orelse return error.InvalidGuestAddress;
+    local = if (standalone)
+        (net.meshNode(bus.local_mac) orelse 1)
+    else
+        (net.meshNode(bus.local_mac) orelse return error.InvalidGuestAddress);
     if (local > member_count) return error.InvalidGuestAddress;
     if (bus.ticks_per_second == 0) return error.InvalidGuestClock;
     const key = if (gate_enabled) blk: {
@@ -729,7 +732,14 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),
             .kv_test = std.mem.eql(u8, config[0..8], "QMSH0001"),
         });
-        if (gate_enabled) try cluster.installScripts(gateContext());
+        if (gate_enabled) {
+            try cluster.installScripts(gateContext());
+            std.log.warn("[detonation] GATES + HTTP3 READY port={d} mac={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
+                gates.port,
+                bus.local_mac[0], bus.local_mac[1], bus.local_mac[2],
+                bus.local_mac[3], bus.local_mac[4], bus.local_mac[5],
+            });
+        }
         if (http_enabled) {
             http_state.bus = network;
             http_state.length = try cluster.readHw(&http_state.data);
@@ -795,7 +805,7 @@ pub fn tick() !bool {
         }
         gate.pollDirect();
         var tx_burst: usize = 0;
-        const tx_cap: usize = if (ext_ip[0] == 10 and ext_ip[1] == 0) 1200 else gate.tx.len;
+        const tx_cap: usize = if (ext_ip[0] == 10 and ext_ip[1] == 44 and ext_ip[2] == 0 and ext_ip[3] == 254) gate.tx.len else 1200;
         while (tx_burst < 64) : (tx_burst += 1) {
             const tx = gate.transmitDirect(gate.tx[0..tx_cap]) orelse break;
             sendFramePort(management_peer, tx.port, gate.tx[0..tx.len]);

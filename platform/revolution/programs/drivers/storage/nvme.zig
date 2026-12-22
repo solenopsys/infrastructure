@@ -379,7 +379,55 @@ fn runRouter(bus: *storage.BuddyBlocksSystemBus) usize {
     return 1;
 }
 
+fn nativeReply(call: *const abi.rutine.Call, message: ipc.Message, status: u32, value: u64) usize {
+    const reply: ipc.Message = .{
+        .source = ipc.Program.disk,
+        .target = message.source,
+        .kind = ipc.Kind.disk_complete,
+        .request_id = message.request_id,
+        .block_id = message.block_id,
+        .status = status,
+        .aux = @truncate(value),
+        .connection_id = @truncate(value >> 32),
+    };
+    return @intFromBool(call.operations.send(call.token, &reply) == .ok);
+}
+
+fn handoffAcpiRsdp() u64 {
+    // On x86_64 UEFI boot, Revolution places Handoff at 0x0400_0000 with acpi_rsdp at offset 432.
+    const base: usize = 0x0400_0000;
+    const magic: *const [8]u8 = @ptrFromInt(base);
+    if (!std.mem.eql(u8, magic, "RVBUDDY1")) return 0;
+    return @as(*const u64, @ptrFromInt(base + 432)).*;
+}
+
+fn handleNative(call: *const abi.rutine.Call) usize {
+    const message = call.message;
+    if (!initialized) {
+        initialized = true;
+        init_error = initializeBlankDevice(handoffAcpiRsdp());
+    }
+    if (init_error != 0) return nativeReply(call, message, init_error, 0);
+    if (message.kind == ipc.Kind.disk_capacity) {
+        const sectors = namespace_lbas * (namespace_lba_bytes / 512);
+        return nativeReply(call, message, 0, sectors);
+    }
+    if (message.kind == ipc.Kind.disk_flush) {
+        const ok = submitIo(.{ .opcode = opcode_flush, .namespace_id = namespace_id });
+        return nativeReply(call, message, @intFromBool(!ok), 0);
+    }
+    if ((message.kind != ipc.Kind.disk_read and message.kind != ipc.Kind.disk_write) or
+        message.length == 0 or message.length % 512 != 0)
+    {
+        return nativeReply(call, message, 1, 0);
+    }
+    const block = call.operations.block(call.token, &message) orelse return nativeReply(call, message, 1, 0);
+    const ok = transferBytes(message.kind == ipc.Kind.disk_write, message.aux, block[0..message.length]);
+    return nativeReply(call, message, @intFromBool(!ok), 0);
+}
+
 export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
+    if (capacity == @sizeOf(abi.rutine.Call)) return handleNative(@ptrCast(@alignCast(memory)));
     if (capacity >= @sizeOf(storage.BuddyBlocksSystemBus)) {
         return runRouter(@ptrCast(@alignCast(memory)));
     }
@@ -388,6 +436,5 @@ export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
         if (bus.magic != storage.storage_magic) return 0;
         return runStorage(bus);
     }
-    if (capacity == @sizeOf(abi.rutine.Call)) return 0;
     return 0;
 }

@@ -74,4 +74,5 @@ pub const NetworkBus = struct {
     tcp_bytes_sent: u32 = 0,
     app_status: u32 = 0,
     mesh_replies: u8 = 0,
+    acpi_rsdp: u64 = 0,
 };

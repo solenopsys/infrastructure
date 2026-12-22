@@ -235,7 +235,7 @@ fn postReceive(req_id: usize) void {
 }
 
 fn initialize(bus: *net.NetworkBus) bool {
-    const host = pci.Host.open() orelse {
+    const host = pci.Host.openWithRsdp(bus.acpi_rsdp) orelse {
         bus.driver_error = 1;
         return false;
     };
@@ -258,7 +258,7 @@ fn initialize(bus: *net.NetworkBus) bool {
         bus.driver_error = 5;
         return false;
     };
-    if (bar == 0 or bar > std.math.maxInt(usize) or bar + 0x100 > std.math.maxInt(usize)) {
+    if (bar == 0 or bar > std.math.maxInt(usize) or bar + 0x100 > std.math.maxInt(usize) or !pci.mapMmio(bar)) {
         bus.driver_error = 6;
         return false;
     }

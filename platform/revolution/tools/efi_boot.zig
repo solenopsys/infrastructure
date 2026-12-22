@@ -44,6 +44,7 @@ fn log(comptime text: []const u8) void {
 }
 
 fn start() !noreturn {
+    log("[efi] Revolution UEFI boot start\r\n");
     const services = uefi.system_table.boot_services orelse return error.NoBootServices;
     const loaded = try services.handleProtocol(uefi.protocol.LoadedImage, uefi.handle) orelse return error.NoLoadedImage;
     const volume = try services.handleProtocol(uefi.protocol.SimpleFileSystem, loaded.device_handle orelse return error.NoDevice) orelse return error.NoFileSystem;
