@@ -1,5 +1,5 @@
 const std = @import("std");
-const dom = @import("dom.zig");
+const dom = @import("../render/dom.zig");
 const virtio_input = @import("virtio_input.zig");
 
 /// Focus, text input caret, and scroll state manager for Converged dynamic UI.

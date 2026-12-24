@@ -5,8 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const revolution = b.dependency("revolution", .{});
-    const behemoth = b.dependency("behemoth", .{});
-    const expansion = b.dependency("expansion", .{});
+    const behemoth = b.dependency("behemoth", .{ .target = target, .optimize = optimize });
+    const expansion = b.dependency("expansion", .{ .target = target, .optimize = optimize });
 
     const membrane_mod = b.addModule("membrane", .{
         .root_source_file = b.path("src/root.zig"),

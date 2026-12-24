@@ -111,3 +111,31 @@ test "Expansion verifies ciphertext and placement before replica confirmation" {
     try dir.confirmPage(id, &page, node);
     try std.testing.expect(dir.blocks.getPtr(id).?.hasReplicaOn(4));
 }
+
+test "public inventory survives reopen and tracks individual replicas only" {
+    const db = @import("behemoth");
+    const allocator = std.testing.allocator;
+    var store = db.Store.init(allocator);
+    defer store.deinit();
+    var dir = try storage.BlockDirectory.open(allocator, &store, null);
+    defer dir.deinit();
+    const hash: types.BlockHash = @splat(0x81);
+    try dir.registerBlock(hash, 4096, 7, 3, 11, .public_global, 2);
+    try dir.confirmReplica(hash, 12);
+    const snapshot = dir.public_replicas.?.snapshot;
+    try dir.confirmReplica(hash, 12);
+    try dir.registerBlock(@splat(1), 4096, 7, 3, 11, .private_owner, 2);
+    try dir.confirmReplica(@splat(1), 12);
+    try dir.registerBlock(@splat(2), 4096, 7, 3, 11, .regional_only, 1);
+    try std.testing.expectEqual(snapshot, dir.public_replicas.?.snapshot);
+    var restored = try storage.BlockDirectory.open(allocator, &store, snapshot);
+    defer restored.deinit();
+    try std.testing.expectEqual(1, restored.blocks.count());
+    try std.testing.expectEqual(2, restored.blocks.get(hash).?.replicas.items.len);
+    try restored.withdrawReplica(hash, 11);
+    try restored.withdrawReplica(hash, 11);
+    var current = try storage.BlockDirectory.open(allocator, &store, restored.public_replicas.?.snapshot);
+    defer current.deinit();
+    try std.testing.expect(!current.blocks.get(hash).?.hasReplicaOn(11));
+    try std.testing.expect(current.blocks.get(hash).?.hasReplicaOn(12));
+}

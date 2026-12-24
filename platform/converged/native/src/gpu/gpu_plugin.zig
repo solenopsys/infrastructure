@@ -1,5 +1,5 @@
 const std = @import("std");
-const paint = @import("paint.zig");
+const paint = @import("../render/paint.zig");
 
 /// Compact binary GPU Plugin command opcodes (matching `converged/mechanism.md §4`).
 pub const GpuOpcode = enum(u8) {
@@ -80,7 +80,7 @@ fn appendU32(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !voi
 
 test "gpu_plugin: encodes DisplayList into compact GPU command buffer ending with present" {
     const gpa = std.testing.allocator;
-    const css = @import("css.zig");
+    const css = @import("../render/css.zig");
 
     var dl = paint.DisplayList{};
     defer dl.deinit(gpa);

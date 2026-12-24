@@ -126,6 +126,10 @@ pub const Server = struct {
                         if (std.mem.eql(u8, h.name, ":method")) method = h.value;
                         if (std.mem.eql(u8, h.name, ":path")) target = h.value;
                     }
+                    if (method.len > app.max_method_len or target.len > app.max_path_len) {
+                        h3c.cancelRequest(ev.stream_id, @backingInt(wt.h3_connection.H3Error.request_rejected));
+                        continue;
+                    }
                     if (self.allocSlot(entry_id, ev.stream_id)) |slot| {
                         slot.method_len = @min(method.len, app.max_method_len);
                         @memcpy(slot.method[0..slot.method_len], method[0..slot.method_len]);
@@ -142,11 +146,13 @@ pub const Server = struct {
                         const n = h3c.recvBody(&tmp);
                         if (n == 0) break;
                         if (self.findSlot(entry_id, ev.stream_id)) |slot| {
-                            const take = @min(n, slot.body.len - slot.body_len);
-                            if (take > 0) {
-                                @memcpy(slot.body[slot.body_len..][0..take], tmp[0..take]);
-                                slot.body_len += take;
+                            if (n > slot.body.len - slot.body_len) {
+                                slot.active = false;
+                                h3c.cancelRequest(ev.stream_id, @backingInt(wt.h3_connection.H3Error.request_rejected));
+                                break;
                             }
+                            @memcpy(slot.body[slot.body_len..][0..n], tmp[0..n]);
+                            slot.body_len += n;
                         }
                     }
                 },

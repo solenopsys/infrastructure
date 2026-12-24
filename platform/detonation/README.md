@@ -10,9 +10,16 @@ A single-node prototype of services built on Revolution, including bootstrap, mo
 
 Run `zig build test` for host tests or `zig build qemu-test` for the QEMU integration test. The latter requires `qemu-system-aarch64`.
 
+## Source layout
+
+- `src/cluster/` contains the guest, replicated KV, Mosaic, configuration, cluster control and script services.
+- `src/network/` contains the QUIC mesh, Gates and HTTP gateways.
+- `src/membrane/` and `src/behemoth/` contain the Membrane integration and Behemoth guest probe.
+- `src/runtime/` contains the local scenario and guest allocator.
+
 ## TypeScript services over WT
 
-[Gates](src/gates.zig) forwards authenticated application calls to [the script routine](src/script_service.zig). The node looks up `/services/<name>` in replicated settings, loads the trusted bytecode block from local Buddy by SHA-256 and caches the decoded function. The disk image is independent of the application. Only trusted administrators should hold the management token. It authorizes code deployment as well as API calls.
+[Gates](src/network/gates.zig) forwards authenticated application calls to [the script routine](src/cluster/services/script_service.zig). The node looks up `/services/<name>` in replicated settings, loads the trusted bytecode block from local Buddy by SHA-256 and caches the decoded function. The disk image is independent of the application. Only trusted administrators should hold the management token. It authorizes code deployment as well as API calls.
 
 From the infrastructure root, with a running three-node cluster, set PROFILE to its management.json path. The host uses the existing transplit binary in ../business/integration/native/libs/transplit/zig-out/bin, zrun-compile and Organic. Override the compiler paths with TRANSPLIT and ZRUN_COMPILER. Use --replicas 1 for a single node.
 
@@ -23,7 +30,7 @@ python3 platform/detonation/tools/deploy_service.py "$PROFILE" notes platform/de
 
 The deployment tool sends a padded 4096-byte bytecode block via mosaic.put and publishes its hash and byte length via config.set. Repeating the command with changed TypeScript updates subsequent calls. Keep a copy of the previous descriptor to roll back. The block must be present on the serving node.
 
-See [orders.ts](services/orders.ts) and [notes.ts](services/notes.ts). A script reads `JSON.parse(__host(""))` and returns one JSON string with `reply`, `error`, or `query` plus optional `state`. After a successful query the same program receives phase=result, state and result. The [data routine](src/service_data.zig) supports insert, get and scan on JSON documents scoped by service and entity. Each insert commits separately. The current limit is eight queries and 250,000 VM instructions per request, with one active Gates stream. This is a trusted deployment environment.
+See [orders.ts](services/orders.ts) and [notes.ts](services/notes.ts). A script reads `JSON.parse(__host(""))` and returns one JSON string with `reply`, `error`, or `query` plus optional `state`. After a successful query the same program receives phase=result, state and result. The [data routine](src/cluster/services/service_data.zig) supports insert, get and scan on JSON documents scoped by service and entity. Each insert commits separately. The current limit is eight queries and 250,000 VM instructions per request, with one active Gates stream. This is a trusted deployment environment.
 
 | Service | Method | JSON args |
 |---|---|---|
@@ -68,3 +75,70 @@ Pass `service: "config"`, `method`, `args`, and the `auth` token from the same G
 `set` replaces the value at the path, creates missing objects, and preserves sibling fields. An element of an existing array can be replaced by index. `null` is stored as an ordinary value. Reading a missing path returns `not_found`. An invalid path returns `invalid_arguments`. If a write requires traversing a scalar, going beyond array bounds, or exceeding the tree limit, the API returns `update_rejected`.
 
 Changes are evaluated against the current tree in VSR log order. Reads pass through a VSR barrier. This is the `config/root/settings` settings tree. Ptah's internal assignments are stored under separate roots. The current tree limit is 128 values and 12 KiB of compact JSON.
+
+## Gate and Expansion
+
+In the three-node MEMB0001 configuration, guest 2 runs the ingress inside
+Revolution. The native WT server accepts HTTP/3 on UDP 4434. Gate translates
+requests into MCTR calls over the existing QUIC stream to Expansion on guest 3.
+The worker on guest 1 announces and withdraws replicas. Only Gate listens for
+external HTTP requests in this configuration.
+
+- `GET /inventory/blocks/<cluster-id>` returns concatenated 32-byte block hashes.
+- `GET /inventory/sources/<64-hex-digits>` returns little-endian u64 cluster IDs.
+
+The HTTP endpoints return the first page (4096 bytes). To publish an additional
+POST endpoint, map an exact path to a service in `Ingress.routes` and register
+its handler in `ExpansionNode.services`. The request body and route name must fit
+one MCTR payload. The default public routes cover inventory reads only.
+
+The internal WT/QUIC path uses three Detonation guests. Run the local integration
+test with QEMU AArch64 from this directory.
+
+```sh
+zig build test qemu-membrane-contour-test -Dquic-mesh=true
+```
+
+The worker registers its endpoint and announces public blocks. Gate checks the
+test credential, cluster binding and rate limit, caches verified blocks and
+forwards directory requests and explicitly allowed service calls to Expansion.
+Expansion uses the scheduler's [public replica table](../expansion/README.md#public-replica-inventory).
+A worker can withdraw its own copy with `withdraw_block`.
+
+An MCTR `service_call` carries an exact route name, optionally followed by a NUL
+and a binary body. Gate permits one pending call per session and correlates the
+reply by request ID. Register additional handlers on `ExpansionNode.services`
+and allow the corresponding names on `GateNode.routes`.
+
+- `inventory.sources` uses the frame hash and returns little-endian u64 cluster IDs.
+- `inventory.blocks` uses the frame cluster ID and returns concatenated 32-byte hashes.
+
+Both calls accept a four-byte little-endian row offset and return up to 4096
+bytes in sorted order. Read the next page by increasing the offset by the
+number of returned entries.
+
+## Gate certificate routine
+
+The build compiles [certificates.ts](services/certificates.ts) to zRun bytecode
+and embeds it in the guest. This adaptation of `integration/bl/certificates`
+advances one operation at a time. Gate serves the active HTTP-01 token on TCP
+80 under `/.well-known/acme-challenge/` and clears it on completion, timeout or
+failure. Poll delays use the Revolution clock.
+
+For MEMB0001, `-Dgate-certificate` accepts a public JSON request with `domains`,
+`email`, and optional `directoryUrl`, `accountKeyId`, `certificateName` and
+`challenge` (http-01). Omit the option to disable the startup request.
+The original default directory is Let's Encrypt production. Use an explicit
+staging directory for integration tests. The request is embedded in the kernel.
+
+The workflow calls `acme.directory`, `acme.account.ensure`, `acme.order.create`,
+`acme.challenge.respond`, `acme.authorization.poll`, `acme.order.finalize`,
+`acme.order.poll` and `acme.certificate.download` on Expansion.
+`certificates.key.generateAndCreateCsr` returns a CSR and an opaque key handle.
+`certificates.install` must activate the chain on Gate before acknowledging
+`{"installed":true}`. Each RPC must fit the 4096-byte MCTR payload limit.
+
+The QEMU topology uses fixture credentials, a scripted worker and an in-memory
+Behemoth store. Its Expansion service registry lacks the ACME and certificate
+backends. The zRun tests exercise issuance and failure with simulated replies.
+The live WT listener currently uses the existing test certificate.

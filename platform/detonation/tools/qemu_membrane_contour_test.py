@@ -17,7 +17,7 @@ import time
 
 EXPECTED = {
     1: "[detonation] USER NODE CONTOUR PASS donor=10.44.0.1:4434 sha256=ok",
-    2: "[membrane] GATE PASS denied_auth=1 cache_hits=1 citadel_forwards=3",
+    2: "[membrane] GATE PASS denied_auth=1 cache_hits=1 citadel_forwards=4",
     3: "[expansion] CITADEL PASS clusters=1 blocks=1 locates=1",
 }
 

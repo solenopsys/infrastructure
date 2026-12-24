@@ -9,5 +9,5 @@ pub fn init(runtime: *rt.Runtime, state: *State, service: *bh.Service) rt.Error!
 }
 
 test {
-    _ = @import("behemoth_test.zig");
+    _ = @import("tests/behemoth_test.zig");
 }

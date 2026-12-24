@@ -1,5 +1,5 @@
-const domain_check = @import("domain_check.zig");
-const isolation_check = @import("isolation_check.zig");
+const domain_check = @import("diagnostics/domain_check.zig");
+const isolation_check = @import("diagnostics/isolation_check.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("hal");
@@ -338,7 +338,7 @@ fn runDiskBoot(handoff: *disk_boot.Handoff) !void {
         const driver = loadBlockSized(handoff.disk_driver.address, handoff.disk_driver.size) orelse return error.DiskDriver;
         if (handoff.application_heap.address == 0) return error.MissingBuddyHeap;
         const heap: [*]u8 = @ptrFromInt(handoff.application_heap.address);
-        const result = try @import("buddy_boot_check.zig").check(.{
+        const result = try @import("diagnostics/buddy_boot_check.zig").check(.{
             .entry = driver,
             .member = .{ .endpoint = abi.ipc.Program.disk, .flags = .{ .autostart = true } },
         }, handoff.scratch_lba, heap[0..handoff.application_heap.size]);
@@ -352,7 +352,7 @@ fn runDiskBoot(handoff: *disk_boot.Handoff) !void {
         false;
     if (handoff.options.probe_storage) {
         const device = try openBootDisk(handoff, &disk);
-        hal.print(try @import("boot_storage_check.zig").check(device));
+        hal.print(try @import("diagnostics/boot_storage_check.zig").check(device));
     }
     var storage_owner: @import("owner_storage.zig").Storage = undefined;
     var network_heap: ?[]u8 = null;
@@ -1394,7 +1394,7 @@ export fn baremetal_main(core_id: u64) callconv(.c) noreturn {
     if (core_id == 0) {
         hal.initSerial();
         if (pci_probe_options.enabled) {
-            @import("pci_probe.zig").run(multiboot_info_address);
+            @import("diagnostics/pci_probe.zig").run(multiboot_info_address);
             hal.systemOff();
         }
         crypto_driver.init();

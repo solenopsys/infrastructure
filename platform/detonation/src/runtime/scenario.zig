@@ -1,5 +1,5 @@
 const rt = @import("rutineset");
-const detonation = @import("root.zig");
+const detonation = @import("../root.zig");
 
 pub const client: rt.Endpoint = 1;
 pub const worker: rt.Endpoint = 2;

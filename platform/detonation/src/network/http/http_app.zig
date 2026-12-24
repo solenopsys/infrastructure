@@ -24,7 +24,14 @@ var decomp_buf: [storage.max_block_size]u8 = undefined;
 var json_buf: [64 * storage.kib]u8 = undefined;
 var arg_buf: [8 * storage.kib]u8 = undefined;
 
+pub const Result = struct {
+    status: u16,
+    body: []const u8 = &.{},
+    content_type: []const u8 = "application/octet-stream",
+};
+
 pub const Callbacks = struct {
+    ingress: ?*const fn (u64, OwnerTag, Request) ?Result = null,
     read_setting: *const fn (pointer: []const u8, writer: *std.Io.Writer) anyerror!bool,
     mosaic: *const fn (call_id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8,
     script: *const fn (call_id: u64, service: []const u8, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8,
@@ -60,6 +67,7 @@ pub const OwnerTag = enum { none, h3, http1 };
 
 const Phase = enum {
     idle,
+    ingress_wait,
     fetch_site,
     script_wait,
     blob_manifest_wait,
@@ -141,6 +149,12 @@ pub const Engine = struct {
         @memcpy(self.req_body[0..self.req_body_len], req.body[0..self.req_body_len]);
         self.is_head = std.mem.eql(u8, req.method, "HEAD");
 
+        if (self.callbacks.ingress != null) {
+            self.phase = .ingress_wait;
+            self.call_id = self.nextCallId();
+            return self.step(sink);
+        }
+
         const target = self.req_target[0..self.req_target_len];
         const q_idx = std.mem.indexOfScalar(u8, target, '?');
         const path = if (q_idx) |i| target[0..i] else target;
@@ -183,6 +197,15 @@ pub const Engine = struct {
     pub fn step(self: *Engine, sink: Sink) bool {
         switch (self.phase) {
             .idle => return true,
+            .ingress_wait => {
+                const reply = self.callbacks.ingress.?(self.call_id, self.owner, .{
+                    .method = self.req_method[0..self.req_method_len],
+                    .target = self.req_target[0..self.req_target_len],
+                    .body = self.req_body[0..self.req_body_len],
+                }) orelse return false;
+                self.sendBytes(sink, reply.status, reply.content_type, reply.body);
+                return true;
+            },
             .fetch_site => {
                 var w = std.Io.Writer.fixed(&block_buf);
                 const result = self.callbacks.mosaic(self.call_id, "get_raw", &self.pending_site_hash, &w) catch {

@@ -1,18 +1,18 @@
 const std = @import("std");
-pub const dom = @import("dom.zig");
-pub const css = @import("css.zig");
-pub const font = @import("font.zig");
-pub const layout = @import("layout.zig");
-pub const paint = @import("paint.zig");
-pub const script = @import("script.zig");
-pub const rutines = @import("rutines.zig");
-pub const virtio_gpu = @import("virtio_gpu.zig");
-pub const virtio_input = @import("virtio_input.zig");
-pub const input_state = @import("input_state.zig");
-pub const svg = @import("svg.zig");
-pub const native_rpc = @import("native_rpc.zig");
-pub const gpu_plugin = @import("gpu_plugin.zig");
-pub const validator = @import("validator.zig");
+pub const dom = @import("render/dom.zig");
+pub const css = @import("render/css.zig");
+pub const font = @import("render/font.zig");
+pub const layout = @import("render/layout.zig");
+pub const paint = @import("render/paint.zig");
+pub const script = @import("runtime/script.zig");
+pub const rutines = @import("runtime/rutines.zig");
+pub const virtio_gpu = @import("gpu/virtio_gpu.zig");
+pub const virtio_input = @import("input/virtio_input.zig");
+pub const input_state = @import("input/input_state.zig");
+pub const svg = @import("render/svg.zig");
+pub const native_rpc = @import("runtime/native_rpc.zig");
+pub const gpu_plugin = @import("gpu/gpu_plugin.zig");
+pub const validator = @import("runtime/validator.zig");
 
 /// High-level Converged Native UI engine combining DOM, CSS, Flex Layout, DisplayList,
 /// Software 2D Rasterizer, Canvas 2D, and `zRun` JS execution.

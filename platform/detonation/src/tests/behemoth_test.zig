@@ -2,7 +2,7 @@ const std = @import("std");
 const t = std.testing;
 const db = @import("behemoth");
 const rt = @import("rutineset");
-const linked = @import("linked.zig");
+const linked = @import("../linked.zig");
 const bh = linked.bh;
 const scope: db.Scope = .{ .tenant = "test", .module = "shop", .store = "main" };
 

@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "behemoth", .module = b.dependency("behemoth", .{ .target = target, .optimize = optimize }).module("behemoth") },
             .{ .name = "rutineset", .module = revolution.module("rutineset") },
         },
     });

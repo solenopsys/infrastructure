@@ -1,8 +1,8 @@
 const std = @import("std");
 const zrun = @import("zrun");
-const dom = @import("dom.zig");
-const css = @import("css.zig");
-const paint = @import("paint.zig");
+const dom = @import("../render/dom.zig");
+const css = @import("../render/css.zig");
+const paint = @import("../render/paint.zig");
 
 /// Compact JS prelude injected before Surface scripts running in `zRun`.
 /// Exposes React-friendly DOM & Canvas 2D helpers backed by the Zig `__host` bridge.

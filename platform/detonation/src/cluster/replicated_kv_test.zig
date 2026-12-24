@@ -244,7 +244,7 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
     }
     const first = try harness.put('a');
     try harness.waitApplied(first);
-    const docs = @import("service_data.zig");
+    const docs = @import("services/service_data.zig");
     var buf: [4096]u8 = undefined;
     const query = docs.Query{ .op = .insert, .key = "a", .operationId = "1", .entity = "events", .value = .{ .object = .{} } };
     const root = docs.prefix ++ "test/events";
@@ -334,8 +334,8 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
 }
 
 test {
-    _ = @import("script_service.zig");
-    _ = @import("service_vm.zig");
+    _ = @import("services/script_service.zig");
+    _ = @import("services/service_vm.zig");
 }
 
 test "Buddy preserves opaque blocks byte for byte without crypto metadata" {
@@ -362,7 +362,7 @@ test "Buddy preserves opaque blocks byte for byte without crypto metadata" {
 }
 
 test "service schema validation and native column projection survive reopen" {
-    const tables = @import("service_tables.zig");
+    const tables = @import("services/service_tables.zig");
     const db = @import("behemoth");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -398,7 +398,7 @@ test "service schema validation and native column projection survive reopen" {
 }
 
 test "explicit column creation, atomic append, snapshot reopen and receipt replay" {
-    const docs = @import("service_data.zig");
+    const docs = @import("services/service_data.zig");
     const cols = docs.columns;
     const db = @import("behemoth");
     var arena = std.heap.ArenaAllocator.init(allocator);

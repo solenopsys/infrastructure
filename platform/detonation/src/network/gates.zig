@@ -5,7 +5,7 @@ const quic = @import("quic-routine");
 const wt = @import("wt-core");
 const rt = @import("rutineset");
 const storage = @import("revolution-abi").storage;
-pub const h3_gateway = @import("h3_gateway.zig");
+pub const h3_gateway = @import("http/h3_gateway.zig");
 
 pub const port: u16 = 4434;
 pub const alpn = [_][]const u8{ "solenopsys-rpc/1", h3_gateway.alpn_h3 };

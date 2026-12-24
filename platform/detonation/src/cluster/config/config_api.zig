@@ -1,6 +1,6 @@
 //! Path-based NRPC access to the replicated settings tree.
 const std = @import("std");
-const kv = @import("replicated_kv.zig");
+const kv = @import("../replicated_kv.zig");
 const tree = kv.config;
 
 const Pending = struct {

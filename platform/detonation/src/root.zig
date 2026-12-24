@@ -160,14 +160,14 @@ fn reply(context: rt.Context, request: rt.Message, kind: Command, result: Result
 }
 
 pub fn run(cpu_count: u8) bool {
-    @import("scenario.zig").check(cpu_count) catch return false;
+    @import("runtime/scenario.zig").check(cpu_count) catch return false;
     return true;
 }
 
 pub fn verifyBootImages(cpu_count: u8, images: []const rt.NativeImage) !void {
-    try @import("scenario.zig").checkImages(cpu_count, images);
+    try @import("runtime/scenario.zig").checkImages(cpu_count, images);
 }
 
 test "bootstrap, deployment, external routing and local block lookup on one node" {
-    try @import("scenario.zig").check(4);
+    try @import("runtime/scenario.zig").check(4);
 }

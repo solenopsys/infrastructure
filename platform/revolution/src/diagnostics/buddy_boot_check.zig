@@ -2,7 +2,7 @@
 const std = @import("std");
 const ipc = @import("ipc_abi");
 const rt = @import("rutineset");
-const Service = @import("buddy_service.zig").Service;
+const Service = @import("../buddy_service.zig").Service;
 
 const client = 0xfffc;
 const block_id = 0xfffb;

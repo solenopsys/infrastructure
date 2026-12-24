@@ -220,8 +220,8 @@ pub fn build(b: *std.Build) void {
     });
     hal_module.addImport("mmu", qemu_mmu_module);
     if (baremetal_arch == .aarch64) {
-        const stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)") orelse 512;
-        if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
+        const stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256, 512 or 1024 KiB)") orelse 512;
+        if (stack_kib != 256 and stack_kib != 512 and stack_kib != 1024) @panic("qemu-boot-stack-kib must be 256, 512 or 1024");
         const stack_options = b.addOptions();
         stack_options.addOption(u32, "bytes", stack_kib * 1024);
         hal_module.addOptions("boot_stack_options", stack_options);

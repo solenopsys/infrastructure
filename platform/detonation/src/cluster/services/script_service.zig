@@ -1,6 +1,6 @@
 //! One IPC block per active stream. Only the bytecode knows the service API.
 const std = @import("std");
-const kv = @import("replicated_kv.zig");
+const kv = @import("../replicated_kv.zig");
 const rt = @import("rutineset");
 const vm_mod = @import("service_vm.zig");
 const data = @import("service_data.zig");

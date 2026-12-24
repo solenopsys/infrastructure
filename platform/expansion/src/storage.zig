@@ -1,4 +1,5 @@
 const std = @import("std");
+const db = @import("behemoth");
 const sec = @import("rutineset").security;
 const t = @import("types.zig");
 
@@ -38,13 +39,100 @@ pub const BlockSource = struct {
 /// Global BuddyBlocks directory, ownership, reputation feedback, and cascade replication planner.
 pub const BlockDirectory = struct {
     allocator: std.mem.Allocator,
+    public_replicas: ?db.IndexedTable = null,
+    owned_store: ?*db.Store = null,
     blocks: std.AutoHashMapUnmanaged(t.BlockHash, BlockRecord) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) BlockDirectory {
         return .{ .allocator = allocator };
     }
 
+    /// Use an external Behemoth volume and optionally recover a published snapshot.
+    /// The caller owns the store and publishes the new snapshot after flushing.
+    pub fn open(allocator: std.mem.Allocator, store: *db.Store, snapshot: ?db.Hash) !BlockDirectory {
+        var self = init(allocator);
+        errdefer self.deinit();
+        if (snapshot) |head| {
+            const table = try db.IndexedTable.open(store, head);
+            _ = try table.scan(.{ .select = &.{ 1, 2, 3, 4, 5, 6 } }, &self, restore);
+            self.public_replicas = table;
+        } else self.public_replicas = try createTable(store);
+        return self;
+    }
+
+    fn createTable(store: *db.Store) !db.IndexedTable {
+        return db.IndexedTable.create(store, .{
+            .table = .{ .partition_width = 512 },
+            .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
+            .indexes = &.{.{ .definition = .{ .name = "by_cluster", .columns = &.{ .{ .field = 2 }, .{ .field = 1 } } } }},
+        }, &.{
+            .{ .id = 1, .name = "block_hash", .kind = .bytes },
+            .{ .id = 2, .name = "cluster_id", .kind = .uint },
+            .{ .id = 3, .name = "size_bytes", .kind = .uint },
+            .{ .id = 4, .name = "owner", .kind = .uint },
+            .{ .id = 5, .name = "origin_region", .kind = .uint },
+            .{ .id = 6, .name = "min_replicas", .kind = .uint },
+        });
+    }
+
+    fn restore(ctx: ?*anyopaque, _: db.Table.Route, _: u64, row: []const db.Value) db.Error!bool {
+        const self: *BlockDirectory = @ptrCast(@alignCast(ctx.?));
+        if (row.len != 6 or row[0] != .bytes or row[0].bytes.len != 32) return error.BadFormat;
+        for (row[1..]) |value| if (value != .uint) return error.BadFormat;
+        const hash = row[0].bytes[0..32].*;
+        const region = std.math.cast(u16, row[4].uint) orelse return error.BadFormat;
+        const minimum = std.math.cast(u16, row[5].uint) orelse return error.BadFormat;
+        const entry = try self.blocks.getOrPut(self.allocator, hash);
+        if (!entry.found_existing) entry.value_ptr.* = .{
+            .hash = hash,
+            .visibility = .public_global,
+            .size_bytes = row[2].uint,
+            .owner = row[3].uint,
+            .origin_region = region,
+            .min_replicas = minimum,
+        };
+        const rec = entry.value_ptr;
+        if (rec.owner != row[3].uint or rec.size_bytes != row[2].uint or rec.origin_region != region or
+            rec.min_replicas != minimum or rec.hasReplicaOn(row[1].uint)) return error.BadFormat;
+        rec.epoch = rec.replicas.items.len + 1;
+        try rec.replicas.append(self.allocator, .{ .cluster_id = row[1].uint, .epoch = rec.epoch });
+        return true;
+    }
+
+    fn record(self: *BlockDirectory, rec: *const BlockRecord, cluster: t.ClusterId) !void {
+        if (rec.visibility != .public_global) return;
+        if (self.public_replicas == null) {
+            const store = try self.allocator.create(db.Store);
+            errdefer self.allocator.destroy(store);
+            store.* = db.Store.init(self.allocator);
+            errdefer store.deinit();
+            self.public_replicas = try createTable(store);
+            self.owned_store = store;
+        }
+        try self.public_replicas.?.putBatch(&.{.{ .values = &.{
+            .{ .bytes = &rec.hash }, .{ .uint = cluster },           .{ .uint = rec.size_bytes },
+            .{ .uint = rec.owner },  .{ .uint = rec.origin_region }, .{ .uint = rec.min_replicas },
+        } }});
+    }
+
+    pub fn withdrawReplica(self: *BlockDirectory, hash: t.BlockHash, cluster: t.ClusterId) !void {
+        const rec = self.blocks.getPtr(hash) orelse return;
+        for (rec.replicas.items, 0..) |replica, i| {
+            if (replica.cluster_id != cluster) continue;
+            if (rec.visibility == .public_global) {
+                try self.public_replicas.?.applyBatch(&.{.{ .delete = .{ .primary = &.{ .{ .bytes = &hash }, .{ .uint = cluster } } } }}, null);
+            }
+            _ = rec.replicas.swapRemove(i);
+            rec.epoch += 1;
+            return;
+        }
+    }
+
     pub fn deinit(self: *BlockDirectory) void {
+        if (self.owned_store) |store| {
+            store.deinit();
+            self.allocator.destroy(store);
+        }
         var it = self.blocks.valueIterator();
         while (it.next()) |rec| rec.deinit(self.allocator);
         self.blocks.deinit(self.allocator);
@@ -75,7 +163,9 @@ pub const BlockDirectory = struct {
             .cluster_id = initial_cluster,
             .epoch = 1,
         });
-        try self.blocks.put(self.allocator, hash, rec);
+        try self.blocks.ensureUnusedCapacity(self.allocator, 1);
+        try self.record(&rec, initial_cluster);
+        self.blocks.putAssumeCapacity(hash, rec);
     }
 
     /// Check the received ciphertext before acknowledging a replica.
@@ -89,8 +179,10 @@ pub const BlockDirectory = struct {
     pub fn confirmReplica(self: *BlockDirectory, hash: t.BlockHash, cluster_id: t.ClusterId) !void {
         const rec = self.blocks.getPtr(hash) orelse return error.BlockNotFound;
         if (rec.hasReplicaOn(cluster_id)) return;
+        try rec.replicas.ensureUnusedCapacity(self.allocator, 1);
+        try self.record(rec, cluster_id);
         rec.epoch += 1;
-        try rec.replicas.append(self.allocator, .{
+        rec.replicas.appendAssumeCapacity(.{
             .cluster_id = cluster_id,
             .epoch = rec.epoch,
         });

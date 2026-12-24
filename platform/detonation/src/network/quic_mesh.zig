@@ -6,13 +6,17 @@ const net = @import("net_abi");
 const ipc = @import("ipc_abi");
 const quic = @import("quic-routine");
 const wt = @import("wt-core");
-const hw_http = @import("hw_http_state.zig");
+const hw_http = @import("http/hw_http_state.zig");
 const tcp = @import("tcp-service");
 const gates = @import("gates.zig");
-const http_app = @import("http_app.zig");
-const http1_gateway = @import("http1_gateway.zig");
+const http_app = @import("http/http_app.zig");
+const http1_gateway = @import("http/http1_gateway.zig");
 const GuestHeap = @import("guest-heap").GuestHeap;
 const cluster = @import("cluster-guest");
+const certificates = @import("certificates.zig");
+var issuance = certificates.Workflow{};
+const ingress = @import("ingress.zig");
+var external_calls = ingress.Ingress{};
 const contour = @import("membrane-contour");
 const storage = @import("revolution-abi").storage;
 const SectorDevice = storage.SectorDevice;
@@ -57,7 +61,8 @@ var contour_reported = false;
 var contour_user: contour.UserNode = undefined;
 var contour_gate: contour.GateNode = undefined;
 var contour_exp: contour.ExpansionNode = undefined;
-var contour_rx: [net.mesh_nodes][contour.max_frame_size]u8 = undefined;
+// A single stream read can contain worker, certificate and HTTP replies.
+var contour_rx: [net.mesh_nodes][3 * contour.max_frame_size]u8 = undefined;
 var contour_rx_len: [net.mesh_nodes]usize = @splat(0);
 var contour_tx_buf: [contour.max_frame_size]u8 = undefined;
 var contour_gate_to_exp_buf: [contour.max_frame_size]u8 = undefined;
@@ -403,7 +408,7 @@ const Peer = struct {
                 contour_gate_to_user_len = 0;
             }
             while (contour.decodeFrame(contour_rx[idx][0..contour_rx_len[idx]]) catch return error.InvalidConfiguration) |dec| {
-                const action = contour_gate.onUserFrame(dec, &contour_tx_buf) catch return error.InvalidConfiguration;
+                const action = contour_gate.onUserFrame(dec, &contour_tx_buf, @intCast(@divTrunc(wt_monotonic_ns(), std.time.ns_per_ms))) catch return error.InvalidConfiguration;
                 switch (action) {
                     .reply_to_user => |n| stream.send.writeData(contour_tx_buf[0..n]) catch return error.Unsupported,
                     .forward_to_expansion => |n| {
@@ -416,7 +421,7 @@ const Peer = struct {
                 if (rem != 0) std.mem.copyForwards(u8, contour_rx[idx][0..rem], contour_rx[idx][dec.consumed..contour_rx_len[idx]]);
                 contour_rx_len[idx] = rem;
             }
-            if (!contour_reported and contour_gate.denied_auth == 1 and contour_gate.cache_hits == 1 and contour_gate.citadel_forwards == 3) {
+            if (!contour_reported and contour_gate.denied_auth == 1 and contour_gate.cache_hits == 1 and contour_gate.citadel_forwards == 4) {
                 contour_reported = true;
                 std.log.warn("[membrane] GATE PASS denied_auth={d} cache_hits={d} citadel_forwards={d}", .{
                     contour_gate.denied_auth, contour_gate.cache_hits, contour_gate.citadel_forwards,
@@ -427,9 +432,23 @@ const Peer = struct {
                 stream.send.writeData(contour_gate_to_exp_buf[0..contour_gate_to_exp_len]) catch return error.Unsupported;
                 contour_gate_to_exp_len = 0;
             }
+            if (issuance.outbound(nowMillis())) |request| {
+                stream.send.writeData(request) catch return error.Unsupported;
+            }
+            if (external_calls.queued != 0) {
+                stream.send.writeData(external_calls.outbound[0..external_calls.queued]) catch return error.Unsupported;
+                external_calls.queued = 0;
+            }
             while (contour.decodeFrame(contour_rx[idx][0..contour_rx_len[idx]]) catch return error.InvalidConfiguration) |dec| {
-                const n = contour_gate.onExpansionReply(dec, &contour_gate_to_user_buf) catch return error.InvalidConfiguration;
-                contour_gate_to_user_len = n;
+                if (dec.frame.req_id & ingress.external != 0) {
+                    external_calls.receive(dec);
+                } else if (dec.frame.req_id & certificates.request_bit != 0) {
+                    issuance.receive(dec);
+                    if (issuance.phase == .failed)
+                        std.log.err("Gate certificate backend rejected request {d}: {s}", .{ dec.frame.req_id, @tagName(dec.frame.status) });
+                } else {
+                    contour_gate_to_user_len = contour_gate.onExpansionReply(dec, &contour_gate_to_user_buf) catch return error.InvalidConfiguration;
+                }
                 const rem = contour_rx_len[idx] - dec.consumed;
                 if (rem != 0) std.mem.copyForwards(u8, contour_rx[idx][0..rem], contour_rx[idx][dec.consumed..contour_rx_len[idx]]);
                 contour_rx_len[idx] = rem;
@@ -543,6 +562,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         (net.meshNode(bus.local_mac) orelse 1)
     else
         (net.meshNode(bus.local_mac) orelse return error.InvalidGuestAddress);
+    if (contour_mode and local == 2) gate_enabled = true;
     if (local > member_count) return error.InvalidGuestAddress;
     if (bus.ticks_per_second == 0) return error.InvalidGuestClock;
     const key = if (gate_enabled) blk: {
@@ -567,7 +587,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     started_ns = wt_monotonic_ns();
     arena = .init(&memory);
     const allocator = arena.allocator();
-    if (gate_enabled) {
+    if (cluster.enabled and gate_enabled) {
         mosaic_rpc.body = try allocator.alloc(u8, gates.max_payload);
         mosaic_rpc.output = try allocator.alloc(u8, gates.max_payload);
     }
@@ -578,7 +598,11 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         contour_gate_to_exp_len = 0;
         contour_gate_to_user_len = 0;
         if (local == 1) contour_user = contour.UserNode.init();
-        if (local == 2) contour_gate = try contour.GateNode.init(allocator);
+        if (local == 2) {
+            contour_gate = try contour.GateNode.init(allocator);
+            const request = @import("gate_options").certificate_request;
+            if (request.len != 0) try issuance.begin(request);
+        }
         if (local == 3) contour_exp = contour.ExpansionNode.init(allocator);
     }
 
@@ -632,7 +656,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         sets[2] = .{ .id = ptah_endpoint, .routines = &.{.{ .endpoint = ptah_endpoint, .handle = cluster.handlePtah, .manages_sets = true }}, .autostart = true };
         sets[3] = .{ .id = mosaic_endpoint, .routines = &mosaic_routines, .autostart = true };
     }
-    if (cluster.enabled and gate_enabled) {
+    if (gate_enabled) {
         const server = try allocator.create(quic.ConnectionManager);
         var retry_key: [16]u8 = undefined;
         var reset_key: [16]u8 = undefined;
@@ -641,7 +665,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         server.* = .init(allocator, .{
             .cert_chain_der = certificate.?.cert_chain_der,
             .private_key_bytes = certificate.?.private_key_bytes,
-            .alpn = &gates.alpn,
+            .alpn = if (contour_mode) &.{gates.h3_gateway.alpn_h3} else &gates.alpn,
         }, .{
             .disable_pmtud = true,
             .max_idle_timeout = gates.quic_idle_timeout_ms,
@@ -654,6 +678,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         server.max_connections = gates.quic_max_connections;
         http_engine = .{
             .callbacks = .{
+                .ingress = if (contour_mode) ingressRequest else null,
                 .read_setting = h3ReadSetting,
                 .mosaic = gatewayMosaic,
                 .script = gatewayScripts,
@@ -685,7 +710,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         ext_local_ip = ip(local);
         http1 = .{ .engine = &http_engine };
         gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate };
-        sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
+        if (cluster.enabled) sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
     }
     const count = if (cluster.enabled and !gate_enabled) sets.len - 1 else sets.len;
     const user_data: *anyopaque = if (http_enabled) &http_state else network;
@@ -766,7 +791,7 @@ pub fn tick() !bool {
         }
     } else {
         rx_count = receiveDatagrams(context);
-        if (cluster.enabled and gate_enabled) {
+        if (gate_enabled) {
             ipc.dispatch(&bus.router, ipc.queue_capacity);
             _ = tcp.poll(bus);
             http1.poll(bus);
@@ -800,6 +825,12 @@ pub fn tick() !bool {
     }
     if (poll and http_enabled) try schedule(context, hw_http.endpoint, hw_http.tick);
     if (gate_enabled) {
+        if (contour_mode and poll) {
+            const previous = issuance.phase;
+            issuance.tick(nowMillis()) catch |err| std.log.err("Gate certificate workflow: {s}", .{@errorName(err)});
+            if (issuance.phase != previous and (issuance.phase == .issued or issuance.phase == .failed))
+                std.log.warn("Gate certificate workflow {s}", .{@tagName(issuance.phase)});
+        }
         if (poll) {
             const server = gate.protocol.role.server;
             for (server.entries.items) |entry| _ = server.tickEntry(entry);
@@ -828,7 +859,7 @@ fn receiveDatagrams(context: rt.Context) usize {
         const frame = bus.rx.pop() orelse break;
         const datagram = parseFrame(frame) orelse {
             // Preserve non-mesh/non-gate frames (ARP, TCP) for tcp_stack.
-            if (cluster.enabled and gate_enabled) {
+            if (gate_enabled) {
                 var copy: [net.max_frame_size]u8 = undefined;
                 const flen = @min(frame.len, copy.len);
                 @memcpy(copy[0..flen], frame[0..flen]);
@@ -981,6 +1012,7 @@ fn parseFrame(frame: []const u8) ?struct { source: u8, src_port: u16, bytes: []c
     if (udp_len < 8 or udp_len > max_datagram + 8 or ip_len != udp_len + 20 or
         @as(usize, ip_len) + 14 > frame.len) return null;
     if (gate_enabled and dst_port == gates.port and src_port != 0) {
+        if (contour_mode and !std.mem.eql(u8, frame[30..34], &ip(local))) return null;
         return .{ .source = management_peer, .src_port = src_port, .bytes = frame[header_len..][0 .. udp_len - 8] };
     }
     if (!std.mem.eql(u8, frame[30..34], &ip(local))) return null;
@@ -1023,11 +1055,26 @@ fn sendFramePort(remote: u8, dst_port: u16, data: []const u8) void {
     _ = bus.tx.push(frame[0 .. header_len + data.len]);
 }
 
+fn nowMillis() u64 {
+    return @intCast(@divTrunc(wt_monotonic_ns(), std.time.ns_per_ms));
+}
+
+fn ingressRequest(id: u64, owner: http_app.OwnerTag, request: http_app.Request) ?http_app.Result {
+    if (owner == .http1) {
+        if (!std.mem.eql(u8, request.method, "GET")) return .{ .status = 405 };
+        const value = issuance.lookup(request.target) orelse return .{ .status = 404 };
+        return .{ .status = 200, .body = value, .content_type = "text/plain" };
+    }
+    return external_calls.poll(id, request, wt_monotonic_ns());
+}
+
 fn gatewayPtah(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (comptime !cluster.enabled) return "unavailable";
     return cluster.jobRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
 fn gatewayConfig(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (comptime !cluster.enabled) return "unavailable";
     return cluster.configRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
@@ -1085,6 +1132,7 @@ fn gateHandler(ctx: rt.Context, m: rt.Message) rt.Error!void {
     try gates.Gateway.handle(ctx, m);
 }
 fn gatewayScripts(id: u64, service: []const u8, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (comptime !cluster.enabled) return "unavailable";
     return cluster.script.request(gateContext(), id, service, method, body, writer);
 }
 fn h3ReadSetting(pointer: []const u8, writer: *std.Io.Writer) anyerror!bool {

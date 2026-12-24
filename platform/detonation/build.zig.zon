@@ -10,5 +10,5 @@
         .vsr_core = .{ .path = "../../rutines/vsr-core", .lazy = true },
         .behemoth = .{ .path = "../behemoth", .lazy = true },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "services", "tools", "README.md" },
 }

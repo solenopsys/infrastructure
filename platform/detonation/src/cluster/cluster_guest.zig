@@ -2,12 +2,12 @@
 const std = @import("std");
 const core = @import("vsr-core");
 const kv = @import("replicated_kv.zig");
-const Configuration = @import("config_api.zig").Controller;
+const Configuration = @import("config/config_api.zig").Controller;
 const Mosaic = @import("mosaic_controller.zig").Controller;
-const hw = @import("hw.zig");
+const hw = @import("artifacts/hw.zig");
 const GuestHeap = @import("guest-heap").GuestHeap;
-const monitor = @import("monitor.zig");
-const ptah = @import("ptah.zig");
+const monitor = @import("control/monitor.zig");
+const ptah = @import("control/ptah.zig");
 const rt = @import("rutineset");
 const storage = @import("revolution-abi").storage;
 const SectorDevice = storage.SectorDevice;
@@ -614,7 +614,7 @@ pub fn readHw(bytes: *@import("block-store").Block) !usize {
     return hw.read(mosaic.store, bytes);
 }
 
-const jobs = @import("jobs.zig");
+const jobs = @import("control/jobs.zig");
 const hs = rt.hash_set;
 var worker: jobs.Worker = .{};
 const Assignment = struct { peer: u8, id: u64, task: jobs.Task, retry: u64 = 0, remaining: u8 = 64 };
@@ -754,7 +754,7 @@ pub fn jobRequest(id: u64, method: []const u8, body: []const u8, now: u64, write
     return "";
 }
 
-pub const script_service = @import("script_service.zig");
+pub const script_service = @import("services/script_service.zig");
 pub var script: script_service.Service = .{ .state = &state, .submit = submitScript, .clock = &clock_ns, .epoch = &wall_ns };
 
 pub fn installScripts(ctx: rt.Context) !void {

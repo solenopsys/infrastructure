@@ -4,6 +4,7 @@
     .fingerprint = 0xf0695b727345943f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .behemoth = .{ .path = "../behemoth" },
         .revolution = .{
             .path = "../revolution",
         },

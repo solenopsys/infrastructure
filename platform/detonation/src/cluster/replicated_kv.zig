@@ -4,9 +4,9 @@ const vsr = @import("vsr");
 const db = @import("behemoth");
 
 pub const security = @import("security.zig");
-pub const config = @import("config_graph.zig");
+pub const config = @import("config/config_graph.zig");
 const block_store = @import("block-store");
-const documents = @import("service_data.zig");
+const documents = @import("services/service_data.zig");
 pub const catalog_key = "\x00behemoth/catalog/v1";
 pub const mosaic_key_prefix = "mosaic/";
 

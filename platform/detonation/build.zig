@@ -6,26 +6,23 @@ pub fn build(b: *std.Build) void {
     const kvm_x86 = b.option(bool, "kvm-x86", "Build Detonation guest for x86_64 KVM microvm") orelse false;
     const device_config = b.option([]const u8, "device-config", "Revolution guest device discovery config file") orelse "platforms/qemu_x86_64.zig";
     const hardware_crypto = b.option(bool, "hardware-crypto", "Use CPU AES and SHA extensions") orelse true;
+    const pin = b.option([]const u8, "cluster-pin", "Hex cluster identity followed by Ed25519 public key");
+    const with_kv = b.option(bool, "vsr-kv", "Build the VSR and Behemoth integration") orelse false;
+    const mesh_enabled = b.option(bool, "quic-mesh", "Include the three-guest QUIC scenario") orelse false;
+    // The QUIC receive path and nested TLS handshake share the boot CPU stack.
+    const default_stack_kib: u32 = if (mesh_enabled or with_kv) 1024 else 512;
+    const boot_stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256, 512 or 1024 KiB)") orelse default_stack_kib;
     const revolution = if (kvm_x86)
         b.dependency("revolution", .{ .@"baremetal-arch" = .x86_64, .@"hardware-crypto" = hardware_crypto, .@"device-config" = device_config })
     else
-        b.dependency("revolution", .{ .@"hardware-crypto" = hardware_crypto });
-    const boot_stack_kib = b.option(u32, "qemu-boot-stack-kib", "AArch64 boot CPU stack size for QEMU (256 or 512 KiB)");
-    if (boot_stack_kib) |stack_kib| {
-        if (stack_kib != 256 and stack_kib != 512) @panic("qemu-boot-stack-kib must be 256 or 512");
-        const stack_options = b.addOptions();
-        stack_options.addOption(u32, "bytes", stack_kib * 1024);
-        revolution.module("qemu_kernel").import_table.get("hal").?.addOptions("boot_stack_options", stack_options);
-    }
+        b.dependency("revolution", .{ .@"hardware-crypto" = hardware_crypto, .@"qemu-boot-stack-kib" = boot_stack_kib });
     const shared = revolution.module("revolution-abi");
-    const pin = b.option([]const u8, "cluster-pin", "Hex cluster identity followed by Ed25519 public key");
-    const with_kv = b.option(bool, "vsr-kv", "Build the VSR and Behemoth integration") orelse false;
     if (pin != null and !with_kv) @panic("cluster-pin requires -Dvsr-kv=true");
     if (with_kv) {
         const vsr_core = b.lazyDependency("vsr_core", .{ .target = target, .optimize = optimize }) orelse return;
         const behemoth = b.lazyDependency("behemoth", .{ .target = target, .optimize = optimize }) orelse return;
         const kv_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/replicated_kv_test.zig"),
+            .root_source_file = b.path("src/cluster/replicated_kv_test.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -41,7 +38,7 @@ pub fn build(b: *std.Build) void {
         kv_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
         const core_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("src/vsr_core_kv_test.zig"),
+            .root_source_file = b.path("src/cluster/vsr_core_kv_test.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -70,7 +67,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "rutineset", .module = runtime }},
     }) });
-    tests.root_module.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }));
+    tests.root_module.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/network/no_quic_mesh.zig") }));
     const test_step = b.step("test", "Test the local Detonation services");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -90,13 +87,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "rutineset", .module = runtime },
-            .{ .name = "quic-test", .module = b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }) },
+            .{ .name = "quic-test", .module = b.createModule(.{ .root_source_file = b.path("src/network/no_quic_mesh.zig") }) },
             .{ .name = "behemoth-rutines", .module = bh },
             .{ .name = "behemoth", .module = engine.module("behemoth") },
         },
     });
     const uplink_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/membrane_uplink.zig"),
+        .root_source_file = b.path("src/membrane/membrane_uplink.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -111,6 +108,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "rutineset", .module = runtime }},
     });
+    host_expansion.addImport("behemoth", engine.module("behemoth"));
     const host_membrane = b.createModule(.{
         .root_source_file = b.path("../membrane/src/root.zig"),
         .target = target,
@@ -121,8 +119,20 @@ pub fn build(b: *std.Build) void {
             .{ .name = "expansion", .module = host_expansion },
         },
     });
+    // The workflow uses the JavaScript-compatible TypeScript subset accepted by zRun.
+    const compiler = b.addExecutable(.{
+        .name = "zrun-compile",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("../../libs/zRun/src/compile_main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const compile_certificates = b.addRunArtifact(compiler);
+    compile_certificates.addFileArg(b.path("services/certificates.ts"));
+    const certificate_code = compile_certificates.captureStdOut(.{});
     const contour_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/membrane_contour.zig"),
+        .root_source_file = b.path("src/membrane/membrane_contour.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -133,8 +143,18 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(contour_tests).step);
 
+    const certificate_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/network/certificates.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    certificate_tests.root_module.addImport("membrane-contour", contour_tests.root_module);
+    certificate_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+    certificate_tests.root_module.addAnonymousImport("certificates.zbc", .{ .root_source_file = certificate_code });
+    test_step.dependOn(&b.addRunArtifact(certificate_tests).step);
+
     const lz4_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/lz4_routine.zig"),
+        .root_source_file = b.path("src/network/http/lz4_routine.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "rutineset", .module = runtime }},
@@ -149,7 +169,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(eth_bridge_tests).step);
 
     const http_app_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/http_app.zig"),
+        .root_source_file = b.path("src/network/http/http_app.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -160,7 +180,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(http_app_tests).step);
 
     const guest_heap_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/guest_heap.zig"),
+        .root_source_file = b.path("src/runtime/guest_heap.zig"),
         .target = target,
         .optimize = optimize,
     }) });
@@ -180,7 +200,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "rutineset", .module = runtime },
         } });
         const probe = b.addExecutable(.{ .name = "behemoth-probe", .root_module = b.createModule(.{
-            .root_source_file = b.path("src/behemoth_guest.zig"),
+            .root_source_file = b.path("src/behemoth/behemoth_guest.zig"),
             .target = arm,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -200,21 +220,20 @@ pub fn build(b: *std.Build) void {
     }
 
     const jobs_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/jobs.zig"),
+        .root_source_file = b.path("src/cluster/control/jobs.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "rutineset", .module = runtime }, .{ .name = "revolution-abi", .module = shared } },
     }) });
     test_step.dependOn(&b.addRunArtifact(jobs_tests).step);
 
-    const mesh_enabled = b.option(bool, "quic-mesh", "Include the three-guest QUIC scenario") orelse false;
     if (mesh_enabled or with_kv) {
         const kernel = revolution.module("qemu_kernel");
         const options = .{ .target = kernel.resolved_target.?, .optimize = kernel.optimize.? };
         const transport = b.lazyDependency("quic_transport", options) orelse return;
         const wt = b.lazyDependency("wt", options) orelse return;
         const guest_heap_mod = b.createModule(.{
-            .root_source_file = b.path("src/guest_heap.zig"),
+            .root_source_file = b.path("src/runtime/guest_heap.zig"),
             .target = options.target,
             .optimize = options.optimize,
         });
@@ -223,7 +242,7 @@ pub fn build(b: *std.Build) void {
             const behemoth = b.lazyDependency("behemoth", options) orelse return;
             if (!kvm_x86) addDiskBoot(b, revolution, true, boot_stack_kib == 256, false) else addDiskBoot(b, revolution, true, false, true);
             const guest = b.createModule(.{
-                .root_source_file = b.path("src/cluster_guest.zig"),
+                .root_source_file = b.path("src/cluster/cluster_guest.zig"),
                 .target = options.target,
                 .optimize = options.optimize,
                 .imports = &.{
@@ -257,7 +276,7 @@ pub fn build(b: *std.Build) void {
             guest.addOptions("trust", trust);
             guest.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
             break :blk guest;
-        } else b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") });
+        } else b.createModule(.{ .root_source_file = b.path("src/network/no_quic_mesh.zig") });
         const guest_behemoth = b.lazyDependency("behemoth", options) orelse return;
         const guest_expansion = b.createModule(.{
             .root_source_file = b.path("../expansion/src/root.zig"),
@@ -265,6 +284,7 @@ pub fn build(b: *std.Build) void {
             .optimize = options.optimize,
             .imports = &.{.{ .name = "rutineset", .module = runtime }},
         });
+        guest_expansion.addImport("behemoth", guest_behemoth.module("behemoth"));
         const guest_membrane = b.createModule(.{
             .root_source_file = b.path("../membrane/src/root.zig"),
             .target = options.target,
@@ -277,7 +297,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         const contour_mod = b.createModule(.{
-            .root_source_file = b.path("src/membrane_contour.zig"),
+            .root_source_file = b.path("src/membrane/membrane_contour.zig"),
             .target = options.target,
             .optimize = options.optimize,
             .imports = &.{
@@ -295,8 +315,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "rutineset", .module = runtime },
             },
         });
-        app.addImport("quic-test", b.createModule(.{
-            .root_source_file = b.path("src/quic_mesh.zig"),
+        const mesh_module = b.createModule(.{
+            .root_source_file = b.path("src/network/quic_mesh.zig"),
             .target = options.target,
             .optimize = options.optimize,
             .imports = &.{
@@ -312,7 +332,13 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "cluster-guest", .module = cluster },
                 .{ .name = "membrane-contour", .module = contour_mod },
             },
-        }));
+        });
+        const gate_options = b.addOptions();
+        gate_options.addOption([]const u8, "certificate_request", b.option([]const u8, "gate-certificate", "Gate ACME request JSON (public configuration only)") orelse "");
+        mesh_module.addOptions("gate_options", gate_options);
+        mesh_module.addAnonymousImport("certificates.zbc", .{ .root_source_file = certificate_code });
+        mesh_module.addImport("zrun", if (with_kv) cluster.import_table.get("zrun").? else b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+        app.addImport("quic-test", mesh_module);
         if (!with_kv) {
             const mesh = b.addSystemCommand(&.{"python3"});
             mesh.addFileArg(revolution.path("tools/qemu_mesh_test.py"));
@@ -361,7 +387,7 @@ pub fn build(b: *std.Build) void {
             b.step("qemu-node-kvm", "Run Detonation node(s) on x86_64 KVM microvm with WT + HTTP/3").dependOn(&run_kvm.step);
         }
     } else {
-        app.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }));
+        app.addImport("quic-test", b.createModule(.{ .root_source_file = b.path("src/network/no_quic_mesh.zig") }));
     }
 
     revolution.module("qemu_kernel").addImport("boot_rutines", app);
@@ -382,7 +408,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
     const kernel = revolution.module("qemu_kernel");
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "rutineset", .module = revolution.module("rutineset") },
-        .{ .name = "quic-test", .module = b.createModule(.{ .root_source_file = b.path("src/no_quic_mesh.zig") }) },
+        .{ .name = "quic-test", .module = b.createModule(.{ .root_source_file = b.path("src/network/no_quic_mesh.zig") }) },
     };
     const pack = b.addSystemCommand(&.{"python3"});
     pack.addFileArg(revolution.path("tools/make_boot_disk.py"));
@@ -409,7 +435,7 @@ fn addDiskBoot(b: *std.Build, revolution: *std.Build.Dependency, cluster: bool, 
         pack.addPrefixedFileArg("40:40:4=", worker);
         if (!aws_x86) {
             pack.addPrefixedFileArg("40:41:4=", worker);
-            const http = nativeProgram(b, revolution, kernel, "hw-http", "src/hw_http.zig", &.{
+            const http = nativeProgram(b, revolution, kernel, "hw-http", "src/network/http/hw_http.zig", &.{
                 .{ .name = "rutineset", .module = revolution.module("rutineset") },
                 .{ .name = "net_abi", .module = revolution.module("qemu_net_abi") },
                 .{ .name = "http-service", .module = revolution.module("http-service") },

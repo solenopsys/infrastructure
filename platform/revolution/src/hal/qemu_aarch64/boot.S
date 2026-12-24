@@ -58,7 +58,7 @@ setup_cpu:
     add     x1, x1, x2
     b       9f
 7:
-    add     x1, x1, #524288
+    add     x1, x1, #1048576
 9:
 
     mrs     x0, CurrentEL
@@ -348,5 +348,5 @@ idle_mask:
     .skip 4
 .align 16
 __stack_bottom:
-    .skip 1310720
+    .skip 1835008 // 1 MiB boot stack + three 256 KiB secondary stacks
 .global __stack_bottom
