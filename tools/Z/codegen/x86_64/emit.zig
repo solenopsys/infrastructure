@@ -19,6 +19,7 @@ pub fn load(w: *Writer, op: Op) !void {
     const src: Instruction.Operand = switch (op) {
         .first => .{ .reg = .rdi },
         .second => .{ .reg = .rsi },
+        .slot => |n| .{ .mem = Instruction.Memory.initSib(.qword, .{ .base = .{ .reg = .rsp }, .disp = @as(i32, n) * 8 }) },
         .literal => |n| .{ .imm = .u(n) },
         else => unreachable,
     };
@@ -34,6 +35,10 @@ pub fn combine(w: *Writer, op: Op) !void {
         .mul_wrap => .imul,
         else => unreachable,
     }, &.{ ax, cx });
+}
+
+pub fn drop(w: *Writer) !void {
+    try emit(w, .pop, &.{cx});
 }
 
 pub fn finish(w: *Writer) !void {

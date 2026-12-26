@@ -21,3 +21,15 @@ test "report missing initializer" {
     defer tree.deinit(allocator);
     try std.testing.expect(tree.errors.len > 0);
 }
+
+pub const AstGen = @import("AstGen.zig");
+pub const Zir = @import("Zir.zig");
+
+test "generate ZIR from a local AST" {
+    const allocator = std.testing.allocator;
+    var tree = try Ast.parse(allocator, @embedFile("examples/price.nz"), .{});
+    defer tree.deinit(allocator);
+    var zir = try AstGen.generate(allocator, tree);
+    defer zir.deinit(allocator);
+    try std.testing.expect(!zir.hasCompileErrors());
+}

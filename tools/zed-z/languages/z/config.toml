@@ -1,5 +1,5 @@
 name = "Z"
-grammar = "zig"
+grammar = "z"
 path_suffixes = ["nz", "sz", "cz"]
 line_comments = ["// ", "/// ", "//! "]
 autoclose_before = ";:.,=}])"

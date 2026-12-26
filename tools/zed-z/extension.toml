@@ -6,6 +6,9 @@ schema_version = 1
 authors = ["Solenopsys"]
 repository = "https://github.com/solenopsys/infrastructure"
 
-[grammars.zig]
-repository = "https://github.com/tree-sitter-grammars/tree-sitter-zig"
-commit = "6479aa13f32f701c383083d8b28360ebd682fb7d"
+languages = ["languages/z"]
+
+[grammars.z]
+repository = "https://github.com/solenopsys/infrastructure"
+rev = "0250ef54988974d31c3019e5e19560252b44a330"
+path = "tools/tree-sitter-z"

@@ -28,6 +28,13 @@ CASES = [
 ]
 
 
+BODIES = [(f"return {expr};", x, y, expected) for expr, x, y, expected in CASES] + [
+    ("const a = x +% y; return a *% a;", 4, 5, 81),
+    ("const a = x +% 1; const b = a *% y; return b -% (a +% b);", 6, 3, 2**64 - 7),
+    ("const a = 0xffffffffffffffff +% 2; return a +% y;", 0, 9, 10),
+]
+
+
 def execute(target, code, x, y):
     arch, mode, first, second, result, sp, pc, link = TARGETS[target]
     cpu = uc.Uc(arch, mode)
@@ -51,15 +58,15 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "case.nz"
         for target in TARGETS:
-            for expr, x, y, expected in CASES:
-                source.write_text(f"fn f(x: u64, y: u64) u64 {{ return {expr}; }}\n")
+            for body, x, y, expected in BODIES:
+                source.write_text(f"fn f(x: u64, y: u64) u64 {{ {body} }}\n")
                 code = subprocess.check_output(
                     ["zig-out/vm/host", "zig-out/vm/guest.elf", "--emit", target, source],
                     cwd=ROOT,
                 )
                 actual = execute(target, code, x, y)
-                assert actual == expected, (target, expr, actual, expected)
-            print(f"{target} passed {len(CASES)} cases")
+                assert actual == expected, (target, body, actual, expected)
+            print(f"{target} passed {len(BODIES)} cases")
 
 
 if __name__ == "__main__":

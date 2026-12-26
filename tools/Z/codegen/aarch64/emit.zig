@@ -14,6 +14,7 @@ pub fn push(w: *Writer) !void {
 pub fn load(w: *Writer, op: Op) !void {
     switch (op) {
         .first, .second => try put(w, .add(.x9, .xzr, .{ .register = if (op == .first) .x0 else .x1 })),
+        .slot => |n| try put(w, .ldr(.x9, .{ .unsigned_offset = .{ .base = .sp, .offset = @as(u16, n) * 16 } })),
         .literal => |n| {
             try put(w, .movz(.x9, @truncate(n), .{}));
             inline for (1..4) |i| {
@@ -33,6 +34,10 @@ pub fn combine(w: *Writer, op: Op) !void {
         .mul_wrap => .madd(.x9, .x10, .x9, .xzr),
         else => unreachable,
     });
+}
+
+pub fn drop(w: *Writer) !void {
+    try put(w, .ldr(.x10, .{ .post_index = .{ .base = .sp, .index = 16 } }));
 }
 
 pub fn finish(w: *Writer) !void {

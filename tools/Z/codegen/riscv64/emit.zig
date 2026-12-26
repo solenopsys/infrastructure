@@ -26,6 +26,7 @@ fn literal(w: *Writer, n: u64) Writer.Error!void {
 pub fn load(w: *Writer, op: Op) !void {
     switch (op) {
         .first, .second => try put(w, .addi, .t0, if (op == .first) .a0 else .a1, .{ .imm = .s(0) }),
+        .slot => |n| try put(w, .ld, .t0, .sp, .{ .imm = .u(@as(u64, n) * 16) }),
         .literal => |n| try literal(w, n),
         else => unreachable,
     }
@@ -40,6 +41,10 @@ pub fn combine(w: *Writer, op: Op) !void {
         .mul_wrap => .mul,
         else => unreachable,
     }, .t0, .t1, .{ .reg = .t0 });
+}
+
+pub fn drop(w: *Writer) !void {
+    try put(w, .addi, .sp, .sp, .{ .imm = .s(16) });
 }
 
 pub fn finish(w: *Writer) !void {
