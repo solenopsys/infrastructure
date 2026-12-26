@@ -16,18 +16,20 @@ zig build test
 
 ## Public replica inventory
 
-The orchestrator's `BlockDirectory` records each public placement in a Behemoth
-`IndexedTable`. The primary key is the full 32-byte block hash plus the 64-bit
-cluster ID. The `by_cluster` index reverses the order. A cluster is the scheduling
-unit and may contain multiple physical machines. Rows also retain the block size,
-owner, origin region and minimum replica count.
+The orchestrator's `BlockDirectory` persists placement and statistics in a
+Behemoth `KV` tree. Binary keys use prefixes for block metadata, hash and
+cluster replicas, the reverse cluster-to-hash index, and per-region demand.
+Replica values retain confirmed and failed serve counters. Metadata includes
+visibility, size, owner, origin region, minimum replica count and epoch.
 
 `registerBlock` records the initial placement. `confirmReplica` is idempotent,
-`confirmPage` checks the page before confirmation, and `withdrawReplica` removes
+`confirmPage` checks a page before confirmation, and `withdrawReplica` removes
 one placement. A missing heartbeat affects donor selection independently of
-physical placement. Private and regional records stay outside the public table.
-The inventory describes reported locations. Use `locateSources` to select live
-donors and verify content against its hash.
+physical placement. The reverse index includes only public blocks. Use
+`locateSources` to select live donors and verify content against its hash.
+
+`open` imports snapshots from the previous public-replica table. Publish the new
+KV snapshot after a successful import so subsequent restarts use the tree.
 
 `BlockDirectory.init` uses an in-memory store. For recovery, use
 `BlockDirectory.open(allocator, store, null)` with a backed Behemoth store,

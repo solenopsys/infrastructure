@@ -481,18 +481,24 @@ pub const ExpansionNode = struct {
                 const sources = std.mem.eql(u8, name, "inventory.sources");
                 const blocks = std.mem.eql(u8, name, "inventory.blocks");
                 const len = if (sources or blocks) blk: {
+                    if (sources) {
+                        if (dir.blocks.getPtr(f.hash)) |record| {
+                            if (record.visibility != .public_global) return encodeFrame(bad, &.{}, out);
+                        }
+                    }
                     if (body.len != 0 and body.len != 4) return encodeFrame(bad, &.{}, out);
                     const offset = if (body.len == 4) std.mem.readInt(u32, body[0..4], .little) else 0;
                     var list = Inventory{ .bytes = result };
-                    if (dir.public_replicas) |table| {
-                        const filter: behemoth.IndexedTable.Predicate = if (sources)
-                            .{ .field = 1, .op = .eq, .value = .{ .bytes = &f.hash } }
-                        else
-                            .{ .field = 2, .op = .eq, .value = .{ .uint = f.cluster_id } };
-                        _ = try table.scan(.{
-                            .where = &.{filter},
-                            .select = if (sources) &.{2} else &.{1},
-                            .order_by = if (sources) &.{.{ .field = 2 }} else &.{.{ .field = 1 }},
+                    if (dir.public_replicas) |tree| {
+                        var key: [33]u8 = undefined;
+                        key[0] = if (sources) 1 else 2;
+                        if (sources) {
+                            @memcpy(key[1..33], &f.hash);
+                        } else {
+                            std.mem.writeInt(u64, key[1..9], f.cluster_id, .big);
+                        }
+                        _ = try tree.scan(.{
+                            .keys = .{ .prefix = key[0..if (sources) @as(usize, 33) else 9] },
                             .limit = if (sources) result.len / 8 else result.len / 32,
                             .offset = offset,
                         }, &list, Inventory.visit);
@@ -540,20 +546,16 @@ const Inventory = struct {
     bytes: []u8,
     used: usize = 0,
 
-    fn visit(ctx: ?*anyopaque, _: behemoth.Table.Route, _: u64, row: []const behemoth.Value) behemoth.Error!bool {
+    fn visit(ctx: ?*anyopaque, _: behemoth.KV.Route, key: []const u8, _: []const u8) behemoth.Error!bool {
         const self: *Inventory = @ptrCast(@alignCast(ctx.?));
-        switch (row[0]) {
-            .uint => |cluster| {
-                std.mem.writeInt(u64, self.bytes[self.used..][0..8], cluster, .little);
-                self.used += 8;
-            },
-            .bytes => |hash| {
-                if (hash.len != 32) return error.BadFormat;
-                @memcpy(self.bytes[self.used..][0..32], hash);
-                self.used += 32;
-            },
-            else => return error.BadFormat,
-        }
+        if (key.len != 41) return error.BadFormat;
+        if (key[0] == 1) {
+            std.mem.writeInt(u64, self.bytes[self.used..][0..8], std.mem.readInt(u64, key[33..41], .big), .little);
+            self.used += 8;
+        } else if (key[0] == 2) {
+            @memcpy(self.bytes[self.used..][0..32], key[9..41]);
+            self.used += 32;
+        } else return error.BadFormat;
         return true;
     }
 };

@@ -122,20 +122,68 @@ test "public inventory survives reopen and tracks individual replicas only" {
     const hash: types.BlockHash = @splat(0x81);
     try dir.registerBlock(hash, 4096, 7, 3, 11, .public_global, 2);
     try dir.confirmReplica(hash, 12);
+    var nodes: std.AutoHashMapUnmanaged(types.ClusterId, types.ClusterNode) = .empty;
+    defer nodes.deinit(allocator);
+    var sources: std.ArrayList(storage.BlockSource) = .empty;
+    defer sources.deinit(allocator);
+    try dir.locateSources(hash, 3, &nodes, &sources);
+    try dir.recordServeOutcome(hash, 11, true, &nodes);
+    try dir.recordServeOutcome(hash, 11, false, &nodes);
     const snapshot = dir.public_replicas.?.snapshot;
     try dir.confirmReplica(hash, 12);
     try dir.registerBlock(@splat(1), 4096, 7, 3, 11, .private_owner, 2);
     try dir.confirmReplica(@splat(1), 12);
     try dir.registerBlock(@splat(2), 4096, 7, 3, 11, .regional_only, 1);
-    try std.testing.expectEqual(snapshot, dir.public_replicas.?.snapshot);
+    var all_records = try storage.BlockDirectory.open(allocator, &store, dir.public_replicas.?.snapshot);
+    defer all_records.deinit();
+    try std.testing.expectEqual(3, all_records.blocks.count());
+    try std.testing.expectEqual(types.VisibilityPolicy.private_owner, all_records.blocks.get(@splat(1)).?.visibility);
+    try std.testing.expectEqual(types.VisibilityPolicy.regional_only, all_records.blocks.get(@splat(2)).?.visibility);
     var restored = try storage.BlockDirectory.open(allocator, &store, snapshot);
     defer restored.deinit();
     try std.testing.expectEqual(1, restored.blocks.count());
     try std.testing.expectEqual(2, restored.blocks.get(hash).?.replicas.items.len);
+    const record = restored.blocks.get(hash).?;
+    try std.testing.expectEqual(1, record.demand_by_region.get(3).?);
+    for (record.replicas.items) |replica| {
+        if (replica.cluster_id == 11) {
+            try std.testing.expectEqual(1, replica.verified_serves);
+            try std.testing.expectEqual(1, replica.failed_serves);
+        }
+    }
     try restored.withdrawReplica(hash, 11);
     try restored.withdrawReplica(hash, 11);
     var current = try storage.BlockDirectory.open(allocator, &store, restored.public_replicas.?.snapshot);
     defer current.deinit();
     try std.testing.expect(!current.blocks.get(hash).?.hasReplicaOn(11));
     try std.testing.expect(current.blocks.get(hash).?.hasReplicaOn(12));
+}
+
+test "legacy public table is imported into the KV tree" {
+    const db = @import("behemoth");
+    const allocator = std.testing.allocator;
+    var store = db.Store.init(allocator);
+    defer store.deinit();
+    var old = try db.IndexedTable.create(&store, .{
+        .table = .{ .partition_width = 512 },
+        .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
+    }, &.{
+        .{ .id = 1, .name = "block_hash", .kind = .bytes },
+        .{ .id = 2, .name = "cluster_id", .kind = .uint },
+        .{ .id = 3, .name = "size_bytes", .kind = .uint },
+        .{ .id = 4, .name = "owner", .kind = .uint },
+        .{ .id = 5, .name = "origin_region", .kind = .uint },
+        .{ .id = 6, .name = "min_replicas", .kind = .uint },
+    });
+    const hash: types.BlockHash = @splat(42);
+    try old.putBatch(&.{
+        .{ .values = &.{ .{ .bytes = &hash }, .{ .uint = 1 }, .{ .uint = 4096 }, .{ .uint = 7 }, .{ .uint = 3 }, .{ .uint = 2 } } },
+        .{ .values = &.{ .{ .bytes = &hash }, .{ .uint = 2 }, .{ .uint = 4096 }, .{ .uint = 7 }, .{ .uint = 3 }, .{ .uint = 2 } } },
+    });
+    var migrated = try storage.BlockDirectory.open(allocator, &store, old.snapshot);
+    defer migrated.deinit();
+    try std.testing.expectEqual(2, migrated.blocks.get(hash).?.replicas.items.len);
+    var reopened = try storage.BlockDirectory.open(allocator, &store, migrated.public_replicas.?.snapshot);
+    defer reopened.deinit();
+    try std.testing.expectEqual(2, reopened.blocks.get(hash).?.replicas.items.len);
 }

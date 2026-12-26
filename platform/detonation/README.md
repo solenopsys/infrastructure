@@ -102,7 +102,7 @@ zig build test qemu-membrane-contour-test -Dquic-mesh=true
 The worker registers its endpoint and announces public blocks. Gate checks the
 test credential, cluster binding and rate limit, caches verified blocks and
 forwards directory requests and explicitly allowed service calls to Expansion.
-Expansion uses the scheduler's [public replica table](../expansion/README.md#public-replica-inventory).
+Expansion uses the scheduler's [public replica KV tree](../expansion/README.md#public-replica-inventory).
 A worker can withdraw its own copy with `withdraw_block`.
 
 An MCTR `service_call` carries an exact route name, optionally followed by a NUL

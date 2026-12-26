@@ -39,7 +39,7 @@ pub const BlockSource = struct {
 /// Global BuddyBlocks directory, ownership, reputation feedback, and cascade replication planner.
 pub const BlockDirectory = struct {
     allocator: std.mem.Allocator,
-    public_replicas: ?db.IndexedTable = null,
+    public_replicas: ?db.KV = null,
     owned_store: ?*db.Store = null,
     blocks: std.AutoHashMapUnmanaged(t.BlockHash, BlockRecord) = .empty,
 
@@ -53,75 +53,165 @@ pub const BlockDirectory = struct {
         var self = init(allocator);
         errdefer self.deinit();
         if (snapshot) |head| {
-            const table = try db.IndexedTable.open(store, head);
-            _ = try table.scan(.{ .select = &.{ 1, 2, 3, 4, 5, 6 } }, &self, restore);
-            self.public_replicas = table;
-        } else self.public_replicas = try createTable(store);
+            if (db.KV.open(store, head)) |tree| {
+                self.public_replicas = tree;
+                _ = try tree.scan(.{}, &self, restore);
+            } else |_| {
+                const legacy = try db.IndexedTable.open(store, head);
+                self.public_replicas = try db.KV.create(store, .{});
+                _ = try legacy.scan(.{ .select = &.{ 1, 2, 3, 4, 5, 6 } }, &self, restoreLegacy);
+            }
+        } else self.public_replicas = try db.KV.create(store, .{});
         return self;
     }
 
-    fn createTable(store: *db.Store) !db.IndexedTable {
-        return db.IndexedTable.create(store, .{
-            .table = .{ .partition_width = 512 },
-            .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
-            .indexes = &.{.{ .definition = .{ .name = "by_cluster", .columns = &.{ .{ .field = 2 }, .{ .field = 1 } } } }},
-        }, &.{
-            .{ .id = 1, .name = "block_hash", .kind = .bytes },
-            .{ .id = 2, .name = "cluster_id", .kind = .uint },
-            .{ .id = 3, .name = "size_bytes", .kind = .uint },
-            .{ .id = 4, .name = "owner", .kind = .uint },
-            .{ .id = 5, .name = "origin_region", .kind = .uint },
-            .{ .id = 6, .name = "min_replicas", .kind = .uint },
-        });
-    }
-
-    fn restore(ctx: ?*anyopaque, _: db.Table.Route, _: u64, row: []const db.Value) db.Error!bool {
+    // 0 + hash stores metadata, 1 + hash + cluster stores replicas,
+    // 2 + cluster + hash is the reverse index, 3 + hash + region stores demand.
+    fn restoreLegacy(ctx: ?*anyopaque, _: db.Table.Route, _: u64, row: []const db.Value) db.Error!bool {
         const self: *BlockDirectory = @ptrCast(@alignCast(ctx.?));
         if (row.len != 6 or row[0] != .bytes or row[0].bytes.len != 32) return error.BadFormat;
         for (row[1..]) |value| if (value != .uint) return error.BadFormat;
         const hash = row[0].bytes[0..32].*;
         const region = std.math.cast(u16, row[4].uint) orelse return error.BadFormat;
         const minimum = std.math.cast(u16, row[5].uint) orelse return error.BadFormat;
-        const entry = try self.blocks.getOrPut(self.allocator, hash);
-        if (!entry.found_existing) entry.value_ptr.* = .{
-            .hash = hash,
-            .visibility = .public_global,
-            .size_bytes = row[2].uint,
-            .owner = row[3].uint,
-            .origin_region = region,
-            .min_replicas = minimum,
-        };
-        const rec = entry.value_ptr;
-        if (rec.owner != row[3].uint or rec.size_bytes != row[2].uint or rec.origin_region != region or
-            rec.min_replicas != minimum or rec.hasReplicaOn(row[1].uint)) return error.BadFormat;
-        rec.epoch = rec.replicas.items.len + 1;
-        try rec.replicas.append(self.allocator, .{ .cluster_id = row[1].uint, .epoch = rec.epoch });
+        if (self.blocks.getPtr(hash)) |rec| {
+            if (rec.size_bytes != row[2].uint or rec.owner != row[3].uint or rec.origin_region != region or
+                rec.min_replicas != minimum or rec.hasReplicaOn(row[1].uint)) return error.BadFormat;
+            self.confirmReplica(hash, row[1].uint) catch return error.StorageFailure;
+        } else {
+            self.registerBlock(hash, row[2].uint, row[3].uint, region, row[1].uint, .public_global, minimum) catch return error.StorageFailure;
+        }
         return true;
     }
 
-    fn record(self: *BlockDirectory, rec: *const BlockRecord, cluster: t.ClusterId) !void {
-        if (rec.visibility != .public_global) return;
-        if (self.public_replicas == null) {
-            const store = try self.allocator.create(db.Store);
-            errdefer self.allocator.destroy(store);
-            store.* = db.Store.init(self.allocator);
-            errdefer store.deinit();
-            self.public_replicas = try createTable(store);
-            self.owned_store = store;
+    fn replicaKey(hash: t.BlockHash, cluster: u64) [41]u8 {
+        var key: [41]u8 = undefined;
+        key[0] = 1;
+        @memcpy(key[1..33], &hash);
+        std.mem.writeInt(u64, key[33..41], cluster, .big);
+        return key;
+    }
+
+    fn reverseKey(hash: t.BlockHash, cluster: u64) [41]u8 {
+        var key: [41]u8 = undefined;
+        key[0] = 2;
+        std.mem.writeInt(u64, key[1..9], cluster, .big);
+        @memcpy(key[9..41], &hash);
+        return key;
+    }
+
+    fn metadataKey(hash: t.BlockHash) [33]u8 {
+        return .{0} ++ hash;
+    }
+
+    fn demandKey(hash: t.BlockHash, region: u16) [35]u8 {
+        var key: [35]u8 = undefined;
+        key[0] = 3;
+        @memcpy(key[1..33], &hash);
+        std.mem.writeInt(u16, key[33..35], region, .big);
+        return key;
+    }
+
+    fn restore(ctx: ?*anyopaque, _: db.KV.Route, key: []const u8, value: []const u8) db.Error!bool {
+        const self: *BlockDirectory = @ptrCast(@alignCast(ctx.?));
+        if (key.len == 0) return error.BadFormat;
+        switch (key[0]) {
+            0 => {
+                if (key.len != 33 or value.len != 29) return error.BadFormat;
+                const hash = key[1..33].*;
+                const visibility = std.enums.fromInt(t.VisibilityPolicy, value[20]) orelse return error.BadFormat;
+                try self.blocks.put(self.allocator, hash, .{
+                    .hash = hash,
+                    .size_bytes = std.mem.readInt(u64, value[0..8], .big),
+                    .owner = std.mem.readInt(u64, value[8..16], .big),
+                    .origin_region = std.mem.readInt(u16, value[16..18], .big),
+                    .min_replicas = std.mem.readInt(u16, value[18..20], .big),
+                    .visibility = visibility,
+                    .epoch = std.mem.readInt(u64, value[21..29], .big),
+                });
+            },
+            1 => {
+                if (key.len != 41 or value.len != 24) return error.BadFormat;
+                const rec = self.blocks.getPtr(key[1..33].*) orelse return error.BadFormat;
+                try rec.replicas.append(self.allocator, .{
+                    .cluster_id = std.mem.readInt(u64, key[33..41], .big),
+                    .epoch = std.mem.readInt(u64, value[0..8], .big),
+                    .verified_serves = std.mem.readInt(u64, value[8..16], .big),
+                    .failed_serves = std.mem.readInt(u64, value[16..24], .big),
+                });
+            },
+            2 => if (key.len != 41 or value.len != 0) return error.BadFormat,
+            3 => {
+                if (key.len != 35 or value.len != 4) return error.BadFormat;
+                const rec = self.blocks.getPtr(key[1..33].*) orelse return error.BadFormat;
+                try rec.demand_by_region.put(self.allocator, std.mem.readInt(u16, key[33..35], .big), std.mem.readInt(u32, value[0..4], .big));
+            },
+            else => return error.BadFormat,
         }
-        try self.public_replicas.?.putBatch(&.{.{ .values = &.{
-            .{ .bytes = &rec.hash }, .{ .uint = cluster },           .{ .uint = rec.size_bytes },
-            .{ .uint = rec.owner },  .{ .uint = rec.origin_region }, .{ .uint = rec.min_replicas },
-        } }});
+        return true;
+    }
+
+    fn ensureStore(self: *BlockDirectory) !void {
+        if (self.public_replicas != null) return;
+        const store = try self.allocator.create(db.Store);
+        errdefer self.allocator.destroy(store);
+        store.* = db.Store.init(self.allocator);
+        errdefer store.deinit();
+        self.public_replicas = try db.KV.create(store, .{});
+        self.owned_store = store;
+    }
+
+    fn metadata(rec: *const BlockRecord, epoch: u64) [29]u8 {
+        var value: [29]u8 = undefined;
+        std.mem.writeInt(u64, value[0..8], rec.size_bytes, .big);
+        std.mem.writeInt(u64, value[8..16], rec.owner, .big);
+        std.mem.writeInt(u16, value[16..18], rec.origin_region, .big);
+        std.mem.writeInt(u16, value[18..20], rec.min_replicas, .big);
+        value[20] = @backingInt(rec.visibility);
+        std.mem.writeInt(u64, value[21..29], epoch, .big);
+        return value;
+    }
+
+    fn replicaValue(replica: t.ReplicaInfo) [24]u8 {
+        var value: [24]u8 = undefined;
+        std.mem.writeInt(u64, value[0..8], replica.epoch, .big);
+        std.mem.writeInt(u64, value[8..16], replica.verified_serves, .big);
+        std.mem.writeInt(u64, value[16..24], replica.failed_serves, .big);
+        return value;
+    }
+
+    fn record(self: *BlockDirectory, rec: *const BlockRecord, cluster: t.ClusterId, epoch: u64) !void {
+        try self.ensureStore();
+        const meta_key = metadataKey(rec.hash);
+        const rep_key = replicaKey(rec.hash, cluster);
+        const reverse = reverseKey(rec.hash, cluster);
+        const meta = metadata(rec, epoch);
+        const replica = replicaValue(.{ .cluster_id = cluster, .epoch = epoch });
+        if (rec.visibility == .public_global) {
+            try self.public_replicas.?.putBatch(&.{
+                .{ .key = &meta_key, .value = &meta },
+                .{ .key = &rep_key, .value = &replica },
+                .{ .key = &reverse, .value = "" },
+            });
+        } else try self.public_replicas.?.putBatch(&.{
+            .{ .key = &meta_key, .value = &meta },
+            .{ .key = &rep_key, .value = &replica },
+        });
     }
 
     pub fn withdrawReplica(self: *BlockDirectory, hash: t.BlockHash, cluster: t.ClusterId) !void {
         const rec = self.blocks.getPtr(hash) orelse return;
         for (rec.replicas.items, 0..) |replica, i| {
             if (replica.cluster_id != cluster) continue;
-            if (rec.visibility == .public_global) {
-                try self.public_replicas.?.applyBatch(&.{.{ .delete = .{ .primary = &.{ .{ .bytes = &hash }, .{ .uint = cluster } } } }}, null);
-            }
+            const rep_key = replicaKey(hash, cluster);
+            const reverse = reverseKey(hash, cluster);
+            const meta_key = metadataKey(hash);
+            const meta = metadata(rec, rec.epoch + 1);
+            try self.public_replicas.?.applyBatch(&.{
+                .{ .key = &rep_key, .value = null },
+                .{ .key = &reverse, .value = null },
+                .{ .key = &meta_key, .value = &meta },
+            });
             _ = rec.replicas.swapRemove(i);
             rec.epoch += 1;
             return;
@@ -164,7 +254,7 @@ pub const BlockDirectory = struct {
             .epoch = 1,
         });
         try self.blocks.ensureUnusedCapacity(self.allocator, 1);
-        try self.record(&rec, initial_cluster);
+        try self.record(&rec, initial_cluster, 1);
         self.blocks.putAssumeCapacity(hash, rec);
     }
 
@@ -180,7 +270,7 @@ pub const BlockDirectory = struct {
         const rec = self.blocks.getPtr(hash) orelse return error.BlockNotFound;
         if (rec.hasReplicaOn(cluster_id)) return;
         try rec.replicas.ensureUnusedCapacity(self.allocator, 1);
-        try self.record(rec, cluster_id);
+        try self.record(rec, cluster_id, rec.epoch + 1);
         rec.epoch += 1;
         rec.replicas.appendAssumeCapacity(.{
             .cluster_id = cluster_id,
@@ -199,7 +289,12 @@ pub const BlockDirectory = struct {
         const rec = self.blocks.getPtr(hash) orelse return error.BlockNotFound;
         const gop = try rec.demand_by_region.getOrPut(self.allocator, requester_region);
         if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* += 1;
+        const demand = gop.value_ptr.* +| 1;
+        const demand_key = demandKey(hash, requester_region);
+        var encoded: [4]u8 = undefined;
+        std.mem.writeInt(u32, &encoded, demand, .big);
+        try self.public_replicas.?.put(&demand_key, &encoded);
+        gop.value_ptr.* = demand;
 
         for (rec.replicas.items) |r| {
             const node = clusters.get(r.cluster_id) orelse continue;
@@ -233,11 +328,16 @@ pub const BlockDirectory = struct {
         const rec = self.blocks.getPtr(hash) orelse return error.BlockNotFound;
         for (rec.replicas.items) |*r| {
             if (r.cluster_id == cluster_id) {
+                var updated = r.*;
                 if (verified_ok) {
-                    r.verified_serves += 1;
+                    updated.verified_serves +|= 1;
                 } else {
-                    r.failed_serves += 1;
+                    updated.failed_serves +|= 1;
                 }
+                const key = replicaKey(hash, cluster_id);
+                const value = replicaValue(updated);
+                try self.public_replicas.?.put(&key, &value);
+                r.* = updated;
                 break;
             }
         }
