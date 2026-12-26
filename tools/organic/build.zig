@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    const zrun_sources = b.dependency("zrun", .{}).namedLazyPath("sources");
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const exe = b.addExecutable(.{
@@ -12,7 +13,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const zrun = b.createModule(.{
-        .root_source_file = b.path("../../libs/zRun/src/root.zig"),
+        .root_source_file = zrun_sources.path(b, "src/root.zig"),
         .target = target,
         .optimize = optimize,
     });

@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case ${1:-} in
+    vm|vm-build|emit)
+        action=$1
+        shift
+        "$here/host/linux/build.sh"
+        if [ "$action" = vm-build ]; then exit 0; fi
+        if [ "$action" = emit ]; then set -- --emit "$@"; fi
+        exec "$here/zig-out/vm/host" "$here/zig-out/vm/guest.elf" "$@"
+        ;;
+esac
+project="$here/../../libs/zRun"
+runtime=${ZRUN:-"$project/zig-out/z/zrun"}
+if [ -z "${ZRUN:-}" ] && [ ! -x "$runtime" ]; then
+    runtime="$here/.zig-cache/bootstrap/zrun"
+    zig run "$here/main.zig" -- "$runtime" bootstrap "$project"
+fi
+exec zig run "$here/main.zig" -- "$runtime" "$@"

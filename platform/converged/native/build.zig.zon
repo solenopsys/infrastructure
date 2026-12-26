@@ -4,6 +4,7 @@
     .fingerprint = 0x74d52d6d96ffa02e,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .zrun = .{ .path = "../../../libs/zRun" },
         .revolution = .{
             .path = "../../revolution",
         },

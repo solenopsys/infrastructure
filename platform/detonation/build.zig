@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    const zrun_sources = b.dependency("zrun", .{}).namedLazyPath("sources");
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const kvm_x86 = b.option(bool, "kvm-x86", "Build Detonation guest for x86_64 KVM microvm") orelse false;
@@ -35,7 +36,7 @@ pub fn build(b: *std.Build) void {
             },
         }) });
         kv_tests.root_module.addImport("rutineset", revolution.module("rutineset"));
-        kv_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+        kv_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig") }));
         b.step("test-vsr-kv", "Test VSR failover and durable Behemoth state").dependOn(&b.addRunArtifact(kv_tests).step);
         const core_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/cluster/vsr_core_kv_test.zig"),
@@ -49,7 +50,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "behemoth-revolution", .module = behemothVolume(b, behemoth, shared) },
                 .{ .name = "revolution-abi", .module = shared },
                 .{ .name = "rutineset", .module = revolution.module("rutineset") },
-                .{ .name = "zrun", .module = b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }) },
+                .{ .name = "zrun", .module = b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig") }) },
             },
         }) });
         b.step("test-vsr-core-kv", "Test VSR core against Detonation Behemoth state").dependOn(&b.addRunArtifact(core_tests).step);
@@ -123,7 +124,7 @@ pub fn build(b: *std.Build) void {
     const compiler = b.addExecutable(.{
         .name = "zrun-compile",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("../../libs/zRun/src/compile_main.zig"),
+            .root_source_file = zrun_sources.path(b, "src/compile_main.zig"),
             .target = b.graph.host,
             .optimize = .ReleaseFast,
         }),
@@ -149,7 +150,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     certificate_tests.root_module.addImport("membrane-contour", contour_tests.root_module);
-    certificate_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+    certificate_tests.root_module.addImport("zrun", b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig") }));
     certificate_tests.root_module.addAnonymousImport("certificates.zbc", .{ .root_source_file = certificate_code });
     test_step.dependOn(&b.addRunArtifact(certificate_tests).step);
 
@@ -274,7 +275,7 @@ pub fn build(b: *std.Build) void {
             trust.addOption(bool, "enabled", pin != null);
             trust.addOption([64]u8, "bytes", bytes);
             guest.addOptions("trust", trust);
-            guest.addImport("zrun", b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+            guest.addImport("zrun", b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig") }));
             break :blk guest;
         } else b.createModule(.{ .root_source_file = b.path("src/network/no_quic_mesh.zig") });
         const guest_behemoth = b.lazyDependency("behemoth", options) orelse return;
@@ -337,7 +338,7 @@ pub fn build(b: *std.Build) void {
         gate_options.addOption([]const u8, "certificate_request", b.option([]const u8, "gate-certificate", "Gate ACME request JSON (public configuration only)") orelse "");
         mesh_module.addOptions("gate_options", gate_options);
         mesh_module.addAnonymousImport("certificates.zbc", .{ .root_source_file = certificate_code });
-        mesh_module.addImport("zrun", if (with_kv) cluster.import_table.get("zrun").? else b.createModule(.{ .root_source_file = b.path("../../libs/zRun/src/root.zig") }));
+        mesh_module.addImport("zrun", if (with_kv) cluster.import_table.get("zrun").? else b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig") }));
         app.addImport("quic-test", mesh_module);
         if (!with_kv) {
             const mesh = b.addSystemCommand(&.{"python3"});

@@ -1,0 +1,3 @@
+fn price(quantity: u64, unit_price: u64) u64 {
+    return quantity *% unit_price +% 5;
+}

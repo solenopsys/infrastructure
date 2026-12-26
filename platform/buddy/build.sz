@@ -1,0 +1,7 @@
+fn build() void {
+    const src = "src/";
+    const libc = true;
+    staticLib("buddy", src ++ "root.zig", libc);
+    sharedLib("buddy_c", src ++ "c_api.zig", libc);
+    tests("buddy_tests", src ++ "store.zig", libc);
+}

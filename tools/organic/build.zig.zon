@@ -3,6 +3,7 @@
     .version = "0.1.0",
     .fingerprint = 0x2c3d72a547784092,
     .dependencies = .{
+        .zrun = .{ .path = "../../libs/zRun" },
         .quic_transport = .{ .path = "../../rutines/quic-transport" },
         .wt = .{ .path = "../../tools/wt-host" },
         .lz4 = .{
