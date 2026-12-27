@@ -308,80 +308,15 @@ pub fn resolve(options: Options) ResolveError!Config {
         break :b !import_memory;
     };
 
-    const is_dyn_lib = switch (options.output_mode) {
-        .Obj, .Exe => false,
-        .Lib => link_mode == .dynamic,
-    };
-
-    // Make a decision on whether to use LLVM backend for machine code generation.
-    // Note that using the LLVM backend does not necessarily mean using LLVM libraries.
-    // For example, Zig can emit .bc and .ll files directly, and this is still considered
-    // using "the LLVM backend".
-    const use_llvm = b: {
-        // If we have no zig code to compile, no need for LLVM.
-        if (!options.have_zcu) break :b false;
-
-        // If emitting to LLVM bitcode object format, must use LLVM backend.
-        if (options.emit_llvm_ir or options.emit_llvm_bc) {
-            if (options.use_llvm == false)
-                return error.EmittingLlvmModuleRequiresLlvmBackend;
-            if (!target_util.hasLlvmSupport(target, target.ofmt))
-                return error.LlvmLacksTargetSupport;
-
-            break :b true;
-        }
-
-        // If LLVM does not support the target, then we can't use it.
-        if (!target_util.hasLlvmSupport(target, target.ofmt)) {
-            if (options.use_llvm == true) return error.LlvmLacksTargetSupport;
-            break :b false;
-        }
-
-        // If Zig does not support the target, then we can't use it.
-        if (target_util.zigBackend(target, false) == .other) {
-            if (options.use_llvm == false) return error.ZigLacksTargetSupport;
-            break :b true;
-        }
-
-        if (options.any_sanitize_thread) {
-            // Thread sanitization instrumentation requires the LLVM backend.
-            if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
-            break :b true;
-        }
-
-        if (options.use_llvm) |x| break :b x;
-
-        // If we cannot use LLVM libraries, then our own backends will be a
-        // better default since the LLVM backend can only produce bitcode
-        // and not an object file or executable.
-        if (!use_lib_llvm and options.emit_bin) break :b false;
-
-        // Prefer LLVM for release builds.
-        if (root_optimize_mode != .debug) break :b true;
-
-        // load_dynamic_library standalone test not passing on this combination
-        // https://github.com/ziglang/zig/issues/24080
-        if (target.os.tag.isDarwin() and is_dyn_lib) break :b true;
-
-        // At this point we would prefer to use our own self-hosted backend,
-        // because the compilation speed is better than LLVM. But only do it if
-        // we are confident in the robustness of the backend.
-        break :b !target_util.selfHostedBackendIsAsRobustAsLlvm(target);
-    };
+    if (options.use_llvm == true) return error.LlvmLibraryUnavailable;
+    if (options.emit_llvm_ir or options.emit_llvm_bc) return error.EmittingLlvmModuleRequiresLlvmBackend;
+    if (options.any_sanitize_thread) return error.SanitizeThreadRequiresLlvmBackend;
+    const use_llvm = false;
     const backend = target_util.zigBackend(target, use_llvm);
-
-    if (options.emit_bin and options.have_zcu) {
-        if (!use_lib_llvm and use_llvm) {
-            // Explicit request to use LLVM to produce an object file, but without
-            // using LLVM libraries. Impossible.
-            return error.EmittingBinaryRequiresLlvmLibrary;
-        }
-
-        if (backend == .other) {
-            // There is no compiler backend available for this target.
-            return error.ZigLacksTargetSupport;
-        }
-    }
+    if (options.have_zcu) switch (backend) {
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_wasm => {},
+        else => return error.ZigLacksTargetSupport,
+    };
 
     // Make a decision on whether to use LLD or our own linker.
     const use_lld = b: {

@@ -450,8 +450,8 @@ pub const File = struct {
         export_symbol_names: []const []const u8,
         global_base: ?u64,
         build_id: std.zig.BuildId,
-        hash_style: Lld.Elf.HashStyle,
-        sort_section: ?Lld.Elf.SortSection,
+        hash_style: HashStyle,
+        sort_section: ?SortSection,
         major_subsystem_version: ?u16,
         minor_subsystem_version: ?u16,
         gc_sections: ?bool,
@@ -513,7 +513,6 @@ pub const File = struct {
         /// PDB output path
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
-        module_definition_file: ?[]const u8,
 
         pub const Entry = union(enum) {
             default,
@@ -536,13 +535,7 @@ pub const File = struct {
         emit: Path,
         options: OpenOptions,
     ) !*File {
-        if (comp.config.use_lld) {
-            dev.check(.lld_linker);
-            assert(comp.zcu == null or comp.config.use_llvm);
-            // LLD does not support incremental linking.
-            const lld: *Lld = try .createEmpty(arena, comp, emit, options);
-            return &lld.base;
-        }
+        if (comp.config.use_lld) return error.UnsupportedObjectFormat;
         switch (Tag.fromObjectFormat(comp.root_mod.resolved_target.result.ofmt, comp.config.use_new_linker)) {
             .plan9 => return error.UnsupportedObjectFormat,
             inline else => |tag| {
@@ -560,12 +553,7 @@ pub const File = struct {
         emit: Path,
         options: OpenOptions,
     ) !*File {
-        if (comp.config.use_lld) {
-            dev.check(.lld_linker);
-            assert(comp.zcu == null or comp.config.use_llvm);
-            const lld: *Lld = try .createEmpty(arena, comp, emit, options);
-            return &lld.base;
-        }
+        if (comp.config.use_lld) return error.UnsupportedObjectFormat;
         switch (Tag.fromObjectFormat(comp.root_mod.resolved_target.result.ofmt, comp.config.use_new_linker)) {
             .plan9 => return error.UnsupportedObjectFormat,
             inline else => |tag| {
@@ -1364,17 +1352,17 @@ pub const File = struct {
 
         pub fn Type(comptime tag: Tag) type {
             return switch (tag) {
-                .coff => Coff,
+                .coff => comptime unreachable,
                 .elf => Elf,
                 .elf2 => Elf2,
-                .macho => MachO,
-                .macho2 => MachO2,
-                .c => C,
+                .macho => comptime unreachable,
+                .macho2 => comptime unreachable,
+                .c => comptime unreachable,
                 .wasm => Wasm,
-                .spirv => Spirv,
-                .lld => Lld,
+                .spirv => comptime unreachable,
+                .lld => comptime unreachable,
                 .plan9 => comptime unreachable,
-                .spork8 => Spork8,
+                .spork8 => comptime unreachable,
             };
         }
 
@@ -1468,15 +1456,10 @@ pub const File = struct {
         return base.comp.zcu.?.codegenFail(nav_index, format, args);
     }
 
-    pub const Lld = @import("link/Lld.zig");
-    pub const C = @import("link/C.zig");
-    pub const Coff = @import("link/Coff.zig");
-    pub const Spork8 = @import("link/Spork8.zig");
+    pub const HashStyle = enum { sysv, gnu, both };
+    pub const SortSection = enum { name, alignment };
     pub const Elf = @import("link/Elf.zig");
     pub const Elf2 = @import("link/Elf2.zig");
-    pub const MachO = @import("link/MachO.zig");
-    pub const MachO2 = @import("link/MachO2.zig");
-    pub const Spirv = @import("link/Spirv.zig");
     pub const Wasm = @import("link/Wasm.zig");
     pub const Dwarf = @import("link/Dwarf.zig");
     pub const Dwarf2 = @import("link/Dwarf2.zig");
@@ -1559,7 +1542,6 @@ pub fn doPrelinkTask(comp: *Compilation, task: PrelinkTask) void {
                         .tbd => |tbd| diags.addParseError(tbd.path, "failed to parse tbd: {t}", .{e}),
                         .object => |obj| diags.addParseError(obj.path, "failed to parse object: {t}", .{e}),
                         .archive => |obj| diags.addParseError(obj.path, "failed to parse archive: {t}", .{e}),
-                        .res => |res| diags.addParseError(res.path, "failed to parse Windows resource: {t}", .{e}),
                     },
                 };
                 prog_node.completeOne();
@@ -2011,7 +1993,6 @@ pub const UnresolvedInput = union(enum) {
 pub const Input = union(enum) {
     object: Object,
     archive: Object,
-    res: Res,
     /// May not be a GNU ld script. Those are resolved when converting from
     /// `UnresolvedInput` to `Input` values.
     dso: Dso,
@@ -2023,11 +2004,6 @@ pub const Input = union(enum) {
         file: Io.File,
         must_link: bool,
         hidden: bool,
-    };
-
-    pub const Res = struct {
-        path: Path,
-        file: Io.File,
     };
 
     pub const Dso = struct {
@@ -2052,21 +2028,21 @@ pub const Input = union(enum) {
     pub fn path(input: Input) Path {
         return switch (input) {
             .object, .archive => |obj| obj.path,
-            inline .res, .dso, .tbd => |x| x.path,
+            inline .dso, .tbd => |x| x.path,
         };
     }
 
     pub fn pathAndFile(input: Input) struct { Path, Io.File } {
         return switch (input) {
             .object, .archive => |obj| .{ obj.path, obj.file },
-            inline .res, .dso, .tbd => |x| .{ x.path, x.file },
+            inline .dso, .tbd => |x| .{ x.path, x.file },
         };
     }
 
     pub fn taskName(input: Input) []const u8 {
         return switch (input) {
             .object, .archive => |obj| obj.path.basename(),
-            inline .res, .dso, .tbd => |x| x.path.basename(),
+            inline .dso, .tbd => |x| x.path.basename(),
         };
     }
 };
@@ -2082,12 +2058,6 @@ pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input) !void {
                 });
                 man.hash.add(obj.must_link);
                 man.hash.add(obj.hidden);
-            },
-            .res => |res| {
-                _ = try man.addInputPath(res.path, .{
-                    .handle = .{ .file = res.file },
-                    .request_handle = true,
-                });
             },
             .dso => |dso| {
                 _ = try man.addInputPath(dso.path, .{
@@ -2491,84 +2461,6 @@ fn resolveLibInput(
         return .ok;
     }
 
-    // In the case of MinGW, the main check will be .lib but we also need to
-    // look for `libfoo.a`.
-    if (target.isMinGW() and link_mode == .static and !name_query.name_done) mingw: {
-        const test_path: Path = .{
-            .root_dir = lib_directory,
-            .sub_path = try std.fmt.allocPrint(arena, "lib{s}.a", .{lib_name}),
-        };
-        try checked_paths.print(gpa, "\n  {f}", .{test_path});
-        var file = test_path.root_dir.handle.openFile(io, test_path.sub_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :mingw,
-            else => |e| fatal("unable to search for static library {qf}: {t}", .{ test_path, e }),
-        };
-        errdefer file.close(io);
-        addResolvedStaticLibInput(io, resolved_inputs, archive_dedup, .{
-            .path = test_path,
-            .file = file,
-            .must_link = name_query.query.must_link,
-            .hidden = name_query.query.hidden,
-        });
-        return .ok;
-    }
-
-    // In the case of OpenBSD, dynamic libraries are always versioned, without
-    // unversioned symlinks. OpenBSD patches LLD to select the highest-versioned
-    // shared library, and this code is intended to match that upstream behavior.
-    if (target.isOpenBSDLibC() and link_mode == .dynamic and !name_query.name_done) versioned: {
-        const prefix = try std.fmt.allocPrint(arena, "lib{s}.so.", .{lib_name});
-
-        var dir = lib_directory.handle.openDir(io, ".", .{ .iterate = true }) catch |err| switch (err) {
-            error.NotDir, error.FileNotFound => break :versioned,
-            else => |e| fatal("unable to search for shared library \"{f}.*\": {t}", .{
-                std.zig.fmtString(prefix), e,
-            }),
-        };
-        defer dir.close(io);
-
-        var best_match_major: u32 = 0;
-        var best_match_minor: u32 = 0;
-        var best_match: ?[]const u8 = null;
-
-        var iter = dir.iterate();
-        while (iter.next(io) catch |err| {
-            fatal("scanning library directory: {t}", .{err});
-        }) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
-
-            const rest = entry.name[prefix.len..];
-            var sit = std.mem.splitScalar(u8, rest, '.');
-            const major_str = sit.next() orelse continue;
-            const minor_str = sit.next() orelse continue;
-            if (sit.next() != null) continue;
-            const major = std.fmt.parseInt(u32, major_str, 10) catch continue;
-            const minor = std.fmt.parseInt(u32, minor_str, 10) catch continue;
-
-            if (major > best_match_major or (major == best_match_major and minor >= best_match_minor)) {
-                best_match_major = major;
-                best_match_minor = minor;
-                best_match = try arena.dupe(u8, entry.name);
-            }
-        }
-
-        if (best_match) |found| {
-            const test_path: Path = .{
-                .root_dir = lib_directory,
-                .sub_path = found,
-            };
-            try checked_paths.print(gpa, "\n  {f}", .{test_path});
-            switch (try resolvePathInputLib(gpa, arena, io, unresolved_inputs, resolved_inputs, ld_script_bytes, archive_dedup, target, .{
-                .path = test_path,
-                .query = name_query.query,
-            }, link_mode, color, .basename)) {
-                .no_match => {},
-                .ok => return .ok,
-            }
-        }
-    }
-
     return .no_match;
 }
 
@@ -2811,16 +2703,6 @@ fn resolvePathInput(
             } });
             return null;
         },
-        .res => {
-            var file = pq.path.root_dir.handle.openFile(io, pq.path.sub_path, .{}) catch |err|
-                fatal("failed to open windows resource {f}: {t}", .{ pq.path, err });
-            errdefer file.close(io);
-            try resolved_inputs.append(gpa, .{ .res = .{
-                .path = pq.path,
-                .file = file,
-            } });
-            return null;
-        },
         else => fatal("{f}: unrecognized file extension", .{pq.path}),
     }
 }
@@ -2998,18 +2880,17 @@ pub fn openDsoInput(io: Io, diags: *Diags, path: Path, needed: bool, weak: bool,
     } };
 }
 
-/// Returns true if and only if there is at least one input of type object,
-/// archive, or Windows resource file.
+/// Returns true if there is at least one object or archive.
 pub fn anyObjectInputs(inputs: []const Input) bool {
     return countObjectInputs(inputs) != 0;
 }
 
-/// Returns the number of inputs of type object, archive, or Windows resource file.
+/// Returns the number of objects and archives.
 pub fn countObjectInputs(inputs: []const Input) usize {
     var count: usize = 0;
     for (inputs) |input| switch (input) {
         .dso, .tbd => continue,
-        .res, .object, .archive => count += 1,
+        .object, .archive => count += 1,
     };
     return count;
 }
@@ -3018,7 +2899,7 @@ pub fn countObjectInputs(inputs: []const Input) usize {
 pub fn firstObjectInput(inputs: []const Input) ?Input.Object {
     for (inputs) |input| switch (input) {
         .object, .archive => |obj| return obj,
-        .res, .dso, .tbd => continue,
+        .dso, .tbd => continue,
     };
     return null;
 }

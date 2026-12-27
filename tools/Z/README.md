@@ -3,8 +3,8 @@
 ## Project builds
 
 Run from the repository root on x86-64 Linux with Python 3, a C compiler
-and the [Zig 0.17.1 source tree](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)
-in `rd/zig`, including `stage1/zig1.wasm`.
+and the external `lib/` directory from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz).
+Z looks in `rd/zig/lib` by default. Set `Z_LIB_DIR` to use another location.
 
 ```sh
 tools/Z/z plan platform/revolution
@@ -17,14 +17,29 @@ tools/Z/z build libs/zRun
 The first run builds a single-threaded host compiler. It reads `.nz` files
 directly. The frontend, Sema, AIR, Zcu and Compilation live in this tree.
 `codegen/` contains the x86-64, AArch64, RISC-V64 and WebAssembly backends.
-`link/` contains the ELF and WebAssembly linkers. Bootstrap still uses
-`rd/zig` for the compiler entry point, standard library and supporting tools.
-LLVM and LLD are disabled.
+`link/` contains the ELF and WebAssembly linkers. LLVM and LLD are disabled.
 Run `tools/Z/z bootstrap` after changing the compiler sources.
 
 The driver translates `build.sz` to JavaScript for zRun and writes artifacts
 to `zig-out/z/`. Append `exe`, `lib`, `routine` or `test` to select jobs. Set `ZRUN`
 to override the runtime built from `libs/zRun/src/main.nz`.
+
+## Standalone bootstrap
+
+From a copy of this directory, point Z at the library tree containing
+`std/`, `compiler_rt.zig` and `compiler/`. Keep this setting for subsequent runs.
+
+```sh
+export Z_LIB_DIR=/path/to/zig-0.17.1/lib
+./z bootstrap
+./.zig-cache/host/zc version
+```
+
+`bootstrap.c` uses the bundled `stage1/zig1.wasm` seed and C tools to
+compile `main.zig`. The `libs/` directory holds compiler build rules for
+runtime libraries for Linux and WASI. Z accepts Linux, freestanding and WASI
+targets. Project builds also use `driver.zig` and require
+`ZRUN` to point to a zRun executable when the sibling sources are absent.
 
 ## Build scripts
 

@@ -23,7 +23,6 @@ const Alignment = InternPool.Alignment;
 const dev = @import("dev.zig");
 
 pub const aarch64 = @import("codegen/aarch64.zig");
-pub const loongarch = @import("codegen/loongarch.zig");
 
 pub const Error = link.Error;
 
@@ -52,14 +51,14 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .other, .stage1 => unreachable,
         .stage2_aarch64 => aarch64,
         .stage2_arm => unreachable,
-        .stage2_c => @import("codegen/c.zig"),
-        .stage2_llvm => @import("codegen/llvm.zig"),
-        .stage2_loongarch => loongarch,
+        .stage2_c => unreachable,
+        .stage2_llvm => unreachable,
+        .stage2_loongarch => unreachable,
         .stage2_powerpc => unreachable,
         .stage2_riscv64 => @import("codegen/riscv64/CodeGen.zig"),
-        .stage2_sparc64 => @import("codegen/sparc64/CodeGen.zig"),
-        .stage2_spirv => @import("codegen/spirv/CodeGen.zig"),
-        .zsf_spork8 => @import("codegen/spork8/CodeGen.zig"),
+        .stage2_sparc64 => unreachable,
+        .stage2_spirv => unreachable,
+        .zsf_spork8 => unreachable,
         .stage2_wasm => @import("codegen/wasm/CodeGen.zig"),
         .stage2_x86, .stage2_x86_64 => @import("codegen/x86_64/CodeGen.zig"),
         _ => unreachable,
@@ -103,14 +102,14 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
 /// union of all MIR types. The active tag is known from the backend in use; see `AnyMir.tag`.
 pub const AnyMir = union {
     aarch64: if (dev.env.supports(.aarch64_backend)) @import("codegen/aarch64/Mir.zig") else noreturn,
-    loongarch: if (dev.env.supports(.loongarch_backend)) @import("codegen/loongarch/Mir.zig") else noreturn,
+    loongarch: noreturn,
     riscv64: if (dev.env.supports(.riscv64_backend)) @import("codegen/riscv64/Mir.zig") else noreturn,
-    sparc64: if (dev.env.supports(.sparc64_backend)) @import("codegen/sparc64/Mir.zig") else noreturn,
+    sparc64: noreturn,
     x86_64: if (dev.env.supports(.x86_64_backend)) @import("codegen/x86_64/Mir.zig") else noreturn,
     wasm: if (dev.env.supports(.wasm_backend)) @import("codegen/wasm/Mir.zig") else noreturn,
-    c: if (dev.env.supports(.c_backend)) @import("codegen/c.zig").Mir else noreturn,
-    spirv: if (dev.env.supports(.spirv_backend)) @import("codegen/spirv/Mir.zig") else noreturn,
-    spork8: if (dev.env.supports(.spork8_backend)) @import("codegen/spork8/Mir.zig") else noreturn,
+    c: noreturn,
+    spirv: noreturn,
+    spork8: noreturn,
 
     pub inline fn tag(comptime backend: std.lang.CompilerBackend) []const u8 {
         return switch (backend) {
@@ -1229,5 +1228,4 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
 
 test {
     _ = aarch64;
-    _ = loongarch;
 }

@@ -5,7 +5,11 @@ host="$here/.zig-cache/host"
 compiler="$host/zc"
 export ZIG_LIB_DIR="$host/lib"
 export ZIG_GLOBAL_CACHE_DIR="$host/global"
-if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.py" -nt "$compiler" ] || [ "${1:-}" = bootstrap ]; then
+Z_LIB_DIR=$(realpath -m -- "${Z_LIB_DIR:-$here/../../rd/zig/lib}")
+export Z_LIB_DIR
+if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.py" -nt "$compiler" ] ||
+    [ "$here/bootstrap.c" -nt "$compiler" ] || [ "${1:-}" = bootstrap ] ||
+    [ ! -f "$host/library-path" ] || [ "$(cat "$host/library-path")" != "$Z_LIB_DIR" ]; then
     python3 "$here/host/linux/bootstrap.py"
 fi
 case ${1:-} in
@@ -33,7 +37,11 @@ build_host_tool() {
 runtime=${ZRUN:-"$host/zrun"}
 if [ -z "${ZRUN:-}" ]; then
     src="$here/../../libs/zRun/src"
+    if [ ! -f "$src/main.nz" ]; then
+        echo "Set ZRUN to the zRun executable to run build.sz outside the repository." >&2
+        exit 1
+    fi
     build_host_tool "$runtime" "$src/main.nz" "$src"
 fi
-build_host_tool "$host/driver" "$here/main.zig" "$here"/*.zig
+build_host_tool "$host/driver" "$here/driver.zig" "$here"/*.zig
 exec "$host/driver" "$compiler" "$runtime" "$here/host/linux" "$@"

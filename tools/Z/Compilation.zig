@@ -23,24 +23,16 @@ const build_options = @import("build_options");
 const LibCInstallation = std.zig.LibCInstallation;
 const glibc = @import("libs/glibc.zig");
 const musl = @import("libs/musl.zig");
-const freebsd = @import("libs/freebsd.zig");
-const netbsd = @import("libs/netbsd.zig");
-const openbsd = @import("libs/openbsd.zig");
-const mingw = @import("libs/mingw.zig");
 const libunwind = @import("libs/libunwind.zig");
-const libcxx = @import("libs/libcxx.zig");
 const wasi_libc = @import("libs/wasi_libc.zig");
 const clangMain = @import("main.zig").clangMain;
 const Zcu = @import("Zcu.zig");
 const Sema = @import("Sema.zig");
 const InternPool = @import("InternPool.zig");
 const Cache = std.Build.Cache;
-const c_codegen = @import("codegen/c.zig");
-const libtsan = @import("libs/libtsan.zig");
 const Zir = std.zig.Zir;
 const Air = @import("Air.zig");
 const Builtin = @import("Builtin.zig");
-const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Module = @import("Module.zig");
 
@@ -84,12 +76,6 @@ zigc_strat: RtStrat,
 link_inputs: []const link.Input,
 /// Needed only for passing -F args to clang.
 framework_dirs: []const Cache.Directory,
-/// These are only for DLLs dependencies fulfilled by the `.def` files shipped
-/// with Zig. Static libraries are provided as `link.Input` values.
-windows_libs: std.array_hash_map.String(void),
-/// The number of items in `windows_libs` which we have already built. All items at or after this
-/// index will be built in `performAllTheWork`.
-windows_libs_num_done: u32,
 version: ?std.SemanticVersion,
 libc_installation: ?*const LibCInstallation,
 skip_linker_dependencies: bool,
@@ -103,11 +89,6 @@ native_system_include_paths: []const []const u8,
 force_undefined_symbols: std.array_hash_map.String(void),
 
 c_objects: std.ArrayList(*CObject) = .empty,
-win32_resources: if (dev.env.supports(.win32_resource)) std.ArrayList(*Win32Resource) else struct {
-    items: [0]*struct {},
-    pub const empty: @This() = .{ .items = .{} };
-    pub fn deinit(_: @This(), _: Allocator) void {}
-} = .empty,
 
 link_diags: link.Diags,
 link_queue: link.Queue = .empty,
@@ -127,29 +108,9 @@ queued_jobs: QueuedJobs,
 /// gets linked with the Compilation.
 c_object_work_queue: std.Deque(*CObject),
 
-/// These jobs are to invoke the RC compiler to create a compiled resource file (.res), which
-/// gets linked with the Compilation.
-win32_resource_work_queue: if (dev.env.supports(.win32_resource)) std.Deque(*Win32Resource) else struct {
-    pub const empty: @This() = .{};
-    pub fn ensureUnusedCapacity(_: @This(), _: Allocator, _: u0) error{}!void {}
-    pub fn popFront(_: @This()) ?noreturn {
-        return null;
-    }
-    pub fn deinit(_: @This(), _: Allocator) void {}
-},
-
 /// The ErrorMsg memory is owned by the `CObject`, using Compilation's general purpose allocator.
 /// This data is accessed by multiple threads and is protected by `mutex`.
 failed_c_objects: std.array_hash_map.Auto(*CObject, *CObject.Diag.Bundle) = .empty,
-
-/// The ErrorBundle memory is owned by the `Win32Resource`, using Compilation's general purpose allocator.
-/// This data is accessed by multiple threads and is protected by `mutex`.
-failed_win32_resources: if (dev.env.supports(.win32_resource)) std.array_hash_map.Auto(*Win32Resource, ErrorBundle) else struct {
-    pub fn values(_: @This()) [0]void {
-        return .{};
-    }
-    pub fn deinit(_: @This(), _: Allocator) void {}
-} = .{},
 
 /// Miscellaneous things that can fail.
 misc_failures: std.array_hash_map.Auto(MiscTask, MiscError) = .empty,
@@ -180,7 +141,6 @@ alloc_failure_occurred: bool = false,
 last_update_was_cache_hit: bool = false,
 
 c_source_files: []const CSourceFile,
-rc_source_files: []const RcSourceFile,
 global_cc_argv: []const []const u8,
 cache_parent: *Cache,
 /// Populated when a sub-Compilation is created during the `update` of its parent.
@@ -192,21 +152,10 @@ self_exe_path: ?[]const u8,
 dirs: std.zig.Directories,
 libc_include_dir_list: []const []const u8,
 libc_framework_dir_list: []const []const u8,
-rc_includes: std.zig.RcIncludes,
-mingw_unicode_entry_point: bool,
 
-/// Populated when we build the libc++ static library. A Job to build this is placed in the queue
-/// and resolved before calling linker.flush().
-libcxx_static_lib: ?CrtFile = null,
-/// Populated when we build the libc++abi static library. A Job to build this is placed in the queue
-/// and resolved before calling linker.flush().
-libcxxabi_static_lib: ?CrtFile = null,
 /// Populated when we build the libunwind static library. A Job to build this is placed in the queue
 /// and resolved before calling linker.flush().
 libunwind_static_lib: ?CrtFile = null,
-/// Populated when we build the TSAN library. A Job to build this is placed in the queue
-/// and resolved before calling linker.flush().
-tsan_lib: ?CrtFile = null,
 /// Populated when we build the UBSAN library. A Job to build this is placed in the queue
 /// and resolved before calling linker.flush().
 ubsan_rt_lib: ?CrtFile = null,
@@ -228,9 +177,6 @@ compiler_rt_obj: ?CrtFile = null,
 fuzzer_lib: ?CrtFile = null,
 
 glibc_so_files: ?glibc.BuiltSharedObjects = null,
-freebsd_so_files: ?freebsd.BuiltSharedObjects = null,
-netbsd_so_files: ?netbsd.BuiltSharedObjects = null,
-openbsd_so_files: ?openbsd.BuiltSharedObjects = null,
 
 /// For example `Scrt1.o` and `libc_nonshared.a`. These are populated after building libc from source,
 /// The set of needed CRT (C runtime) files differs depending on the target and compilation settings.
@@ -266,10 +212,6 @@ emit_bin: ?[]const u8,
 /// Does not change for the lifetime of this `Compilation`.
 /// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
 emit_asm: ?[]const u8,
-/// Non-`null` iff we are emitting an implib.
-/// Does not change for the lifetime of this `Compilation`.
-/// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
-emit_implib: ?[]const u8,
 /// Non-`null` iff we are emitting LLVM IR.
 /// Does not change for the lifetime of this `Compilation`.
 /// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
@@ -291,23 +233,12 @@ const QueuedJobs = struct {
     fuzzer_lib: bool = false,
     musl_crt_file: [@typeInfo(musl.CrtFile).@"enum".field_names.len]bool = @splat(false),
     glibc_crt_file: [@typeInfo(glibc.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    freebsd_crt_file: [@typeInfo(freebsd.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    netbsd_crt_file: [@typeInfo(netbsd.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    openbsd_crt_file: [@typeInfo(openbsd.CrtFile).@"enum".field_names.len]bool = @splat(false),
     /// one of WASI libc static objects
     wasi_libc_crt_file: [@typeInfo(wasi_libc.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    /// one of the mingw-w64 static objects
-    mingw_crt_file: [@typeInfo(mingw.CrtFile).@"enum".field_names.len]bool = @splat(false),
     /// all of the glibc shared objects
     glibc_shared_objects: bool = false,
-    freebsd_shared_objects: bool = false,
-    netbsd_shared_objects: bool = false,
-    openbsd_shared_objects: bool = false,
     /// libunwind.a, usually needed when linking libc
     libunwind: bool = false,
-    libcxx: bool = false,
-    libcxxabi: bool = false,
-    libtsan: bool = false,
     zigc_lib: bool = false,
 };
 
@@ -827,13 +758,6 @@ pub const CSourceFile = struct {
     ext: ?FileExt = null,
 };
 
-/// For passing to resinator.
-pub const RcSourceFile = struct {
-    owner: *Module,
-    src_path: []const u8,
-    extra_flags: []const []const u8 = &.{},
-};
-
 pub const CObject = struct {
     /// Relative to cwd. Owned by arena.
     src: CSourceFile,
@@ -1148,53 +1072,6 @@ pub const CObject = struct {
     }
 };
 
-pub const Win32Resource = struct {
-    /// Relative to cwd. Owned by arena.
-    src: union(enum) {
-        rc: RcSourceFile,
-        manifest: []const u8,
-    },
-    status: union(enum) {
-        new,
-        success: struct {
-            /// The outputted result. Owned by gpa.
-            res_path: []u8,
-            /// This is a file system lock on the cache hash manifest representing this
-            /// object. It prevents other invocations of the Zig compiler from interfering
-            /// with this object until released.
-            lock: Cache.Lock,
-        },
-        /// There will be a corresponding ErrorMsg in Compilation.failed_win32_resources.
-        failure,
-        /// A transient failure happened when trying to compile the resource file; it may
-        /// succeed if we try again. There may be a corresponding ErrorMsg in
-        /// Compilation.failed_win32_resources. If there is not, the failure is out of memory.
-        failure_retryable,
-    },
-
-    /// Returns true if there was failure.
-    pub fn clearStatus(self: *Win32Resource, gpa: Allocator, io: Io) bool {
-        switch (self.status) {
-            .new => return false,
-            .failure, .failure_retryable => {
-                self.status = .new;
-                return true;
-            },
-            .success => |*success| {
-                gpa.free(success.res_path);
-                success.lock.release(io);
-                self.status = .new;
-                return false;
-            },
-        }
-    }
-
-    pub fn destroy(self: *Win32Resource, gpa: Allocator, io: Io) void {
-        _ = self.clearStatus(gpa, io);
-        gpa.destroy(self);
-    }
-};
-
 pub const MiscTask = enum {
     open_output,
     write_builtin_zig,
@@ -1203,18 +1080,7 @@ pub const MiscTask = enum {
     glibc_crt_file,
     glibc_shared_objects,
     musl_crt_file,
-    freebsd_crt_file,
-    freebsd_shared_objects,
-    netbsd_crt_file,
-    netbsd_shared_objects,
-    openbsd_crt_file,
-    openbsd_shared_objects,
-    mingw_crt_file,
-    windows_import_lib,
     libunwind,
-    libcxx,
-    libcxxabi,
-    libtsan,
     libubsan,
     libfuzzer,
     wasi_libc_crt_file,
@@ -1237,19 +1103,6 @@ pub const MiscTask = enum {
     @"glibc Scrt1.o",
     @"glibc libc_nonshared.a",
     @"glibc shared object",
-
-    @"freebsd libc Scrt1.o",
-    @"freebsd libc shared object",
-
-    @"netbsd libc Scrt0.o",
-    @"netbsd libc shared object",
-
-    @"openbsd libc Scrt0.o",
-    @"openbsd libc shared object",
-
-    @"mingw-w64 crt2.o",
-    @"mingw-w64 dllcrt2.o",
-    @"mingw-w64 libmingw32.lib",
 };
 
 pub const MiscError = struct {
@@ -1479,7 +1332,6 @@ pub const CreateOptions = struct {
     emit_h: Emit = .no,
     emit_bin: Emit,
     emit_asm: Emit = .no,
-    emit_implib: Emit = .no,
     emit_llvm_ir: Emit = .no,
     emit_llvm_bc: Emit = .no,
     emit_docs: Emit = .no,
@@ -1491,11 +1343,7 @@ pub const CreateOptions = struct {
     rpath_list: []const []const u8 = &[0][]const u8{},
     symbol_wrap_set: std.array_hash_map.String(void) = .empty,
     c_source_files: []const CSourceFile = &.{},
-    rc_source_files: []const RcSourceFile = &.{},
-    manifest_file: ?[]const u8 = null,
-    rc_includes: std.zig.RcIncludes = .any,
     link_inputs: []const link.Input = &.{},
-    windows_lib_names: []const []const u8 = &.{},
     /// This means that if the output mode is an executable it will be a
     /// Position Independent Executable. If the output mode is not an
     /// executable this field is ignored.
@@ -1545,8 +1393,7 @@ pub const CreateOptions = struct {
     linker_nxcompat: bool = false,
     linker_dynamicbase: bool = true,
     linker_compress_debug_sections: ?std.zig.CompressDebugSections = null,
-    linker_module_definition_file: ?[]const u8 = null,
-    linker_sort_section: ?link.File.Lld.Elf.SortSection = null,
+    linker_sort_section: ?link.File.SortSection = null,
     major_subsystem_version: ?u16 = null,
     minor_subsystem_version: ?u16 = null,
     clang_passthrough_mode: bool = false,
@@ -1567,7 +1414,7 @@ pub const CreateOptions = struct {
     /// building such dependencies themselves, this flag must be set to avoid
     /// infinite recursion.
     skip_linker_dependencies: bool = false,
-    hash_style: link.File.Lld.Elf.HashStyle = .both,
+    hash_style: link.File.HashStyle = .both,
     entry: Entry = .default,
     force_undefined_symbols: std.array_hash_map.String(void) = .empty,
     stack_size: ?u64 = null,
@@ -1581,7 +1428,6 @@ pub const CreateOptions = struct {
     test_filters: []const []const u8 = &.{},
     test_runner_path: ?[]const u8 = null,
     subsystem: ?std.zig.Subsystem = null,
-    mingw_unicode_entry_point: bool = false,
     /// (Zig compiler development) Enable dumping linker's state as JSON.
     enable_link_snapshots: bool = false,
     /// (Darwin) Install name of the dylib
@@ -2015,7 +1861,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         // cache! However, it does matter whether the files are emitted at all.
         cache.hash.add(options.emit_bin != .no);
         cache.hash.add(options.emit_asm != .no);
-        cache.hash.add(options.emit_implib != .no);
         cache.hash.add(options.emit_llvm_ir != .no);
         cache.hash.add(options.emit_llvm_bc != .no);
         cache.hash.add(options.emit_docs != .no);
@@ -2107,15 +1952,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .config = options.config,
             .dirs = options.dirs,
             .c_object_work_queue = .empty,
-            .win32_resource_work_queue = .empty,
             .c_source_files = options.c_source_files,
-            .rc_source_files = options.rc_source_files,
             .cache_parent = cache,
             .self_exe_path = options.self_exe_path,
             .libc_include_dir_list = libc_dirs.libc_include_dir_list,
             .libc_framework_dir_list = libc_dirs.libc_framework_dir_list,
-            .rc_includes = options.rc_includes,
-            .mingw_unicode_entry_point = options.mingw_unicode_entry_point,
             .clang_passthrough_mode = options.clang_passthrough_mode,
             .clang_preprocessor_mode = options.clang_preprocessor_mode,
             .verbose_cc = options.verbose_cc,
@@ -2137,8 +1978,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .debug_incremental = options.debug_incremental,
             .root_name = root_name,
             .sysroot = sysroot,
-            .windows_libs = .empty,
-            .windows_libs_num_done = 0,
             .version = options.version,
             .libc_installation = libc_dirs.libc_installation,
             .compiler_rt_strat = compiler_rt_strat,
@@ -2161,19 +2000,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .oneshot_prelink_tasks = .empty,
             .emit_bin = try options.emit_bin.resolve(arena, &options, .bin),
             .emit_asm = try options.emit_asm.resolve(arena, &options, .@"asm"),
-            .emit_implib = try options.emit_implib.resolve(arena, &options, .implib),
             .emit_llvm_ir = try options.emit_llvm_ir.resolve(arena, &options, .llvm_ir),
             .emit_llvm_bc = try options.emit_llvm_bc.resolve(arena, &options, .llvm_bc),
             .emit_docs = try options.emit_docs.resolve(arena, &options, .docs),
             .environ_map = options.environ_map,
         };
-
-        errdefer {
-            for (comp.windows_libs.keys()) |windows_lib| gpa.free(windows_lib);
-            comp.windows_libs.deinit(gpa);
-        }
-        try comp.windows_libs.ensureUnusedCapacity(gpa, options.windows_lib_names.len);
-        for (options.windows_lib_names) |windows_lib| comp.windows_libs.putAssumeCapacity(try gpa.dupe(u8, windows_lib), {});
 
         // Prevent some footguns by making the "any" fields of config reflect
         // the default Module settings.
@@ -2214,7 +2045,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .allow_shlib_undefined = options.linker_allow_shlib_undefined,
             .bind_global_refs_locally = options.linker_bind_global_refs_locally orelse false,
             .compress_debug_sections = options.linker_compress_debug_sections orelse .none,
-            .module_definition_file = options.linker_module_definition_file,
             .sort_section = options.linker_sort_section,
             .import_symbols = options.linker_import_symbols,
             .import_table = options.linker_import_table,
@@ -2356,19 +2186,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             },
         }
 
-        if (use_llvm and
-            (comp.emit_bin != null or
-                comp.emit_asm != null or
-                comp.emit_llvm_ir != null or
-                comp.emit_llvm_bc != null or
-                comp.verbose_llvm_ir != null or
-                comp.verbose_llvm_bc != null))
-        {
-            if (opt_zcu) |zcu| {
-                dev.check(.llvm_backend);
-                zcu.llvm_object = try LlvmObject.create(arena, zcu);
-            }
-        }
+        assert(!use_llvm);
 
         break :comp comp;
     };
@@ -2387,35 +2205,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .src = c_source_file,
         };
         comp.c_objects.appendAssumeCapacity(c_object);
-    }
-
-    // Add a `Win32Resource` for each `rc_source_files` and one for `manifest_file`.
-    const win32_resource_count =
-        options.rc_source_files.len + @intFromBool(options.manifest_file != null);
-    if (win32_resource_count > 0) {
-        dev.check(.win32_resource);
-        try comp.win32_resources.ensureTotalCapacity(gpa, win32_resource_count);
-        for (options.rc_source_files) |rc_source_file| {
-            const win32_resource = try gpa.create(Win32Resource);
-            errdefer gpa.destroy(win32_resource);
-
-            win32_resource.* = .{
-                .status = .{ .new = {} },
-                .src = .{ .rc = rc_source_file },
-            };
-            comp.win32_resources.appendAssumeCapacity(win32_resource);
-        }
-
-        if (options.manifest_file) |manifest_path| {
-            const win32_resource = try gpa.create(Win32Resource);
-            errdefer gpa.destroy(win32_resource);
-
-            win32_resource.* = .{
-                .status = .{ .new = {} },
-                .src = .{ .manifest = manifest_path },
-            };
-            comp.win32_resources.appendAssumeCapacity(win32_resource);
-        }
     }
 
     if (comp.emit_bin != null) {
@@ -2479,45 +2268,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     comp.queued_jobs.glibc_shared_objects = true;
 
                     comp.queued_jobs.glibc_crt_file[@backingInt(glibc.CrtFile.libc_nonshared_a)] = true;
-                } else if (target.isFreeBSDLibC()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    if (freebsd.needsCrt0(comp.config.output_mode)) |f| {
-                        comp.queued_jobs.freebsd_crt_file[@backingInt(f)] = true;
-                    }
-
-                    comp.queued_jobs.freebsd_shared_objects = true;
-                } else if (target.isNetBSDLibC()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    if (netbsd.needsCrt0(comp.config.output_mode)) |f| {
-                        comp.queued_jobs.netbsd_crt_file[@backingInt(f)] = true;
-                    }
-
-                    comp.queued_jobs.netbsd_shared_objects = true;
-                } else if (target.isOpenBSDLibC()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    if (openbsd.needsCrt0(comp.config.output_mode)) |f| {
-                        comp.queued_jobs.openbsd_crt_file[@backingInt(f)] = true;
-                    }
-
-                    comp.queued_jobs.openbsd_shared_objects = true;
                 } else if (target.isWasiLibC()) {
                     if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
 
                     comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.execModelCrtFile(comp.config.wasi_exec_model))] = true;
                     comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.CrtFile.libc_a)] = true;
-                } else if (target.isMinGW()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    const main_crt_file: mingw.CrtFile = if (is_dyn_lib) .dllcrt2_o else .crt2_o;
-                    comp.queued_jobs.mingw_crt_file[@backingInt(main_crt_file)] = true;
-                    comp.queued_jobs.mingw_crt_file[@backingInt(mingw.CrtFile.libmingw32_lib)] = true;
-
-                    // When linking mingw-w64 there are some import libs we always need.
-                    try comp.windows_libs.ensureUnusedCapacity(gpa, mingw.always_link_libs.len);
-                    for (mingw.always_link_libs) |name| comp.windows_libs.putAssumeCapacity(try gpa.dupe(u8, name), {});
                 } else {
                     return diag.fail(.cross_libc_unavailable);
                 }
@@ -2525,13 +2280,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
             if (comp.wantBuildLibUnwindFromSource()) {
                 comp.queued_jobs.libunwind = true;
-            }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.link_libcpp) {
-                comp.queued_jobs.libcxx = true;
-                comp.queued_jobs.libcxxabi = true;
-            }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
-                comp.queued_jobs.libtsan = true;
             }
 
             switch (comp.compiler_rt_strat) {
@@ -2601,10 +2349,7 @@ pub fn destroy(comp: *Compilation) void {
     comp.cache_use.deinit(io);
 
     comp.c_object_work_queue.deinit(gpa);
-    comp.win32_resource_work_queue.deinit(gpa);
 
-    for (comp.windows_libs.keys()) |windows_lib| gpa.free(windows_lib);
-    comp.windows_libs.deinit(gpa);
 
     {
         var it = comp.crt_files.iterator();
@@ -2614,10 +2359,7 @@ pub fn destroy(comp: *Compilation) void {
         }
         comp.crt_files.deinit(gpa);
     }
-    if (comp.libcxx_static_lib) |*crt_file| crt_file.deinit(gpa, io);
-    if (comp.libcxxabi_static_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.libunwind_static_lib) |*crt_file| crt_file.deinit(gpa, io);
-    if (comp.tsan_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_obj) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.zigc_static_lib) |*crt_file| crt_file.deinit(gpa, io);
@@ -2629,18 +2371,6 @@ pub fn destroy(comp: *Compilation) void {
         glibc_file.deinit(gpa, io);
     }
 
-    if (comp.freebsd_so_files) |*freebsd_file| {
-        freebsd_file.deinit(gpa, io);
-    }
-
-    if (comp.netbsd_so_files) |*netbsd_file| {
-        netbsd_file.deinit(gpa, io);
-    }
-
-    if (comp.openbsd_so_files) |*openbsd_file| {
-        openbsd_file.deinit(gpa, io);
-    }
-
     for (comp.c_objects.items) |c_object| {
         c_object.destroy(gpa, io);
     }
@@ -2650,16 +2380,6 @@ pub fn destroy(comp: *Compilation) void {
         bundle.destroy(gpa);
     }
     comp.failed_c_objects.deinit(gpa);
-
-    for (comp.win32_resources.items) |win32_resource| {
-        win32_resource.destroy(gpa, io);
-    }
-    comp.win32_resources.deinit(gpa);
-
-    for (comp.failed_win32_resources.values()) |*value| {
-        value.deinit(gpa);
-    }
-    comp.failed_win32_resources.deinit(gpa);
 
     if (comp.time_report) |*tr| tr.deinit(gpa);
 
@@ -2904,19 +2624,6 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             path.root_dir.path orelse ".",
             path.sub_path,
         }));
-    }
-
-    // For compiling Win32 resources, we rely on the cache hash system to avoid duplicating work.
-    // Add a Job for each Win32 resource file.
-    try comp.win32_resource_work_queue.ensureUnusedCapacity(gpa, comp.win32_resources.items.len);
-    for (comp.win32_resources.items) |win32_resource| {
-        comp.win32_resource_work_queue.pushBackAssumeCapacity(win32_resource);
-        switch (win32_resource.src) {
-            .rc => |f| {
-                try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{f.src_path}));
-            },
-            .manifest => {},
-        }
     }
 
     if (comp.zcu) |zcu| {
@@ -3381,18 +3088,6 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.addListOfBytes(c_object.src.extra_flags);
     }
 
-    for (comp.win32_resources.items) |win32_resource| {
-        switch (win32_resource.src) {
-            .rc => |rc_src| {
-                _ = try man.addInputPath(.initCwd(rc_src.src_path), .{});
-                man.hash.addListOfBytes(rc_src.extra_flags);
-            },
-            .manifest => |manifest_path| {
-                _ = try man.addInputPath(.initCwd(manifest_path), .{});
-            },
-        }
-    }
-
     man.hash.add(comp.config.use_llvm);
     man.hash.add(comp.config.use_lib_llvm);
     man.hash.add(comp.config.use_lld);
@@ -3411,13 +3106,11 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(comp.compiler_rt_strat);
     man.hash.add(comp.ubsan_rt_strat);
     man.hash.add(comp.zigc_strat);
-    man.hash.add(comp.rc_includes);
     man.hash.addListOfBytes(comp.force_undefined_symbols.keys());
     man.hash.add(comp.framework_dirs.len);
     for (comp.framework_dirs) |framework_dir| {
         man.hash.addBytes(framework_dir.path orelse ".");
     }
-    man.hash.addListOfBytes(comp.windows_libs.keys());
 
     man.hash.addListOfBytes(comp.global_cc_argv);
 
@@ -3500,7 +3193,6 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptional(opts.major_subsystem_version);
     man.hash.addOptional(opts.minor_subsystem_version);
     man.hash.addOptionalBytes(opts.pdb_source_path);
-    man.hash.addOptionalBytes(opts.module_definition_file);
 }
 
 fn emitFromCObject(
@@ -3848,10 +3540,6 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
 
     for (comp.failed_c_objects.values()) |diag_bundle| {
         try diag_bundle.addToErrorBundle(io, &bundle);
-    }
-
-    for (comp.failed_win32_resources.values()) |error_bundle| {
-        try bundle.addBundleAsRoots(error_bundle);
     }
 
     for (comp.link_diags.lld.items) |lld_error| {
@@ -4421,13 +4109,6 @@ fn performAllTheWork(
     // Main thread work is all done, now just wait for all async work.
     try misc_group.await(io);
 
-    // This has to happen again after the main semantic analysis loop because it is possible for Sema to
-    // call `addLinkLib` and hence add more items to `comp.windows_libs`.
-    for (comp.windows_libs.keys()[comp.windows_libs_num_done..]) |lib_name|
-        misc_group.async(io, buildMingwImportLib, .{ comp, lib_name, false, main_progress_node });
-    comp.windows_libs_num_done = @intCast(comp.windows_libs.count());
-    try misc_group.await(io);
-
     try comp.link_queue.wait(io);
 }
 
@@ -4536,32 +4217,8 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         prelink_group.async(io, buildGlibcSharedObjects, .{ comp, main_progress_node });
     }
 
-    if (comp.queued_jobs.freebsd_shared_objects) {
-        prelink_group.async(io, buildFreeBSDSharedObjects, .{ comp, main_progress_node });
-    }
-
-    if (comp.queued_jobs.netbsd_shared_objects) {
-        prelink_group.async(io, buildNetBSDSharedObjects, .{ comp, main_progress_node });
-    }
-
-    if (comp.queued_jobs.openbsd_shared_objects) {
-        prelink_group.async(io, buildOpenBSDSharedObjects, .{ comp, main_progress_node });
-    }
-
     if (comp.queued_jobs.libunwind) {
         prelink_group.async(io, buildLibUnwind, .{ comp, main_progress_node });
-    }
-
-    if (comp.queued_jobs.libcxx) {
-        prelink_group.async(io, buildLibCxx, .{ comp, main_progress_node });
-    }
-
-    if (comp.queued_jobs.libcxxabi) {
-        prelink_group.async(io, buildLibCxxAbi, .{ comp, main_progress_node });
-    }
-
-    if (comp.queued_jobs.libtsan) {
-        prelink_group.async(io, buildLibTsan, .{ comp, main_progress_node });
     }
 
     if (comp.queued_jobs.zigc_lib and comp.zigc_static_lib == null) {
@@ -4582,27 +4239,6 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         }
     }
 
-    for (0..@typeInfo(freebsd.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.freebsd_crt_file[i]) {
-            const tag: freebsd.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildFreeBSDCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
-    for (0..@typeInfo(netbsd.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.netbsd_crt_file[i]) {
-            const tag: netbsd.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildNetBSDCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
-    for (0..@typeInfo(openbsd.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.openbsd_crt_file[i]) {
-            const tag: openbsd.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildOpenBSDCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
     for (0..@typeInfo(wasi_libc.CrtFile).@"enum".field_names.len) |i| {
         if (comp.queued_jobs.wasi_libc_crt_file[i]) {
             const tag: wasi_libc.CrtFile = @fromBackingInt(@intCast(i));
@@ -4610,33 +4246,10 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         }
     }
 
-    for (0..@typeInfo(mingw.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.mingw_crt_file[i]) {
-            const tag: mingw.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildMingwCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
     while (comp.c_object_work_queue.popFront()) |c_object| {
         prelink_group.async(io, workerUpdateCObject, .{
             comp, c_object, main_progress_node,
         });
-    }
-
-    while (comp.win32_resource_work_queue.popFront()) |win32_resource| {
-        prelink_group.async(io, workerUpdateWin32Resource, .{
-            comp, win32_resource, main_progress_node,
-        });
-    }
-
-    while (comp.windows_libs_num_done < comp.windows_libs.count()) {
-        prelink_group.async(io, buildMingwImportLib, .{
-            comp,
-            comp.windows_libs.keys()[comp.windows_libs_num_done],
-            true,
-            main_progress_node,
-        });
-        comp.windows_libs_num_done += 1;
     }
 
     prelink_group.await(io) catch |err| switch (err) {
@@ -4997,14 +4610,6 @@ pub fn obtainCObjectCacheManifest(
     return man;
 }
 
-pub fn obtainWin32ResourceCacheManifest(comp: *const Compilation) Cache.Manifest {
-    var man = comp.cache_parent.obtain();
-
-    man.hash.add(comp.rc_includes);
-
-    return man;
-}
-
 pub const TranslateCResult = struct {
     // Only valid if `errors` is not empty
     digest: [Cache.bin_digest_len]u8,
@@ -5170,23 +4775,6 @@ fn workerUpdateCObject(
     };
 }
 
-fn workerUpdateWin32Resource(
-    comp: *Compilation,
-    win32_resource: *Win32Resource,
-    progress_node: std.Progress.Node,
-) void {
-    comp.updateWin32Resource(win32_resource, progress_node) catch |err| switch (err) {
-        error.AlreadyReported => return,
-        else => {
-            comp.reportRetryableWin32ResourceError(win32_resource, err) catch |oom| switch (oom) {
-                // Swallowing this error is OK because it's implied to be OOM when
-                // there is a missing failed_win32_resources error message.
-                error.OutOfMemory => {},
-            };
-        },
-    };
-}
-
 pub const RtOptions = struct {
     checks_valgrind: bool = false,
     allow_lto: bool = true,
@@ -5252,120 +4840,6 @@ fn buildGlibcSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) voi
     }
 }
 
-fn buildFreeBSDCrtFile(comp: *Compilation, crt_file: freebsd.CrtFile, prog_node: std.Progress.Node) void {
-    if (freebsd.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.freebsd_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.freebsd_crt_file, "unable to build FreeBSD {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildFreeBSDSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (freebsd.buildSharedObjects(comp, prog_node)) |_| {
-        // The job should no longer be queued up since it succeeded.
-        comp.queued_jobs.freebsd_shared_objects = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.freebsd_shared_objects, "unable to build FreeBSD libc shared objects: {s}", .{
-            @errorName(err),
-        }),
-    }
-}
-
-fn buildNetBSDCrtFile(comp: *Compilation, crt_file: netbsd.CrtFile, prog_node: std.Progress.Node) void {
-    if (netbsd.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.netbsd_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.netbsd_crt_file, "unable to build NetBSD {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildNetBSDSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (netbsd.buildSharedObjects(comp, prog_node)) |_| {
-        // The job should no longer be queued up since it succeeded.
-        comp.queued_jobs.netbsd_shared_objects = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.netbsd_shared_objects, "unable to build NetBSD libc shared objects: {s}", .{
-            @errorName(err),
-        }),
-    }
-}
-
-fn buildOpenBSDCrtFile(comp: *Compilation, crt_file: openbsd.CrtFile, prog_node: std.Progress.Node) void {
-    if (openbsd.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.openbsd_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.openbsd_crt_file, "unable to build OpenBSD {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildOpenBSDSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (openbsd.buildSharedObjects(comp, prog_node)) |_| {
-        // The job should no longer be queued up since it succeeded.
-        comp.queued_jobs.openbsd_shared_objects = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.openbsd_shared_objects, "unable to build OpenBSD libc shared objects: {s}", .{
-            @errorName(err),
-        }),
-    }
-}
-
-fn buildMingwCrtFile(comp: *Compilation, crt_file: mingw.CrtFile, prog_node: std.Progress.Node) void {
-    if (mingw.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.mingw_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.mingw_crt_file, "unable to build mingw-w64 {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildMingwImportLib(comp: *Compilation, lib_name: []const u8, is_prelink: bool, prog_node: std.Progress.Node) void {
-    const crt_file_path = mingw.buildImportLib(comp, lib_name, prog_node) catch |err| switch (err) {
-        error.AlreadyReported => return,
-        // TODO: This isn't actually true for self-hosted
-        // In the non-prelink case we will end up putting foo.lib onto the linker line and letting the linker
-        // use its library paths to look for libraries and report any problems.
-        error.DefNotFound => return if (is_prelink) {
-            comp.lockAndSetMiscFailure(
-                .windows_import_lib,
-                "definition not found for required mingw DLL import .lib {s}",
-                .{lib_name},
-            );
-        },
-        // TODO Surface more error details.
-        else => |e| return comp.lockAndSetMiscFailure(
-            .windows_import_lib,
-            "generating mingw DLL import .lib file for {s} failed: {t}",
-            .{ lib_name, e },
-        ),
-    };
-
-    if (is_prelink)
-        comp.queuePrelinkTasks(&.{.{
-            .load_archive = .{
-                .path = crt_file_path,
-                .must_link = false,
-            },
-        }}) catch |err| comp.lockAndSetMiscFailure(
-            .windows_import_lib,
-            "unable to queue prelink task for mingw import lib {f}: {t}",
-            .{ crt_file_path, err },
-        );
-}
-
 fn buildWasiLibcCrtFile(comp: *Compilation, crt_file: wasi_libc.CrtFile, prog_node: std.Progress.Node) void {
     if (wasi_libc.buildCrtFile(comp, crt_file, prog_node)) |_| {
         comp.queued_jobs.wasi_libc_crt_file[@backingInt(crt_file)] = false;
@@ -5386,33 +4860,6 @@ fn buildLibUnwind(comp: *Compilation, prog_node: std.Progress.Node) void {
     }
 }
 
-fn buildLibCxx(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (libcxx.buildLibCxx(comp, prog_node)) |_| {
-        comp.queued_jobs.libcxx = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.libcxx, "unable to build libcxx: {s}", .{@errorName(err)}),
-    }
-}
-
-fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (libcxx.buildLibCxxAbi(comp, prog_node)) |_| {
-        comp.queued_jobs.libcxxabi = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.libcxxabi, "unable to build libcxxabi: {s}", .{@errorName(err)}),
-    }
-}
-
-fn buildLibTsan(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (libtsan.buildTsan(comp, prog_node)) |_| {
-        comp.queued_jobs.libtsan = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.libtsan, "unable to build TSAN library: {s}", .{@errorName(err)}),
-    }
-}
-
 fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
     comp.buildOutputFromZig(
         "c.zig",
@@ -5427,39 +4874,6 @@ fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
         error.AlreadyReported => return,
         else => comp.lockAndSetMiscFailure(.libzigc, "unable to build libzigc: {s}", .{@errorName(err)}),
     };
-}
-
-fn reportRetryableWin32ResourceError(
-    comp: *Compilation,
-    win32_resource: *Win32Resource,
-    err: anyerror,
-) error{OutOfMemory}!void {
-    const io = comp.io;
-
-    win32_resource.status = .failure_retryable;
-
-    var bundle: ErrorBundle.Wip = try .init(comp.gpa);
-    errdefer bundle.deinit();
-    try bundle.addRootErrorMessage(.{
-        .msg = try bundle.printString("{s}", .{@errorName(err)}),
-        .src_loc = try bundle.addSourceLocation(.{
-            .src_path = try bundle.addString(switch (win32_resource.src) {
-                .rc => |rc_src| rc_src.src_path,
-                .manifest => |manifest_src| manifest_src,
-            }),
-            .line = 0,
-            .column = 0,
-            .span_start = 0,
-            .span_main = 0,
-            .span_end = 0,
-        }),
-    });
-    const finished_bundle = try bundle.toOwnedBundle("");
-    {
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        try comp.failed_win32_resources.putNoClobber(comp.gpa, win32_resource, finished_bundle);
-    }
 }
 
 fn updateCObject(
@@ -5913,362 +5327,6 @@ fn updateCObject(
     try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
 }
 
-fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32_resource_prog_node: std.Progress.Node) !void {
-    if (!std.process.can_spawn) {
-        return comp.failWin32Resource(win32_resource, "{s} does not support spawning a child process", .{@tagName(builtin.os.tag)});
-    }
-
-    const self_exe_path = comp.self_exe_path orelse
-        return comp.failWin32Resource(win32_resource, "unable to find self exe path", .{});
-
-    const tracy_trace = trace(@src());
-    defer tracy_trace.end();
-
-    const src_path = switch (win32_resource.src) {
-        .rc => |rc_src| rc_src.src_path,
-        .manifest => |src_path| src_path,
-    };
-    const src_basename = fs.path.basename(src_path);
-
-    log.debug("updating win32 resource: {s}", .{src_path});
-
-    const io = comp.io;
-
-    var arena_allocator = std.heap.ArenaAllocator.init(comp.gpa);
-    defer arena_allocator.deinit();
-    const arena = arena_allocator.allocator();
-
-    if (win32_resource.clearStatus(comp.gpa, io)) {
-        // There was previous failure.
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        // If the failure was OOM, there will not be an entry here, so we do
-        // not assert discard.
-        _ = comp.failed_win32_resources.swapRemove(win32_resource);
-    }
-
-    const child_progress_node = win32_resource_prog_node.start(src_basename, 0);
-    defer child_progress_node.end();
-
-    var man = comp.obtainWin32ResourceCacheManifest();
-    defer man.deinit();
-
-    // For .manifest files, we ultimately just want to generate a .res with
-    // the XML data as a RT_MANIFEST resource. This means we can skip preprocessing,
-    // include paths, CLI options, etc.
-    if (win32_resource.src == .manifest) {
-        _ = try man.addInputPath(.initCwd(src_path), .{});
-
-        const rc_basename = try std.fmt.allocPrint(arena, "{s}.rc", .{src_basename});
-        const res_basename = try std.fmt.allocPrint(arena, "{s}.res", .{src_basename});
-
-        var diag: Cache.Manifest.CheckDiagnostic = undefined;
-        const status = man.check(&diag, child_progress_node) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            error.CacheCheckFailed => return comp.failWin32Resource(win32_resource, "checking cache failed: {f}", .{
-                diag.fmt(&man),
-            }),
-        };
-        log.debug("win32 resource cache {f}", .{status.fmt(&man)});
-        const digest = if (status == .hit) man.hitDigestHex() else miss: {
-            // The digest only depends on the .manifest file, so we can
-            // get the digest now and write the .res directly to the cache
-            const digest = man.missDigestHex();
-
-            const o_sub_path = try fs.path.join(arena, &.{ "o", &digest });
-            var o_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, o_sub_path, .{});
-            defer o_dir.close(io);
-
-            const in_rc_path = try comp.dirs.local_cache.join(comp.gpa, &.{
-                o_sub_path, rc_basename,
-            });
-            const out_res_path = try comp.dirs.local_cache.join(comp.gpa, &.{
-                o_sub_path, res_basename,
-            });
-
-            // In .rc files, a " within a quoted string is escaped as ""
-            const fmtRcEscape = struct {
-                fn formatRcEscape(bytes: []const u8, writer: *Writer) Writer.Error!void {
-                    for (bytes) |byte| switch (byte) {
-                        '"' => try writer.writeAll("\"\""),
-                        '\\' => try writer.writeAll("\\\\"),
-                        else => try writer.writeByte(byte),
-                    };
-                }
-
-                pub fn fmtRcEscape(bytes: []const u8) std.fmt.Alt([]const u8, formatRcEscape) {
-                    return .{ .data = bytes };
-                }
-            }.fmtRcEscape;
-
-            // https://learn.microsoft.com/en-us/windows/win32/sbscs/using-side-by-side-assemblies-as-a-resource
-            // WinUser.h defines:
-            // CREATEPROCESS_MANIFEST_RESOURCE_ID to 1, which is the default
-            // ISOLATIONAWARE_MANIFEST_RESOURCE_ID to 2, which must be used for .dlls
-            const resource_id: u32 = if (comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic) 2 else 1;
-
-            // 24 is RT_MANIFEST
-            const resource_type = 24;
-
-            const input = try std.fmt.allocPrint(arena, "{d} {d} \"{f}\"", .{
-                resource_id, resource_type, fmtRcEscape(src_path),
-            });
-
-            try o_dir.writeFile(io, .{ .sub_path = rc_basename, .data = input });
-
-            var argv = std.array_list.Managed([]const u8).init(comp.gpa);
-            defer argv.deinit();
-
-            try argv.appendSlice(&.{
-                self_exe_path,
-                "rc",
-                "--zig-integration",
-                "/:target",
-                @tagName(comp.getTarget().cpu.arch),
-                "/:no-preprocess",
-                "/x", // ignore INCLUDE environment variable
-                "/c65001", // UTF-8 codepage
-                "/:auto-includes",
-                "none",
-            });
-            try argv.appendSlice(&.{ "--", in_rc_path, out_res_path });
-
-            try spawnZigRc(comp, win32_resource, arena, argv.items, child_progress_node);
-
-            break :miss digest;
-        };
-
-        if (man.have_exclusive_lock) {
-            man.finalize() catch |err|
-                log.warn("failed to write cache manifest when compiling {q}: {t}", .{ src_path, err });
-        }
-
-        win32_resource.status = .{
-            .success = .{
-                .res_path = try comp.dirs.local_cache.join(comp.gpa, &[_][]const u8{
-                    "o", &digest, res_basename,
-                }),
-                .lock = man.toOwnedLock(),
-            },
-        };
-        return;
-    }
-
-    // We now know that we're compiling an .rc file
-    const rc_src = win32_resource.src.rc;
-
-    _ = try man.addInputPath(.initCwd(rc_src.src_path), .{});
-    man.hash.addListOfBytes(rc_src.extra_flags);
-
-    const rc_basename_noext = src_basename[0 .. src_basename.len - fs.path.extension(src_basename).len];
-
-    var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
-    const status = man.check(&diagnostic, child_progress_node) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
-        error.CacheCheckFailed => return comp.failWin32Resource(win32_resource, "checking cache failed: {f}", .{
-            diagnostic.fmt(&man),
-        }),
-    };
-    log.debug("win32 resource cache {f}", .{status.fmt(&man)});
-    const digest = if (status == .hit) man.hitDigestHex() else miss: {
-        var zig_cache_tmp_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, "tmp", .{});
-        defer zig_cache_tmp_dir.close(io);
-
-        const res_filename = try std.fmt.allocPrint(arena, "{s}.res", .{rc_basename_noext});
-
-        // We can't know the digest until we do the compilation,
-        // so we need a temporary filename.
-        const out_res_path = try comp.tmpFilePath(arena, res_filename);
-
-        var argv = std.array_list.Managed([]const u8).init(comp.gpa);
-        defer argv.deinit();
-
-        const depfile_filename = try std.fmt.allocPrint(arena, "{s}.d.json", .{rc_basename_noext});
-        const out_dep_path = try comp.tmpFilePath(arena, depfile_filename);
-        try argv.appendSlice(&.{
-            self_exe_path,
-            "rc",
-            "--zig-integration",
-            "/:target",
-            @tagName(comp.getTarget().cpu.arch),
-            "/:depfile",
-            out_dep_path,
-            "/:depfile-fmt",
-            "json",
-            "/x", // ignore INCLUDE environment variable
-            "/:auto-includes",
-            @tagName(comp.rc_includes),
-        });
-        // While these defines are not normally present when calling rc.exe directly,
-        // them being defined matches the behavior of how MSVC calls rc.exe which is the more
-        // relevant behavior in this case.
-        switch (rc_src.owner.optimize_mode) {
-            .debug, .safe => {},
-            .fast, .small => try argv.append("-DNDEBUG"),
-        }
-        try argv.appendSlice(rc_src.extra_flags);
-        try argv.appendSlice(&.{ "--", rc_src.src_path, out_res_path });
-
-        try spawnZigRc(comp, win32_resource, arena, argv.items, child_progress_node);
-
-        // Read depfile and update cache manifest
-        {
-            const dep_basename = fs.path.basename(out_dep_path);
-            const dep_file_contents = try zig_cache_tmp_dir.readFileAlloc(io, dep_basename, arena, .limited(50 * 1024 * 1024));
-            defer arena.free(dep_file_contents);
-
-            const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, dep_file_contents, .{});
-            if (value != .array) {
-                return comp.failWin32Resource(win32_resource, "depfile from zig rc has unexpected format", .{});
-            }
-
-            for (value.array.items) |element| {
-                if (element != .string) {
-                    return comp.failWin32Resource(win32_resource, "depfile from zig rc has unexpected format", .{});
-                }
-                const dep_file_path = element.string;
-                try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = .initCwd(dep_file_path) } });
-                switch (comp.cache_use) {
-                    .whole => |whole| if (whole.cache_manifest) |whole_cache_manifest| {
-                        try whole.cache_manifest_mutex.lock(io);
-                        defer whole.cache_manifest_mutex.unlock(io);
-                        try whole_cache_manifest.addDiscoveredPath(.{
-                            .discovered_path = .{ .unresolved = .initCwd(dep_file_path) },
-                        });
-                    },
-                    .incremental, .none => {},
-                }
-            }
-        }
-
-        // Rename into place.
-        const digest = man.missDigestHex();
-        const o_sub_path = try fs.path.join(arena, &[_][]const u8{ "o", &digest });
-        var o_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, o_sub_path, .{});
-        defer o_dir.close(io);
-        const tmp_basename = fs.path.basename(out_res_path);
-        try Io.Dir.rename(zig_cache_tmp_dir, tmp_basename, o_dir, res_filename, io);
-        break :miss digest;
-    };
-
-    if (man.have_exclusive_lock) {
-        // Write the updated manifest. This is a no-op if the manifest is not dirty. Note that it is
-        // possible we had a hit and the manifest is dirty, for example if the file mtime changed but
-        // the contents were the same, we hit the cache but the manifest is dirty and we need to update
-        // it to prevent doing a full file content comparison the next time around.
-        man.finalize() catch |err| {
-            log.warn("failed to write cache manifest when compiling {q}: {t}", .{ rc_src.src_path, err });
-        };
-    }
-
-    const res_basename = try std.fmt.allocPrint(arena, "{s}.res", .{rc_basename_noext});
-
-    win32_resource.status = .{
-        .success = .{
-            .res_path = try comp.dirs.local_cache.join(comp.gpa, &[_][]const u8{
-                "o", &digest, res_basename,
-            }),
-            .lock = man.toOwnedLock(),
-        },
-    };
-}
-
-fn spawnZigRc(
-    comp: *Compilation,
-    win32_resource: *Win32Resource,
-    arena: Allocator,
-    argv: []const []const u8,
-    child_progress_node: std.Progress.Node,
-) !void {
-    const io = comp.io;
-    const gpa = comp.gpa;
-    var node_name: std.ArrayList(u8) = .empty;
-    defer node_name.deinit(arena);
-
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .progress_node = child_progress_node,
-    }) catch |err| return comp.failWin32Resource(win32_resource, "unable to spawn {s} rc: {t}", .{
-        argv[0], err,
-    });
-    defer child.kill(io);
-
-    var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
-    var multi_reader: Io.File.MultiReader = undefined;
-    multi_reader.init(gpa, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer multi_reader.deinit();
-
-    const stdout = multi_reader.reader(0);
-
-    var eos_err: error{EndOfStream}!void = {};
-
-    var client: std.zig.Client = .{
-        .in = stdout,
-        .out = undefined,
-    };
-
-    while (true) {
-        const header = client.receiveMessageWithMultiReader(&multi_reader, .none) catch |err| switch (err) {
-            error.Timeout => unreachable,
-            error.EndOfStream => |e| {
-                if (client.in.bufferedLen() == 0) break;
-                // Better to report the crash with stderr below, but we set
-                // this in case the child exits successfully while violating
-                // this protocol.
-                eos_err = e;
-                break;
-            },
-            else => |e| return e,
-        };
-        const body = client.in.take(header.bytes_len) catch unreachable;
-
-        switch (header.tag) {
-            // We expect exactly one ErrorBundle, and if any error_bundle header is
-            // sent then it's a fatal error.
-            .error_bundle => {
-                const error_bundle = try std.zig.Server.allocErrorBundle(gpa, body);
-                return comp.failWin32ResourceWithOwnedBundle(win32_resource, error_bundle);
-            },
-            else => {}, // ignore other messages
-        }
-    }
-
-    try multi_reader.fillRemaining(.none);
-
-    // Just in case there's a failure that didn't send an ErrorBundle (e.g. an error return trace)
-    const term = child.wait(io) catch |err| {
-        return comp.failWin32Resource(win32_resource, "unable to wait for {s} rc: {t}", .{ argv[0], err });
-    };
-
-    const stderr = multi_reader.reader(1).buffered();
-
-    switch (term) {
-        .exited => |code| {
-            if (code != 0) {
-                log.err("zig rc failed with stderr:\n{s}", .{stderr});
-                return comp.failWin32Resource(win32_resource, "zig rc exited with code {d}", .{code});
-            }
-        },
-        .signal => |sig| {
-            log.err("zig rc signaled {t} with stderr:\n{s}", .{ sig, stderr });
-            return comp.failWin32Resource(win32_resource, "zig rc terminated unexpectedly", .{});
-        },
-        .stopped => |sig| {
-            log.err("zig rc stopped {t} with stderr:\n{s}", .{ sig, stderr });
-            return comp.failWin32Resource(win32_resource, "zig rc terminated unexpectedly", .{});
-        },
-        .unknown => {
-            log.err("zig rc terminated with stderr:\n{s}", .{stderr});
-            return comp.failWin32Resource(win32_resource, "zig rc terminated unexpectedly", .{});
-        },
-    }
-
-    try eos_err;
-}
-
 pub fn tmpFilePath(comp: Compilation, ally: Allocator, suffix: []const u8) error{OutOfMemory}![]const u8 {
     const io = comp.io;
     const rand_int = r: {
@@ -6330,10 +5388,6 @@ fn addCommonCCArgs(
             argv.appendAssumeCapacity("-Wno-overriding-option");
         },
         else => {},
-    }
-
-    if (comp.mingw_unicode_entry_point) {
-        try argv.append("-municode");
     }
 
     try argv.ensureUnusedCapacity(2);
@@ -6410,67 +5464,7 @@ fn addCommonCCArgs(
                         target_version.minor,
                     });
                     try argv.append(glibc_minor_define);
-                } else if (target.isMinGW()) {
-                    try argv.append("-D__MSVCRT_VERSION__=0xE00"); // use ucrt
-
-                    const minver: u16 = @truncate(@backingInt(target.os.versionRange().windows.min) >> 16);
-                    try argv.append(
-                        try std.fmt.allocPrint(arena, "-D_WIN32_WINNT=0x{x:0>4}", .{minver}),
-                    );
-
-                    // MinGW-w64's inline functions in headers (e.g. `fabs`), which are emitted with `linkonce_odr`
-                    // linkage, sometimes cause duplicate symbol errors due to us providing the same symbols with
-                    // `weak` linkage in compiler-rt or libzigc. So just disable them. Besides, they undermine the
-                    // goal of moving more libc code to Zig, and they're also just kind of unnecessary since LLVM is
-                    // perfectly capable of recognizing and optimizing libcalls.
-                    try argv.append("-D__CRT__NO_INLINE");
-                } else if (target.isFreeBSDLibC()) {
-                    // https://docs.freebsd.org/en/books/porters-handbook/versions
-                    const min_ver = target.os.version_range.semver.min;
-                    try argv.append(try std.fmt.allocPrint(arena, "-D__FreeBSD_version={d}", .{
-                        // We don't currently respect the minor and patch components. This wouldn't be particularly
-                        // helpful because our abilists file only tracks major FreeBSD releases, so the link-time stub
-                        // symbols would be inconsistent with header declarations.
-                        min_ver.major * 100_000 + 500,
-                    }));
-                } else if (target.isNetBSDLibC()) {
-                    const min_ver = target.os.version_range.semver.min;
-                    try argv.append(try std.fmt.allocPrint(arena, "-D__NetBSD_Version__={d}", .{
-                        // We don't currently respect the patch component. This wouldn't be particularly helpful because
-                        // our abilists file only tracks major and minor NetBSD releases, so the link-time stub symbols
-                        // would be inconsistent with header declarations.
-                        (min_ver.major * 100_000_000) + (min_ver.minor * 1_000_000),
-                    }));
-                } else if (target.isOpenBSDLibC()) {
-                    const min_ver = target.os.version_range.semver.min;
-                    // The macro in sys/param.h doesn't have the leading underscores, but we don't want to pollute the
-                    // global namespace in all compilation units. So we use leading underscores and modify sys/param.h
-                    // to just alias this one.
-                    try argv.append(try std.fmt.allocPrint(arena, "-D___OpenBSD={d}", .{
-                        // Brilliantly, OpenBSD defines this macro to the year and month of the release, so we need to
-                        // maintain a manual mapping here whenever we update the headers.
-                        202510,
-                    }));
-                    // We can't avoid pollution for this one...
-                    try argv.append(try std.fmt.allocPrint(arena, "-DOpenBSD{d}_{d}", .{
-                        min_ver.major,
-                        min_ver.minor,
-                    }));
                 }
-            }
-
-            if (comp.config.link_libcpp) {
-                try argv.append("-isystem");
-                try argv.append(try fs.path.join(arena, &[_][]const u8{
-                    comp.dirs.zig_lib.path.?, "libcxx", "include",
-                }));
-
-                try argv.append("-isystem");
-                try argv.append(try fs.path.join(arena, &[_][]const u8{
-                    comp.dirs.zig_lib.path.?, "libcxxabi", "include",
-                }));
-
-                try libcxx.addCxxArgs(comp, arena, argv);
             }
 
             // According to Rich Felker libc headers are supposed to go before C language headers.
@@ -6525,12 +5519,6 @@ fn addCommonCCArgs(
         => {
             if (is_clang) {
                 try argv.append("-fno-spell-checking");
-
-                if (target.os.tag == .windows and target.abi.isGnu()) {
-                    // windows.h has files such as pshpack1.h which do #pragma packing,
-                    // triggering a clang warning. So for this target, we disable this warning.
-                    try argv.append("-Wno-pragma-pack");
-                }
             }
 
             if (mod.optimize_mode != .debug) {
@@ -6598,13 +5586,6 @@ fn addCommonCCArgs(
                             // Without this flag, Clang would invoke UBSAN when such an extern
                             // function was called.
                             try argv.append("-fno-sanitize=function");
-
-                            // This is necessary because, by default, Clang instructs LLVM to embed
-                            // a COFF link dependency on `libclang_rt.ubsan_standalone.a` when the
-                            // UBSan runtime is used.
-                            if (target.os.tag == .windows) {
-                                try argv.append("-fno-rtlib-defaultlib");
-                            }
                         },
                     }
                 }
@@ -6689,10 +5670,7 @@ pub fn addCCArgs(
 
     if (target_util.llvmMachineAbi(target)) |mabi| {
         // Clang's integrated Arm assembler doesn't support `-mabi` yet...
-        // Clang's FreeBSD driver doesn't support `-mabi` on PPC64 (ELFv2 is used anyway).
-        if (!(target.cpu.arch.isArm() and (ext == .assembly or ext == .assembly_with_cpp)) and
-            !(target.cpu.arch.isPowerPC64() and target.os.tag == .freebsd))
-        {
+        if (!(target.cpu.arch.isArm() and (ext == .assembly or ext == .assembly_with_cpp))) {
             try argv.append(try std.fmt.allocPrint(arena, "-mabi={s}", .{mabi}));
         }
     }
@@ -6891,44 +5869,6 @@ fn failCObjWithOwnedDiagBundle(
         comp.failed_c_objects.putAssumeCapacityNoClobber(c_object, diag_bundle);
     }
     c_object.status = .failure;
-    return error.AlreadyReported;
-}
-
-fn failWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, comptime format: []const u8, args: anytype) error{ OutOfMemory, AlreadyReported } {
-    @branchHint(.cold);
-    var bundle: ErrorBundle.Wip = try .init(comp.gpa);
-    errdefer bundle.deinit();
-    try bundle.addRootErrorMessage(.{
-        .msg = try bundle.printString(format, args),
-        .src_loc = try bundle.addSourceLocation(.{
-            .src_path = try bundle.addString(switch (win32_resource.src) {
-                .rc => |rc_src| rc_src.src_path,
-                .manifest => |manifest_src| manifest_src,
-            }),
-            .line = 0,
-            .column = 0,
-            .span_start = 0,
-            .span_main = 0,
-            .span_end = 0,
-        }),
-    });
-    const finished_bundle = try bundle.toOwnedBundle("");
-    return comp.failWin32ResourceWithOwnedBundle(win32_resource, finished_bundle);
-}
-
-fn failWin32ResourceWithOwnedBundle(
-    comp: *Compilation,
-    win32_resource: *Win32Resource,
-    err_bundle: ErrorBundle,
-) error{ OutOfMemory, AlreadyReported } {
-    @branchHint(.cold);
-    {
-        const io = comp.io;
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        try comp.failed_win32_resources.putNoClobber(comp.gpa, win32_resource, err_bundle);
-    }
-    win32_resource.status = .failure;
     return error.AlreadyReported;
 }
 
@@ -7682,25 +6622,6 @@ fn getCrtPathsInner(
         .crtend = if (basenames.crtend) |basename| try crtFilePath(crt_files, basename) else null,
         .crtn = if (basenames.crtn) |basename| try crtFilePath(crt_files, basename) else null,
     };
-}
-
-pub fn addLinkLib(comp: *Compilation, lib_name: []const u8) !void {
-    // Avoid deadlocking on building import libs such as kernel32.lib
-    // This can happen when the user uses `build-exe foo.obj -lkernel32` and
-    // then when we create a sub-Compilation for zig libc, it also tries to
-    // build kernel32.lib.
-    if (comp.skip_linker_dependencies) return;
-    const target = &comp.root_mod.resolved_target.result;
-    if (target.os.tag != .windows or target.ofmt == .c) return;
-
-    // This happens when an `extern "foo"` function is referenced.
-    // If we haven't seen this library yet and we're targeting Windows, we need
-    // to queue up a work item to produce the DLL import library for this.
-    const gop = try comp.windows_libs.getOrPut(comp.gpa, lib_name);
-    if (!gop.found_existing) {
-        errdefer _ = comp.windows_libs.pop();
-        gop.key_ptr.* = try comp.gpa.dupe(u8, lib_name);
-    }
 }
 
 /// This decides the optimization mode for all zig-provided libraries, including

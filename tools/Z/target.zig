@@ -2,7 +2,6 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 
-const dev = @import("dev.zig");
 const Type = @import("Type.zig");
 const AddressSpace = std.lang.AddressSpace;
 const Alignment = @import("InternPool.zig").Alignment;
@@ -366,7 +365,7 @@ pub fn clangSupportsStackProtector(target: *const std.Target) bool {
 }
 
 pub fn libcProvidesStackProtector(target: *const std.Target) bool {
-    return !target.isMinGW() and target.os.tag != .wasi and !target.cpu.arch.isSpirV();
+    return target.os.tag != .wasi and !target.cpu.arch.isSpirV();
 }
 
 /// Returns true if `@returnAddress()` is supported by the target and has a
@@ -478,7 +477,7 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
 /// Whether libzigc can fill-in the gaps of an existing libc
 /// or *is* the libc of the target.
 pub fn wantsZigC(target: *const std.Target, link_mode: std.lang.LinkMode) bool {
-    return (target.isMuslLibC() and link_mode == .static) or target.isWasiLibC() or target.isMinGW();
+    return (target.isMuslLibC() and link_mode == .static) or target.isWasiLibC();
 }
 
 pub fn hasRedZone(target: *const std.Target) bool {
@@ -867,15 +866,8 @@ pub fn functionPointerMask(target: *const std.Target) ?u64 {
         null;
 }
 
-pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
-    switch (backend) {
-        .stage2_llvm => {
-            dev.check(.llvm_backend);
-            return @import("codegen/llvm.zig").supportsTailCall(target);
-        },
-        .stage2_c => return true,
-        else => return false,
-    }
+pub fn supportsTailCall(_: *const std.Target, _: std.lang.CompilerBackend) bool {
+    return false;
 }
 
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {

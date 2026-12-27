@@ -7263,7 +7263,6 @@ fn loadInputInner(elf: *Elf, input: link.Input) (Error || error{BadMagic})!void 
                 },
             };
         },
-        .res => unreachable,
         .tbd => unreachable,
     }
 }

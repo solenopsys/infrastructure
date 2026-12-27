@@ -3781,7 +3781,6 @@ pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
 
         const argv = &wasm.dump_argv_list;
         switch (input) {
-            .res => unreachable,
             .dso => unreachable,
             .tbd => unreachable,
             .object, .archive => |obj| {
@@ -3791,7 +3790,6 @@ pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
     }
 
     switch (input) {
-        .res => unreachable,
         .dso => unreachable,
         .tbd => unreachable,
         .object => |obj| try parseObject(wasm, obj),

@@ -48,8 +48,8 @@ pub const User = union(enum) {
     elf: *@import("Dwarf.zig"),
     elf2: *@import("Elf2.zig"),
     macho: *@import("Dwarf.zig"),
-    c: *@import("C.zig"),
-    llvm: @import("../codegen/llvm.zig").Object.Ptr,
+    c: noreturn,
+    llvm: noreturn,
 
     fn devFeature(tag: @typeInfo(User).@"union".tag_type.?) dev.Feature {
         return switch (tag) {

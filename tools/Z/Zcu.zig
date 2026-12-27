@@ -39,7 +39,6 @@ const Alignment = InternPool.Alignment;
 const AnalUnit = InternPool.AnalUnit;
 const BuiltinFn = std.zig.BuiltinFn;
 const codegen = @import("codegen.zig");
-const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
 const ZonGen = std.zig.ZonGen;
@@ -59,9 +58,8 @@ comptime {
 /// General-purpose allocator. Used for both temporary and long-term storage.
 gpa: Allocator,
 comp: *Compilation,
-/// If the ZCU is emitting an LLVM object (i.e. we are using the LLVM backend), then this is the
-/// `LlvmObject` we are emitting to.
-llvm_object: ?LlvmObject.Ptr,
+/// LLVM is disabled in the Z compiler.
+llvm_object: ?noreturn,
 
 /// Pointer to externally managed resource.
 root_mod: *Module,
@@ -4662,7 +4660,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
 
         .stage2_llvm => {
             dev.check(.llvm_backend);
-            break :ok @import("codegen/llvm.zig").toLlvmCallConv(cc, target) != null;
+            break :ok false;
         },
         .stage2_c => {
             dev.check(.c_backend);
