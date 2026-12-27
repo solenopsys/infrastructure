@@ -195,7 +195,7 @@ def upgrade_v2(state, profile):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
-    subprocess.run(["bun", "build.ts", "--test-migrations"], cwd=here, check=True)
+    subprocess.run(["bun", "build.sz", "--test-migrations"], cwd=here, check=True)
     with tempfile.TemporaryDirectory(prefix="smartworkshop-") as tmp:
         state = Path(tmp)
         prepare_client(state)

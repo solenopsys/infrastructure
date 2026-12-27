@@ -10,10 +10,10 @@
 (cd libs/zRun && zig build -Doptimize=ReleaseSmall)
 (cd tools/organic && zig build -Doptimize=ReleaseSmall)
 cd demos/smartworkshop
-bun build.ts validate
-bun build.ts plan
-bun build.ts
-bun test tests
+bun build.sz validate
+bun build.sz plan
+bun build.sz
+bun test ./tests/*.test.sz
 python3 verify.py
 python3 verify_clients.py
 ```
@@ -24,7 +24,7 @@ python3 verify_clients.py
 
 ## Клиенты и контакты
 
-Модель сущностей и планы операций clients заданы объектами в `modules/business/clients/stores/model.ts`. `services/table.ts` формирует запросы с отдельно переданными значениями; операции исполняются на таблицах Behemoth IndexedTable.
+Модель сущностей и планы операций clients заданы объектами в `modules/business/clients/stores/model.sz`. `services/table.ts` формирует запросы с отдельно переданными значениями; операции исполняются на таблицах Behemoth IndexedTable.
 
 Поддерживается подмножество SQL для этих запросов. Оно включает CREATE TABLE и INDEX, параметризованные INSERT, UPDATE и DELETE по ключу, SELECT, COUNT(*), сортировку, LIMIT, OFFSET и соединение дочерних строк с родителем по одному внешнему ключу. Для столбцов поддерживается TEXT NOT NULL. Для внешнего ключа поддерживается один уровень ON DELETE CASCADE. Миграция создаёт исходную схему и сверяет её при повторе. Изменение существующей схемы и перенос данных старого прототипа требуют отдельной миграции.
 
@@ -52,7 +52,7 @@ python3 verify_clients.py
 
 ## Устройство logs
 
-- В `logs.ts` заданы схема и правила журнала. Общие операции построения запросов находятся в `../../services/columns.ts`, диспетчер в `../../services/nrpc.ts`, адаптер Behemoth в `../../platform/detonation/service_columns.zig`.
+- В `modules/analytics/logs/service.sz` заданы схема и правила журнала. Общие операции построения запросов находятся в `../../services/columns.ts`, диспетчер в `../../services/nrpc.ts`, адаптер Behemoth в `../../platform/detonation/service_columns.zig`.
 - Миграция v3 вызывает createColumns для сущности columns. Схема содержит ts, source, level, code и message. Поддерживаются типы int и text. При повторном вызове проверяются версия, имена, порядок и типы полей. Для v1 и v2 декларация описывает исходные таблицы и границу архива. Импорт читает старые документы порциями до 128 строк. Старые квитанции мини-ORM не переносятся.
 - appendColumns записывает типизированные значения через Table.putBatch. Ссылка на снимок таблицы, счётчики и квитанция operationId публикуются одной версией каталога. Для новых событий JSON-копия строки в таблице отсутствует.
 - sealColumns сдвигает границу между архивными и текущими идентификаторами в той же таблице. Архивирование сохраняет те же физические колонки. Место на диске при этом не освобождается.

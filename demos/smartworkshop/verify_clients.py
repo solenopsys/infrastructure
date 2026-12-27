@@ -76,7 +76,7 @@ def check(state, profile):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions required")
-    subprocess.run(["bun", "build.ts"], cwd=here, check=True)
+    subprocess.run(["bun", "build.sz"], cwd=here, check=True)
     with tempfile.TemporaryDirectory(dir=here / "zig-out") as tmp:
         state = Path(tmp)
         prepare_client(state)

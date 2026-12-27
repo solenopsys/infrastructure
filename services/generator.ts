@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 
-export function generateClient(modules: string, out: string, name: string) {
+export function generateClient(modules: string, out: string, name: string, extension: "ts" | "sz" = "ts") {
 	const source = readFileSync(
 		resolve(modules, "generated/g-" + name + "/src/index.ts"),
 		"utf8",
@@ -36,7 +36,7 @@ export function generateClient(modules: string, out: string, name: string) {
 		},
 	);
 	writeFileSync(
-		resolve(out, name + ".client.ts"),
+		resolve(out, name + ".client." + extension),
 		`
 import type {${meta.interfaceName} as Contract} from "${contract}"
 import {invoke,type Client,type Transport} from "${client}"

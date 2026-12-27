@@ -18,7 +18,7 @@ The Detonation guest serves the Datasheets SPA, cluster status, zRun search serv
 
 ```sh
 cd platform/detonation
-zig build qemu-node-kvm -Dkvm-x86=true -Dvsr-kv=true \
+../../tools/Z/z build . qemu-node-kvm -Dkvm-x86=true -Dvsr-kv=true \
   -Dnode-dir=/tmp/detonation-datasheets -Dwt-port=4434
 ```
 
@@ -27,7 +27,7 @@ This starts the native Zig `detonation-kvm` launcher and `eth-bridge`, boots the
 ### 2. Import the zRun service, SPA assets, and PDFs
 
 ```sh
-bun demos/datasheets/tools/import.ts \
+bun --loader .sz:ts demos/datasheets/tools/import.sz \
   --profile /tmp/detonation-datasheets/management.json \
   --max-pdfs 20 --replicas 1
 ```

@@ -1,6 +1,6 @@
 # Code demo
 
-A minimal repository browser backed by a Detonation service. `service/code.ts` indexes commit metadata in a Behemoth SQL table. Each commit, directory tree, file manifest and file chunk is a content-addressed Mosaic block using the `tools/code` object shape. The HTTP gateway reads the SQL index over NRPC and verifies block and file digests when browsing.
+A minimal repository browser backed by a Detonation service. `service/code.sz` indexes commit metadata in a Behemoth SQL table. Each commit, directory tree, file manifest and file chunk is a content-addressed Mosaic block using the `tools/code` object shape. The HTTP gateway reads the SQL index over NRPC and verifies block and file digests when browsing.
 
 ## Run
 

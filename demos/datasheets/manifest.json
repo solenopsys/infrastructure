@@ -6,7 +6,7 @@
     {
       "name": "datasheets",
       "runtime": "zrun",
-      "source": "service/datasheets.ts",
+      "source": "service/datasheets.sz",
       "replicas": 3
     }
   ],

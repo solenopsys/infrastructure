@@ -21,7 +21,7 @@ def main():
     if not 1 <= args.replicas <= nodes: raise ValueError('invalid replica count')
     with tempfile.TemporaryDirectory(prefix='files-service-') as temp:
         js = Path(temp) / 'files.js'
-        subprocess.run(['bun','build',str(ROOT/'demos/files/service/files.ts'),'--target','browser','--outfile',str(js)],check=True)
+        subprocess.run(['bun','build','--loader','.sz:ts',str(ROOT/'demos/files/service/files.sz'),'--target','browser','--outfile',str(js)],check=True)
         bytecode = subprocess.check_output([str(ROOT/'libs/zRun/zig-out/bin/zrun-compile'),str(js)])
         if not bytecode.startswith(b'ZRUNBC01') or len(bytecode) > 4096: raise ValueError('invalid service bytecode')
         digest, = put(profile,[bytecode.ljust(4096,b'\0')],args.replicas,{})

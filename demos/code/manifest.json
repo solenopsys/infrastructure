@@ -2,6 +2,6 @@
   "name": "code",
   "version": "0.1.0",
   "description": "Content-addressed source browser with a Behemoth SQL index",
-  "services": [{ "name": "code", "runtime": "zrun", "source": "service/code.ts" }],
+  "services": [{ "name": "code", "runtime": "zrun", "source": "service/code.sz" }],
   "static_spa": { "dir": "web/dist", "index": "index.html" }
 }

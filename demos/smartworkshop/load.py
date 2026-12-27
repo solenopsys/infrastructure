@@ -172,7 +172,7 @@ def run(state, total=32768):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
-    subprocess.run(["bun", "build.ts"], cwd=here, check=True)
+    subprocess.run(["bun", "build.sz"], cwd=here, check=True)
     state = Path(tempfile.mkdtemp(prefix="load-", dir=here / "zig-out"))
     print(state, flush=True)
     run(state)

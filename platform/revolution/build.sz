@@ -6,7 +6,7 @@ const package = .{
     .dependencies = .{
         .buddy = .{ .path = "../buddy" },
         .abi = .{ .path = "../../libs/revolution-abi" },
-        .sql = .{ .path = "../../donors/sql" },
+        .sql = .{ .path = "../../rd/donors/sql" },
     },
     .paths = .{ "build.sz", "src", "programs", "tools" },
 };

@@ -43,7 +43,7 @@ Select files or a folder, or drop files on the page. The folder picker preserves
 ## Verify
 
 ```sh
-bun test demos/files/web/tests
+bun test --loader .sz:ts ./demos/files/web/tests/*.test.sz
 python3 -m unittest discover -s demos/files/tests
 python3 demos/files/tests/verify_cluster.py
 ```

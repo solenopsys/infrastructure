@@ -105,10 +105,10 @@
 
 ## Как разместить вычисления на Revolution
 
-Начать со связанного с приложением Zig-[RutineSet](../../platform/revolution/src/rutineset.zig)
+Начать со связанного с приложением Zig-[RutineSet](../../platform/revolution/src/rutineset.nz)
 с двумя обработчиками в одном Runtime. Установить через `Runtime.install`.
 Приложение передаёт доступ к хранилищу через
-[BlockStore](../../libs/revolution-abi/root.zig) из [Storage.blocks()](../../platform/revolution/src/owner_storage.zig).
+[BlockStore](../../libs/revolution-abi/root.zig) из [Storage.blocks()](../../platform/revolution/src/owner_storage.nz).
 Загрузчик исполняемых MCB решает другую задачу и не подгружает веса по запросу.
 
 1. **Управление и чтение** открывает корень, проверяет версию, размеры и хеши,
@@ -121,7 +121,7 @@
    ждёт блок. Промежуточные активации живут в переиспользуемой памяти запроса.
    При отмене нужно вернуть все выданные буферы, включая пришедшие после отмены.
 
-[IPC](../../platform/revolution/src/ipc_abi.zig) передаёт владение зарегистрированным
+[IPC](../../platform/revolution/src/ipc_abi.nz) передаёт владение зарегистрированным
 буфером через `block_id`, `offset`, `length`. Этот ID действует внутри Runtime.
 Для постоянных ссылок используются хеши Buddy. На шине 16 почтовых ящиков,
 128 регистраций блоков, в кольце из 16 позиций помещается 15 сообщений.
@@ -146,8 +146,8 @@
 чтений, задержке и расходу памяти. Для диска учесть также метаданные Buddy.
 
 В прежнем QEMU-кластере диск по умолчанию составлял 512 МиБ. В README Detonation указана старая граница 160 МиБ. По текущей
-[разметке](../../platform/detonation/src/cluster/cluster_guest.zig) при стандартном
-[`kv-mib=128`](../../platform/detonation/build.zig) до Buddy зарезервировано
+[разметке](../../platform/detonation/src/cluster/cluster_guest.nz) при стандартном
+[`kv-mib=128`](../../platform/detonation/build.sz) до Buddy зарезервировано
 64 + 128 + 16 = 208 МиБ от начала области данных. Для Buddy остаётся максимум
 304 МиБ ещё до учёта загрузочной части. Для полной модели диск нужно увеличить.
 У [стенда x86 KVM](../../platform/detonation/tools/qemu_x86_kvm.py) диск уже

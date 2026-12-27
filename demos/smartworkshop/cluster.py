@@ -22,8 +22,8 @@ if (
     or any(
         not isinstance(name, str)
         or not re.fullmatch("[a-z]+", name)
-        or len(list((here / "modules").glob("*/" + name + "/service.ts"))) != 1
-        or len(list((here / "modules").glob("*/" + name + "/command.ts"))) != 1
+        or len(list((here / "modules").glob("*/" + name + "/service.sz"))) != 1
+        or len(list((here / "modules").glob("*/" + name + "/command.sz"))) != 1
         for name in active
     )
     or len(set(active)) != len(active)
