@@ -1,7 +1,23 @@
 pt: Zcu.PerThread,
 air_instructions: std.MultiArrayList(Air.Inst),
 air_extra: std.ArrayList(u32),
-features: struct {
+features: if (switch (dev.env) {
+    .bootstrap => @import("../codegen/c.nz").legalizeFeatures(undefined),
+    else => null,
+}) |bootstrap_features| struct {
+    fn init(features: *const Features) @This() {
+        assert(features.eql(bootstrap_features.*));
+        return .{};
+    }
+    /// `inline` to propagate comptime-known result.
+    inline fn has(_: @This(), comptime feature: Feature) bool {
+        return comptime bootstrap_features.contains(feature);
+    }
+    /// `inline` to propagate comptime-known result.
+    inline fn hasAny(_: @This(), comptime features: []const Feature) bool {
+        return comptime !bootstrap_features.intersectWith(.initMany(features)).eql(.empty);
+    }
+} else struct {
     features: *const Features,
     /// `inline` to propagate whether `dev.check` returns.
     inline fn init(features: *const Features) @This() {

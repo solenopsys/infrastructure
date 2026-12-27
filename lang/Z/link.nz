@@ -1357,7 +1357,7 @@ pub const File = struct {
                 .elf2 => Elf2,
                 .macho => comptime unreachable,
                 .macho2 => comptime unreachable,
-                .c => comptime unreachable,
+                .c => C,
                 .wasm => Wasm,
                 .spirv => comptime unreachable,
                 .lld => comptime unreachable,
@@ -1458,6 +1458,7 @@ pub const File = struct {
 
     pub const HashStyle = enum { sysv, gnu, both };
     pub const SortSection = enum { name, alignment };
+    pub const C = @import("link/C.nz");
     pub const Elf = @import("link/Elf.nz");
     pub const Elf2 = @import("link/Elf2.nz");
     pub const Wasm = @import("link/Wasm.nz");

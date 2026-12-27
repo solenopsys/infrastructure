@@ -202,7 +202,7 @@ pub fn main(init: std.process.Init.Minimal) anyerror!void {
 
     const args = try init.args.toSlice(arena);
 
-    if (args.len > 0) crash_report.nz_argv0 = args[0];
+    if (args.len > 0) crash_report.zig_argv0 = args[0];
 
     if (args.len <= 1) {
         std.log.info("{s}", .{usage});
@@ -3534,7 +3534,7 @@ fn buildOutputType(
         error.CreateFail => switch (create_diag) {
             .cross_libc_unavailable => {
                 // We can emit a more informative error for this.
-                const triple_name = try target.nzTriple(arena);
+                const triple_name = try target.zigTriple(arena);
                 std.log.err("unable to provide libc for target {q}", .{triple_name});
 
                 for (std.zig.target.available_libcs) |t| {
@@ -5557,15 +5557,15 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
     })) {
         .native => return,
         .rosetta => {
-            const host_name = try host_target.nzTriple(arena);
-            const foreign_name = try opts.target.nzTriple(arena);
+            const host_name = try host_target.zigTriple(arena);
+            const foreign_name = try opts.target.zigTriple(arena);
             warn("the host system ({s}) does not appear to be capable of executing binaries from the target ({s}). Consider installing Rosetta.", .{
                 host_name, foreign_name,
             });
         },
         .qemu => |qemu| {
-            const host_name = try host_target.nzTriple(arena);
-            const foreign_name = try opts.target.nzTriple(arena);
+            const host_name = try host_target.zigTriple(arena);
+            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .zig_test => warn(
                     "the host system ({s}) does not appear to be capable of executing binaries " ++
@@ -5581,8 +5581,8 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
             }
         },
         .wine => |wine| {
-            const host_name = try host_target.nzTriple(arena);
-            const foreign_name = try opts.target.nzTriple(arena);
+            const host_name = try host_target.zigTriple(arena);
+            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .zig_test => warn(
                     "the host system ({s}) does not appear to be capable of executing binaries " ++
@@ -5598,8 +5598,8 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
             }
         },
         .wasmtime => |wasmtime| {
-            const host_name = try host_target.nzTriple(arena);
-            const foreign_name = try opts.target.nzTriple(arena);
+            const host_name = try host_target.zigTriple(arena);
+            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .zig_test => warn(
                     "the host system ({s}) does not appear to be capable of executing binaries " ++
@@ -5615,8 +5615,8 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
             }
         },
         .darling => |darling| {
-            const host_name = try host_target.nzTriple(arena);
-            const foreign_name = try opts.target.nzTriple(arena);
+            const host_name = try host_target.zigTriple(arena);
+            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .zig_test => warn(
                     "the host system ({s}) does not appear to be capable of executing binaries " ++
@@ -5642,8 +5642,8 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
             });
         },
         .bad_os_or_cpu => {
-            const host_name = try host_target.nzTriple(arena);
-            const foreign_name = try opts.target.nzTriple(arena);
+            const host_name = try host_target.zigTriple(arena);
+            const foreign_name = try opts.target.zigTriple(arena);
             const tip_suffix = switch (opts.arg_mode) {
                 .zig_test => ". Consider using '--test-no-exec' or '--test-cmd'",
                 else => "",

@@ -2335,7 +2335,7 @@ fn printVerboseLlvmCpuFeatures(
     cf: [*:0]const u8,
 ) (Writer.Error || Allocator.Error)!void {
     try w.print("compilation: {s}\n", .{root_name});
-    try w.print("  target: {s}\n", .{try target.nzTriple(arena)});
+    try w.print("  target: {s}\n", .{try target.zigTriple(arena)});
     try w.print("  cpu: {s}\n", .{target.cpu.model.name});
     try w.print("  features: {s}\n", .{cf});
 }
@@ -4394,7 +4394,7 @@ fn docsCopyModule(
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
             .file => {
-                if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+                if (!std.mem.endsWith(u8, entry.basename, ".nz") and !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
                 if (std.mem.eql(u8, entry.basename, "test.nz")) continue;
                 if (std.mem.endsWith(u8, entry.basename, "_test.nz")) continue;
             },
@@ -4665,7 +4665,7 @@ pub fn translateC(
         const resource_path = try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" });
         try argv.appendSlice(&.{ "-isystem", resource_path });
         try comp.addCommonCCArgs(arena, &argv, ext, out_dep_path, owner_mod, .aro);
-        try argv.appendSlice(&[_][]const u8{ "-target", try target.nzTriple(arena) });
+        try argv.appendSlice(&[_][]const u8{ "-target", try target.zigTriple(arena) });
 
         const mcpu = mcpu: {
             var buf: std.ArrayList(u8) = .empty;

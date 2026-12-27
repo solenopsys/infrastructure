@@ -48,7 +48,7 @@ pub const User = union(enum) {
     elf: *@import("Dwarf.nz"),
     elf2: *@import("Elf2.nz"),
     macho: *@import("Dwarf.nz"),
-    c: noreturn,
+    c: *@import("C.nz"),
     llvm: noreturn,
 
     fn devFeature(tag: @typeInfo(User).@"union".tag_type.?) dev.Feature {

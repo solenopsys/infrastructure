@@ -314,7 +314,7 @@ pub fn resolve(options: Options) ResolveError!Config {
     const use_llvm = false;
     const backend = target_util.zigBackend(target, use_llvm);
     if (options.have_zcu) switch (backend) {
-        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_wasm => {},
+        .stage2_c, .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_wasm => {},
         else => return error.ZigLacksTargetSupport,
     };
 
