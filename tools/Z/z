@@ -1,7 +1,15 @@
 #!/bin/sh
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+host="$here/.zig-cache/host"
+compiler="$host/zc"
+export ZIG_LIB_DIR="$host/lib"
+export ZIG_GLOBAL_CACHE_DIR="$host/global"
+if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.py" -nt "$compiler" ] || [ "${1:-}" = bootstrap ]; then
+    python3 "$here/host/linux/bootstrap.py"
+fi
 case ${1:-} in
+    bootstrap) exit 0 ;;
     vm|vm-build|emit)
         action=$1
         shift
@@ -11,10 +19,21 @@ case ${1:-} in
         exec "$here/zig-out/vm/host" "$here/zig-out/vm/guest.elf" "$@"
         ;;
 esac
-project="$here/../../libs/zRun"
-runtime=${ZRUN:-"$project/zig-out/z/zrun"}
-if [ -z "${ZRUN:-}" ] && [ ! -x "$runtime" ]; then
-    runtime="$here/.zig-cache/bootstrap/zrun"
-    zig run "$here/main.zig" -- "$runtime" bootstrap "$project"
+# Build the driver and runtime once per compiler or source change.
+build_host_tool() {
+    output=$1
+    source=$2
+    shift 2
+    if [ ! -x "$output" ] || [ "$compiler" -nt "$output" ] ||
+        [ -n "$(find "$@" -type f \( -name '*.nz' -o -name '*.zig' \) -newer "$output" -print -quit)" ]; then
+        "$compiler" build-exe "$source" -fno-llvm -fno-lld -femit-bin="$output.tmp.$$"
+        mv "$output.tmp.$$" "$output"
+    fi
+}
+runtime=${ZRUN:-"$host/zrun"}
+if [ -z "${ZRUN:-}" ]; then
+    src="$here/../../libs/zRun/src"
+    build_host_tool "$runtime" "$src/main.nz" "$src"
 fi
-exec zig run "$here/main.zig" -- "$runtime" "$@"
+build_host_tool "$host/driver" "$here/main.zig" "$here"/*.zig
+exec "$host/driver" "$compiler" "$runtime" "$here/host/linux" "$@"

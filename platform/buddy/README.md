@@ -3,7 +3,7 @@
 Embedded, single-file block store. Every `put` must receive exactly one complete
 allocator-sized block: 4, 8, 16, 32, 64, 128, 256, 512 KiB, or 1 MiB. Partial
 blocks are rejected. The SHA-256 is computed over the complete block and is the
-key returned to the caller. The public Zig API is `Store` in `src/root.zig`:
+key returned to the caller. The public Zig API is `Store` in `src/root.nz`:
 
 ```zig
 var store = try buddy.Store.openFile(allocator, "/path/to/data.buddy", 64);
@@ -24,9 +24,9 @@ caller-provided output slices. Opening an existing file walks the tree and
 rebuilds the in-memory hash map and allocator state. There is no HTTP layer or
 external index.
 
-Run the MVP checks with `zig build test`, the random-block Python integration
+Run the MVP checks with `../../tools/Z/z build . test`, the random-block Python integration
 test with `python3 -m unittest -v tests/test_blocks_integration.py`, and the
-repeatable full-block benchmark with `zig run src/bench.zig -lc` (Zig 0.17).
+repeatable full-block benchmark with `zig run src/bench.nz -lc` (Zig 0.17).
 To compare this embedded API against the preserved legacy HTTP binary on the
 same pre-generated blocks, run `python3 tests/compare_bench.py`. The script
 prints ops/s and MiB/s for put/get/delete and verifies every returned block.
@@ -44,7 +44,7 @@ profiling is opt-in inside the Store and disabled by default.
 (default `ReleaseFast`); pass `--no-profile` for the clean throughput control.
 
 For a native Zig comparison between the embedded Store and plain sequential
-file I/O, run `zig run src/bench_native.zig -O ReleaseFast -lc`. The executable
+file I/O, run `zig run src/bench_native.nz -O ReleaseFast -lc`. The executable
 calls `Store.putMany/getMany` directly in the same Zig compilation unit: it does
 not use Python, `ctypes`, or `libbuddy_c.so`. Both paths use `io_uring`, hash
 25,600 pre-generated blocks as part of timed writes, and hash/verify them as

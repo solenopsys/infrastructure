@@ -1,9 +1,93 @@
 # Z
 
+## Project builds
+
+Run from the repository root on x86-64 Linux with Python 3, a C compiler
+and the [Zig 0.17.1 source tree](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)
+in `rd/zig`, including `stage1/zig1.wasm`.
+
+```sh
+tools/Z/z plan platform/revolution
+tools/Z/z build platform/revolution test
+tools/Z/z build platform/behemoth test
+tools/Z/z build platform/buddy
+tools/Z/z build libs/zRun
+```
+
+The first run bootstraps a single-threaded host compiler from the local
+donor and the Z frontend. The compiler reads `.nz` files directly. It uses
+the donor's semantic analysis, x86-64 backend and ELF linker with LLVM
+and LLD disabled. Run `tools/Z/z bootstrap` to rebuild it after source changes.
+
+The driver translates `build.sz` to JavaScript for zRun and writes artifacts
+to `zig-out/z/`. Append `exe`, `lib`, `routine` or `test` to select jobs. Set `ZRUN`
+to override the runtime built from `libs/zRun/src/main.nz`.
+
+## Build scripts
+
+Each platform project has one `build.sz`. The package object holds the name,
+version, fingerprint, dependencies and included paths. Run `z plan <dir>`
+to inspect the package and default jobs as JSON. Fingerprints stay strings
+in JSON to preserve all 64 bits.
+
+```zig
+const package = .{
+    .name = .example,
+    .version = "0.1.0",
+    .dependencies = .{ .buddy = .{ .path = "../buddy" } },
+    .paths = .{ "build.sz", "src" },
+};
+
+fn build() void {
+    tests("unit", "src/root.nz", false);
+}
+```
+
+Define `fn build() void` with constants, string concatenation (`++`), and
+calls to `executable`, `staticLib`, `sharedLib`, or `tests`. Each call takes an artifact
+name, a project-relative source path, and a boolean to link libc.
+
+Projects with a `const native = struct { ... };` section can use
+`graph("test")` to select a default step. Additional steps and options
+pass through to the local compiler, e.g. `z build platform/revolution --help`.
+The Linux adapter exposes the package and native rules to the donor build
+runner in a temporary directory under the Z cache. Native steps install
+to the project's `zig-out/`.
+
+## Routine blocks
+
+Use `routine("hw", "programs/hw.nz");` inside `build.sz`. The source exports
+`microcore_entry` using the Revolution memory ABI. This target uses GNU
+`ar` and `ld` for x86-64 freestanding images.
+
+```sh
+tools/Z/z build platform/revolution routine
+out=platform/revolution/zig-out/z
+python3 tools/Z/host/linux/routine.py verify "$out/blocks" "$(cat "$out/roots/hw")"
+```
+
+Upload the files in `blocks/` directly to Buddy. Each filename is the
+lowercase SHA-256 of the exact stored bytes, including zero padding.
+`roots/<name>` contains the hex hash of a 4 KiB metadata block. Publishing
+a new root preserves previously stored blocks.
+
+The experimental ZRT1 format uses little-endian integers. Its 128-byte
+header contains the magic, then four u16 fields (version, header size,
+architecture, ABI) and six u32 fields (entry offset, image length, memory
+length, writable offset, block count, relocation count). Reserved bytes
+are zero. Ordered 32-byte image hashes follow, then u32 relocation offsets.
+Both tables must fit in the metadata block.
+
+Image blocks hold the linked program bytes, with no embedded container
+headers. Each full block is 1 MiB. The last block rounds up to the next
+Buddy size class, starting at 4 KiB. Trim to image length, zero the remaining
+memory and add the load address to each referenced u64 in private memory.
+The current Revolution kernel still loads MCB images. The ZRT1 tests use
+a separate emulator.
+
 ## Native compiler in KVM
 
-On x86-64 Linux with access to `/dev/kvm`, Zig 0.17.0 and a C compiler,
-run from the repository root.
+The separate freestanding guest requires access to `/dev/kvm`.
 
 ```sh
 tools/Z/z vm tools/Z/examples/price.nz 6 7
@@ -24,8 +108,14 @@ tools/Z/z emit aarch64 tools/Z/examples/price.nz > price.arm64.bin
 tools/Z/z emit riscv64 tools/Z/examples/price.nz > price.rv64.bin
 ```
 
-The initial subset accepts two named `u64` arguments, a `u64` return value,
-integer literals, parentheses and wrapping operators `+%`, `-%`, `*%`.
+The guest lowers the AST to ZIR, checks types and produces AIR. A liveness
+pass identifies shared results and unused computations before code generation.
+
+Functions take two named `u64` arguments and end with one `u64` return.
+Local `const` and `var` declarations accept an optional `u64` annotation.
+Expressions support integer literals, parentheses and wrapping arithmetic
+(`+%`, `-%`, `*%`). Mutable locals support `=`, `+%=`, `-%=` and `*%=`.
+See [total.nz](examples/total.nz) and [shared.nz](examples/shared.nz).
 Source is limited to 4096 bytes and expression depth to 64 nodes.
 
 To reuse a built guest without invoking the build toolchain:
@@ -35,41 +125,18 @@ tools/Z/z vm-build
 tools/Z/zig-out/vm/host tools/Z/zig-out/vm/guest.elf tools/Z/examples/price.nz 6 7
 ```
 
-## Project builds
-
-Z builds Linux host executables, libraries, and tests from a Script Z build file.
-It parses `build.sz`, emits JavaScript for zRun, resolves local source imports,
-and invokes Zig for native type checking, code generation, and linking.
-
-```sh
-tools/Z/z build libs/zRun
-tools/Z/z build platform/buddy
-```
-
-Each command runs the project's `build.sz` and writes to `zig-out/z/`.
-Append `exe`, `lib`, or `test` to run only matching jobs. Native Z files
-(`.nz`) currently use Zig syntax. Z translates local imports to `.zig` and
-copies embedded data into the generated tree.
-
-The launcher uses `libs/zRun/zig-out/z/zrun` when available. On a clean
-checkout it first builds a bootstrap runtime from `src/main.nz`. Set `ZRUN`
-to an executable path to override the runtime.
-
-## Build scripts
-
-Define `fn build() void` with constants, string concatenation (`++`), and
-calls to `executable`, `staticLib`, `sharedLib`, or `tests`. Each call takes an artifact
-name, a project-relative source path, and a boolean to link libc.
-
 ## Development
 
 ```sh
-zig test tools/Z/native.zig -fno-llvm -fno-lld
+export ZIG_LIB_DIR="$PWD/tools/Z/.zig-cache/host/lib"
+zc="$PWD/tools/Z/.zig-cache/host/zc"
+"$zc" test tools/Z/root.zig -fno-llvm -fno-lld
+"$zc" test tools/Z/native.zig -fno-llvm -fno-lld
 tools/Z/host/linux/test.sh
 python3 tools/Z/host/linux/test_targets.py  # optional, requires unicorn==2.1.4
-zig test tools/Z/script.zig
-zig fmt --check tools/Z/*.zig
+python3 tools/Z/host/linux/test_routine.py  # optional, requires unicorn==2.1.4
+"$zc" test tools/Z/script.zig -fno-llvm -fno-lld
 ```
 
-The tokenizer, parser, AST, and instruction encoders are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)
+The frontend, selected semantic analysis and AIR components, and instruction encoders are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)
 under the [MIT License](LICENSE).

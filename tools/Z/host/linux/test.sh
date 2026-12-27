@@ -28,6 +28,8 @@ check '42' 0 0 42
 
 test "$(zig-out/vm/host zig-out/vm/guest.elf examples/shared.nz 4 5)" = 81
 
+test "$(zig-out/vm/host zig-out/vm/guest.elf examples/total.nz 6 7)" = 37
+
 for expression in 'x + y' 'unknown' 'x +%' '18446744073709551616'; do
     printf 'fn f(x: u64, y: u64) u64 { return %s; }\n' "$expression" > "$source_file"
     if msg=$(run 1 2 2>&1) || [ "$msg" != 'z vm: invalid or unsupported source' ]; then
@@ -35,4 +37,4 @@ for expression in 'x + y' 'unknown' 'x +%' '18446744073709551616'; do
         exit 1
     fi
 done
-echo 'KVM: 8 execution and 4 rejection cases passed'
+echo 'KVM: 9 execution and 4 rejection cases passed'

@@ -1,0 +1,7 @@
+fn total(quantity: u64, price: u64) u64 {
+    var amount: u64 = quantity;
+    amount *%= price;
+    const discount: u64 = 5;
+    amount -%= discount;
+    return amount;
+}

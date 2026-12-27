@@ -4,6 +4,15 @@ pub const Ast = @import("Ast.zig");
 pub const Tokenizer = @import("tokenizer.zig").Tokenizer;
 pub const Token = @import("tokenizer.zig").Token;
 
+pub const AstGen = @import("AstGen.zig");
+pub const Zir = @import("Zir.zig");
+pub const Sema = @import("Sema.zig");
+pub const Type = @import("Type.zig");
+pub const Value = @import("Value.zig");
+pub const InternPool = @import("InternPool.zig");
+pub const Air = @import("Air.zig");
+pub const Liveness = Air.Liveness;
+
 test "parse a record and a field access" {
     const allocator = std.testing.allocator;
     var tree = try Ast.parse(allocator,
@@ -21,9 +30,6 @@ test "report missing initializer" {
     defer tree.deinit(allocator);
     try std.testing.expect(tree.errors.len > 0);
 }
-
-pub const AstGen = @import("AstGen.zig");
-pub const Zir = @import("Zir.zig");
 
 test "generate ZIR from a local AST" {
     const allocator = std.testing.allocator;

@@ -36,7 +36,35 @@ pub fn analyzeFnBody(arena: std.mem.Allocator, code: Zir) !Air {
     for (info.body, 0..) |index, pos| {
         const inst = code.instructions.get(@backingInt(index));
         sema.refs[@backingInt(index)] = switch (inst.tag) {
-            .dbg_stmt, .dbg_var_val, .validate_const, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => continue,
+            .dbg_stmt, .dbg_var_val, .dbg_var_ptr, .validate_const, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => continue,
+            // Local addresses never escape this block. Each store updates the
+            // current AIR reference, while prior loads retain the old value.
+            .alloc_mut => {
+                if (inst.data.un_node.operand != .u64_type) return error.TypeMismatch;
+                continue;
+            },
+            .alloc_inferred_mut => continue,
+            .store_node, .store_to_inferred_ptr => {
+                const bin = code.extraData(Zir.Inst.Bin, inst.data.pl_node.payload_index).data;
+                const dest = try sema.localSlot(bin.lhs);
+                const value = try sema.resolveInst(bin.rhs);
+                if (!sema.air.typeOf(value).eql(.u64_type)) return error.TypeMismatch;
+                dest.* = value;
+                continue;
+            },
+            .load, .resolve_inferred_alloc => blk: {
+                const value = (try sema.localSlot(inst.data.un_node.operand)).*;
+                if (value == .none) return error.Uninitialized;
+                break :blk value;
+            },
+            .typeof => .fromType(sema.air.typeOf(try sema.resolveInst(inst.data.un_node.operand))),
+            .as_node => blk: {
+                const extra = code.extraData(Zir.Inst.As, inst.data.pl_node.payload_index).data;
+                const ty = if (extra.dest_type == .u64_type) Ref.u64_type else try sema.resolveInst(extra.dest_type);
+                const value = try sema.resolveInst(extra.operand);
+                if (ty != .u64_type or !sema.air.typeOf(value).eql(.u64_type)) return error.TypeMismatch;
+                break :blk value;
+            },
             .int => try sema.intRef(inst.data.int),
             .addwrap, .subwrap, .mulwrap => try sema.zirArithmetic(index, inst.tag),
             .ret_node => {
@@ -98,4 +126,12 @@ fn zirArithmetic(sema: *Sema, inst: Zir.Inst.Index, tag: Zir.Inst.Tag) !Ref {
         .ty = ty,
         .operands = .{ lhs, rhs },
     });
+}
+
+fn localSlot(sema: *Sema, ptr: Zir.Inst.Ref) !*Ref {
+    const idx = @backingInt(ptr.toIndexAllowNone() orelse return error.Immutable);
+    switch (sema.code.instructions.items(.tag)[idx]) {
+        .alloc_mut, .alloc_inferred_mut, .resolve_inferred_alloc => return &sema.refs[idx],
+        else => return error.Immutable,
+    }
 }

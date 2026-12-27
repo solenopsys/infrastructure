@@ -215,6 +215,23 @@ pub fn parseTokens(
     };
 }
 
+/// `gpa` is used for allocating the resulting formatted source code.
+/// Caller owns the returned slice of bytes, allocated with `gpa`.
+pub fn renderAlloc(tree: Ast, gpa: Allocator) error{OutOfMemory}![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    render(tree, gpa, &aw.writer, .{}) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return aw.toOwnedSlice();
+}
+
+pub const Render = @import("Ast/Render.zig");
+
+pub fn render(tree: Ast, gpa: Allocator, w: *Writer, fixups: Render.Fixups) Render.Error!void {
+    return Render.renderTree(gpa, w, tree, fixups);
+}
+
 /// Returns an extra offset for column and byte offset of errors that
 /// should point after the token in the error message.
 pub fn errorOffset(tree: Ast, parse_error: Error) u32 {

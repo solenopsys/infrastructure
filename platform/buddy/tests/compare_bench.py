@@ -27,8 +27,8 @@ OK = 0
 
 
 def load_embedded_library() -> ctypes.CDLL:
-    subprocess.run(["zig", "build"], cwd=ROOT, check=True)
-    lib = ctypes.CDLL(str(ROOT / "zig-out/lib/libbuddy_c.so"))
+    subprocess.run([ROOT.parents[1] / "tools/Z/z", "build", ".", "lib"], cwd=ROOT, check=True)
+    lib = ctypes.CDLL(str(ROOT / "zig-out/z/libbuddy_c.so"))
     handle_p = ctypes.c_void_p
     byte_p = ctypes.POINTER(ctypes.c_ubyte)
     lib.buddy_store_open.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(handle_p)]

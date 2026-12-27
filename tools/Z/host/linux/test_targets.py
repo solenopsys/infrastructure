@@ -29,6 +29,10 @@ CASES = [
 
 
 BODIES = [(f"return {expr};", x, y, expected) for expr, x, y, expected in CASES] + [
+    ("var a: u64 = x; const prev: u64 = a; a = y; return prev -% a;", 12, 5, 7),
+    ("var a = x; a *%= y; a -%= 5; return a;", 6, 7, 37),
+    ("var a: u64 = 0; a +%= x; a +%= y; return a;", 2**64 - 1, 2, 1),
+    ("var a = x +% y; a = x; return a;", 4, 6, 4),
     ("const a = x +% y; return a *% a;", 4, 5, 81),
     ("const a = x +% 1; const b = a *% y; return b -% (a +% b);", 6, 3, 2**64 - 7),
     ("const a = 0xffffffffffffffff +% 2; return a +% y;", 0, 9, 10),

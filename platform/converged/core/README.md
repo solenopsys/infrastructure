@@ -1,6 +1,6 @@
 # Converged core
 
-One freestanding Zig/WebAssembly module backs the first version of three shared mechanisms:
+One freestanding Native Z module compiled to WebAssembly backs the first version of three shared mechanisms:
 
 - Event and store nodes, their links and propagation live in WASM. Values crossing the boundary are JSON; the JS host keeps stable snapshots for UI frameworks and runs subscribers and reducers. `createEvent`, `createStore` and `store.on(event, reducer)` are a small Effector-inspired subset, not Effector API or scheduling compatibility. Explicitly dispose events and stores when their owner is finished. Values should be immutable, JSON-serializable data.
 - CSS generation uses the parser, utility registry and variant registry derived from the old `zuno` experiment. The supported first subset is `px-*`, `py-*`, `rounded`, `bg-blue-600`, `bg-red`, `text-black`, `text-blue`, and registered pseudo, media and actor variants. Unknown base utilities are omitted; invalid/unknown variants of supported utilities fail. This is not full UnoCSS.
@@ -13,7 +13,7 @@ The Surface registry and Infinity projection are host-independent TypeScript; Re
 From the repository root:
 
 ```sh
-zig build --build-file platform/converged/core/wasm/build.zig
+tools/Z/z build platform/converged/core/wasm
 bun test platform/converged/core/tests
 ```
 

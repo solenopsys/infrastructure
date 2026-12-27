@@ -1,7 +1,19 @@
+const package = .{
+    .name = .buddy,
+    .version = "0.0.0",
+    .fingerprint = 0x1ea787597a2402c1,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.sz",
+        "src",
+        "include",
+    },
+};
+
 fn build() void {
     const src = "src/";
     const libc = true;
-    staticLib("buddy", src ++ "root.zig", libc);
-    sharedLib("buddy_c", src ++ "c_api.zig", libc);
-    tests("buddy_tests", src ++ "store.zig", libc);
+    staticLib("buddy", src ++ "root.nz", libc);
+    sharedLib("buddy_c", src ++ "c_api.nz", libc);
+    tests("buddy_tests", src ++ "store.nz", libc);
 }

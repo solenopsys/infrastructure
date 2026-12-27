@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addImport("cli-ui", cli_ui);
     const buddy = b.createModule(.{
-        .root_source_file = b.path("../../platform/buddy/src/root.zig"),
+        .root_source_file = b.path("../../platform/buddy/src/root.nz"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

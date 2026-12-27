@@ -8,7 +8,7 @@ repository no longer has a local command to launch and operate that cluster.
 
 A single-node prototype of services built on Revolution, including bootstrap, monitoring, routing, and block placement.
 
-Run `zig build test` for host tests or `zig build qemu-test` for the QEMU integration test. The latter requires `qemu-system-aarch64`.
+Run `../../tools/Z/z build . test` for host tests or `../../tools/Z/z build . qemu-test` for the QEMU integration test. The latter requires `qemu-system-aarch64`.
 
 ## Source layout
 
@@ -19,7 +19,7 @@ Run `zig build test` for host tests or `zig build qemu-test` for the QEMU integr
 
 ## TypeScript services over WT
 
-[Gates](src/network/gates.zig) forwards authenticated application calls to [the script routine](src/cluster/services/script_service.zig). The node looks up `/services/<name>` in replicated settings, loads the trusted bytecode block from local Buddy by SHA-256 and caches the decoded function. The disk image is independent of the application. Only trusted administrators should hold the management token. It authorizes code deployment as well as API calls.
+[Gates](src/network/gates.nz) forwards authenticated application calls to [the script routine](src/cluster/services/script_service.nz). The node looks up `/services/<name>` in replicated settings, loads the trusted bytecode block from local Buddy by SHA-256 and caches the decoded function. The disk image is independent of the application. Only trusted administrators should hold the management token. It authorizes code deployment as well as API calls.
 
 From the infrastructure root, with a running three-node cluster, set PROFILE to its management.json path. The host uses the existing transplit binary in ../business/integration/native/libs/transplit/zig-out/bin, zrun-compile and Organic. Override the compiler paths with TRANSPLIT and ZRUN_COMPILER. Use --replicas 1 for a single node.
 
@@ -30,7 +30,7 @@ python3 platform/detonation/tools/deploy_service.py "$PROFILE" notes platform/de
 
 The deployment tool sends a padded 4096-byte bytecode block via mosaic.put and publishes its hash and byte length via config.set. Repeating the command with changed TypeScript updates subsequent calls. Keep a copy of the previous descriptor to roll back. The block must be present on the serving node.
 
-See [orders.ts](services/orders.ts) and [notes.ts](services/notes.ts). A script reads `JSON.parse(__host(""))` and returns one JSON string with `reply`, `error`, or `query` plus optional `state`. After a successful query the same program receives phase=result, state and result. The [data routine](src/cluster/services/service_data.zig) supports insert, get and scan on JSON documents scoped by service and entity. Each insert commits separately. The current limit is eight queries and 250,000 VM instructions per request, with one active Gates stream. This is a trusted deployment environment.
+See [orders.ts](services/orders.ts) and [notes.ts](services/notes.ts). A script reads `JSON.parse(__host(""))` and returns one JSON string with `reply`, `error`, or `query` plus optional `state`. After a successful query the same program receives phase=result, state and result. The [data routine](src/cluster/services/service_data.nz) supports insert, get and scan on JSON documents scoped by service and entity. Each insert commits separately. The current limit is eight queries and 250,000 VM instructions per request, with one active Gates stream. This is a trusted deployment environment.
 
 | Service | Method | JSON args |
 |---|---|---|
@@ -96,7 +96,7 @@ The internal WT/QUIC path uses three Detonation guests. Run the local integratio
 test with QEMU AArch64 from this directory.
 
 ```sh
-zig build test qemu-membrane-contour-test -Dquic-mesh=true
+../../tools/Z/z build . test qemu-membrane-contour-test -Dquic-mesh=true
 ```
 
 The worker registers its endpoint and announces public blocks. Gate checks the

@@ -49,9 +49,9 @@ def open_store(lib: ctypes.CDLL, path: Path, megabytes: int = 8) -> ctypes.c_voi
 class BlockStoreIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        subprocess.run(["zig", "build"], cwd=BUDDY_DIR, check=True)
+        subprocess.run([BUDDY_DIR.parents[1] / "tools/Z/z", "build", ".", "lib"], cwd=BUDDY_DIR, check=True)
         subprocess.run(["zig", "build"], cwd=BUDDY_BLOCKS_DIR, check=True)
-        cls.buddy = configure_library(BUDDY_DIR / "zig-out/lib/libbuddy_c.so")
+        cls.buddy = configure_library(BUDDY_DIR / "zig-out/z/libbuddy_c.so")
         cls.baseline = configure_library(BUDDY_BLOCKS_DIR / "zig-out/lib/libbuddy_blocks_c.so")
 
         # Generate every whole block up front, before opening either store.

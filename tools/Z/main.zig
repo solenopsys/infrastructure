@@ -9,7 +9,6 @@ const Build = struct {
     gpa: std.mem.Allocator,
     dir: Str,
     out: Str,
-    modules: std.StringHashMapUnmanaged(void) = .empty,
 
     fn fmt(b: *Build, comptime format: Str, args: anytype) !Str {
         return std.fmt.allocPrint(b.gpa, format, args);
@@ -37,56 +36,7 @@ const Build = struct {
         }
         return error.BuildStepFailed;
     }
-
-    fn outputPath(b: *Build, file: Str) !Str {
-        if (!validPath(file)) return error.InvalidPath;
-        const path = try b.fmt("{s}/{s}", .{ b.out, file });
-        try cwd.createDirPath(b.io, std.fs.path.dirname(path).?);
-        return path;
-    }
-
-    // Preserve relative directories so nested imports and embedded files resolve
-    // from the declaring module, including imports shared by several roots.
-    fn lower(b: *Build, file: Str) anyerror!Str {
-        const dest = try b.outputPath(try nativePath(b.gpa, file));
-        if ((try b.modules.getOrPut(b.gpa, file)).found_existing) return dest;
-        const tree = try b.parse(file);
-        std.debug.print("Z module {s}\n", .{file});
-        var generated: std.Io.Writer.Allocating = .init(b.gpa);
-        const w = &generated.writer;
-        var start: usize = 0;
-        for (tree.tokens.items(.tag), 0..) |tag, i| {
-            if (tag != .builtin) continue;
-            const t: u32 = @intCast(i);
-            const builtin = tree.tokenSlice(t);
-            const embed = std.mem.eql(u8, builtin, "@embedFile");
-            if (!embed and !std.mem.eql(u8, builtin, "@import")) continue;
-            if (tree.tokenTag(t + 2) != .string_literal) return error.ExpectedLiteralImport;
-            const path = try std.zig.string_literal.parseAlloc(b.gpa, tree.tokenSlice(t + 2));
-            if (!embed and !std.mem.endsWith(u8, path, ".zig") and !std.mem.endsWith(u8, path, ".nz")) continue;
-            if (std.fs.path.isAbsolute(path)) return error.AbsoluteImport;
-            const dep = try std.fs.path.resolve(b.gpa, &.{ std.fs.path.dirname(file) orelse ".", path });
-            if (!validPath(dep)) return error.InvalidImport;
-            if (embed) {
-                try cwd.copyFile(try b.fmt("{s}/{s}", .{ b.dir, dep }), cwd, try b.outputPath(dep), b.io, .{});
-                continue;
-            }
-            _ = try b.lower(dep);
-            try w.writeAll(tree.source[start..tree.tokenStart(t + 2)]);
-            try w.print("\"{f}\"", .{std.zig.fmtString(try nativePath(b.gpa, path))});
-            start = tree.tokenStart(t + 2) + tree.tokenSlice(t + 2).len;
-        }
-        try w.writeAll(tree.source[start..]);
-        try cwd.writeFile(b.io, .{ .sub_path = dest, .data = generated.written() });
-        return dest;
-    }
 };
-
-fn nativePath(gpa: std.mem.Allocator, path: Str) !Str {
-    if (std.mem.endsWith(u8, path, ".zig")) return path;
-    if (!std.mem.endsWith(u8, path, ".nz")) return error.ExpectedNativeSource;
-    return std.fmt.allocPrint(gpa, "{s}.zig", .{path[0 .. path.len - 3]});
-}
 
 fn validPath(path: Str) bool {
     if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
@@ -99,30 +49,64 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
+    const compiler = args.next() orelse return error.MissingCompiler;
     const runtime = args.next() orelse return error.MissingRuntime;
+    const host_tools = args.next() orelse return error.MissingHostTools;
     const op = args.next() orelse return error.ExpectedBuild;
-    if (std.mem.eql(u8, op, "bootstrap")) {
-        const project = args.next() orelse return error.MissingProject;
-        var bootstrap: Build = .{ .gpa = gpa, .io = init.io, .dir = project, .out = std.fs.path.dirname(runtime) orelse "." };
-        const src = try bootstrap.lower("src/main.nz");
-        _ = try bootstrap.run(&.{ "zig", "build-exe", src, try bootstrap.fmt("-femit-bin={s}", .{runtime}) });
-        return;
-    }
-    if (!std.mem.eql(u8, op, "build")) return error.ExpectedBuild;
+
     const dir = args.next() orelse ".";
     const mode = args.next() orelse "all";
     const all = std.mem.eql(u8, mode, "all");
-    const exe = std.mem.eql(u8, mode, "exe");
-    if ((!all and !exe and !std.mem.eql(u8, mode, "test") and !std.mem.eql(u8, mode, "lib")) or args.next() != null)
-        return error.InvalidBuildMode;
+    const routines = std.mem.eql(u8, mode, "routine");
     const out = try std.fmt.allocPrint(gpa, "{s}/zig-out/z", .{dir});
     var b: Build = .{ .io = init.io, .gpa = gpa, .dir = dir, .out = out };
-    const js = try script.emit(gpa, try b.parse("build.sz"));
+    const tree = try b.parse("build.sz");
+    const script_info = try script.parse(tree);
+    if (std.mem.eql(u8, op, "describe")) {
+        const package = script_info.package orelse return error.MissingPackage;
+        var data: std.Io.Writer.Allocating = .init(gpa);
+        const w = &data.writer;
+        try w.writeAll("{\"package\":");
+        try script.literal(gpa, tree, package, w);
+        try w.writeAll(",\"manifest\":");
+        try std.json.Stringify.value(tree.getNodeSource(package), .{}, w);
+        try w.writeAll(",\"native\":");
+        try std.json.Stringify.value(script_info.native, .{}, w);
+        try w.writeByte('}');
+        return std.Io.File.stdout().writeStreamingAll(b.io, data.written());
+    }
+    const preview = std.mem.eql(u8, op, "plan");
+    if (!preview and !std.mem.eql(u8, op, "build")) return error.ExpectedBuild;
+    const js = try script.emit(gpa, tree);
     try cwd.createDirPath(b.io, out);
     const plan = try b.fmt("{s}/build.js", .{out});
     try cwd.writeFile(b.io, .{ .sub_path = plan, .data = js });
     const json = try b.run(&.{ runtime, plan });
-    const jobs = try std.json.parseFromSliceLeaky([]script.Job, gpa, json, .{});
+    if (preview) return std.Io.File.stdout().writeStreamingAll(b.io, json);
+    const jobs = (try std.json.parseFromSliceLeaky(struct { jobs: []script.Job }, gpa, json, .{
+        .ignore_unknown_fields = true,
+    })).jobs;
+    const graph = jobs.len == 1 and jobs[0].kind == .graph;
+    if (script_info.native != null and (graph or (!all and !routines))) {
+        var cmd: std.ArrayList(Str) = .empty;
+        try cmd.appendSlice(gpa, &.{ "python3", try b.fmt("{s}/graph.py", .{host_tools}), compiler, runtime, dir });
+        try cmd.append(gpa, if (all) jobs[0].name else mode);
+        while (args.next()) |arg| try cmd.append(gpa, arg);
+        var child = try std.process.spawn(b.io, .{ .argv = cmd.items });
+        switch (try child.wait(b.io)) {
+            .exited => |status| if (status == 0) return,
+            else => {},
+        }
+        return error.BuildStepFailed;
+    }
+    var optimize: ?Str = null;
+    if (args.next()) |arg| {
+        const prefix = "-Doptimize=";
+        if (!std.mem.startsWith(u8, arg, prefix) or args.next() != null) return error.InvalidBuildMode;
+        const value = arg[prefix.len..];
+        const level = std.builtin.Optimize.fromString(value) orelse return error.InvalidOptimization;
+        optimize = try b.fmt("-O{s}", .{@tagName(level)});
+    }
     var count: usize = 0;
     var names: std.StringHashMap(void) = .init(gpa);
     for (jobs) |job| {
@@ -131,16 +115,25 @@ pub fn main(init: std.process.Init) !void {
         if ((try names.getOrPut(job.name)).found_existing) return error.DuplicateJob;
         const testing = job.kind == .tests;
         const executable = job.kind == .executable;
-        if (!all and !std.mem.eql(u8, mode, if (testing) "test" else if (executable) "exe" else "lib")) continue;
-        const src = try b.lower(try std.fs.path.resolve(gpa, &.{job.source}));
+        if (!all and !std.mem.eql(u8, mode, if (job.kind == .routine) "routine" else if (testing) "test" else if (executable) "exe" else "lib")) continue;
+        if (!std.mem.endsWith(u8, job.source, ".nz")) return error.ExpectedNativeSource;
+        const src = try b.fmt("{s}/{s}", .{ dir, job.source });
         const artifact = switch (job.kind) {
+            .graph => return error.InvalidGraphJob,
+            .routine => {
+                const hash = try b.run(&.{ "python3", try b.fmt("{s}/routine.py", .{host_tools}), "build", compiler, src, out, job.name });
+                std.debug.print("Z routine {s} -> {s}", .{ job.name, hash });
+                count += 1;
+                continue;
+            },
             .staticLib => try b.fmt("{s}/lib{s}.a", .{ out, job.name }),
             .sharedLib => try b.fmt("{s}/lib{s}.so", .{ out, job.name }),
             .executable, .tests => try b.fmt("{s}/{s}", .{ out, job.name }),
         };
         std.debug.print("Z {s} -> {s}\n", .{ @tagName(job.kind), artifact });
         var cmd: std.ArrayList(Str) = .empty;
-        try cmd.appendSlice(gpa, &.{ "zig", if (testing) "test" else if (executable) "build-exe" else "build-lib", src, "--name", job.name, try b.fmt("-femit-bin={s}", .{artifact}) });
+        try cmd.appendSlice(gpa, &.{ compiler, if (testing) "test" else if (executable) "build-exe" else "build-lib", src, "-fno-llvm", "-fno-lld", "--name", job.name, try b.fmt("-femit-bin={s}", .{artifact}) });
+        if (optimize) |flag| try cmd.append(gpa, flag);
         if (testing) try cmd.append(gpa, "--test-no-exec");
         if (job.libc) try cmd.append(gpa, "-lc");
         if (job.kind == .sharedLib) try cmd.append(gpa, "-dynamic");
