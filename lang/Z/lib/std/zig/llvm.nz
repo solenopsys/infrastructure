@@ -1,0 +1,9 @@
+pub const BitcodeReader = @import("llvm/BitcodeReader.nz");
+pub const bitcode_writer = @import("llvm/bitcode_writer.nz");
+pub const Builder = @import("llvm/Builder.nz");
+
+test {
+    _ = BitcodeReader;
+    _ = bitcode_writer;
+    _ = Builder;
+}

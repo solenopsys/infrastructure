@@ -5,17 +5,15 @@ import subprocess
 
 root = Path(__file__).resolve().parents[2]
 cache = root / ".zig-cache/host"
-library = Path(os.environ.get("Z_LIB_DIR", root / "../../rd/zig/lib")).resolve()
-if library == cache / "lib":
-    raise SystemExit("Z_LIB_DIR must point to the external library directory, outside the Z cache.")
-for required in ("std/std.zig", "compiler_rt.zig"):
+library = root / "lib"
+for required in ("std/std.nz", "compiler_rt.nz"):
     if not (library / required).is_file():
-        raise SystemExit(f"Missing {library / required}. Set Z_LIB_DIR to a Zig 0.17.1 lib directory.")
+        raise SystemExit(f"Missing {library / required}. Bundle the Z runtime under lib/.")
 cache.mkdir(parents=True, exist_ok=True)
 
 # Share the frontend's AST and ZIR types with the compiler's std module.
 frontend = ("tokenizer", "Parse", "Ast", "AstGen", "AstRlAnnotate", "BuiltinFn", "Zir")
-local = {Path(f"std/zig/{name}.zig"): root / f"{name}.zig" for name in frontend}
+local = {Path(f"std/zig/{name}.nz"): root / f"{name}.nz" for name in frontend}
 
 
 def overlay(directory):
@@ -43,4 +41,3 @@ reuse = seed.is_file() and all(seed.stat().st_mtime_ns >= f.stat().st_mtime_ns
                                for f in (root / "stage1").iterdir())
 subprocess.run(["./bootstrap", *(["--reuse-stage1"] if reuse else [])], check=True)
 Path("zig2").replace("zc")
-Path("library-path").write_text(str(library))

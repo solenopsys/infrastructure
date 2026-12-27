@@ -7,10 +7,10 @@ import argparse
 from pathlib import Path
 
 
-SOURCE_SUFFIXES = {".zig"}
+SOURCE_SUFFIXES = {".nz"}
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", ".zig-cache", "zig-cache", "zig-out",
-    "zig-pkg", "node_modules", "__pycache__", "target", "build", "dist",
+    "zig-pkg", "node_modules", "__pycache__", "target", "build", "dist","rd"
 }
 MAX_DEPTH = 3
 

@@ -36,9 +36,9 @@ export Z_LIB_DIR=/path/to/zig-0.17.1/lib
 ```
 
 `bootstrap.c` uses the bundled `stage1/zig1.wasm` seed and C tools to
-compile `main.zig`. The `libs/` directory holds compiler build rules for
+compile `main.nz`. The `libs/` directory holds compiler build rules for
 runtime libraries for Linux and WASI. Z accepts Linux, freestanding and WASI
-targets. Project builds also use `driver.zig` and require
+targets. Project builds also use `driver.nz` and require
 `ZRUN` to point to a zRun executable when the sibling sources are absent.
 
 ## Build scripts
@@ -147,14 +147,14 @@ tools/Z/zig-out/vm/host tools/Z/zig-out/vm/guest.elf tools/Z/examples/price.nz 6
 ## Development
 
 ```sh
-export ZIG_LIB_DIR="$PWD/tools/Z/.zig-cache/host/lib"
-zc="$PWD/tools/Z/.zig-cache/host/zc"
-"$zc" test tools/Z/root.zig -fno-llvm -fno-lld
-"$zc" test tools/Z/native.zig -fno-llvm -fno-lld
+export ZIG_LIB_DIR="$PWD/lang/Z/.zig-cache/host/lib"
+zc="$PWD/lang/Z/.zig-cache/host/zc"
+"$zc" test tools/Z/root.nz -fno-llvm -fno-lld
+"$zc" test tools/Z/native.nz -fno-llvm -fno-lld
 tools/Z/host/linux/test.sh
 python3 tools/Z/host/linux/test_targets.py  # optional, requires unicorn==2.1.4
 python3 tools/Z/host/linux/test_routine.py  # optional, requires unicorn==2.1.4
-"$zc" test tools/Z/script.zig -fno-llvm -fno-lld
+"$zc" test tools/Z/script.nz -fno-llvm -fno-lld
 ```
 
 Compiler and linker sources are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)

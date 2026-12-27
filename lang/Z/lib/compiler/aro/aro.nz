@@ -1,0 +1,41 @@
+pub const CodeGen = @import("aro/CodeGen.nz");
+pub const Compilation = @import("aro/Compilation.nz");
+pub const Diagnostics = @import("aro/Diagnostics.nz");
+pub const Driver = @import("aro/Driver.nz");
+pub const Parser = @import("aro/Parser.nz");
+pub const Preprocessor = @import("aro/Preprocessor.nz");
+pub const Source = @import("aro/Source.nz");
+pub const StringInterner = @import("aro/StringInterner.nz");
+pub const Target = @import("aro/Target.nz");
+pub const Tokenizer = @import("aro/Tokenizer.nz");
+pub const Toolchain = @import("aro/Toolchain.nz");
+pub const Tree = @import("aro/Tree.nz");
+pub const TypeStore = @import("aro/TypeStore.nz");
+pub const QualType = TypeStore.QualType;
+pub const Type = TypeStore.Type;
+pub const Value = @import("aro/Value.nz");
+
+const backend = @import("backend.nz");
+pub const Interner = backend.Interner;
+pub const Ir = backend.Ir;
+pub const Object = backend.Object;
+pub const CallingConvention = backend.CallingConvention;
+pub const Assembly = backend.Assembly;
+
+pub const version_str = backend.version_str;
+pub const version = backend.version;
+
+test {
+    _ = @import("aro/annex_g.nz");
+    _ = @import("aro/Builtins.nz");
+    _ = @import("aro/char_info.nz");
+    _ = @import("aro/Compilation.nz");
+    _ = @import("aro/Driver/Distro.nz");
+    _ = @import("aro/Driver/GCCVersion.nz");
+    _ = @import("aro/InitList.nz");
+    _ = @import("aro/LangOpts.nz");
+    _ = @import("aro/Preprocessor.nz");
+    _ = @import("aro/Target.nz");
+    _ = @import("aro/Tokenizer.nz");
+    _ = @import("aro/Value.nz");
+}

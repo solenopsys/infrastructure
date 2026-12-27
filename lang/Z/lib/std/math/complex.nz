@@ -1,0 +1,224 @@
+const std = @import("../std.nz");
+const testing = std.testing;
+const math = std.math;
+
+pub const abs = @import("complex/abs.nz").abs;
+pub const acosh = @import("complex/acosh.nz").acosh;
+pub const acos = @import("complex/acos.nz").acos;
+pub const arg = @import("complex/arg.nz").arg;
+pub const asinh = @import("complex/asinh.nz").asinh;
+pub const asin = @import("complex/asin.nz").asin;
+pub const atanh = @import("complex/atanh.nz").atanh;
+pub const atan = @import("complex/atan.nz").atan;
+pub const conj = @import("complex/conj.nz").conj;
+pub const cosh = @import("complex/cosh.nz").cosh;
+pub const cos = @import("complex/cos.nz").cos;
+pub const exp = @import("complex/exp.nz").exp;
+pub const log = @import("complex/log.nz").log;
+pub const pow = @import("complex/pow.nz").pow;
+pub const proj = @import("complex/proj.nz").proj;
+pub const sinh = @import("complex/sinh.nz").sinh;
+pub const sin = @import("complex/sin.nz").sin;
+pub const sqrt = @import("complex/sqrt.nz").sqrt;
+pub const tanh = @import("complex/tanh.nz").tanh;
+pub const tan = @import("complex/tan.nz").tan;
+
+/// A complex number consisting of a real an imaginary part. T must be a floating-point value.
+pub fn Complex(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        /// Real part.
+        re: T,
+
+        /// Imaginary part.
+        im: T,
+
+        /// Create a new Complex number from the given real and imaginary parts.
+        pub fn init(re: T, im: T) Self {
+            return Self{
+                .re = re,
+                .im = im,
+            };
+        }
+
+        /// Returns the sum of two complex numbers.
+        pub fn add(self: Self, other: Self) Self {
+            return Self{
+                .re = self.re + other.re,
+                .im = self.im + other.im,
+            };
+        }
+
+        /// Returns the subtraction of two complex numbers.
+        pub fn sub(self: Self, other: Self) Self {
+            return Self{
+                .re = self.re - other.re,
+                .im = self.im - other.im,
+            };
+        }
+
+        /// Returns the product of two complex numbers.
+        pub fn mul(self: Self, other: Self) Self {
+            return Self{
+                .re = self.re * other.re - self.im * other.im,
+                .im = self.im * other.re + self.re * other.im,
+            };
+        }
+
+        /// Returns the quotient of two complex numbers.
+        pub fn div(self: Self, other: Self) Self {
+            const re_num = self.re * other.re + self.im * other.im;
+            const im_num = self.im * other.re - self.re * other.im;
+            const den = other.re * other.re + other.im * other.im;
+
+            return Self{
+                .re = re_num / den,
+                .im = im_num / den,
+            };
+        }
+
+        /// Returns the complex conjugate of a number.
+        pub fn conjugate(self: Self) Self {
+            return Self{
+                .re = self.re,
+                .im = -self.im,
+            };
+        }
+
+        /// Returns the negation of a complex number.
+        pub fn neg(self: Self) Self {
+            return Self{
+                .re = -self.re,
+                .im = -self.im,
+            };
+        }
+
+        /// Returns the product of complex number and i=sqrt(-1)
+        pub fn mulbyi(self: Self) Self {
+            return Self{
+                .re = -self.im,
+                .im = self.re,
+            };
+        }
+
+        /// Returns the reciprocal of a complex number.
+        pub fn reciprocal(self: Self) Self {
+            const m = self.re * self.re + self.im * self.im;
+            return Self{
+                .re = self.re / m,
+                .im = -self.im / m,
+            };
+        }
+
+        /// Returns the magnitude of a complex number.
+        pub fn magnitude(self: Self) T {
+            return @sqrt(self.re * self.re + self.im * self.im);
+        }
+
+        pub fn squaredMagnitude(self: Self) T {
+            return self.re * self.re + self.im * self.im;
+        }
+    };
+}
+
+const epsilon = 0.0001;
+
+test "add" {
+    const a = Complex(f32).init(5, 3);
+    const b = Complex(f32).init(2, 7);
+    const c = a.add(b);
+
+    try testing.expect(c.re == 7 and c.im == 10);
+}
+
+test "sub" {
+    const a = Complex(f32).init(5, 3);
+    const b = Complex(f32).init(2, 7);
+    const c = a.sub(b);
+
+    try testing.expect(c.re == 3 and c.im == -4);
+}
+
+test "mul" {
+    const a = Complex(f32).init(5, 3);
+    const b = Complex(f32).init(2, 7);
+    const c = a.mul(b);
+
+    try testing.expect(c.re == -11 and c.im == 41);
+}
+
+test "div" {
+    const a = Complex(f32).init(5, 3);
+    const b = Complex(f32).init(2, 7);
+    const c = a.div(b);
+
+    try testing.expect(math.approxEqAbs(f32, c.re, @as(f32, 31) / 53, epsilon) and
+        math.approxEqAbs(f32, c.im, @as(f32, -29) / 53, epsilon));
+}
+
+test "conjugate" {
+    const a = Complex(f32).init(5, 3);
+    const c = a.conjugate();
+
+    try testing.expect(c.re == 5 and c.im == -3);
+}
+
+test "neg" {
+    const a = Complex(f32).init(5, 3);
+    const c = a.neg();
+
+    try testing.expect(c.re == -5 and c.im == -3);
+}
+
+test "mulbyi" {
+    const a = Complex(f32).init(5, 3);
+    const c = a.mulbyi();
+
+    try testing.expect(c.re == -3 and c.im == 5);
+}
+
+test "reciprocal" {
+    const a = Complex(f32).init(5, 3);
+    const c = a.reciprocal();
+
+    try testing.expect(math.approxEqAbs(f32, c.re, @as(f32, 5) / 34, epsilon) and
+        math.approxEqAbs(f32, c.im, @as(f32, -3) / 34, epsilon));
+}
+
+test "magnitude" {
+    const a = Complex(f32).init(5, 3);
+    const c = a.magnitude();
+
+    try testing.expect(math.approxEqAbs(f32, c, 5.83095, epsilon));
+}
+
+test "squaredMagnitude" {
+    const a = Complex(f32).init(5, 3);
+    const c = a.squaredMagnitude();
+
+    try testing.expect(math.approxEqAbs(f32, c, math.pow(f32, a.magnitude(), 2), epsilon));
+}
+
+test {
+    _ = @import("complex/abs.nz");
+    _ = @import("complex/acosh.nz");
+    _ = @import("complex/acos.nz");
+    _ = @import("complex/arg.nz");
+    _ = @import("complex/asinh.nz");
+    _ = @import("complex/asin.nz");
+    _ = @import("complex/atanh.nz");
+    _ = @import("complex/atan.nz");
+    _ = @import("complex/conj.nz");
+    _ = @import("complex/cosh.nz");
+    _ = @import("complex/cos.nz");
+    _ = @import("complex/exp.nz");
+    _ = @import("complex/log.nz");
+    _ = @import("complex/pow.nz");
+    _ = @import("complex/proj.nz");
+    _ = @import("complex/sinh.nz");
+    _ = @import("complex/sin.nz");
+    _ = @import("complex/sqrt.nz");
+    _ = @import("complex/tanh.nz");
+    _ = @import("complex/tan.nz");
+}

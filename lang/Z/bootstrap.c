@@ -166,9 +166,9 @@ int main(int argc, char **argv) {
     }
 configure:
     {
-        FILE *f = fopen("config.zig", "wb");
+        FILE *f = fopen("config.nz", "wb");
         if (f == NULL)
-            panic("unable to open config.zig for writing");
+            panic("unable to open config.nz for writing");
 
         const char *zig_version = "0.17.1";
 
@@ -192,9 +192,9 @@ configure:
             "pub const value_interpret_mode = .direct;\n"
         , zig_version);
         if (written < 100)
-            panic("unable to write to config.zig file");
+            panic("unable to write to config.nz file");
         if (fclose(f) != 0)
-            panic("unable to finish writing to config.zig file");
+            panic("unable to finish writing to config.nz file");
     }
 
     {
@@ -204,8 +204,8 @@ configure:
             "--name", "zig2", "-femit-bin=zig2.c",
             "-target", host_triple,
             "--dep", "build_options",
-            "-Mroot=../../main.zig",
-            "-Mbuild_options=config.zig",
+            "-Mroot=../../main.nz",
+            "-Mbuild_options=config.nz",
             NULL,
         };
         print_and_run(child_argv);
@@ -217,7 +217,7 @@ configure:
             "-ofmt=c", "-lc", "-OReleaseSmall",
             "--name", "compiler_rt", "-femit-bin=compiler_rt.c",
             "-target", host_triple,
-            "-Mroot=lib/compiler_rt.zig",
+            "-Mroot=lib/compiler_rt.nz",
             NULL,
         };
         print_and_run(child_argv);

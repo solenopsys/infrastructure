@@ -118,13 +118,13 @@ def memory_library(compiler, flags, directory):
     # The native backend emits all compiler-rt functions in one text section.
     # Select the donor's memory primitives before compilation and link lazily.
     lib = Path(os.environ["ZIG_LIB_DIR"])
-    source = (lib / "compiler_rt.zig").read_text()
+    source = (lib / "compiler_rt.nz").read_text()
     begin = source.index("comptime {\n    // Integer routines")
     end = source.index("\n}\n\nvar _fltused", begin)
     memory = source[source.index('        _ = @import("compiler_rt/memcpy.zig");', begin):
                     source.index('        _ = @import("compiler_rt/ssp.zig");', begin)]
     (directory / "compiler_rt").symlink_to((lib / "compiler_rt").resolve())
-    rt = directory / "compiler_rt.zig"
+    rt = directory / "compiler_rt.nz"
     rt.write_text(source[:begin] + "comptime {\n" + memory + source[end:])
     obj = directory / "memory.o"
     archive = directory / "memory.a"

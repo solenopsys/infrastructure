@@ -1,0 +1,5 @@
+pub const Decompress = @import("xz/Decompress.nz");
+
+test {
+    _ = @import("xz/test.nz");
+}

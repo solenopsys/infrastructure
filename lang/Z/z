@@ -5,7 +5,7 @@ host="$here/.zig-cache/host"
 compiler="$host/zc"
 export ZIG_LIB_DIR="$host/lib"
 export ZIG_GLOBAL_CACHE_DIR="$host/global"
-Z_LIB_DIR=$(realpath -m -- "${Z_LIB_DIR:-$here/../../rd/zig/lib}")
+Z_LIB_DIR=$(realpath -m -- "${Z_LIB_DIR:-$here/lib}")
 export Z_LIB_DIR
 if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.py" -nt "$compiler" ] ||
     [ "$here/bootstrap.c" -nt "$compiler" ] || [ "${1:-}" = bootstrap ] ||
@@ -29,7 +29,7 @@ build_host_tool() {
     source=$2
     shift 2
     if [ ! -x "$output" ] || [ "$compiler" -nt "$output" ] ||
-        [ -n "$(find "$@" -type f \( -name '*.nz' -o -name '*.zig' \) -newer "$output" -print -quit)" ]; then
+        [ -n "$(find "$@" -type f \( -name '*.nz' -o -name '*.nz' \) -newer "$output" -print -quit)" ]; then
         "$compiler" build-exe "$source" -fno-llvm -fno-lld -femit-bin="$output.tmp.$$"
         mv "$output.tmp.$$" "$output"
     fi
@@ -43,5 +43,5 @@ if [ -z "${ZRUN:-}" ]; then
     fi
     build_host_tool "$runtime" "$src/main.nz" "$src"
 fi
-build_host_tool "$host/driver" "$here/driver.zig" "$here"/*.zig
+build_host_tool "$host/driver" "$here/driver.nz" "$here"/*.nz
 exec "$host/driver" "$compiler" "$runtime" "$here/host/linux" "$@"
