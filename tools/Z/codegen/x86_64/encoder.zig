@@ -1,12 +1,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const log = std.log.scoped(.x86_64_encoder);
 const math = std.math;
 const testing = std.testing;
 const Writer = std.Io.Writer;
 
 const bits = @import("bits.zig");
 const Encoding = @import("Encoding.zig");
+const FrameIndex = bits.FrameIndex;
 const Register = bits.Register;
+const Symbol = bits.Symbol;
 
 pub const Instruction = struct {
     prefix: Prefix = .none,
@@ -124,7 +127,7 @@ pub const Instruction = struct {
                 .moffs => true,
                 .rip => false,
                 .sib => |s| switch (s.base) {
-                    .none => false,
+                    .none, .frame, .table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => false,
                     .reg => |reg| reg.isClass(.segment),
                 },
             };
@@ -197,7 +200,7 @@ pub const Instruction = struct {
                 .none, .imm => 0b00,
                 .reg => |reg| @truncate(reg.enc() >> 3),
                 .mem => |mem| switch (mem.base()) {
-                    .none => 0b00, // rsp, rbp, and rip are not extended
+                    .none, .frame, .table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => 0b00, // rsp, rbp, and rip are not extended
                     .reg => |reg| @truncate(reg.enc() >> 3),
                 },
                 .bytes => unreachable,
@@ -246,6 +249,16 @@ pub const Instruction = struct {
                             switch (sib.base) {
                                 .none => any = false,
                                 .reg => |reg| try w.print("{s}", .{@tagName(reg)}),
+                                .frame => |frame_index| try w.print("{f}", .{frame_index}),
+                                .table => try w.print("Table", .{}),
+                                .rip_inst => |inst_index| try w.print("RipInst({d})", .{inst_index}),
+                                .nav => |nav| try w.print("Nav({d})", .{@backingInt(nav)}),
+                                .uav => |uav| try w.print("Uav({d})", .{@backingInt(uav.val)}),
+                                .lazy_sym => |lazy_sym| try w.print("LazySym({s}, {d})", .{
+                                    @tagName(lazy_sym.kind),
+                                    @backingInt(lazy_sym.ty),
+                                }),
+                                .extern_func => |extern_func| try w.print("ExternFunc({d})", .{@backingInt(extern_func)}),
                             }
                             if (mem.scaleIndex()) |si| {
                                 if (any) try w.writeAll(" + ");
@@ -291,6 +304,14 @@ pub const Instruction = struct {
     ) !Instruction {
         const encoding: Encoding = switch (prefix) {
             else => (try Encoding.findByMnemonic(prefix, mnemonic, ops, target)) orelse {
+                log.err("no encoding found for: {s} {s} {s} {s} {s} {s}", .{
+                    @tagName(prefix),
+                    @tagName(mnemonic),
+                    @tagName(if (ops.len > 0) Encoding.Op.fromOperand(ops[0], target) else .none),
+                    @tagName(if (ops.len > 1) Encoding.Op.fromOperand(ops[1], target) else .none),
+                    @tagName(if (ops.len > 2) Encoding.Op.fromOperand(ops[2], target) else .none),
+                    @tagName(if (ops.len > 3) Encoding.Op.fromOperand(ops[3], target) else .none),
+                });
                 return error.InvalidInstruction;
             },
             .directive => .{
@@ -311,6 +332,7 @@ pub const Instruction = struct {
                 },
             },
         };
+        log.debug("selected encoding: {f}", .{encoding});
 
         var inst: Instruction = .{
             .prefix = prefix,
@@ -334,9 +356,9 @@ pub const Instruction = struct {
         }
     }
 
-    pub fn encode(inst: Instruction, w: *Writer) !void {
+    pub fn encode(inst: Instruction, w: *Writer, comptime opts: Options) !void {
         assert(inst.prefix != .directive);
-        const encoder: Encoder = .{ .w = w };
+        const encoder: Encoder(opts) = .{ .w = w };
         const enc = inst.encoding;
         const data = enc.data;
 
@@ -593,7 +615,7 @@ pub const Instruction = struct {
         switch (mem) {
             .moffs => unreachable,
             .sib => |sib| switch (sib.base) {
-                .none => {
+                .none, .table => {
                     try encoder.modRm_SIBDisp0(operand_enc);
                     if (mem.scaleIndex()) |si| {
                         const scale = math.log2_int(u4, si.scale);
@@ -659,6 +681,18 @@ pub const Instruction = struct {
                         }
                     },
                     else => unreachable,
+                },
+                .frame => if (@TypeOf(encoder).options.allow_frame_locs) {
+                    try encoder.modRm_indirectDisp32(operand_enc, 0);
+                    try encoder.disp32(undefined);
+                } else return error.CannotEncode,
+                .nav, .uav, .lazy_sym, .extern_func => if (@TypeOf(encoder).options.allow_symbols) {
+                    try encoder.modRm_indirectDisp32(operand_enc, 0);
+                    try encoder.disp32(undefined);
+                } else return error.CannotEncode,
+                .rip_inst => {
+                    try encoder.modRm_RIPDisp32(operand_enc);
+                    try encoder.disp32(sib.disp);
                 },
             },
             .rip => |rip| {
@@ -729,365 +763,370 @@ pub const LegacyPrefixes = packed struct {
     }
 };
 
-const Encoder = struct {
-    w: *Writer,
+pub const Options = struct { allow_frame_locs: bool = false, allow_symbols: bool = false };
 
-    const Self = @This();
+fn Encoder(comptime opts: Options) type {
+    return struct {
+        w: *Writer,
 
-    // --------
-    // Prefixes
-    // --------
+        const Self = @This();
+        pub const options = opts;
 
-    /// Encodes legacy prefixes
-    pub fn legacyPrefixes(self: Self, prefixes: LegacyPrefixes) !void {
-        if (@as(u16, @bitCast(prefixes)) != 0) {
-            // Hopefully this path isn't taken very often, so we'll do it the slow way for now
+        // --------
+        // Prefixes
+        // --------
 
-            // LOCK
-            if (prefixes.prefix_f0) try self.w.writeByte(0xf0);
-            // REPNZ, REPNE, REP, Scalar Double-precision
-            if (prefixes.prefix_f2) try self.w.writeByte(0xf2);
-            // REPZ, REPE, REP, Scalar Single-precision
-            if (prefixes.prefix_f3) try self.w.writeByte(0xf3);
+        /// Encodes legacy prefixes
+        pub fn legacyPrefixes(self: Self, prefixes: LegacyPrefixes) !void {
+            if (@as(u16, @bitCast(prefixes)) != 0) {
+                // Hopefully this path isn't taken very often, so we'll do it the slow way for now
 
-            // CS segment override or Branch not taken
-            if (prefixes.prefix_2e) try self.w.writeByte(0x2e);
-            // DS segment override
-            if (prefixes.prefix_36) try self.w.writeByte(0x36);
-            // ES segment override
-            if (prefixes.prefix_26) try self.w.writeByte(0x26);
-            // FS segment override
-            if (prefixes.prefix_64) try self.w.writeByte(0x64);
-            // GS segment override
-            if (prefixes.prefix_65) try self.w.writeByte(0x65);
+                // LOCK
+                if (prefixes.prefix_f0) try self.w.writeByte(0xf0);
+                // REPNZ, REPNE, REP, Scalar Double-precision
+                if (prefixes.prefix_f2) try self.w.writeByte(0xf2);
+                // REPZ, REPE, REP, Scalar Single-precision
+                if (prefixes.prefix_f3) try self.w.writeByte(0xf3);
 
-            // Branch taken
-            if (prefixes.prefix_3e) try self.w.writeByte(0x3e);
+                // CS segment override or Branch not taken
+                if (prefixes.prefix_2e) try self.w.writeByte(0x2e);
+                // DS segment override
+                if (prefixes.prefix_36) try self.w.writeByte(0x36);
+                // ES segment override
+                if (prefixes.prefix_26) try self.w.writeByte(0x26);
+                // FS segment override
+                if (prefixes.prefix_64) try self.w.writeByte(0x64);
+                // GS segment override
+                if (prefixes.prefix_65) try self.w.writeByte(0x65);
 
-            // Operand size override
-            if (prefixes.prefix_66) try self.w.writeByte(0x66);
+                // Branch taken
+                if (prefixes.prefix_3e) try self.w.writeByte(0x3e);
 
-            // Address size override
-            if (prefixes.prefix_67) try self.w.writeByte(0x67);
+                // Operand size override
+                if (prefixes.prefix_66) try self.w.writeByte(0x66);
+
+                // Address size override
+                if (prefixes.prefix_67) try self.w.writeByte(0x67);
+            }
         }
-    }
 
-    /// Use 16 bit operand size
-    ///
-    /// Note that this flag is overridden by REX.W, if both are present.
-    pub fn prefix16BitMode(self: Self) !void {
-        try self.w.writeByte(0x66);
-    }
-
-    /// Encodes a REX prefix byte given all the fields
-    ///
-    /// Use this byte whenever you need 64 bit operation,
-    /// or one of reg, index, r/m, base, or opcode-reg might be extended.
-    ///
-    /// See struct `Rex` for a description of each field.
-    pub fn rex(self: Self, fields: Rex) !void {
-        if (!fields.present and !fields.isSet()) return;
-
-        var byte: u8 = 0b0100_0000;
-
-        if (fields.w) byte |= 0b1000;
-        if (fields.r) byte |= 0b0100;
-        if (fields.x) byte |= 0b0010;
-        if (fields.b) byte |= 0b0001;
-
-        try self.w.writeByte(byte);
-    }
-
-    /// Encodes a VEX prefix given all the fields
-    ///
-    /// See struct `Vex` for a description of each field.
-    pub fn vex(self: Self, fields: Vex) !void {
-        if (fields.is3Byte()) {
-            try self.w.writeByte(0b1100_0100);
-
-            try self.w.writeByte(
-                @as(u8, ~@intFromBool(fields.r)) << 7 |
-                    @as(u8, ~@intFromBool(fields.x)) << 6 |
-                    @as(u8, ~@intFromBool(fields.b)) << 5 |
-                    @as(u8, @backingInt(fields.m)) << 0,
-            );
-
-            try self.w.writeByte(
-                @as(u8, @intFromBool(fields.w)) << 7 |
-                    @as(u8, ~@as(u4, @intCast(fields.v.enc()))) << 3 |
-                    @as(u8, @intFromBool(fields.l)) << 2 |
-                    @as(u8, @backingInt(fields.p)) << 0,
-            );
-        } else {
-            try self.w.writeByte(0b1100_0101);
-            try self.w.writeByte(
-                @as(u8, ~@intFromBool(fields.r)) << 7 |
-                    @as(u8, ~@as(u4, @intCast(fields.v.enc()))) << 3 |
-                    @as(u8, @intFromBool(fields.l)) << 2 |
-                    @as(u8, @backingInt(fields.p)) << 0,
-            );
+        /// Use 16 bit operand size
+        ///
+        /// Note that this flag is overridden by REX.W, if both are present.
+        pub fn prefix16BitMode(self: Self) !void {
+            try self.w.writeByte(0x66);
         }
-    }
 
-    // ------
-    // Opcode
-    // ------
+        /// Encodes a REX prefix byte given all the fields
+        ///
+        /// Use this byte whenever you need 64 bit operation,
+        /// or one of reg, index, r/m, base, or opcode-reg might be extended.
+        ///
+        /// See struct `Rex` for a description of each field.
+        pub fn rex(self: Self, fields: Rex) !void {
+            if (!fields.present and !fields.isSet()) return;
 
-    /// Encodes a 1 byte opcode
-    pub fn opcode_1byte(self: Self, opcode: u8) !void {
-        try self.w.writeByte(opcode);
-    }
+            var byte: u8 = 0b0100_0000;
 
-    /// Encodes a 2 byte opcode
-    ///
-    /// e.g. IMUL has the opcode 0x0f 0xaf, so you use
-    ///
-    /// encoder.opcode_2byte(0x0f, 0xaf);
-    pub fn opcode_2byte(self: Self, prefix: u8, opcode: u8) !void {
-        try self.w.writeAll(&.{ prefix, opcode });
-    }
+            if (fields.w) byte |= 0b1000;
+            if (fields.r) byte |= 0b0100;
+            if (fields.x) byte |= 0b0010;
+            if (fields.b) byte |= 0b0001;
 
-    /// Encodes a 3 byte opcode
-    ///
-    /// e.g. MOVSD has the opcode 0xf2 0x0f 0x10
-    ///
-    /// encoder.opcode_3byte(0xf2, 0x0f, 0x10);
-    pub fn opcode_3byte(self: Self, prefix_1: u8, prefix_2: u8, opcode: u8) !void {
-        try self.w.writeAll(&.{ prefix_1, prefix_2, opcode });
-    }
+            try self.w.writeByte(byte);
+        }
 
-    /// Encodes a 1 byte opcode with a reg field
-    ///
-    /// Remember to add a REX prefix byte if reg is extended!
-    pub fn opcode_withReg(self: Self, opcode: u8, reg: u3) !void {
-        assert(opcode & 0b111 == 0);
-        try self.w.writeByte(opcode | reg);
-    }
+        /// Encodes a VEX prefix given all the fields
+        ///
+        /// See struct `Vex` for a description of each field.
+        pub fn vex(self: Self, fields: Vex) !void {
+            if (fields.is3Byte()) {
+                try self.w.writeByte(0b1100_0100);
 
-    // ------
-    // ModR/M
-    // ------
+                try self.w.writeByte(
+                    @as(u8, ~@intFromBool(fields.r)) << 7 |
+                        @as(u8, ~@intFromBool(fields.x)) << 6 |
+                        @as(u8, ~@intFromBool(fields.b)) << 5 |
+                        @as(u8, @backingInt(fields.m)) << 0,
+                );
 
-    /// Construct a ModR/M byte given all the fields
-    ///
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm(self: Self, mod: u2, reg_or_opx: u3, rm: u3) !void {
-        try self.w.writeByte(@as(u8, mod) << 6 | @as(u8, reg_or_opx) << 3 | rm);
-    }
+                try self.w.writeByte(
+                    @as(u8, @intFromBool(fields.w)) << 7 |
+                        @as(u8, ~@as(u4, @intCast(fields.v.enc()))) << 3 |
+                        @as(u8, @intFromBool(fields.l)) << 2 |
+                        @as(u8, @backingInt(fields.p)) << 0,
+                );
+            } else {
+                try self.w.writeByte(0b1100_0101);
+                try self.w.writeByte(
+                    @as(u8, ~@intFromBool(fields.r)) << 7 |
+                        @as(u8, ~@as(u4, @intCast(fields.v.enc()))) << 3 |
+                        @as(u8, @intFromBool(fields.l)) << 2 |
+                        @as(u8, @backingInt(fields.p)) << 0,
+                );
+            }
+        }
 
-    /// Construct a ModR/M byte using direct r/m addressing
-    /// r/m effective address: r/m
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_direct(self: Self, reg_or_opx: u3, rm: u3) !void {
-        try self.modRm(0b11, reg_or_opx, rm);
-    }
+        // ------
+        // Opcode
+        // ------
 
-    /// Construct a ModR/M byte using indirect r/m addressing
-    /// r/m effective address: [r/m]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_indirectDisp0(self: Self, reg_or_opx: u3, rm: u3) !void {
-        assert(rm != 4 and rm != 5);
-        try self.modRm(0b00, reg_or_opx, rm);
-    }
+        /// Encodes a 1 byte opcode
+        pub fn opcode_1byte(self: Self, opcode: u8) !void {
+            try self.w.writeByte(opcode);
+        }
 
-    /// Construct a ModR/M byte using indirect SIB addressing
-    /// r/m effective address: [SIB]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_SIBDisp0(self: Self, reg_or_opx: u3) !void {
-        try self.modRm(0b00, reg_or_opx, 0b100);
-    }
+        /// Encodes a 2 byte opcode
+        ///
+        /// e.g. IMUL has the opcode 0x0f 0xaf, so you use
+        ///
+        /// encoder.opcode_2byte(0x0f, 0xaf);
+        pub fn opcode_2byte(self: Self, prefix: u8, opcode: u8) !void {
+            try self.w.writeAll(&.{ prefix, opcode });
+        }
 
-    /// Construct a ModR/M byte using RIP-relative addressing
-    /// r/m effective address: [RIP + disp32]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_RIPDisp32(self: Self, reg_or_opx: u3) !void {
-        try self.modRm(0b00, reg_or_opx, 0b101);
-    }
+        /// Encodes a 3 byte opcode
+        ///
+        /// e.g. MOVSD has the opcode 0xf2 0x0f 0x10
+        ///
+        /// encoder.opcode_3byte(0xf2, 0x0f, 0x10);
+        pub fn opcode_3byte(self: Self, prefix_1: u8, prefix_2: u8, opcode: u8) !void {
+            try self.w.writeAll(&.{ prefix_1, prefix_2, opcode });
+        }
 
-    /// Construct a ModR/M byte using indirect r/m with a 8bit displacement
-    /// r/m effective address: [r/m + disp8]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_indirectDisp8(self: Self, reg_or_opx: u3, rm: u3) !void {
-        assert(rm != 4);
-        try self.modRm(0b01, reg_or_opx, rm);
-    }
+        /// Encodes a 1 byte opcode with a reg field
+        ///
+        /// Remember to add a REX prefix byte if reg is extended!
+        pub fn opcode_withReg(self: Self, opcode: u8, reg: u3) !void {
+            assert(opcode & 0b111 == 0);
+            try self.w.writeByte(opcode | reg);
+        }
 
-    /// Construct a ModR/M byte using indirect SIB with a 8bit displacement
-    /// r/m effective address: [SIB + disp8]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_SIBDisp8(self: Self, reg_or_opx: u3) !void {
-        try self.modRm(0b01, reg_or_opx, 0b100);
-    }
+        // ------
+        // ModR/M
+        // ------
 
-    /// Construct a ModR/M byte using indirect r/m with a 32bit displacement
-    /// r/m effective address: [r/m + disp32]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_indirectDisp32(self: Self, reg_or_opx: u3, rm: u3) !void {
-        assert(rm != 4);
-        try self.modRm(0b10, reg_or_opx, rm);
-    }
+        /// Construct a ModR/M byte given all the fields
+        ///
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm(self: Self, mod: u2, reg_or_opx: u3, rm: u3) !void {
+            try self.w.writeByte(@as(u8, mod) << 6 | @as(u8, reg_or_opx) << 3 | rm);
+        }
 
-    /// Construct a ModR/M byte using indirect SIB with a 32bit displacement
-    /// r/m effective address: [SIB + disp32]
-    ///
-    /// Note reg's effective address is always just reg for the ModR/M byte.
-    /// Remember to add a REX prefix byte if reg or rm are extended!
-    pub fn modRm_SIBDisp32(self: Self, reg_or_opx: u3) !void {
-        try self.modRm(0b10, reg_or_opx, 0b100);
-    }
+        /// Construct a ModR/M byte using direct r/m addressing
+        /// r/m effective address: r/m
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_direct(self: Self, reg_or_opx: u3, rm: u3) !void {
+            try self.modRm(0b11, reg_or_opx, rm);
+        }
 
-    // ---
-    // SIB
-    // ---
+        /// Construct a ModR/M byte using indirect r/m addressing
+        /// r/m effective address: [r/m]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_indirectDisp0(self: Self, reg_or_opx: u3, rm: u3) !void {
+            assert(rm != 4 and rm != 5);
+            try self.modRm(0b00, reg_or_opx, rm);
+        }
 
-    /// Construct a SIB byte given all the fields
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib(self: Self, scale: u2, index: u3, base: u3) !void {
-        try self.w.writeByte(@as(u8, scale) << 6 | @as(u8, index) << 3 | base);
-    }
+        /// Construct a ModR/M byte using indirect SIB addressing
+        /// r/m effective address: [SIB]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_SIBDisp0(self: Self, reg_or_opx: u3) !void {
+            try self.modRm(0b00, reg_or_opx, 0b100);
+        }
 
-    /// Construct a SIB byte with scale * index + base, no frills.
-    /// r/m effective address: [base + scale * index]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_scaleIndexBase(self: Self, scale: u2, index: u3, base: u3) !void {
-        assert(base != 5);
+        /// Construct a ModR/M byte using RIP-relative addressing
+        /// r/m effective address: [RIP + disp32]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_RIPDisp32(self: Self, reg_or_opx: u3) !void {
+            try self.modRm(0b00, reg_or_opx, 0b101);
+        }
 
-        try self.sib(scale, index, base);
-    }
+        /// Construct a ModR/M byte using indirect r/m with a 8bit displacement
+        /// r/m effective address: [r/m + disp8]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_indirectDisp8(self: Self, reg_or_opx: u3, rm: u3) !void {
+            assert(rm != 4);
+            try self.modRm(0b01, reg_or_opx, rm);
+        }
 
-    /// Construct a SIB byte with scale * index + disp32
-    /// r/m effective address: [scale * index + disp32]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_scaleIndexDisp32(self: Self, scale: u2, index: u3) !void {
-        // scale is actually ignored
-        // index = 4 means no index if and only if we haven't extended the register
-        // TODO enforce this
-        // base = 5 means no base, if mod == 0.
-        try self.sib(scale, index, 5);
-    }
+        /// Construct a ModR/M byte using indirect SIB with a 8bit displacement
+        /// r/m effective address: [SIB + disp8]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_SIBDisp8(self: Self, reg_or_opx: u3) !void {
+            try self.modRm(0b01, reg_or_opx, 0b100);
+        }
 
-    /// Construct a SIB byte with just base
-    /// r/m effective address: [base]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_base(self: Self, base: u3) !void {
-        assert(base != 5);
+        /// Construct a ModR/M byte using indirect r/m with a 32bit displacement
+        /// r/m effective address: [r/m + disp32]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_indirectDisp32(self: Self, reg_or_opx: u3, rm: u3) !void {
+            assert(rm != 4);
+            try self.modRm(0b10, reg_or_opx, rm);
+        }
 
-        // scale is actually ignored
-        // index = 4 means no index
-        try self.sib(0, 4, base);
-    }
+        /// Construct a ModR/M byte using indirect SIB with a 32bit displacement
+        /// r/m effective address: [SIB + disp32]
+        ///
+        /// Note reg's effective address is always just reg for the ModR/M byte.
+        /// Remember to add a REX prefix byte if reg or rm are extended!
+        pub fn modRm_SIBDisp32(self: Self, reg_or_opx: u3) !void {
+            try self.modRm(0b10, reg_or_opx, 0b100);
+        }
 
-    /// Construct a SIB byte with just disp32
-    /// r/m effective address: [disp32]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_disp32(self: Self) !void {
-        // scale is actually ignored
-        // index = 4 means no index
-        // base = 5 means no base, if mod == 0.
-        try self.sib(0, 4, 5);
-    }
+        // ---
+        // SIB
+        // ---
 
-    /// Construct a SIB byte with scale * index + base + disp8
-    /// r/m effective address: [base + scale * index + disp8]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_scaleIndexBaseDisp8(self: Self, scale: u2, index: u3, base: u3) !void {
-        try self.sib(scale, index, base);
-    }
+        /// Construct a SIB byte given all the fields
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib(self: Self, scale: u2, index: u3, base: u3) !void {
+            try self.w.writeByte(@as(u8, scale) << 6 | @as(u8, index) << 3 | base);
+        }
 
-    /// Construct a SIB byte with base + disp8, no index
-    /// r/m effective address: [base + disp8]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_baseDisp8(self: Self, base: u3) !void {
-        // scale is ignored
-        // index = 4 means no index
-        try self.sib(0, 4, base);
-    }
+        /// Construct a SIB byte with scale * index + base, no frills.
+        /// r/m effective address: [base + scale * index]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_scaleIndexBase(self: Self, scale: u2, index: u3, base: u3) !void {
+            assert(base != 5);
 
-    /// Construct a SIB byte with scale * index + base + disp32
-    /// r/m effective address: [base + scale * index + disp32]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_scaleIndexBaseDisp32(self: Self, scale: u2, index: u3, base: u3) !void {
-        try self.sib(scale, index, base);
-    }
+            try self.sib(scale, index, base);
+        }
 
-    /// Construct a SIB byte with base + disp32, no index
-    /// r/m effective address: [base + disp32]
-    ///
-    /// Remember to add a REX prefix byte if index or base are extended!
-    pub fn sib_baseDisp32(self: Self, base: u3) !void {
-        // scale is ignored
-        // index = 4 means no index
-        try self.sib(0, 4, base);
-    }
+        /// Construct a SIB byte with scale * index + disp32
+        /// r/m effective address: [scale * index + disp32]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_scaleIndexDisp32(self: Self, scale: u2, index: u3) !void {
+            // scale is actually ignored
+            // index = 4 means no index if and only if we haven't extended the register
+            // TODO enforce this
+            // base = 5 means no base, if mod == 0.
+            try self.sib(scale, index, 5);
+        }
 
-    // -------------------------
-    // Trivial (no bit fiddling)
-    // -------------------------
+        /// Construct a SIB byte with just base
+        /// r/m effective address: [base]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_base(self: Self, base: u3) !void {
+            assert(base != 5);
 
-    /// Encode an 8 bit displacement
-    ///
-    /// It is sign-extended to 64 bits by the cpu.
-    pub fn disp8(self: Self, disp: i8) !void {
-        try self.w.writeByte(@as(u8, @bitCast(disp)));
-    }
+            // scale is actually ignored
+            // index = 4 means no index
+            try self.sib(0, 4, base);
+        }
 
-    /// Encode an 32 bit displacement
-    ///
-    /// It is sign-extended to 64 bits by the cpu.
-    pub fn disp32(self: Self, disp: i32) !void {
-        try self.w.writeInt(i32, disp, .little);
-    }
+        /// Construct a SIB byte with just disp32
+        /// r/m effective address: [disp32]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_disp32(self: Self) !void {
+            // scale is actually ignored
+            // index = 4 means no index
+            // base = 5 means no base, if mod == 0.
+            try self.sib(0, 4, 5);
+        }
 
-    /// Encode an 8 bit immediate
-    ///
-    /// It is sign-extended to 64 bits by the cpu.
-    pub fn imm8(self: Self, imm: u8) !void {
-        try self.w.writeByte(imm);
-    }
+        /// Construct a SIB byte with scale * index + base + disp8
+        /// r/m effective address: [base + scale * index + disp8]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_scaleIndexBaseDisp8(self: Self, scale: u2, index: u3, base: u3) !void {
+            try self.sib(scale, index, base);
+        }
 
-    /// Encode an 16 bit immediate
-    ///
-    /// It is sign-extended to 64 bits by the cpu.
-    pub fn imm16(self: Self, imm: u16) !void {
-        try self.w.writeInt(u16, imm, .little);
-    }
+        /// Construct a SIB byte with base + disp8, no index
+        /// r/m effective address: [base + disp8]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_baseDisp8(self: Self, base: u3) !void {
+            // scale is ignored
+            // index = 4 means no index
+            try self.sib(0, 4, base);
+        }
 
-    /// Encode an 32 bit immediate
-    ///
-    /// It is sign-extended to 64 bits by the cpu.
-    pub fn imm32(self: Self, imm: u32) !void {
-        try self.w.writeInt(u32, imm, .little);
-    }
+        /// Construct a SIB byte with scale * index + base + disp32
+        /// r/m effective address: [base + scale * index + disp32]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_scaleIndexBaseDisp32(self: Self, scale: u2, index: u3, base: u3) !void {
+            try self.sib(scale, index, base);
+        }
 
-    /// Encode an 64 bit immediate
-    ///
-    /// It is sign-extended to 64 bits by the cpu.
-    pub fn imm64(self: Self, imm: u64) !void {
-        try self.w.writeInt(u64, imm, .little);
-    }
-};
+        /// Construct a SIB byte with base + disp32, no index
+        /// r/m effective address: [base + disp32]
+        ///
+        /// Remember to add a REX prefix byte if index or base are extended!
+        pub fn sib_baseDisp32(self: Self, base: u3) !void {
+            // scale is ignored
+            // index = 4 means no index
+            try self.sib(0, 4, base);
+        }
+
+        // -------------------------
+        // Trivial (no bit fiddling)
+        // -------------------------
+
+        /// Encode an 8 bit displacement
+        ///
+        /// It is sign-extended to 64 bits by the cpu.
+        pub fn disp8(self: Self, disp: i8) !void {
+            try self.w.writeByte(@as(u8, @bitCast(disp)));
+        }
+
+        /// Encode an 32 bit displacement
+        ///
+        /// It is sign-extended to 64 bits by the cpu.
+        pub fn disp32(self: Self, disp: i32) !void {
+            try self.w.writeInt(i32, disp, .little);
+        }
+
+        /// Encode an 8 bit immediate
+        ///
+        /// It is sign-extended to 64 bits by the cpu.
+        pub fn imm8(self: Self, imm: u8) !void {
+            try self.w.writeByte(imm);
+        }
+
+        /// Encode an 16 bit immediate
+        ///
+        /// It is sign-extended to 64 bits by the cpu.
+        pub fn imm16(self: Self, imm: u16) !void {
+            try self.w.writeInt(u16, imm, .little);
+        }
+
+        /// Encode an 32 bit immediate
+        ///
+        /// It is sign-extended to 64 bits by the cpu.
+        pub fn imm32(self: Self, imm: u32) !void {
+            try self.w.writeInt(u32, imm, .little);
+        }
+
+        /// Encode an 64 bit immediate
+        ///
+        /// It is sign-extended to 64 bits by the cpu.
+        pub fn imm64(self: Self, imm: u64) !void {
+            try self.w.writeInt(u64, imm, .little);
+        }
+    };
+}
 
 pub const Rex = struct {
     w: bool = false,
@@ -1157,15 +1196,27 @@ const TestEncode = struct {
         ops: []const Instruction.Operand,
     ) !void {
         var writer: std.Io.Writer = .fixed(&enc.buffer);
-        const inst: Instruction = try .new(.none, mnemonic, ops, &@import("builtin").target);
-        try inst.encode(&writer);
-        enc.index = writer.end;
+        const inst: Instruction = try .new(.none, mnemonic, ops);
+        try inst.encode(&writer, .{});
+        enc.index = writer.bufferedLen();
     }
 
     fn code(enc: TestEncode) []const u8 {
         return enc.buffer[0..enc.index];
     }
 };
+
+test "encode" {
+    var buf = std.array_list.Managed(u8).init(testing.allocator);
+    defer buf.deinit();
+
+    const inst: Instruction = try .new(.none, .mov, &.{
+        .{ .reg = .rbx },
+        .{ .imm = .u(4) },
+    });
+    try inst.encode(buf.writer(), .{});
+    try testing.expectEqualSlices(u8, &.{ 0x48, 0xc7, 0xc3, 0x4, 0x0, 0x0, 0x0 }, buf.items);
+}
 
 test "lower I encoding" {
     var enc = TestEncode{};
@@ -1894,7 +1945,7 @@ test "lower NP encoding" {
 }
 
 fn invalidInstruction(mnemonic: Instruction.Mnemonic, ops: []const Instruction.Operand) !void {
-    const err = Instruction.new(.none, mnemonic, ops, &@import("builtin").target);
+    const err: Instruction = .new(.none, mnemonic, ops);
     try testing.expectError(error.InvalidInstruction, err);
 }
 
@@ -1947,7 +1998,7 @@ test "invalid instruction" {
 }
 
 fn cannotEncode(mnemonic: Instruction.Mnemonic, ops: []const Instruction.Operand) !void {
-    try testing.expectError(error.CannotEncode, Instruction.new(.none, mnemonic, ops, &@import("builtin").target));
+    try testing.expectError(error.CannotEncode, .new(.none, mnemonic, ops));
 }
 
 test "cannot encode" {
@@ -1963,4 +2014,767 @@ test "cannot encode" {
         .{ .reg = .sil },
         .{ .reg = .ah },
     });
+}
+
+const Assembler = struct {
+    it: Tokenizer,
+
+    const Tokenizer = struct {
+        input: []const u8,
+        pos: usize = 0,
+
+        const Error = error{InvalidToken};
+
+        const Token = struct {
+            id: Id,
+            start: usize,
+            end: usize,
+
+            const Id = enum {
+                eof,
+
+                space,
+                new_line,
+
+                colon,
+                comma,
+                open_br,
+                close_br,
+                plus,
+                minus,
+                star,
+
+                string,
+                numeral,
+            };
+        };
+
+        const Iterator = struct {};
+
+        fn next(it: *Tokenizer) !Token {
+            var result = Token{
+                .id = .eof,
+                .start = it.pos,
+                .end = it.pos,
+            };
+
+            var state: enum {
+                start,
+                space,
+                new_line,
+                string,
+                numeral,
+                numeral_hex,
+            } = .start;
+
+            while (it.pos < it.input.len) : (it.pos += 1) {
+                const ch = it.input[it.pos];
+                switch (state) {
+                    .start => switch (ch) {
+                        ',' => {
+                            result.id = .comma;
+                            it.pos += 1;
+                            break;
+                        },
+                        ':' => {
+                            result.id = .colon;
+                            it.pos += 1;
+                            break;
+                        },
+                        '[' => {
+                            result.id = .open_br;
+                            it.pos += 1;
+                            break;
+                        },
+                        ']' => {
+                            result.id = .close_br;
+                            it.pos += 1;
+                            break;
+                        },
+                        '+' => {
+                            result.id = .plus;
+                            it.pos += 1;
+                            break;
+                        },
+                        '-' => {
+                            result.id = .minus;
+                            it.pos += 1;
+                            break;
+                        },
+                        '*' => {
+                            result.id = .star;
+                            it.pos += 1;
+                            break;
+                        },
+                        ' ', '\t' => state = .space,
+                        '\n', '\r' => state = .new_line,
+                        'a'...'z', 'A'...'Z' => state = .string,
+                        '0'...'9' => state = .numeral,
+                        else => return error.InvalidToken,
+                    },
+
+                    .space => switch (ch) {
+                        ' ', '\t' => {},
+                        else => {
+                            result.id = .space;
+                            break;
+                        },
+                    },
+
+                    .new_line => switch (ch) {
+                        '\n', '\r', ' ', '\t' => {},
+                        else => {
+                            result.id = .new_line;
+                            break;
+                        },
+                    },
+
+                    .string => switch (ch) {
+                        'a'...'z', 'A'...'Z', '0'...'9' => {},
+                        else => {
+                            result.id = .string;
+                            break;
+                        },
+                    },
+
+                    .numeral => switch (ch) {
+                        'x' => state = .numeral_hex,
+                        '0'...'9' => {},
+                        else => {
+                            result.id = .numeral;
+                            break;
+                        },
+                    },
+
+                    .numeral_hex => switch (ch) {
+                        'a'...'f' => {},
+                        '0'...'9' => {},
+                        else => {
+                            result.id = .numeral;
+                            break;
+                        },
+                    },
+                }
+            }
+
+            if (it.pos >= it.input.len) {
+                switch (state) {
+                    .string => result.id = .string,
+                    .numeral, .numeral_hex => result.id = .numeral,
+                    else => {},
+                }
+            }
+
+            result.end = it.pos;
+            return result;
+        }
+
+        fn seekTo(it: *Tokenizer, pos: usize) void {
+            it.pos = pos;
+        }
+    };
+
+    pub fn init(input: []const u8) Assembler {
+        return .{
+            .it = Tokenizer{ .input = input },
+        };
+    }
+
+    pub fn assemble(as: *Assembler, w: *Writer) !void {
+        while (try as.next()) |parsed_inst| {
+            const inst: Instruction = try .new(.none, parsed_inst.mnemonic, &parsed_inst.ops);
+            try inst.encode(w, .{});
+        }
+    }
+
+    const ParseResult = struct {
+        mnemonic: Instruction.Mnemonic,
+        ops: [4]Instruction.Operand,
+    };
+
+    const ParseError = error{
+        UnexpectedToken,
+        InvalidMnemonic,
+        InvalidOperand,
+        InvalidRegister,
+        InvalidPtrSize,
+        InvalidMemoryOperand,
+        InvalidScaleIndex,
+    } || Tokenizer.Error || std.fmt.ParseIntError;
+
+    fn next(as: *Assembler) ParseError!?ParseResult {
+        try as.skip(2, .{ .space, .new_line });
+        const mnemonic_tok = as.expect(.string) catch |err| switch (err) {
+            error.UnexpectedToken => return if (try as.peek() == .eof) null else err,
+            else => return err,
+        };
+        const mnemonic = mnemonicFromString(as.source(mnemonic_tok)) orelse
+            return error.InvalidMnemonic;
+        try as.skip(1, .{.space});
+
+        const rules = .{
+            .{},
+            .{.register},
+            .{.memory},
+            .{.immediate},
+            .{ .register, .register },
+            .{ .register, .memory },
+            .{ .memory, .register },
+            .{ .register, .immediate },
+            .{ .memory, .immediate },
+            .{ .register, .register, .immediate },
+            .{ .register, .memory, .immediate },
+        };
+
+        const pos = as.it.pos;
+        inline for (rules) |rule| {
+            var ops = [4]Instruction.Operand{ .none, .none, .none, .none };
+            if (as.parseOperandRule(rule, &ops)) {
+                return .{
+                    .mnemonic = mnemonic,
+                    .ops = ops,
+                };
+            } else |_| {
+                as.it.seekTo(pos);
+            }
+        }
+
+        return error.InvalidOperand;
+    }
+
+    fn source(as: *Assembler, token: Tokenizer.Token) []const u8 {
+        return as.it.input[token.start..token.end];
+    }
+
+    fn peek(as: *Assembler) Tokenizer.Error!Tokenizer.Token.Id {
+        const pos = as.it.pos;
+        const next_tok = try as.it.next();
+        const id = next_tok.id;
+        as.it.seekTo(pos);
+        return id;
+    }
+
+    fn expect(as: *Assembler, id: Tokenizer.Token.Id) ParseError!Tokenizer.Token {
+        const next_tok_id = try as.peek();
+        if (next_tok_id == id) return as.it.next();
+        return error.UnexpectedToken;
+    }
+
+    fn skip(as: *Assembler, comptime num: comptime_int, tok_ids: [num]Tokenizer.Token.Id) Tokenizer.Error!void {
+        outer: while (true) {
+            const pos = as.it.pos;
+            const next_tok = try as.it.next();
+            inline for (tok_ids) |tok_id| {
+                if (next_tok.id == tok_id) continue :outer;
+            }
+            as.it.seekTo(pos);
+            break;
+        }
+    }
+
+    fn mnemonicFromString(bytes: []const u8) ?Instruction.Mnemonic {
+        const ti = @typeInfo(Instruction.Mnemonic).@"enum";
+        inline for (ti.field_names) |field_name| {
+            if (std.mem.eql(u8, bytes, field_name)) {
+                return @field(Instruction.Mnemonic, field_name);
+            }
+        }
+        return null;
+    }
+
+    fn parseOperandRule(as: *Assembler, rule: anytype, ops: *[4]Instruction.Operand) ParseError!void {
+        inline for (rule, 0..) |cond, i| {
+            comptime assert(i < 4);
+            if (i > 0) {
+                _ = try as.expect(.comma);
+                try as.skip(1, .{.space});
+            }
+            if (@typeInfo(@TypeOf(cond)) != .enum_literal) {
+                @compileError("invalid condition in the rule: " ++ @typeName(@TypeOf(cond)));
+            }
+            switch (cond) {
+                .register => {
+                    const reg_tok = try as.expect(.string);
+                    const reg = registerFromString(as.source(reg_tok)) orelse
+                        return error.InvalidOperand;
+                    ops[i] = .{ .reg = reg };
+                },
+                .memory => {
+                    const mem = try as.parseMemory();
+                    ops[i] = .{ .mem = mem };
+                },
+                .immediate => {
+                    const is_neg = if (as.expect(.minus)) |_| true else |_| false;
+                    const imm_tok = try as.expect(.numeral);
+                    const imm: Instruction.Immediate = if (is_neg) blk: {
+                        const imm = try std.fmt.parseInt(i32, as.source(imm_tok), 0);
+                        break :blk .{ .signed = imm * -1 };
+                    } else .{ .unsigned = try std.fmt.parseInt(u64, as.source(imm_tok), 0) };
+                    ops[i] = .{ .imm = imm };
+                },
+                else => @compileError("unhandled enum literal " ++ @tagName(cond)),
+            }
+            try as.skip(1, .{.space});
+        }
+
+        try as.skip(1, .{.space});
+        const tok = try as.it.next();
+        switch (tok.id) {
+            .new_line, .eof => {},
+            else => return error.InvalidOperand,
+        }
+    }
+
+    fn registerFromString(bytes: []const u8) ?Register {
+        const ti = @typeInfo(Register).@"enum";
+        inline for (ti.field_names) |field_name| {
+            if (std.mem.eql(u8, bytes, field_name)) {
+                return @field(Register, field_name);
+            }
+        }
+        return null;
+    }
+
+    fn parseMemory(as: *Assembler) ParseError!Instruction.Memory {
+        const ptr_size: ?Instruction.Memory.PtrSize = blk: {
+            const pos = as.it.pos;
+            const ptr_size = as.parsePtrSize() catch |err| switch (err) {
+                error.UnexpectedToken => {
+                    as.it.seekTo(pos);
+                    break :blk null;
+                },
+                else => return err,
+            };
+            break :blk ptr_size;
+        };
+
+        try as.skip(1, .{.space});
+
+        // Supported rules and orderings.
+        const rules = .{
+            .{ .open_br, .general_purpose, .close_br }, // [ general_purpose ]
+            .{ .open_br, .general_purpose, .plus, .disp, .close_br }, // [ general_purpose + disp ]
+            .{ .open_br, .general_purpose, .minus, .disp, .close_br }, // [ general_purpose - disp ]
+            .{ .open_br, .disp, .plus, .general_purpose, .close_br }, // [ disp + general_purpose ]
+            .{ .open_br, .general_purpose, .plus, .index, .close_br }, // [ general_purpose + index ]
+            .{ .open_br, .general_purpose, .plus, .index, .star, .scale, .close_br }, // [ general_purpose + index * scale ]
+            .{ .open_br, .index, .star, .scale, .plus, .general_purpose, .close_br }, // [ index * scale + general_purpose ]
+            .{ .open_br, .general_purpose, .plus, .index, .star, .scale, .plus, .disp, .close_br }, // [ general_purpose + index * scale + disp ]
+            .{ .open_br, .general_purpose, .plus, .index, .star, .scale, .minus, .disp, .close_br }, // [ general_purpose + index * scale - disp ]
+            .{ .open_br, .index, .star, .scale, .plus, .general_purpose, .plus, .disp, .close_br }, // [ index * scale + general_purpose + disp ]
+            .{ .open_br, .index, .star, .scale, .plus, .general_purpose, .minus, .disp, .close_br }, // [ index * scale + general_purpose - disp ]
+            .{ .open_br, .disp, .plus, .index, .star, .scale, .plus, .general_purpose, .close_br }, // [ disp + index * scale + general_purpose ]
+            .{ .open_br, .disp, .plus, .general_purpose, .plus, .index, .star, .scale, .close_br }, // [ disp + general_purpose + index * scale ]
+            .{ .open_br, .general_purpose, .plus, .disp, .plus, .index, .star, .scale, .close_br }, // [ general_purpose + disp + index * scale ]
+            .{ .open_br, .general_purpose, .minus, .disp, .plus, .index, .star, .scale, .close_br }, // [ general_purpose - disp + index * scale ]
+            .{ .open_br, .general_purpose, .plus, .disp, .plus, .scale, .star, .index, .close_br }, // [ general_purpose + disp + scale * index ]
+            .{ .open_br, .general_purpose, .minus, .disp, .plus, .scale, .star, .index, .close_br }, // [ general_purpose - disp + scale * index ]
+            .{ .open_br, .rip, .plus, .disp, .close_br }, // [ rip + disp ]
+            .{ .open_br, .rip, .minus, .disp, .close_br }, // [ rig - disp ]
+            .{ .segment, .colon, .disp }, // seg:disp
+        };
+
+        const pos = as.it.pos;
+        inline for (rules) |rule| {
+            if (as.parseMemoryRule(rule)) |res| {
+                if (res.rip) {
+                    if (res.base != null or res.scale_index != null or res.offset != null)
+                        return error.InvalidMemoryOperand;
+                    return Instruction.Memory.initRip(ptr_size orelse .qword, res.disp orelse 0);
+                }
+                if (res.base) |base| {
+                    if (res.rip)
+                        return error.InvalidMemoryOperand;
+                    if (res.offset) |offset| {
+                        if (res.scale_index != null or res.disp != null)
+                            return error.InvalidMemoryOperand;
+                        return Instruction.Memory.initMoffs(base, offset);
+                    }
+                    return Instruction.Memory.initSib(ptr_size orelse .qword, .{
+                        .base = .{ .reg = base },
+                        .scale_index = res.scale_index,
+                        .disp = res.disp orelse 0,
+                    });
+                }
+                return error.InvalidMemoryOperand;
+            } else |_| {
+                as.it.seekTo(pos);
+            }
+        }
+
+        return error.InvalidOperand;
+    }
+
+    const MemoryParseResult = struct {
+        rip: bool = false,
+        base: ?Register = null,
+        scale_index: ?Instruction.Memory.ScaleIndex = null,
+        disp: ?i32 = null,
+        offset: ?u64 = null,
+    };
+
+    fn parseMemoryRule(as: *Assembler, rule: anytype) ParseError!MemoryParseResult {
+        var res: MemoryParseResult = .{};
+        inline for (rule, 0..) |cond, i| {
+            if (@typeInfo(@TypeOf(cond)) != .enum_literal) {
+                @compileError("unsupported condition type in the rule: " ++ @typeName(@TypeOf(cond)));
+            }
+            switch (cond) {
+                .open_br, .close_br, .plus, .minus, .star, .colon => {
+                    _ = try as.expect(cond);
+                },
+                .general_purpose, .segment => {
+                    const tok = try as.expect(.string);
+                    const base = registerFromString(as.source(tok)) orelse return error.InvalidMemoryOperand;
+                    if (!base.isClass(cond)) return error.InvalidMemoryOperand;
+                    res.base = base;
+                },
+                .rip => {
+                    const tok = try as.expect(.string);
+                    if (!std.mem.eql(u8, as.source(tok), "rip")) return error.InvalidMemoryOperand;
+                    res.rip = true;
+                },
+                .index => {
+                    const tok = try as.expect(.string);
+                    const index = registerFromString(as.source(tok)) orelse
+                        return error.InvalidMemoryOperand;
+                    if (res.scale_index) |*si| {
+                        si.index = index;
+                    } else {
+                        res.scale_index = .{ .scale = 1, .index = index };
+                    }
+                },
+                .scale => {
+                    const tok = try as.expect(.numeral);
+                    const scale = try std.fmt.parseInt(u2, as.source(tok), 0);
+                    if (res.scale_index) |*si| {
+                        si.scale = scale;
+                    } else {
+                        res.scale_index = .{ .scale = scale, .index = undefined };
+                    }
+                },
+                .disp => {
+                    const tok = try as.expect(.numeral);
+                    const is_neg = blk: {
+                        if (i > 0) {
+                            if (rule[i - 1] == .minus) break :blk true;
+                        }
+                        break :blk false;
+                    };
+                    if (std.fmt.parseInt(i32, as.source(tok), 0)) |disp| {
+                        res.disp = if (is_neg) -1 * disp else disp;
+                    } else |err| switch (err) {
+                        error.Overflow => {
+                            if (is_neg) return err;
+                            if (res.base) |base| {
+                                if (!base.isClass(.segment)) return err;
+                            }
+                            const offset = try std.fmt.parseInt(u64, as.source(tok), 0);
+                            res.offset = offset;
+                        },
+                        else => return err,
+                    }
+                },
+                else => @compileError("unhandled operand output type: " ++ @tagName(cond)),
+            }
+            try as.skip(1, .{.space});
+        }
+        return res;
+    }
+
+    fn parsePtrSize(as: *Assembler) ParseError!Instruction.Memory.PtrSize {
+        const size = try as.expect(.string);
+        try as.skip(1, .{.space});
+        const ptr = try as.expect(.string);
+
+        const size_raw = as.source(size);
+        const ptr_raw = as.source(ptr);
+        const len = size_raw.len + ptr_raw.len + 1;
+        var buf: ["qword ptr".len]u8 = undefined;
+        if (len > buf.len) return error.InvalidPtrSize;
+
+        for (size_raw, 0..) |c, i| {
+            buf[i] = std.ascii.toLower(c);
+        }
+        buf[size_raw.len] = ' ';
+        for (ptr_raw, 0..) |c, i| {
+            buf[size_raw.len + i + 1] = std.ascii.toLower(c);
+        }
+
+        const slice = buf[0..len];
+        if (std.mem.eql(u8, slice, "qword ptr")) return .qword;
+        if (std.mem.eql(u8, slice, "dword ptr")) return .dword;
+        if (std.mem.eql(u8, slice, "word ptr")) return .word;
+        if (std.mem.eql(u8, slice, "byte ptr")) return .byte;
+        if (std.mem.eql(u8, slice, "tbyte ptr")) return .tbyte;
+        return error.InvalidPtrSize;
+    }
+};
+
+test "assemble" {
+    const input =
+        \\int3
+        \\mov rax, rbx
+        \\mov qword ptr [rbp], rax
+        \\mov qword ptr [rbp - 16], rax
+        \\mov qword ptr [16 + rbp], rax
+        \\mov rax, 0x10
+        \\mov byte ptr [rbp - 0x10], 0x10
+        \\mov word ptr [rbp + r12], r11w
+        \\mov word ptr [rbp + r12 * 2], r11w
+        \\mov word ptr [rbp + r12 * 2 - 16], r11w
+        \\mov dword ptr [rip - 16], r12d
+        \\mov rax, fs:0x0
+        \\mov rax, gs:0x1000000000000000
+        \\movzx r12, al
+        \\imul r12, qword ptr [rbp - 16], 6
+        \\jmp 0x0
+        \\jc 0x0
+        \\jb 0x0
+        \\sal rax, 1
+        \\sal rax, 63
+        \\shl rax, 63
+        \\sar rax, 63
+        \\shr rax, 63
+        \\test byte ptr [rbp - 16], r12b
+        \\sal r12, cl
+        \\mul qword ptr [rip - 16]
+        \\div r12
+        \\idiv byte ptr [rbp - 16]
+        \\cwde
+        \\cbw
+        \\cdqe
+        \\test byte ptr [rbp], ah
+        \\test byte ptr [r12], spl
+        \\cdq
+        \\cwd
+        \\cqo
+        \\test bl, 0x1
+        \\mov rbx,0x8000000000000000
+        \\movss xmm0, dword ptr [rbp]
+        \\movss xmm0, xmm1
+        \\movss dword ptr [rbp - 16 + rax * 2], xmm7
+        \\movss dword ptr [rbp - 16 + rax * 2], xmm8
+        \\movss xmm15, xmm9
+        \\movsd xmm8, qword ptr [rbp - 16]
+        \\movsd qword ptr [rbp - 8], xmm0
+        \\movq xmm8, qword ptr [rbp - 16]
+        \\movq qword ptr [rbp - 16], xmm8
+        \\ucomisd xmm0, qword ptr [rbp - 16]
+        \\fisttp qword ptr [rbp - 16]
+        \\fisttp word ptr [rip + 32]
+        \\fisttp dword ptr [rax]
+        \\fld tbyte ptr [rbp]
+        \\fld dword ptr [rbp]
+        \\xor bl, 0xff
+        \\ud2
+        \\add rsp, -1
+        \\add rsp, 0xff
+        \\mov sil, byte ptr [rax + rcx * 1]
+        \\
+    ;
+
+    // zig fmt: off
+    const expected = &[_]u8{
+        0xCC,
+        0x48, 0x89, 0xD8,
+        0x48, 0x89, 0x45, 0x00,
+        0x48, 0x89, 0x45, 0xF0,
+        0x48, 0x89, 0x45, 0x10,
+        0x48, 0xC7, 0xC0, 0x10, 0x00, 0x00, 0x00,
+        0xC6, 0x45, 0xF0, 0x10,
+        0x66, 0x46, 0x89, 0x5C, 0x25, 0x00,
+        0x66, 0x46, 0x89, 0x5C, 0x65, 0x00,
+        0x66, 0x46, 0x89, 0x5C, 0x65, 0xF0,
+        0x44, 0x89, 0x25, 0xF0, 0xFF, 0xFF, 0xFF,
+        0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+        0x65, 0x48, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        0x4C, 0x0F, 0xB6, 0xE0,
+        0x4C, 0x6B, 0x65, 0xF0, 0x06,
+        0xE9, 0x00, 0x00, 0x00, 0x00,
+        0x0F, 0x82, 0x00, 0x00, 0x00, 0x00,
+        0x0F, 0x82, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0xD1, 0xE0,
+        0x48, 0xC1, 0xE0, 0x3F,
+        0x48, 0xC1, 0xE0, 0x3F,
+        0x48, 0xC1, 0xF8, 0x3F,
+        0x48, 0xC1, 0xE8, 0x3F,
+        0x44, 0x84, 0x65, 0xF0,
+        0x49, 0xD3, 0xE4,
+        0x48, 0xF7, 0x25, 0xF0, 0xFF, 0xFF, 0xFF,
+        0x49, 0xF7, 0xF4,
+        0xF6, 0x7D, 0xF0,
+        0x98,
+        0x66, 0x98,
+        0x48, 0x98,
+        0x84, 0x65, 0x00,
+        0x41, 0x84, 0x24, 0x24,
+        0x99,
+        0x66, 0x99,
+        0x48, 0x99,
+        0xF6, 0xC3, 0x01,
+        0x48, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+        0xF3, 0x0F, 0x10, 0x45, 0x00,
+        0xF3, 0x0F, 0x10, 0xC1,
+        0xF3, 0x0F, 0x11, 0x7C, 0x45, 0xF0,
+        0xF3, 0x44, 0x0F, 0x11, 0x44, 0x45, 0xF0,
+        0xF3, 0x45, 0x0F, 0x10, 0xF9,
+        0xF2, 0x44, 0x0F, 0x10, 0x45, 0xF0,
+        0xF2, 0x0F, 0x11, 0x45, 0xF8,
+        0x66, 0x4C, 0x0F, 0x6E, 0x45, 0xF0,
+        0x66, 0x4C, 0x0F, 0x7E, 0x45, 0xF0,
+        0x66, 0x0F, 0x2E, 0x45, 0xF0,
+        0xDD, 0x4D, 0xF0,
+        0xDF, 0x0D, 0x20, 0x00, 0x00, 0x00,
+        0xDB, 0x08,
+        0xDB, 0x6D, 0x00,
+        0xD9, 0x45, 0x00,
+        0x80, 0xF3, 0xFF,
+        0x0F, 0x0B,
+        0x48, 0x83, 0xC4, 0xFF,
+        0x48, 0x81, 0xC4, 0xFF, 0x00, 0x00, 0x00,
+        0x40, 0x8A, 0x34, 0x08,
+    };
+    // zig fmt: on
+
+    var as = Assembler.init(input);
+    var output = std.array_list.Managed(u8).init(testing.allocator);
+    defer output.deinit();
+    try as.assemble(output.writer());
+    try expectEqualHexStrings(expected, output.items, input);
+}
+
+test "assemble - Jcc" {
+    const mnemonics = [_]struct { Instruction.Mnemonic, u8 }{
+        .{ .ja, 0x87 },
+        .{ .jae, 0x83 },
+        .{ .jb, 0x82 },
+        .{ .jbe, 0x86 },
+        .{ .jc, 0x82 },
+        .{ .je, 0x84 },
+        .{ .jg, 0x8f },
+        .{ .jge, 0x8d },
+        .{ .jl, 0x8c },
+        .{ .jle, 0x8e },
+        .{ .jna, 0x86 },
+        .{ .jnae, 0x82 },
+        .{ .jnb, 0x83 },
+        .{ .jnbe, 0x87 },
+        .{ .jnc, 0x83 },
+        .{ .jne, 0x85 },
+        .{ .jng, 0x8e },
+        .{ .jnge, 0x8c },
+        .{ .jnl, 0x8d },
+        .{ .jnle, 0x8f },
+        .{ .jno, 0x81 },
+        .{ .jnp, 0x8b },
+        .{ .jns, 0x89 },
+        .{ .jnz, 0x85 },
+        .{ .jo, 0x80 },
+        .{ .jp, 0x8a },
+        .{ .jpe, 0x8a },
+        .{ .jpo, 0x8b },
+        .{ .js, 0x88 },
+        .{ .jz, 0x84 },
+    };
+
+    inline for (&mnemonics) |mnemonic| {
+        const input = @tagName(mnemonic[0]) ++ " 0x0";
+        const expected = [_]u8{ 0x0f, mnemonic[1], 0x0, 0x0, 0x0, 0x0 };
+        var as = Assembler.init(input);
+        var output = std.array_list.Managed(u8).init(testing.allocator);
+        defer output.deinit();
+        try as.assemble(output.writer());
+        try expectEqualHexStrings(&expected, output.items, input);
+    }
+}
+
+test "assemble - SETcc" {
+    const mnemonics = [_]struct { Instruction.Mnemonic, u8 }{
+        .{ .seta, 0x97 },
+        .{ .setae, 0x93 },
+        .{ .setb, 0x92 },
+        .{ .setbe, 0x96 },
+        .{ .setc, 0x92 },
+        .{ .sete, 0x94 },
+        .{ .setg, 0x9f },
+        .{ .setge, 0x9d },
+        .{ .setl, 0x9c },
+        .{ .setle, 0x9e },
+        .{ .setna, 0x96 },
+        .{ .setnae, 0x92 },
+        .{ .setnb, 0x93 },
+        .{ .setnbe, 0x97 },
+        .{ .setnc, 0x93 },
+        .{ .setne, 0x95 },
+        .{ .setng, 0x9e },
+        .{ .setnge, 0x9c },
+        .{ .setnl, 0x9d },
+        .{ .setnle, 0x9f },
+        .{ .setno, 0x91 },
+        .{ .setnp, 0x9b },
+        .{ .setns, 0x99 },
+        .{ .setnz, 0x95 },
+        .{ .seto, 0x90 },
+        .{ .setp, 0x9a },
+        .{ .setpe, 0x9a },
+        .{ .setpo, 0x9b },
+        .{ .sets, 0x98 },
+        .{ .setz, 0x94 },
+    };
+
+    inline for (&mnemonics) |mnemonic| {
+        const input = @tagName(mnemonic[0]) ++ " al";
+        const expected = [_]u8{ 0x0f, mnemonic[1], 0xC0 };
+        var as = Assembler.init(input);
+        var output = std.array_list.Managed(u8).init(testing.allocator);
+        defer output.deinit();
+        try as.assemble(output.writer());
+        try expectEqualHexStrings(&expected, output.items, input);
+    }
+}
+
+test "assemble - CMOVcc" {
+    const mnemonics = [_]struct { Instruction.Mnemonic, u8 }{
+        .{ .cmova, 0x47 },
+        .{ .cmovae, 0x43 },
+        .{ .cmovb, 0x42 },
+        .{ .cmovbe, 0x46 },
+        .{ .cmovc, 0x42 },
+        .{ .cmove, 0x44 },
+        .{ .cmovg, 0x4f },
+        .{ .cmovge, 0x4d },
+        .{ .cmovl, 0x4c },
+        .{ .cmovle, 0x4e },
+        .{ .cmovna, 0x46 },
+        .{ .cmovnae, 0x42 },
+        .{ .cmovnb, 0x43 },
+        .{ .cmovnbe, 0x47 },
+        .{ .cmovnc, 0x43 },
+        .{ .cmovne, 0x45 },
+        .{ .cmovng, 0x4e },
+        .{ .cmovnge, 0x4c },
+        .{ .cmovnl, 0x4d },
+        .{ .cmovnle, 0x4f },
+        .{ .cmovno, 0x41 },
+        .{ .cmovnp, 0x4b },
+        .{ .cmovns, 0x49 },
+        .{ .cmovnz, 0x45 },
+        .{ .cmovo, 0x40 },
+        .{ .cmovp, 0x4a },
+        .{ .cmovpe, 0x4a },
+        .{ .cmovpo, 0x4b },
+        .{ .cmovs, 0x48 },
+        .{ .cmovz, 0x44 },
+    };
+
+    inline for (&mnemonics) |mnemonic| {
+        const input = @tagName(mnemonic[0]) ++ " rax, rbx";
+        const expected = [_]u8{ 0x48, 0x0f, mnemonic[1], 0xC3 };
+        var as = Assembler.init(input);
+        var output = std.array_list.Managed(u8).init(testing.allocator);
+        defer output.deinit();
+        try as.assemble(output.writer());
+        try expectEqualHexStrings(&expected, output.items, input);
+    }
 }

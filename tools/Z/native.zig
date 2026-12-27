@@ -4,8 +4,8 @@ const Ast = @import("Ast.zig");
 const Node = Ast.Node.Index;
 
 pub const Target = enum(usize) { x86_64 = 0, aarch64 = 1, riscv64 = 2 };
-const Op = @import("codegen/ir.zig").Op;
-const Sema = @import("Sema.zig");
+const Op = @import("vm/ir.zig").Op;
+const Sema = @import("vm/Sema.zig");
 
 fn isU64(tree: Ast, node: Node) bool {
     return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.getNodeSource(node), "u64");
@@ -114,11 +114,11 @@ pub fn compileFor(target: Target, source: [:0]const u8, scratch: []u8, output: [
     var zir = try @import("AstGen.zig").generate(pool.allocator(), tree);
     defer zir.deinit(pool.allocator());
     const air = try Sema.analyzeFnBody(pool.allocator(), zir);
-    const program = try @import("codegen/ir.zig").lower(pool.allocator(), air);
+    const program = try @import("vm/ir.zig").lower(pool.allocator(), air);
     return switch (target) {
-        .x86_64 => generate(@import("codegen/x86_64/emit.zig"), program, output),
-        .aarch64 => generate(@import("codegen/aarch64/emit.zig"), program, output),
-        .riscv64 => generate(@import("codegen/riscv64/emit.zig"), program, output),
+        .x86_64 => generate(@import("vm/x86_64/emit.zig"), program, output),
+        .aarch64 => generate(@import("vm/aarch64/emit.zig"), program, output),
+        .riscv64 => generate(@import("vm/riscv64/emit.zig"), program, output),
     };
 }
 
@@ -169,11 +169,11 @@ test "AIR reuses a shared result and tracks its last use" {
     const tree = try Ast.parse(a, @embedFile("examples/shared.nz"), .{});
     const zir = try @import("AstGen.zig").generate(a, tree);
     const air = try Sema.analyzeFnBody(a, zir);
-    const live = try @import("Air.zig").Liveness.analyze(a, air);
+    const live = try @import("vm/Air.zig").Liveness.analyze(a, air);
     try std.testing.expectEqual(5, air.instructions.items.len);
     try std.testing.expect(live.operandDies(@fromBackingInt(3), 0));
     try std.testing.expect(!live.operandDies(@fromBackingInt(3), 1));
-    const ops = try @import("codegen/ir.zig").lower(a, air);
+    const ops = try @import("vm/ir.zig").lower(a, air);
     var additions: usize = 0;
     for (ops) |op| {
         if (op == .add_wrap) additions += 1;

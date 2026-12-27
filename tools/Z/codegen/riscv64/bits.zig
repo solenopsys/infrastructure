@@ -1,4 +1,89 @@
 const std = @import("std");
+const assert = std.debug.assert;
+const testing = std.testing;
+const Target = std.Target;
+
+const Zcu = @import("../../Zcu.zig");
+const link = @import("../../link.zig");
+const Mir = @import("Mir.zig");
+const abi = @import("abi.zig");
+
+pub const Memory = struct {
+    base: Base,
+    mod: Mod,
+
+    pub const Base = union(enum) {
+        reg: Register,
+        frame: FrameIndex,
+    };
+
+    pub const Mod = struct {
+        size: Size,
+        unsigned: bool,
+        disp: i32 = 0,
+    };
+
+    pub const Size = enum(u4) {
+        /// Byte, 1 byte
+        byte,
+        /// Half word, 2 bytes
+        hword,
+        /// Word, 4 bytes
+        word,
+        /// Double word, 8 Bytes
+        dword,
+
+        pub fn fromByteSize(size: u64) Size {
+            return switch (size) {
+                1...1 => .byte,
+                2...2 => .hword,
+                3...4 => .word,
+                5...8 => .dword,
+                else => std.debug.panic("fromByteSize {}", .{size}),
+            };
+        }
+
+        pub fn fromBitSize(bit_size: u64) Size {
+            return switch (bit_size) {
+                8 => .byte,
+                16 => .hword,
+                32 => .word,
+                64 => .dword,
+                else => unreachable,
+            };
+        }
+
+        pub fn bitSize(s: Size) u64 {
+            return switch (s) {
+                .byte => 8,
+                .hword => 16,
+                .word => 32,
+                .dword => 64,
+            };
+        }
+    };
+
+    /// Asserts `mem` can be represented as a `FrameLoc`.
+    pub fn toFrameLoc(mem: Memory, mir: Mir) Mir.FrameLoc {
+        const offset: i32 = mem.mod.disp;
+
+        switch (mem.base) {
+            .reg => |reg| {
+                return .{
+                    .base = reg,
+                    .disp = offset,
+                };
+            },
+            .frame => |index| {
+                const base_loc = mir.frame_locs.get(@backingInt(index));
+                return .{
+                    .base = base_loc.base,
+                    .disp = base_loc.disp + offset,
+                };
+            },
+        }
+    }
+};
 
 pub const Immediate = union(enum) {
     signed: i32,
@@ -96,26 +181,111 @@ pub const Register = enum(u8) {
 
     // zig fmt: on
 
+    /// in RISC-V registers are stored as 5 bit IDs and a register can have
+    /// two names. Example being `zero` and `x0` are the same register and have the
+    /// same ID, but are two different entries in the enum. We store floating point
+    /// registers in the same enum. RISC-V uses the same IDs for `f0` and `x0` by
+    /// infering which register is being talked about given the instruction it's in.
+    ///
+    /// The goal of this function is to return the same ID for `zero` and `x0` but two
+    /// seperate IDs for `x0` and `f0`. We will assume that each register set has 32 registers
+    /// and is repeated twice, once for the named version, once for the number version.
+    pub fn id(reg: Register) std.math.IntFittingRange(0, @typeInfo(Register).@"enum".field_names.len) {
+        const base = switch (@backingInt(reg)) {
+            // zig fmt: off
+            @intFromEnum(Register.zero) ... @intFromEnum(Register.x31) => @intFromEnum(Register.zero),
+            @intFromEnum(Register.ft0)  ... @intFromEnum(Register.f31) => @intFromEnum(Register.ft0),
+            @intFromEnum(Register.v0)   ... @intFromEnum(Register.v31) => @intFromEnum(Register.v0),
+            else => unreachable,
+            // zig fmt: on
+        };
+
+        return @intCast(base + reg.encodeId());
+    }
+
     pub fn encodeId(reg: Register) u5 {
         return @truncate(@backingInt(reg));
     }
+
+    pub fn dwarfNum(reg: Register) u8 {
+        return reg.id();
+    }
+
+    pub fn bitSize(reg: Register, zcu: *const Zcu) u32 {
+        return switch (@backingInt(reg)) {
+            // zig fmt: off
+            @intFromEnum(Register.zero) ... @intFromEnum(Register.x31) => 64,
+            @intFromEnum(Register.ft0)  ... @intFromEnum(Register.f31) => if (zcu.getTarget().cpu.has(.riscv, .d)) 64 else 32,
+            @intFromEnum(Register.v0)   ... @intFromEnum(Register.v31) => 256, // TODO: look at suggestVectorSize
+            else => unreachable,
+            // zig fmt: on
+        };
+    }
+
+    pub fn class(reg: Register) abi.RegisterClass {
+        return switch (@backingInt(reg)) {
+            // zig fmt: off
+            @intFromEnum(Register.zero) ... @intFromEnum(Register.x31) => .int,
+            @intFromEnum(Register.ft0)  ... @intFromEnum(Register.f31) => .float,
+            @intFromEnum(Register.v0)   ... @intFromEnum(Register.v31) => .vector,
+            else => unreachable,
+            // zig fmt: on
+        };
+    }
 };
 
-pub const Barrier = enum(u4) {
-    // Fence
-    w = 0b0001,
-    r = 0b0010,
-    rw = 0b0011,
+pub const FrameIndex = enum(u32) {
+    /// This index refers to the return address.
+    ret_addr,
+    /// This index refers to the frame pointer.
+    base_ptr,
+    /// This index refers to the entire stack frame.
+    stack_frame,
+    /// This index referes to where in the stack frame the args are spilled to.
+    args_frame,
+    /// This index referes to a frame dedicated to setting up args for function called
+    /// in this function. Useful for aligning args separately.
+    call_frame,
+    /// This index referes to the frame where callee saved registers are spilled and restored from.
+    spill_frame,
+    /// Other indices are used for local variable stack slots
+    _,
 
-    // Amo
-    none,
-    aq,
-    rl,
+    pub const named_count = @typeInfo(FrameIndex).@"enum".field_names.len;
+
+    pub fn isNamed(fi: FrameIndex) bool {
+        return @backingInt(fi) < named_count;
+    }
 };
 
-pub const FcvtOp = enum(u5) {
-    w = 0b00000,
-    wu = 0b00001,
-    l = 0b00010,
-    lu = 0b00011,
+/// A linker symbol not yet allocated in VM.
+pub const Symbol = struct {
+    /// Index of the containing atom.
+    atom_index: link.File.AtomId,
+    /// Index into the linker's symbol table.
+    sym_index: link.File.SymbolId,
+};
+
+pub const VType = packed struct(u8) {
+    vlmul: VlMul,
+    vsew: VSew,
+    vta: bool,
+    vma: bool,
+};
+
+const VSew = enum(u3) {
+    @"8" = 0b000,
+    @"16" = 0b001,
+    @"32" = 0b010,
+    @"64" = 0b011,
+};
+
+const VlMul = enum(u3) {
+    mf8 = 0b101,
+    mf4 = 0b110,
+    mf2 = 0b111,
+    m1 = 0b000,
+    m2 = 0b001,
+    m4 = 0b010,
+    m8 = 0b011,
 };

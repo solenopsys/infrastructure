@@ -865,6 +865,13 @@ pub const Register = struct {
         };
     }
 
+    pub fn fmt(reg: Register) aarch64.Disassemble.RegisterFormatter {
+        return reg.fmtCase(.lower);
+    }
+    pub fn fmtCase(reg: Register, case: aarch64.Disassemble.Case) aarch64.Disassemble.RegisterFormatter {
+        return .{ .reg = reg, .case = case };
+    }
+
     pub const System = packed struct(u16) {
         op2: u3,
         CRm: u4,
@@ -16539,6 +16546,11 @@ pub const Instruction = packed union {
         std.mem.writeInt(Backing, mem, @bitCast(inst), .little);
     }
 
+    pub fn format(inst: Instruction, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const dis: aarch64.Disassemble = .{};
+        try dis.printInstruction(inst, writer);
+    }
+
     comptime {
         @setEvalBranchQuota(110_000);
         verify(@typeName(Instruction), Instruction);
@@ -16580,5 +16592,6 @@ pub const Instruction = packed union {
     }
 };
 
+const aarch64 = @import("../aarch64.zig");
 const assert = std.debug.assert;
 const std = @import("std");

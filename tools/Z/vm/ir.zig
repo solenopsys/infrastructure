@@ -1,6 +1,6 @@
 //! Schedule AIR as postfix operations. Materialize shared results only once.
 const std = @import("std");
-const Air = @import("../Air.zig");
+const Air = @import("Air.zig");
 const Schedule = @This();
 
 pub const Op = union(enum) { first, second, literal: u64, slot: u8, add_wrap, sub_wrap, mul_wrap };

@@ -1009,7 +1009,10 @@ fn estimateInstructionLength(prefix: Prefix, encoding: Encoding, ops: []const Op
     // the `end` field of the Writer for the count.
     var buf: [16]u8 = undefined;
     var trash: std.Io.Writer.Discarding = .init(&buf);
-    inst.encode(&trash.writer) catch {
+    inst.encode(&trash.writer, .{
+        .allow_frame_locs = true,
+        .allow_symbols = true,
+    }) catch {
         // Since the function signature for encode() does not mention under what
         // conditions it can fail, I have changed `unreachable` to `@panic` here.
         // This is a TODO item since it indicates this function

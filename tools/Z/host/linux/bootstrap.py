@@ -10,20 +10,21 @@ cache.mkdir(parents=True, exist_ok=True)
 os.chdir(cache)
 
 # Use the project's frontend in the compiler's standard library module so that
-# the AST and ZIR types are identical across the frontend and donor Sema.
+# the AST and ZIR types are identical across the frontend and Sema.
 frontend = ("tokenizer", "Parse", "Ast", "AstGen", "AstRlAnnotate", "BuiltinFn", "Zir")
 local = {f"lib/std/zig/{name}.zig": root / f"{name}.zig" for name in frontend}
+core = (
+    "Air", "Air.zig", "Builtin.zig", "Compilation", "Compilation.zig",
+    "InternPool.zig", "Module.zig", "RangeSet.zig", "Sema", "Sema.zig",
+    "Type.zig", "Value.zig", "Zcu.zig", "Zcu/PerThread.zig", "codegen.zig",
+    "link.zig", "mutable_value.zig", "print_value.zig", "register_manager.zig", "target.zig",
+)
+local.update({f"src/{path}": root / path for path in core})
+for directory in ("codegen", "link"):
+    for path in (root / directory).iterdir():
+        if path.is_dir() or path.suffix == ".zig":
+            local[f"src/{directory}/{path.name}"] = path
 changes = {
-    "src/Compilation.zig": [
-        ('mem.endsWith(u8, filename, ".zig")', 'mem.endsWith(u8, filename, ".nz") or mem.endsWith(u8, filename, ".zig")'),
-    ],
-    "src/Zcu.zig": [
-        ('std.mem.endsWith(u8, path, ".zig")', 'std.mem.endsWith(u8, path, ".nz") or std.mem.endsWith(u8, path, ".zig")'),
-    ],
-    "src/Zcu/PerThread.zig": [
-        ('!mem.endsWith(u8, import_string, ".zig")', '!mem.endsWith(u8, import_string, ".nz") and !mem.endsWith(u8, import_string, ".zig")'),
-        ('!std.mem.endsWith(u8, import_string, ".zig")', '!std.mem.endsWith(u8, import_string, ".nz") and !std.mem.endsWith(u8, import_string, ".zig")'),
-    ],
     "src/dev.zig": [
         ('.@"x86_64-linux" => switch (feature) {', '.@"x86_64-linux" => switch (feature) {\n                .version_command, .ar_command, .jit_command, .wasm_backend, .wasm_linker, .aarch64_backend, .riscv64_backend,'),
     ],
@@ -40,16 +41,27 @@ def adapt(path, edits):
 
 
 def overlay(directory):
+    # Older caches linked the entire codegen directory to the donor.
+    if directory.is_symlink():
+        directory.unlink()
     directory.mkdir(exist_ok=True)
-    for original in (donor / directory).iterdir():
-        rel = original.relative_to(donor)
+    entries = {p.relative_to(donor): p for p in (donor / directory).iterdir()}
+    entries.update((Path(k), v) for k, v in local.items() if Path(k).parent == directory)
+    for rel, source in entries.items():
         key = str(rel)
         if key in changes:
             rel.write_text(adapt(rel, changes[key]))
         elif any(rel in Path(p).parents for p in (*changes, *local)):
             overlay(rel)
-        elif not rel.is_symlink():
-            rel.symlink_to(local.get(key, original))
+        else:
+            if rel.is_symlink():
+                if rel.readlink() == source:
+                    continue
+                rel.unlink()
+            elif key in ("src/Compilation.zig", "src/Zcu.zig", "src/Zcu/PerThread.zig") and rel.is_file():
+                # Older bootstraps generated the .nz import edits in the cache.
+                rel.unlink()
+            rel.symlink_to(source)
 
 
 overlay(Path("src"))

@@ -6,11 +6,11 @@ pub const Token = @import("tokenizer.zig").Token;
 
 pub const AstGen = @import("AstGen.zig");
 pub const Zir = @import("Zir.zig");
-pub const Sema = @import("Sema.zig");
-pub const Type = @import("Type.zig");
-pub const Value = @import("Value.zig");
-pub const InternPool = @import("InternPool.zig");
-pub const Air = @import("Air.zig");
+pub const Sema = @import("vm/Sema.zig");
+pub const Type = @import("vm/Type.zig");
+pub const Value = @import("vm/Value.zig");
+pub const InternPool = @import("vm/InternPool.zig");
+pub const Air = @import("vm/Air.zig");
 pub const Liveness = Air.Liveness;
 
 test "parse a record and a field access" {

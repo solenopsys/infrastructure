@@ -14,10 +14,12 @@ tools/Z/z build platform/buddy
 tools/Z/z build libs/zRun
 ```
 
-The first run bootstraps a single-threaded host compiler from the local
-donor and the Z frontend. The compiler reads `.nz` files directly. It uses
-the donor's semantic analysis, x86-64 backend and ELF linker with LLVM
-and LLD disabled. Run `tools/Z/z bootstrap` to rebuild it after source changes.
+The first run builds a single-threaded host compiler. It reads `.nz` files
+directly. The frontend, Sema, AIR, Zcu, Compilation, x86-64, AArch64 and
+RISC-V64 backends, and ELF and WebAssembly linkers live in this tree.
+Bootstrap still uses `rd/zig` for the compiler entry point, standard library,
+WebAssembly backend and supporting tools. LLVM and LLD are disabled.
+Run `tools/Z/z bootstrap` after changing the compiler sources.
 
 The driver translates `build.sz` to JavaScript for zRun and writes artifacts
 to `zig-out/z/`. Append `exe`, `lib`, `routine` or `test` to select jobs. Set `ZRUN`
@@ -87,7 +89,8 @@ a separate emulator.
 
 ## Native compiler in KVM
 
-The separate freestanding guest requires access to `/dev/kvm`.
+The separate freestanding guest uses the compact semantic analysis, AIR
+and emitters in `vm/`. It requires access to `/dev/kvm`.
 
 ```sh
 tools/Z/z vm tools/Z/examples/price.nz 6 7
@@ -138,5 +141,5 @@ python3 tools/Z/host/linux/test_routine.py  # optional, requires unicorn==2.1.4
 "$zc" test tools/Z/script.zig -fno-llvm -fno-lld
 ```
 
-The frontend, selected semantic analysis and AIR components, and instruction encoders are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)
+Compiler and linker sources are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)
 under the [MIT License](LICENSE).
