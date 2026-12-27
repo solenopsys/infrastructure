@@ -15,10 +15,11 @@ tools/Z/z build libs/zRun
 ```
 
 The first run builds a single-threaded host compiler. It reads `.nz` files
-directly. The frontend, Sema, AIR, Zcu, Compilation, x86-64, AArch64 and
-RISC-V64 backends, and ELF and WebAssembly linkers live in this tree.
-Bootstrap still uses `rd/zig` for the compiler entry point, standard library,
-WebAssembly backend and supporting tools. LLVM and LLD are disabled.
+directly. The frontend, Sema, AIR, Zcu and Compilation live in this tree.
+`codegen/` contains the x86-64, AArch64, RISC-V64 and WebAssembly backends.
+`link/` contains the ELF and WebAssembly linkers. Bootstrap still uses
+`rd/zig` for the compiler entry point, standard library and supporting tools.
+LLVM and LLD are disabled.
 Run `tools/Z/z bootstrap` after changing the compiler sources.
 
 The driver translates `build.sz` to JavaScript for zRun and writes artifacts
