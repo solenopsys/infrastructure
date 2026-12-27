@@ -5997,18 +5997,20 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
         try cg.startBlock(.block, .empty);
     }
 
+    const int_ty: IntType = .fromType(cg, target_ty);
+
     // Heuristic on deciding when to use .br_table instead of .br_if jump table
-    // 1. Differences between lowest and highest values should fit into u32
-    // 2. .br_table should be applied for "dense" switch, we test it by checking .br_if jumps will need more instructions
-    // 3. Do not use .br_table for tiny switches
+    // 1. Target integer must fit in u32 so intCast(.u32, ...) does not truncate high bits
+    // 2. Differences between lowest and highest values should fit into u32
+    // 3. .br_table should be applied for "dense" switch, we test it by checking .br_if jumps will need more instructions
+    // 4. Do not use .br_table for tiny switches
     const use_br_table = cond: {
+        if (int_ty.bits > 32) break :cond false;
         const width = width_maybe orelse break :cond false;
         if (width > 2 * branching_size) break :cond false;
         if (width < 2 or branch_count < 2) break :cond false;
         break :cond true;
     };
-
-    const int_ty: IntType = .fromType(cg, target_ty);
 
     if (use_br_table) {
         const width = width_maybe.?;
