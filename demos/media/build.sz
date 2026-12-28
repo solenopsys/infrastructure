@@ -1,40 +1,31 @@
-const package = .{
-    .name = .media_gateway,
-    .fingerprint = 0x75295b361a287a09,
-    .version = "0.1.0",
-    .minimum_zig_version = "0.17.0",
-    .dependencies = .{ .zrun = .{ .path = "../../libs/zRun" }, .revolution = .{ .path = "../../platform/revolution" } },
-    .paths = .{ "build.sz", "src", "README.md" },
-};
-
-fn build() void {
-    graph("install");
+pub const package = {
+    name: "media_gateway",
+    version: "0.1.0",
+    fingerprint: "0x75295b361a287a09",
+    dependencies: {
+        zrun: { path: "../../lang/zRun" },
+        revolution: { path: "../../platform/revolution" },
+    },
+    paths: ["build.sz", "src", "README.md"],
 }
 
-const native = struct {
-    const std = @import("std");
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+    const zrun = b.dependency("zrun")
+    const rev = b.dependency("revolution")
 
-    pub fn build(b: *std.Build) void {
-        const zrun_sources = b.dependency("zrun", .{}).namedLazyPath("sources");
-        const target = b.standardTargetOptions(.{});
-        const optimize = b.standardOptimizeOption(.{});
-        const rev = b.dependency("revolution", .{});
-        const root = b.addModule("media-gateway", .{ .root_source_file = b.path("src/root.nz"), .target = target, .optimize = optimize });
-        root.addImport("rutineset", rev.module("rutineset"));
-        root.addImport("zrun", b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig"), .target = target, .optimize = optimize }));
-        const host = b.graph.host;
-        const opts = b.addOptions();
-        opts.addOption(bool, "codegen_embed", false);
-        opts.addOption([]const u8, "fallback_html_version", "");
-        const ts = b.createModule(.{ .root_source_file = b.path("../../libs/transplit/src/main.zig"), .target = host });
-        ts.addImport("bun", ts);
-        ts.addImport("build_options", opts.createModule());
-        const tool = b.createModule(.{ .root_source_file = b.path("src/compile_policy.nz"), .target = host });
-        tool.addImport("transplit", ts);
-        tool.addImport("zrun", b.createModule(.{ .root_source_file = zrun_sources.path(b, "src/root.zig"), .target = host }));
-        const compile = b.addRunArtifact(b.addExecutable(.{ .name = "media-policy", .root_module = tool }));
-        compile.addFileArg(b.path("src/workers/policy.sz"));
-        root.addAnonymousImport("policy.zbc", .{ .root_source_file = compile.addOutputFileArg("policy.zbc") });
-        b.installArtifact(b.addLibrary(.{ .name = "media_gateway", .linkage = .static, .root_module = root }));
-    }
-};
+    const root = b.module("media-gateway", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            rutineset: rev.module("rutineset"),
+            zrun: zrun.module("zrun"),
+        },
+    })
+
+    const lib = b.staticLib("media_gateway", { root_module: root })
+    b.step("install", "Build media gateway static library").dependOn(lib)
+    b.step("test", "Run media gateway tests").dependOn(b.test("media-gateway-tests", { root_module: root }))
+}

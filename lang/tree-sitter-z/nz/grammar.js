@@ -454,7 +454,7 @@ module.exports = grammar({
       $.expression,
       ')',
     ),
-    asm_clobbers: $ => seq(':', optionalCommaSep(choice($.string, $.multiline_string))),
+    asm_clobbers: $ => seq(':', optionalCommaSep($.expression)),
 
     if_expression: $ => prec.right(seq(
       $._if_prefix,

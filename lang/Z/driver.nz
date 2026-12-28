@@ -15,17 +15,26 @@ const ModuleSpec = struct {
     target: ?Str = null,
     optimize: ?Str = null,
     imports: []const ModuleImport = &.{},
+    generated_source: ?Str = null,
+    artifact_dep: ?Str = null,
 };
 
 const ArtifactSpec = struct {
     id: Str,
-    kind: Str, // "staticLib" | "sharedLib" | "exe" | "test" | "wasm" | "routine"
+    kind: Str, // "staticLib" | "sharedLib" | "exe" | "test" | "wasm" | "routine" | "kernel" | "mcb" | "zbc" | "cmd"
     name: Str,
     module: Str = "",
     source: Str = "",
+    output_path: ?Str = null,
     run: bool = false,
+    stream: bool = false,
     cwd: ?Str = null,
     entry_disabled: bool = false,
+    asm_files: []const Str = &.{},
+    linker_script: ?Str = null,
+    pack_script: ?Str = null,
+    argv: []const Str = &.{},
+    deps: []const Str = &.{},
 };
 
 const StepSpec = struct {
@@ -39,6 +48,7 @@ const BuildGraph = struct {
     modules: []const ModuleSpec = &.{},
     exports: std.json.Value = .null,
     artifacts: []const ArtifactSpec = &.{},
+    exportedArtifacts: std.json.Value = .null,
     steps: []const StepSpec = &.{},
 };
 
@@ -54,18 +64,31 @@ const build_sdk_prelude =
     \\  moduleById: {},
     \\  exports: {},
     \\  artifacts: [],
+    \\  artifactById: {},
+    \\  exportedArtifacts: {},
     \\  steps: {},
     \\  stepList: [],
     \\  nextMod: 0,
     \\  nextArt: 0
     \\};
     \\function __importDepModules(dep) {
-    \\  if (!dep || !dep.modules) return;
-    \\  for (var i = 0; i < dep.modules.length; i = i + 1) {
-    \\    var m = dep.modules[i];
-    \\    if (!__state.moduleById[m.id]) {
-    \\      __state.moduleById[m.id] = m;
-    \\      __state.modules.push(m);
+    \\  if (!dep) return;
+    \\  if (dep.modules) {
+    \\    for (var i = 0; i < dep.modules.length; i = i + 1) {
+    \\      var m = dep.modules[i];
+    \\      if (!__state.moduleById[m.id]) {
+    \\        __state.moduleById[m.id] = m;
+    \\        __state.modules.push(m);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (dep.artifacts) {
+    \\    for (var j = 0; j < dep.artifacts.length; j = j + 1) {
+    \\      var a = dep.artifacts[j];
+    \\      if (!__state.artifactById[a.id]) {
+    \\        __state.artifactById[a.id] = a;
+    \\        __state.artifacts.push(a);
+    \\      }
     \\    }
     \\  }
     \\}
@@ -82,20 +105,64 @@ const build_sdk_prelude =
     \\  }
     \\  return list;
     \\}
+    \\function __resolveDeps(depsArr) {
+    \\  var list = [];
+    \\  if (!depsArr) return list;
+    \\  for (var i = 0; i < depsArr.length; i = i + 1) {
+    \\    var d = depsArr[i];
+    \\    if (!d) continue;
+    \\    list.push(typeof d === "string" ? d : (d.artifactId || d.id));
+    \\  }
+    \\  return list;
+    \\}
     \\function __makeModuleHandle(mod) {
     \\  return {
     \\    id: mod.id,
     \\    name: mod.name,
     \\    addImport: function(impName, targetMod) {
     \\      var mid = typeof targetMod === "string" ? targetMod : targetMod.id;
+    \\      for (var i = 0; i < mod.imports.length; i = i + 1) {
+    \\        if (mod.imports[i].name === impName) {
+    \\          mod.imports[i].module = mid;
+    \\          return;
+    \\        }
+    \\      }
     \\      mod.imports.push({ name: impName, module: mid });
+    \\    }
+    \\  };
+    \\}
+    \\function __makeArtifactHandle(art) {
+    \\  return {
+    \\    id: art.id,
+    \\    name: art.name,
+    \\    kind: art.kind,
+    \\    artifactId: art.id,
+    \\    path: art.output_path || "",
+    \\    setCwd: function(p) { art.cwd = __joinPath(__dir, p); },
+    \\    asModule: function(modName) {
+    \\      var id = __pkgPrefix + "__m" + __state.nextMod;
+    \\      __state.nextMod = __state.nextMod + 1;
+    \\      var m = {
+    \\        id: id,
+    \\        name: modName || art.name,
+    \\        root: art.output_path || "",
+    \\        libc: false,
+    \\        target: null,
+    \\        optimize: null,
+    \\        imports: [],
+    \\        generated_source: null,
+    \\        artifact_dep: art.id
+    \\      };
+    \\      __state.moduleById[id] = m;
+    \\      __state.modules.push(m);
+    \\      return __makeModuleHandle(m);
     \\    }
     \\  };
     \\}
     \\function __registerModule(name, cfg, isExport) {
     \\  var id = __pkgPrefix + "__m" + __state.nextMod;
     \\  __state.nextMod = __state.nextMod + 1;
-    \\  var rootPath = __joinPath(__dir, cfg.root || cfg.source || "");
+    \\  var rootPath = cfg.generated_source ? "" : __joinPath(__dir, cfg.root || cfg.source || "");
     \\  var mod = {
     \\    id: id,
     \\    name: name,
@@ -103,7 +170,9 @@ const build_sdk_prelude =
     \\    libc: Boolean(cfg.libc),
     \\    target: cfg.target || __opts.target || null,
     \\    optimize: cfg.optimize || __opts.optimize || null,
-    \\    imports: __resolveImports(cfg.imports)
+    \\    imports: __resolveImports(cfg.imports),
+    \\    generated_source: cfg.generated_source || null,
+    \\    artifact_dep: cfg.artifact_dep || null
     \\  };
     \\  __state.moduleById[id] = mod;
     \\  __state.modules.push(mod);
@@ -116,30 +185,74 @@ const build_sdk_prelude =
     \\  }
     \\  return __registerModule(name, cfg || {}, false).id;
     \\}
+    \\function __defaultOutputPath(kind, name) {
+    \\  if (kind === "staticLib") return __outDir + "/lib" + name + ".a";
+    \\  if (kind === "sharedLib") return __outDir + "/lib" + name + ".so";
+    \\  if (kind === "wasm") return __outDir + "/" + name + ".wasm";
+    \\  if (kind === "mcb") return __outDir + "/" + name + ".mcb";
+    \\  if (kind === "zbc") return __outDir + "/" + name + ".zbc";
+    \\  if (kind === "routine") return __outDir + "/roots/" + name;
+    \\  if (kind === "cmd") return "";
+    \\  return __outDir + "/" + name;
+    \\}
+    \\function __resolvePaths(arr) {
+    \\  var out = [];
+    \\  if (!arr) return out;
+    \\  for (var i = 0; i < arr.length; i = i + 1) {
+    \\    out.push(__joinPath(__dir, arr[i]));
+    \\  }
+    \\  return out;
+    \\}
     \\function __addArtifact(kind, name, cfg, runByDefault) {
-    \\  var id = "a" + __state.nextArt;
+    \\  var id = __pkgPrefix + "__a" + __state.nextArt;
     \\  __state.nextArt = __state.nextArt + 1;
+    \\  var noMod = (kind === "routine" || kind === "zbc" || kind === "cmd");
+    \\  var srcPath = (kind === "routine" || kind === "zbc") ? __joinPath(__dir, (cfg && (cfg.root || cfg.source)) || "") : "";
+    \\  var outPath = (cfg && cfg.output) ? __joinPath(__outDir, cfg.output) : __defaultOutputPath(kind, name);
     \\  var art = {
     \\    id: id,
     \\    kind: kind,
     \\    name: name,
-    \\    module: kind === "routine" ? "" : __ensureModule(name, cfg),
-    \\    source: kind === "routine" ? __joinPath(__dir, (cfg && (cfg.root || cfg.source)) || "") : "",
+    \\    module: noMod ? "" : __ensureModule(name, cfg),
+    \\    source: srcPath,
+    \\    output_path: outPath,
     \\    run: Boolean(runByDefault || (cfg && cfg.run)),
+    \\    stream: Boolean(cfg && cfg.stream),
     \\    cwd: (cfg && cfg.cwd) ? __joinPath(__dir, cfg.cwd) : null,
-    \\    entry_disabled: Boolean(cfg && cfg.entry_disabled)
+    \\    entry_disabled: Boolean(cfg && cfg.entry_disabled),
+    \\    asm_files: __resolvePaths(cfg && cfg.asm_files),
+    \\    linker_script: (cfg && cfg.linker_script) ? __joinPath(__dir, cfg.linker_script) : null,
+    \\    pack_script: (cfg && cfg.pack_script) ? __joinPath(__dir, cfg.pack_script) : null,
+    \\    argv: (cfg && cfg.argv) ? cfg.argv : [],
+    \\    deps: __resolveDeps(cfg && cfg.deps)
     \\  };
+    \\  __state.artifactById[id] = art;
     \\  __state.artifacts.push(art);
-    \\  return {
-    \\    id: id,
-    \\    name: name,
-    \\    kind: kind,
-    \\    artifactId: id,
-    \\    setCwd: function(p) { art.cwd = __joinPath(__dir, p); }
-    \\  };
+    \\  return __makeArtifactHandle(art);
+    \\}
+    \\function __formatOptionLines(obj) {
+    \\  var lines = [];
+    \\  var keys = Object.keys(obj || {});
+    \\  for (var i = 0; i < keys.length; i = i + 1) {
+    \\    var k = keys[i];
+    \\    var v = obj[k];
+    \\    if (typeof v === "boolean") {
+    \\      lines.push("pub const " + k + ": bool = " + (v ? "true" : "false") + ";");
+    \\    } else if (typeof v === "number") {
+    \\      lines.push("pub const " + k + " = " + v + ";");
+    \\    } else if (typeof v === "string") {
+    \\      lines.push("pub const " + k + ": []const u8 = " + JSON.stringify(v) + ";");
+    \\    } else if (v && typeof v === "object" && v.raw) {
+    \\      lines.push("pub const " + k + " = " + v.raw + ";");
+    \\    } else if (v && typeof v === "object" && v.type && v.value !== undefined) {
+    \\      lines.push("pub const " + k + ": " + v.type + " = " + v.value + ";");
+    \\    }
+    \\  }
+    \\  return lines.join("\n") + "\n";
     \\}
     \\var __b = {
     \\  dir: __dir,
+    \\  outDir: __outDir,
     \\  path: function(rel) { return __joinPath(__dir, rel); },
     \\  zigLibPath: function(rel) { return __joinPath(__zigLibDir, rel); },
     \\  target: function() { return __opts.target || null; },
@@ -164,6 +277,11 @@ const build_sdk_prelude =
     \\        var mid = dep.exports && dep.exports[modName];
     \\        if (!mid) throw new Error("Dependency '" + name + "' does not export module '" + modName + "'");
     \\        return __makeModuleHandle(__state.moduleById[mid]);
+    \\      },
+    \\      artifact: function(artName) {
+    \\        var aid = dep.exportedArtifacts && dep.exportedArtifacts[artName];
+    \\        if (!aid) throw new Error("Dependency '" + name + "' does not export artifact '" + artName + "'");
+    \\        return __makeArtifactHandle(__state.artifactById[aid]);
     \\      }
     \\    };
     \\  },
@@ -172,6 +290,14 @@ const build_sdk_prelude =
     \\    var mid = typeof mod === "string" ? mod : mod.id;
     \\    __state.exports[name] = mid;
     \\    return mod;
+    \\  },
+    \\  exportArtifact: function(name, art) {
+    \\    var aid = typeof art === "string" ? art : (art.artifactId || art.id);
+    \\    __state.exportedArtifacts[name] = aid;
+    \\    return art;
+    \\  },
+    \\  options: function(name, values) {
+    \\    return __registerModule(name, { generated_source: __formatOptionLines(values) }, false);
     \\  },
     \\  createModule: function(cfg) { return __registerModule(cfg.name || "anon", cfg, false); },
     \\  staticLib: function(name, cfg) { return __addArtifact("staticLib", name, cfg, false); },
@@ -186,12 +312,16 @@ const build_sdk_prelude =
     \\    var c = typeof cfg === "string" ? { source: cfg } : cfg;
     \\    return __addArtifact("routine", name, c, false);
     \\  },
+    \\  kernel: function(name, cfg) { return __addArtifact("kernel", name, cfg, false); },
+    \\  mcb: function(name, cfg) { return __addArtifact("mcb", name, cfg, false); },
+    \\  zbc: function(name, cfg) {
+    \\    var c = typeof cfg === "string" ? { source: cfg } : cfg;
+    \\    return __addArtifact("zbc", name, c, false);
+    \\  },
+    \\  cmd: function(name, cfg) { return __addArtifact("cmd", name, cfg, true); },
     \\  runArtifact: function(handle) {
-    \\    for (var i = 0; i < __state.artifacts.length; i = i + 1) {
-    \\      if (__state.artifacts[i].id === handle.id) {
-    \\        __state.artifacts[i].run = true;
-    \\      }
-    \\    }
+    \\    var a = __state.artifactById[handle.id];
+    \\    if (a) a.run = true;
     \\    return handle;
     \\  },
     \\  step: function(name, desc) {
@@ -217,6 +347,7 @@ const build_sdk_prelude =
     \\    modules: __state.modules,
     \\    exports: __state.exports,
     \\    artifacts: __state.artifacts,
+    \\    exportedArtifacts: __state.exportedArtifacts,
     \\    steps: __state.stepList
     \\  };
     \\}
@@ -229,10 +360,12 @@ const Driver = struct {
     compiler: Str,
     runtime: Str,
     transplit: Str,
+    zrun_compile: Str,
     host_tools: Str,
     zig_lib_dir: Str,
     opts_json: Str,
     eval_cache: std.StringHashMap(Str),
+    built_artifacts: std.StringHashMap(void),
 
     fn fmt(self: *Driver, comptime format: Str, args: anytype) !Str {
         return std.fmt.allocPrint(self.gpa, format, args);
@@ -251,13 +384,37 @@ const Driver = struct {
         return error.BuildStepFailed;
     }
 
+    fn runStreaming(self: *Driver, argv: []const Str, work_dir: ?Str) !void {
+        var child = try std.process.spawn(self.io, .{
+            .argv = argv,
+            .cwd = if (work_dir) |d| .{ .path = d } else .inherit,
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
+        const term = try child.wait(self.io);
+        switch (term) {
+            .exited => |code| if (code == 0) return,
+            else => {},
+        }
+        return error.BuildStepFailed;
+    }
+
     fn fileExists(self: *Driver, path: Str) bool {
         cwd.access(self.io, path, .{}) catch return false;
         return true;
     }
 
+    fn absPath(self: *Driver, p: Str) !Str {
+        if (std.fs.path.isAbsolute(p)) return std.fs.path.resolve(self.gpa, &.{p});
+        var buf: [4096]u8 = undefined;
+        const n = try cwd.realPath(self.io, &buf);
+        const joined = try std.fs.path.join(self.gpa, &.{ buf[0..n], p });
+        return std.fs.path.resolve(self.gpa, &.{joined});
+    }
+
     fn resolveDir(self: *Driver, base: Str, rel: Str) !Str {
-        if (std.fs.path.isAbsolute(rel)) return rel;
+        if (std.fs.path.isAbsolute(rel)) return std.fs.path.resolve(self.gpa, &.{rel});
         const joined = try std.fs.path.join(self.gpa, &.{ base, rel });
         return std.fs.path.resolve(self.gpa, &.{joined});
     }
@@ -278,7 +435,7 @@ const Driver = struct {
     }
 
     fn evaluateProject(self: *Driver, raw_dir: Str) anyerror!Str {
-        const dir = try std.fs.path.resolve(self.gpa, &.{raw_dir});
+        const dir = try self.absPath(raw_dir);
         if (self.eval_cache.get(dir)) |cached| return cached;
 
         const build_sz = try self.fmt("{s}/build.sz", .{dir});
@@ -316,7 +473,6 @@ const Driver = struct {
                             if (path_val != .string) continue;
                             const dep_dir = try self.resolveDir(dir, path_val.string);
                             const dep_graph_json = self.evaluateProject(dep_dir) catch |err| {
-                                // Respect lazy dependencies whose target directory may not exist
                                 if (dep_obj.object.get("lazy")) |lz| {
                                     if (lz == .bool and lz.bool) continue;
                                 }
@@ -342,12 +498,13 @@ const Driver = struct {
         // Step 4: Pass 2 - execute `build(b)` with full Build SDK prelude and resolved `__deps`
         const prefix = try self.makePrefix(dir);
         const q_dir = try std.json.Stringify.valueAlloc(self.gpa, dir, .{});
+        const q_out = try std.json.Stringify.valueAlloc(self.gpa, cache_dir, .{});
         const q_prefix = try std.json.Stringify.valueAlloc(self.gpa, prefix, .{});
         const q_zig_lib = try std.json.Stringify.valueAlloc(self.gpa, self.zig_lib_dir, .{});
 
         const full_js = try self.fmt(
-            "var __dir = {s};\nvar __pkgPrefix = {s};\nvar __zigLibDir = {s};\nvar __opts = {s};\nvar __deps = {s};\n{s}\n{s}\nif (typeof build === 'function') build(__b);\nprint(JSON.stringify(__finish(typeof package !== 'undefined' ? package : null)));\n",
-            .{ q_dir, q_prefix, q_zig_lib, self.opts_json, deps_buf.items, build_sdk_prelude, script_js },
+            "var __dir = {s};\nvar __outDir = {s};\nvar __pkgPrefix = {s};\nvar __zigLibDir = {s};\nvar __opts = {s};\nvar __deps = {s};\n{s}\n{s}\nif (typeof build === 'function') build(__b);\nprint(JSON.stringify(__finish(typeof package !== 'undefined' ? package : null)));\n",
+            .{ q_dir, q_out, q_prefix, q_zig_lib, self.opts_json, deps_buf.items, build_sdk_prelude, script_js },
         );
         const build_js_path = try self.fmt("{s}/build.js", .{cache_dir});
         try cwd.writeFile(self.io, .{ .sub_path = build_js_path, .data = full_js });
@@ -374,44 +531,82 @@ const Driver = struct {
             const q_name = try std.json.Stringify.valueAlloc(self.gpa, base, .{});
             const q_root = try std.json.Stringify.valueAlloc(self.gpa, root_file, .{});
             const json = try self.fmt(
-                "{{\"package\":{{\"name\":{s}}},\"modules\":[{{\"id\":{s},\"name\":{s},\"root\":{s},\"libc\":false,\"target\":null,\"optimize\":null,\"imports\":[]}}],\"exports\":{{{s}:{s}}},\"artifacts\":[],\"steps\":[]}}",
+                "{{\"package\":{{\"name\":{s}}},\"modules\":[{{\"id\":{s},\"name\":{s},\"root\":{s},\"libc\":false,\"target\":null,\"optimize\":null,\"imports\":[]}}],\"exports\":{{{s}:{s}}},\"artifacts\":[],\"exportedArtifacts\":{{}},\"steps\":[]}}",
                 .{ q_name, q_id, q_name, q_root, q_name, q_id },
             );
             try self.eval_cache.put(dir, json);
             return json;
         }
-        const empty_json = "{\"package\":null,\"modules\":[],\"exports\":{},\"artifacts\":[],\"steps\":[]}";
+        const empty_json = "{\"package\":null,\"modules\":[],\"exports\":{},\"artifacts\":[],\"exportedArtifacts\":{},\"steps\":[]}";
         try self.eval_cache.put(dir, empty_json);
         return empty_json;
     }
 
-    fn compileArtifact(
+    fn ensureParentDir(self: *Driver, path: Str) !void {
+        if (std.fs.path.dirname(path)) |parent| {
+            try cwd.createDirPath(self.io, parent);
+        }
+    }
+
+    fn ensureCompilerRt(self: *Driver, out_dir: Str, target: Str) !Str {
+        var safe: std.ArrayList(u8) = .empty;
+        for (target) |c| {
+            try safe.append(self.gpa, if (std.ascii.isAlphanumeric(c)) c else '_');
+        }
+        const archive_path = try self.fmt("{s}/.rt/compiler_rt_{s}.a", .{ out_dir, safe.items });
+        if (self.fileExists(archive_path)) return archive_path;
+        try self.ensureParentDir(archive_path);
+        const rt_src = try self.fmt("{s}/compiler_rt.nz", .{self.zig_lib_dir});
+        _ = try self.run(&.{
+            self.compiler,
+            "build-lib",
+            rt_src,
+            "-target",
+            target,
+            "-fsingle-threaded",
+            "-OReleaseSmall",
+            "-fno-llvm",
+            "-fno-lld",
+            "-fno-compiler-rt",
+            try self.fmt("-femit-bin={s}", .{archive_path}),
+        }, null);
+        return archive_path;
+    }
+
+    fn ensureMemoryLib(self: *Driver, out_dir: Str, target: Str, pic: bool) !Str {
+        var safe: std.ArrayList(u8) = .empty;
+        for (target) |c| {
+            try safe.append(self.gpa, if (std.ascii.isAlphanumeric(c)) c else '_');
+        }
+        const suffix: Str = if (pic) "_pic" else "";
+        const archive_path = try self.fmt("{s}/.rt/memory_{s}{s}.a", .{ out_dir, safe.items, suffix });
+        if (self.fileExists(archive_path)) return archive_path;
+        var argv: std.ArrayList(Str) = .empty;
+        try argv.appendSlice(self.gpa, &.{
+            "python3",
+            try self.fmt("{s}/routine.py", .{self.host_tools}),
+            "memlib",
+            self.compiler,
+            target,
+            archive_path,
+        });
+        if (pic) try argv.append(self.gpa, "--pic");
+        _ = try self.run(argv.items, null);
+        return archive_path;
+    }
+
+    fn collectReachableModules(
         self: *Driver,
         out_dir: Str,
         graph: BuildGraph,
-        art: ArtifactSpec,
-    ) !void {
-        if (std.mem.eql(u8, art.kind, "routine")) {
-            const hash = try self.run(&.{
-                "python3",
-                try self.fmt("{s}/routine.py", .{self.host_tools}),
-                "build",
-                self.compiler,
-                art.source,
-                out_dir,
-                art.name,
-            }, null);
-            std.debug.print("Z routine {s} -> {s}", .{ art.name, hash });
-            return;
-        }
-
-        // Build lookup map of modules
+        art_map: *std.StringHashMap(ArtifactSpec),
+        root_mod_id: Str,
+    ) anyerror![]ModuleSpec {
         var mod_map = std.StringHashMap(ModuleSpec).init(self.gpa);
         for (graph.modules) |m| try mod_map.put(m.id, m);
 
-        const root_mod = mod_map.get(art.module) orelse return error.UnknownRootModule;
+        const root_mod = mod_map.get(root_mod_id) orelse return error.UnknownRootModule;
 
-        // BFS to collect reachable modules with root_mod FIRST
         var ordered: std.ArrayList(ModuleSpec) = .empty;
         var seen = std.StringHashMap(void).init(self.gpa);
         try ordered.append(self.gpa, root_mod);
@@ -429,6 +624,198 @@ const Driver = struct {
             }
         }
 
+        // Materialize generated options modules and ensure artifact_dep modules are built
+        const gen_dir = try self.fmt("{s}/.gen", .{out_dir});
+        for (ordered.items) |*m| {
+            if (m.generated_source) |src| {
+                try cwd.createDirPath(self.io, gen_dir);
+                const gen_path = try self.fmt("{s}/{s}.nz", .{ gen_dir, m.id });
+                try cwd.writeFile(self.io, .{ .sub_path = gen_path, .data = src });
+                m.root = gen_path;
+            }
+            if (m.artifact_dep) |aid| {
+                const dep_art = art_map.get(aid) orelse return error.UnknownArtifactDep;
+                try self.compileArtifact(out_dir, graph, art_map, dep_art);
+                if (dep_art.output_path) |p| m.root = p;
+            }
+        }
+        return ordered.items;
+    }
+
+    fn appendModuleArgs(self: *Driver, cmd: *std.ArrayList(Str), ordered: []const ModuleSpec) !void {
+        if (ordered.len > 0) {
+            if (ordered[0].target) |t| {
+                try cmd.appendSlice(self.gpa, &.{ "-target", t });
+            }
+        }
+        for (ordered) |m| {
+            if (m.optimize) |opt| {
+                try cmd.append(self.gpa, try normalizeOptimizeFlag(self.gpa, opt));
+            }
+            if (m.libc) try cmd.append(self.gpa, "-lc");
+            for (m.imports) |imp| {
+                try cmd.appendSlice(self.gpa, &.{ "--dep", try self.fmt("{s}={s}", .{ imp.name, imp.module }) });
+            }
+            try cmd.append(self.gpa, try self.fmt("-M{s}={s}", .{ m.id, m.root }));
+        }
+    }
+
+    fn compileArtifact(
+        self: *Driver,
+        out_dir: Str,
+        graph: BuildGraph,
+        art_map: *std.StringHashMap(ArtifactSpec),
+        art: ArtifactSpec,
+    ) anyerror!void {
+        if (self.built_artifacts.contains(art.id)) return;
+        try self.built_artifacts.put(art.id, {});
+
+        // Build explicit artifact dependencies first
+        for (art.deps) |dep_id| {
+            const dep_art = art_map.get(dep_id) orelse return error.UnknownArtifactDep;
+            try self.compileArtifact(out_dir, graph, art_map, dep_art);
+        }
+
+        if (std.mem.eql(u8, art.kind, "cmd")) {
+            std.debug.print("Z cmd {s}\n", .{art.name});
+            if (art.stream) {
+                try self.runStreaming(art.argv, art.cwd);
+            } else {
+                const out = try self.run(art.argv, art.cwd);
+                if (out.len > 0) std.debug.print("{s}", .{out});
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, art.kind, "routine")) {
+            const hash = try self.run(&.{
+                "python3",
+                try self.fmt("{s}/routine.py", .{self.host_tools}),
+                "build",
+                self.compiler,
+                art.source,
+                out_dir,
+                art.name,
+            }, null);
+            std.debug.print("Z routine {s} -> {s}", .{ art.name, hash });
+            return;
+        }
+
+        if (std.mem.eql(u8, art.kind, "zbc")) {
+            const artifact_path = art.output_path orelse try self.fmt("{s}/{s}.zbc", .{ out_dir, art.name });
+            try self.ensureParentDir(artifact_path);
+            std.debug.print("Z zbc {s} -> {s}\n", .{ art.name, artifact_path });
+            const js = try self.run(&.{ self.transplit, "--sz", art.source }, null);
+            const tmp_dir = try self.fmt("{s}/.zbc", .{out_dir});
+            try cwd.createDirPath(self.io, tmp_dir);
+            const tmp_js = try self.fmt("{s}/{s}.js", .{ tmp_dir, art.id });
+            try cwd.writeFile(self.io, .{ .sub_path = tmp_js, .data = js });
+            const bytecode = try self.run(&.{ self.zrun_compile, tmp_js }, null);
+            try cwd.writeFile(self.io, .{ .sub_path = artifact_path, .data = bytecode });
+            return;
+        }
+
+        const ordered = try self.collectReachableModules(out_dir, graph, art_map, art.module);
+        const root_target = ordered[0].target orelse "x86_64-freestanding";
+
+        if (std.mem.eql(u8, art.kind, "kernel")) {
+            const artifact_path = art.output_path orelse try self.fmt("{s}/{s}", .{ out_dir, art.name });
+            try self.ensureParentDir(artifact_path);
+            const tmp_dir = try self.fmt("{s}/.obj/{s}", .{ out_dir, art.id });
+            try cwd.createDirPath(self.io, tmp_dir);
+            std.debug.print("Z kernel {s} -> {s}\n", .{ art.name, artifact_path });
+
+            var link_objs: std.ArrayList(Str) = .empty;
+            const is_aarch64 = std.mem.startsWith(u8, root_target, "aarch64");
+            for (art.asm_files, 0..) |asm_file, i| {
+                const asm_obj = try self.fmt("{s}/asm_{d}.o", .{ tmp_dir, i });
+                if (is_aarch64) {
+                    _ = try self.run(&.{ "/usr/lib/llvm21/bin/clang", "--target=aarch64-freestanding", "-c", "-x", "assembler-with-cpp", asm_file, "-o", asm_obj }, null);
+                } else {
+                    _ = try self.run(&.{ "cc", "-c", "-x", "assembler-with-cpp", asm_file, "-o", asm_obj }, null);
+                }
+                try link_objs.append(self.gpa, asm_obj);
+            }
+
+            const kernel_obj = try self.fmt("{s}/{s}.o", .{ tmp_dir, art.name });
+            var cmd: std.ArrayList(Str) = .empty;
+            try cmd.appendSlice(self.gpa, &.{
+                self.compiler,
+                "build-obj",
+                "-fno-llvm",
+                "-fno-lld",
+                "-fno-compiler-rt",
+                "-fsingle-threaded",
+                "--name",
+                art.name,
+                try self.fmt("-femit-bin={s}", .{kernel_obj}),
+            });
+            try self.appendModuleArgs(&cmd, ordered);
+            const stdout = try self.run(cmd.items, null);
+            if (stdout.len > 0) std.debug.print("{s}", .{stdout});
+            try link_objs.append(self.gpa, kernel_obj);
+
+            const rtlib = try self.ensureCompilerRt(out_dir, root_target);
+            try link_objs.append(self.gpa, rtlib);
+
+            var ld_cmd: std.ArrayList(Str) = .empty;
+            try ld_cmd.append(self.gpa, if (is_aarch64) "/usr/lib/llvm21/bin/ld.lld" else "ld");
+            if (art.linker_script) |ls| {
+                try ld_cmd.appendSlice(self.gpa, &.{ "-T", ls });
+            }
+            try ld_cmd.appendSlice(self.gpa, &.{ "-o", artifact_path });
+            try ld_cmd.appendSlice(self.gpa, link_objs.items);
+            const ld_out = try self.run(ld_cmd.items, null);
+            if (ld_out.len > 0) std.debug.print("{s}", .{ld_out});
+            return;
+        }
+
+        if (std.mem.eql(u8, art.kind, "mcb")) {
+            const artifact_path = art.output_path orelse try self.fmt("{s}/{s}.mcb", .{ out_dir, art.name });
+            try self.ensureParentDir(artifact_path);
+            const tmp_dir = try self.fmt("{s}/.obj/{s}", .{ out_dir, art.id });
+            try cwd.createDirPath(self.io, tmp_dir);
+            std.debug.print("Z mcb {s} -> {s}\n", .{ art.name, artifact_path });
+
+            const obj_path = try self.fmt("{s}/{s}.o", .{ tmp_dir, art.name });
+            const elf_path = try self.fmt("{s}/{s}.elf", .{ tmp_dir, art.name });
+            var cmd: std.ArrayList(Str) = .empty;
+            try cmd.appendSlice(self.gpa, &.{
+                self.compiler,
+                "build-obj",
+                "-fPIC",
+                "-fsingle-threaded",
+                "-fno-llvm",
+                "-fno-lld",
+                "-fno-compiler-rt",
+                "--name",
+                art.name,
+                try self.fmt("-femit-bin={s}", .{obj_path}),
+            });
+            try self.appendModuleArgs(&cmd, ordered);
+            const stdout = try self.run(cmd.items, null);
+            if (stdout.len > 0) std.debug.print("{s}", .{stdout});
+
+            const memlib = try self.ensureMemoryLib(out_dir, root_target, true);
+            const is_aarch64 = std.mem.startsWith(u8, root_target, "aarch64");
+            var ld_cmd: std.ArrayList(Str) = .empty;
+            try ld_cmd.appendSlice(self.gpa, &.{
+                if (is_aarch64) "/usr/lib/llvm21/bin/ld.lld" else "ld",
+                "-pie",
+                "--gc-sections",
+                "--no-dynamic-linker",
+            });
+            if (art.linker_script) |ls| {
+                try ld_cmd.appendSlice(self.gpa, &.{ "-T", ls });
+            }
+            try ld_cmd.appendSlice(self.gpa, &.{ "-o", elf_path, obj_path, memlib });
+            _ = try self.run(ld_cmd.items, null);
+
+            const pack_script = art.pack_script orelse return error.MissingPackScript;
+            _ = try self.run(&.{ "python3", pack_script, elf_path, artifact_path }, null);
+            return;
+        }
+
         const is_test = std.mem.eql(u8, art.kind, "test");
         const is_exe = std.mem.eql(u8, art.kind, "exe");
         const is_wasm = std.mem.eql(u8, art.kind, "wasm");
@@ -442,7 +829,7 @@ const Driver = struct {
         else
             "build-lib";
 
-        const artifact_path = if (is_static)
+        const artifact_path = art.output_path orelse if (is_static)
             try self.fmt("{s}/lib{s}.a", .{ out_dir, art.name })
         else if (is_shared)
             try self.fmt("{s}/lib{s}.so", .{ out_dir, art.name })
@@ -450,6 +837,7 @@ const Driver = struct {
             try self.fmt("{s}/{s}.wasm", .{ out_dir, art.name })
         else
             try self.fmt("{s}/{s}", .{ out_dir, art.name });
+        try self.ensureParentDir(artifact_path);
 
         std.debug.print("Z {s} {s} -> {s}\n", .{ art.kind, art.name, artifact_path });
 
@@ -468,27 +856,18 @@ const Driver = struct {
         if (art.entry_disabled or is_wasm) try cmd.append(self.gpa, "-fno-entry");
         if (is_wasm) try cmd.append(self.gpa, "-fno-compiler-rt");
 
-        // Emit per-module flags + --dep + -Mname=path
-        for (ordered.items) |m| {
-            if (m.target) |t| {
-                try cmd.appendSlice(self.gpa, &.{ "-target", t });
-            }
-            if (m.optimize) |opt| {
-                try cmd.append(self.gpa, try normalizeOptimizeFlag(self.gpa, opt));
-            }
-            if (m.libc) try cmd.append(self.gpa, "-lc");
-            for (m.imports) |imp| {
-                try cmd.appendSlice(self.gpa, &.{ "--dep", try self.fmt("{s}={s}", .{ imp.name, imp.module }) });
-            }
-            try cmd.append(self.gpa, try self.fmt("-M{s}={s}", .{ m.id, m.root }));
-        }
+        try self.appendModuleArgs(&cmd, ordered);
 
         const stdout = try self.run(cmd.items, null);
         if (stdout.len > 0) std.debug.print("{s}", .{stdout});
 
         if (art.run and !is_wasm) {
-            const run_out = try self.run(&.{artifact_path}, art.cwd);
-            if (run_out.len > 0) std.debug.print("{s}", .{run_out});
+            if (art.stream) {
+                try self.runStreaming(&.{artifact_path}, art.cwd);
+            } else {
+                const run_out = try self.run(&.{artifact_path}, art.cwd);
+                if (run_out.len > 0) std.debug.print("{s}", .{run_out});
+            }
         }
     }
 };
@@ -542,16 +921,19 @@ pub fn main(init: std.process.Init) !void {
     try opts_buf.append(gpa, '}');
 
     const zig_lib_dir = init.environ_map.get("ZIG_LIB_DIR") orelse "";
+    const zrun_compile = init.environ_map.get("ZRUN_COMPILE") orelse "";
     var driver = Driver{
         .io = init.io,
         .gpa = gpa,
         .compiler = compiler,
         .runtime = runtime,
         .transplit = transplit,
+        .zrun_compile = zrun_compile,
         .host_tools = host_tools,
         .zig_lib_dir = zig_lib_dir,
         .opts_json = opts_buf.items,
         .eval_cache = std.StringHashMap(Str).init(gpa),
+        .built_artifacts = std.StringHashMap(void).init(gpa),
     };
 
     const graph_json = try driver.evaluateProject(dir);
@@ -584,24 +966,26 @@ pub fn main(init: std.process.Init) !void {
     if (matched_step) |step| {
         for (step.artifacts) |aid| {
             const art = art_map.get(aid) orelse return error.UnknownArtifactInStep;
-            try driver.compileArtifact(out_dir, graph, art);
+            try driver.compileArtifact(out_dir, graph, &art_map, art);
             built += 1;
         }
     } else if (std.mem.eql(u8, mode, "all") or std.mem.eql(u8, mode, "install")) {
         for (graph.artifacts) |art| {
-            try driver.compileArtifact(out_dir, graph, art);
+            try driver.compileArtifact(out_dir, graph, &art_map, art);
             built += 1;
         }
     } else {
-        // Filter by kind ("test", "exe", "lib", "routine", "wasm")
         for (graph.artifacts) |art| {
             const matches = (std.mem.eql(u8, mode, "test") and std.mem.eql(u8, art.kind, "test")) or
                 (std.mem.eql(u8, mode, "exe") and std.mem.eql(u8, art.kind, "exe")) or
                 (std.mem.eql(u8, mode, "routine") and std.mem.eql(u8, art.kind, "routine")) or
                 (std.mem.eql(u8, mode, "wasm") and std.mem.eql(u8, art.kind, "wasm")) or
+                (std.mem.eql(u8, mode, "kernel") and std.mem.eql(u8, art.kind, "kernel")) or
+                (std.mem.eql(u8, mode, "mcb") and std.mem.eql(u8, art.kind, "mcb")) or
+                (std.mem.eql(u8, mode, "zbc") and std.mem.eql(u8, art.kind, "zbc")) or
                 (std.mem.eql(u8, mode, "lib") and (std.mem.eql(u8, art.kind, "staticLib") or std.mem.eql(u8, art.kind, "sharedLib")));
             if (matches) {
-                try driver.compileArtifact(out_dir, graph, art);
+                try driver.compileArtifact(out_dir, graph, &art_map, art);
                 built += 1;
             }
         }

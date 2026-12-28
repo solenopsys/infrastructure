@@ -1,20 +1,21 @@
-import { repository } from "../../../../services/repository";
-export const service = repository(
+import { repository } from "../../../../services/repository"
+
+pub const service = repository(
 	{
 		static_meta:
 			"setData:save setMeta:save getMeta:get listMeta:list getOneByStatus:get:status setStatus:set:status deleteMeta:delete deleteEntry:delete inspectCacheEntries:count",
 	},
-	(tx, m, a) => {
-		if (m === "getData") {
-			const row = tx.find("static_meta", a[0]);
-			return row ? row.content : null;
+	fn(tx, m, a) {
+		if (m == "getData") {
+			const row = tx.find("static_meta", a[0])
+			return if (row) row.content else null
 		}
-		if (m === "flush") {
-			const removed = tx.rows("static_meta").length;
-			tx.db.tables.static_meta = [];
-			tx.dirty = true;
-			return { removed };
+		if (m == "flush") {
+			const removed = tx.rows("static_meta").length
+			tx.db.tables.static_meta = []
+			tx.dirty = true
+			return { removed: removed }
 		}
-		throw "unknown_method";
+		throw "unknown_method"
 	},
-);
+)

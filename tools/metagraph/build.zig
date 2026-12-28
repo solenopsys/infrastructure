@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const block_ipc = b.createModule(.{
-        .root_source_file = b.path("../../libs/ptah-block-ipc/block_ipc.zig"),
+        .root_source_file = b.path("../../libs/ptah-block-ipc/block_ipc.nz"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

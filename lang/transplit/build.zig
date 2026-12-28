@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     transplit_mod.addImport("bun", transplit_mod);
     plugin_mod.addImport("transplit", transplit_mod);
     plugin_mod.addImport("plugin_abi", b.createModule(.{
-        .root_source_file = b.path("../plugin-abi/src/root.zig"),
+        .root_source_file = b.path("../../libs/plugin-abi/src/root.nz"),
         .target = target,
         .optimize = optimize,
     }));

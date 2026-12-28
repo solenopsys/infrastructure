@@ -1,0 +1,42 @@
+import { createStore, createEvent } from "./state"
+import { createInfinity, visibleRows } from "./infinity"
+import { defineSurface, createRegistry } from "./surface"
+import {
+    initCore,
+    assertSerializable,
+    createNode,
+    deleteNode,
+    readNode,
+    linkNodes,
+    writeNode,
+    generateCSS,
+    encodeFrame,
+    frameSize,
+    encodeEnvelope,
+    decodeEnvelope,
+} from "./wasm"
+import { createMessageDecoder } from "./messages"
+import { connectWebTransport } from "./webtransport"
+
+pub const core = {
+    createStore: createStore,
+    createEvent: createEvent,
+    createInfinity: createInfinity,
+    visibleRows: visibleRows,
+    defineSurface: defineSurface,
+    createRegistry: createRegistry,
+    initCore: initCore,
+    assertSerializable: assertSerializable,
+    createNode: createNode,
+    deleteNode: deleteNode,
+    readNode: readNode,
+    linkNodes: linkNodes,
+    writeNode: writeNode,
+    generateCSS: generateCSS,
+    encodeFrame: encodeFrame,
+    frameSize: frameSize,
+    encodeEnvelope: encodeEnvelope,
+    decodeEnvelope: decodeEnvelope,
+    createMessageDecoder: createMessageDecoder,
+    connectWebTransport: connectWebTransport,
+}

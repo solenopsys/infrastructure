@@ -1,0 +1,58 @@
+import { createMessageDecoder } from "./messages"
+import { encodeFrame, encodeEnvelope, decodeEnvelope } from "./wasm"
+
+/// One Detonation NRPC frame per bidirectional WebTransport stream.
+pub async fn connectWebTransport(url: string, options: any = undefined) any {
+    const WT = globalThis.WebTransport
+    if (not WT) {
+        throw new Error("WebTransport is unavailable in this environment")
+    }
+    const transport = new WT(url, options)
+    await transport.ready
+    return {
+        call: async fn(request: any, payload: any) {
+            if (request.kind != "request" or not request.request_id) {
+                throw new Error("NRPC request ID required")
+            }
+            const stream = await transport.createBidirectionalStream()
+            const writer = stream.writable.getWriter()
+            try {
+                await writer.write(encodeFrame(encodeEnvelope(request), payload))
+                await writer.close()
+            } finally {
+                writer.releaseLock()
+            }
+            const reader = stream.readable.getReader()
+            const decoder = createMessageDecoder()
+            var result: any = undefined
+            try {
+                while (true) {
+                    const { done, value } = await reader.read()
+                    if (done) {
+                        decoder.finish()
+                        break
+                    }
+                    for (message in decoder.push(value)) {
+                        if (result) {
+                            throw new Error("Multiple NRPC responses on one stream")
+                        }
+                        result = { envelope: decodeEnvelope(message.envelope), payload: message.payload }
+                    }
+                }
+            } finally {
+                reader.releaseLock()
+            }
+            if (not result or result.envelope.request_id != request.request_id or (result.envelope.kind != "response" and result.envelope.kind != "error")) {
+                throw new Error("Invalid NRPC response")
+            }
+            if (result.envelope.kind == "error") {
+                throw new Error(result.envelope.error_code orelse "NRPC request failed")
+            }
+            return result
+        },
+        close: fn() {
+            transport.close()
+        },
+        closed: transport.closed,
+    }
+}

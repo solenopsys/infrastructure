@@ -1,51 +1,59 @@
-import { repository } from "../../../../services/repository";
-export const service = repository(
+import { repository } from "../../../../services/repository"
+
+pub const service = repository(
 	{
 		meter_samples: "",
 		meter_billed: "",
 	},
-	(tx, m, a) => {
-		const p = a[0],
-			v = a[1];
+	fn(tx, m, a) {
+		const p = a[0]
+		const v = a[1]
 
-		if (m === "claimDay") {
-			const id = JSON.stringify([p, v, a[2]]);
-			if (tx.find("meter_billed", id)) return false;
-			tx.insert("meter_billed", { id, date: p, owner: v, resource: a[2] });
-			return true;
+		if (m == "claimDay") {
+			const id = JSON.stringify([p, v, a[2]])
+			if (tx.find("meter_billed", id)) {
+				return false
+			}
+			tx.insert("meter_billed", { id, date: p, owner: v, resource: a[2] })
+			return true
 		}
-		if (m === "record") {
-			for (const sample of p) tx.insert("meter_samples", sample);
-			return { inserted: p.length };
+		if (m == "record") {
+			for (sample in p) {
+				tx.insert("meter_samples", sample)
+			}
+			return { inserted: p.length }
 		}
-		if (m === "dailyTotals") {
-			const result: any[] = [];
-			for (const row of tx.rows("meter_samples")) {
+		if (m == "dailyTotals") {
+			const result: any[] = []
+			for (row in tx.rows("meter_samples")) {
 				if (
-					p &&
-					((p.owner && row.owner !== p.owner) ||
-						(p.from && row.at < p.from) ||
-						(p.to && row.at > p.to))
-				)
-					continue;
-				const date = (row.at || row.createdAt).slice(0, 10);
+					p and
+					((p.owner and row.owner != p.owner) or
+						(p.from and row.at < p.from) or
+						(p.to and row.at > p.to))
+				) {
+					continue
+				}
+				const date = (if (row.at) row.at else row.createdAt).slice(0, 10)
 				const found = result.find(
-					(r) =>
-						r.date === date &&
-						r.resource === row.resource &&
-						r.owner === row.owner,
-				);
-				if (found) found.amount += row.amount;
-				else
+					fn(r) =>
+						r.date == date and
+						r.resource == row.resource and
+						r.owner == row.owner,
+				)
+				if (found) {
+					found.amount += row.amount
+				} else {
 					result.push({
 						date,
 						resource: row.resource,
 						owner: row.owner,
 						amount: row.amount,
-					});
+					})
+				}
 			}
-			return result;
+			return result
 		}
-		throw "unknown_method";
+		throw "unknown_method"
 	},
-);
+)

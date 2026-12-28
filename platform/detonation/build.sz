@@ -5,9 +5,10 @@ pub const package = {
     dependencies: {
         zrun: { path: "../../lang/zRun" },
         revolution: { path: "../revolution" },
-        behemoth: { path: "../behemoth", lazy: true },
-        vsr_core: { path: "../../rutines/vsr-core", lazy: true },
-        quic_transport: { path: "../../rutines/quic-transport", lazy: true },
+        behemoth: { path: "../behemoth" },
+        vsr_core: { path: "../../rutines/vsr-core" },
+        quic_transport: { path: "../../rutines/quic-transport" },
+        wt: { path: "../../rutines/wt" },
     },
     paths: ["build.sz", "src", "services", "tools", "README.md"],
 }
@@ -18,10 +19,16 @@ pub fn build(b) {
 
     const zrun = b.dependency("zrun")
     const revolution = b.dependency("revolution")
+    const behemoth = b.dependency("behemoth")
+    const vsr_dep = b.dependency("vsr_core")
+    const quic_dep = b.dependency("quic_transport")
+    const wt_dep = b.dependency("wt")
+
     const rutineset = revolution.module("rutineset")
     const rev_abi = revolution.module("revolution-abi")
     const block_store = revolution.module("block-store")
 
+    // Host tests
     const no_quic = b.createModule({
         name: "quic-test",
         root: "src/network/no_quic_mesh.nz",
@@ -43,14 +50,7 @@ pub fn build(b) {
     test_step.dependOn(b.test("detonation-tests", { root_module: app }))
 
     if (b.boolOption("vsr-kv", "Build the VSR and Behemoth integration", false)) {
-        const behemoth = b.dependency("behemoth")
-        const vsr_dep = b.dependency("vsr_core")
-        const vsr_mod = b.createModule({
-            name: "vsr-core",
-            root: vsr_dep.path("src/root.zig"),
-            target: target,
-            optimize: optimize,
-        })
+        const vsr_mod = vsr_dep.module("vsr-core")
         const bh_vol = b.createModule({
             name: "behemoth-revolution",
             root: "../behemoth/src/storage/revolution.nz",
@@ -87,4 +87,206 @@ pub fn build(b) {
         })
         b.step("test-vsr-core-kv", "Test VSR core against Detonation Behemoth state").dependOn(core_tests)
     }
+
+    // Bare-metal x86_64 KVM guest kernel + MCBs + host launcher
+    const guest_target = b.option("baremetal-target", "Bare-metal target triple") or "x86_64-freestanding"
+    const guest_opt = b.option("kernel-optimize", "Bare-metal kernel optimize mode") or "ReleaseSmall"
+    const guest_rt = revolution.module("qemu_rutineset")
+    const guest_ipc = revolution.module("qemu_ipc_abi")
+    const guest_net = revolution.module("qemu_net_abi")
+    const tcp_service = revolution.module("tcp-service")
+
+    const cert_zbc = b.zbc("certificates", { source: "services/certificates.sz" })
+
+    const guest_heap = b.createModule({
+        name: "guest-heap",
+        root: "src/runtime/guest_heap.nz",
+        target: guest_target,
+        optimize: guest_opt,
+    })
+
+    const guest_bh = behemoth.module("behemoth")
+    const guest_bh_vol = b.createModule({
+        name: "behemoth-revolution",
+        root: "../behemoth/src/storage/revolution.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            behemoth: guest_bh,
+            "revolution-abi": rev_abi,
+        },
+    })
+    const guest_vsr = vsr_dep.module("vsr-core")
+    const guest_zrun = zrun.module("zrun")
+    const guest_wt = wt_dep.module("wt-core")
+    const guest_quic_codec = quic_dep.module("quic-codec")
+    const guest_quic_routine = b.createModule({
+        name: "guest_quic_routine",
+        root: quic_dep.path("src/routine.nz"),
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            "wt-core": guest_wt,
+            rutineset: guest_rt,
+        },
+    })
+    const guest_block_store = block_store
+
+    const kv_mib_str = b.option("kv-mib", "Behemoth volume size in MiB") or "128"
+    const volumes_opt = b.options("volumes", {
+        kv_mib: { type: "u32", value: kv_mib_str },
+    })
+    const trust_opt = b.options("trust", {
+        enabled: false,
+        bytes: { type: "[64]u8", value: "@splat(0)" },
+    })
+    const gate_opt = b.options("gate_options", {
+        certificate_request: b.option("gate-certificate", "Gate ACME request JSON") or "",
+    })
+
+    const cluster_guest = b.createModule({
+        name: "cluster-guest",
+        root: "src/cluster/cluster_guest.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            "quic-codec": guest_quic_codec,
+            rutineset: guest_rt,
+            "guest-heap": guest_heap,
+            vsr: guest_vsr,
+            "vsr-core": guest_vsr,
+            behemoth: guest_bh,
+            "block-store": guest_block_store,
+            "behemoth-revolution": guest_bh_vol,
+            "revolution-abi": rev_abi,
+            ipc_abi: guest_ipc,
+            volumes: volumes_opt,
+            trust: trust_opt,
+            zrun: guest_zrun,
+        },
+    })
+
+    const guest_expansion = b.createModule({
+        name: "expansion",
+        root: "../expansion/src/root.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            rutineset: guest_rt,
+            behemoth: guest_bh,
+        },
+    })
+    const guest_membrane = b.createModule({
+        name: "membrane",
+        root: "../membrane/src/root.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            rutineset: guest_rt,
+            "guest-heap": guest_heap,
+            behemoth: guest_bh,
+            expansion: guest_expansion,
+        },
+    })
+    const contour_mod = b.createModule({
+        name: "membrane-contour",
+        root: "src/membrane/membrane_contour.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            behemoth: guest_bh,
+            expansion: guest_expansion,
+            membrane: guest_membrane,
+        },
+    })
+
+    const mesh_mod = b.createModule({
+        name: "quic-test",
+        root: "src/network/quic_mesh.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            rutineset: guest_rt,
+            "guest-heap": guest_heap,
+            "quic-routine": guest_quic_routine,
+            "quic-codec": guest_quic_codec,
+            "wt-core": guest_wt,
+            net_abi: guest_net,
+            "tcp-service": tcp_service,
+            ipc_abi: guest_ipc,
+            "revolution-abi": rev_abi,
+            "cluster-guest": cluster_guest,
+            "membrane-contour": contour_mod,
+            gate_options: gate_opt,
+            "certificates.zbc": cert_zbc.asModule("certificates.zbc"),
+            zrun: guest_zrun,
+        },
+    })
+
+    const guest_app = b.createModule({
+        name: "detonation-guest",
+        root: "src/root.nz",
+        target: guest_target,
+        optimize: guest_opt,
+        imports: {
+            rutineset: guest_rt,
+            "quic-test": mesh_mod,
+        },
+    })
+
+    const kernel_mod = revolution.module("qemu_kernel")
+    kernel_mod.addImport("boot_rutines", guest_app)
+
+    const det_kernel = b.exportArtifact("detonation-kernel", b.kernel("detonation-kernel", {
+        root_module: kernel_mod,
+        asm_files: [revolution.path("src/hal/qemu_x86_64/boot.S")],
+        linker_script: revolution.path("src/hal/qemu_x86_64/linker.ld"),
+        deps: [cert_zbc],
+    }))
+
+    const eth_bridge = b.exe("eth-bridge", {
+        root: "tools/eth_bridge.nz",
+        optimize: "ReleaseFast",
+    })
+    const kvm_launcher = b.exe("detonation-kvm", {
+        root: "tools/detonation_kvm.nz",
+        optimize: "ReleaseFast",
+    })
+
+    const owner_mcb = revolution.artifact("disk_boot_owner")
+    const blk_mcb = revolution.artifact("virtio_blk_mcb")
+    const net_mcb = revolution.artifact("virtio_net_mcb")
+    const hw_mcb = revolution.artifact("hw_mcb")
+
+    const vm_step = b.step("vm", "Build Detonation x86_64 KVM kernel, MCB drivers, and host launcher")
+    vm_step.dependOn(det_kernel)
+    vm_step.dependOn(owner_mcb)
+    vm_step.dependOn(blk_mcb)
+    vm_step.dependOn(net_mcb)
+    vm_step.dependOn(hw_mcb)
+    vm_step.dependOn(eth_bridge)
+    vm_step.dependOn(kvm_launcher)
+
+    const kernel_step = b.step("kernel", "Build the Detonation x86_64 KVM kernel")
+    kernel_step.dependOn(det_kernel)
+
+    const node_dir = b.option("node-dir", "Directory for x86_64 KVM standalone node state") or ".zig-cache/detonation-kvm-node"
+    const wt_port = b.option("wt-port", "Host UDP port for WT + HTTP/3 ingress (0 = ephemeral)") or "0"
+    const run_kvm = b.cmd("qemu-node-kvm", {
+        argv: [
+            kvm_launcher.path,
+            det_kernel.path,
+            owner_mcb.path,
+            blk_mcb.path,
+            net_mcb.path,
+            hw_mcb.path,
+            b.path("../../rutines/wt/src/tls/test_certs.nz"),
+            eth_bridge.path,
+            node_dir,
+            wt_port,
+        ],
+        deps: [kvm_launcher, det_kernel, owner_mcb, blk_mcb, net_mcb, hw_mcb, eth_bridge],
+        stream: true,
+    })
+    b.step("qemu-node-kvm", "Boot Detonation node on x86_64 KVM microvm with WT + HTTP/3").dependOn(run_kvm)
 }

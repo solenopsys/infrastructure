@@ -1,17 +1,21 @@
-import type { Definition } from "../../../../services/nrpc";
-export const service: Definition = {
+import { Definition } from "../../../../services/nrpc"
+
+pub const service: Definition = {
 	migrations: [
-		(t) => {
-			t.events = [];
+		fn(t) {
+			t.events = []
 		},
 	],
-	run: (tx, m, a) => {
-		if (m === "publish") {
-			if (!a[0].entityId || !a[0].type || !a[0].service)
-				throw "invalid_arguments";
-			return tx.insert("events", a[0]).id;
+	run: fn(tx, m, a) {
+		if (m == "publish") {
+			if (not a[0].entityId or not a[0].type or not a[0].service) {
+				throw "invalid_arguments"
+			}
+			return tx.insert("events", a[0]).id
 		}
-		if (m === "listEvents") return tx.rows("events").slice(a[0], a[0] + a[1]);
-		throw "unknown_method";
+		if (m == "listEvents") {
+			return tx.rows("events").slice(a[0], a[0] + a[1])
+		}
+		throw "unknown_method"
 	},
-};
+}

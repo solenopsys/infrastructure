@@ -38,7 +38,7 @@ pub fn build(b) {
 
     const abi_dir = b.option("revolution-abi-dir", "Path to Revolution ABI for disk volume tests")
     if (abi_dir != null) {
-        const abi = b.createModule({ name: "revolution-abi", root: `${abi_dir}/root.zig` })
+        const abi = b.createModule({ name: "revolution-abi", root: `${abi_dir}/root.nz` })
         const vol = b.createModule({
             name: "behemoth-volume",
             root: "src/storage/revolution.nz",

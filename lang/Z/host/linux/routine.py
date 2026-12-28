@@ -198,10 +198,24 @@ if __name__ == "__main__":
     verify = commands.add_parser("verify")
     verify.add_argument("blocks", type=Path)
     verify.add_argument("root")
+    memlib = commands.add_parser("memlib")
+    memlib.add_argument("compiler")
+    memlib.add_argument("target")
+    memlib.add_argument("out", type=Path)
+    memlib.add_argument("--pic", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "build":
             print(build(args.compiler, args.source, args.out, args.name))
+        elif args.command == "memlib":
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
+                flags = ["-target", args.target, "-fsingle-threaded",
+                         "-OReleaseSmall", "-fno-llvm", "-fno-lld", "-fno-compiler-rt"]
+                if args.pic:
+                    flags.append("-fPIC")
+                archive = memory_library(args.compiler, flags, Path(tmp))
+                Path(archive).replace(args.out)
         else:
             image, memory, entry, writable, offsets = read_image(args.blocks, args.root)
             print(f"{len(image)} bytes, {memory} bytes in memory, entry {entry}, "

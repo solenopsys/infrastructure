@@ -17,7 +17,7 @@ pub fn build(b) {
     })
     const nrpc_envelope = b.createModule({
         name: "nrpc_envelope",
-        root: "../../../../rutines/quic-transport/src/envelope.zig",
+        root: "../../../../rutines/quic-transport/src/envelope.nz",
         target: target,
         optimize: optimize,
     })

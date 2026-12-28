@@ -1,0 +1,31 @@
+//! The HTTP/2 layer: frame codec, HPACK, stream state, and the connection
+//! orchestrator. Aggregates the submodules and pulls their tests, mirroring
+//! src/core/root.zig so `zig build test`/`zig build fuzz` cover H2 with no new
+//! build step.
+
+pub const constants = @import("constants.nz");
+pub const frame = @import("frame.nz");
+pub const static_table = @import("hpack/static_table.nz");
+pub const huffman = @import("hpack/huffman.nz");
+pub const hpack_decoder = @import("hpack/decoder.nz");
+pub const hpack_encoder = @import("hpack/encoder.nz");
+pub const settings = @import("settings.nz");
+pub const stream = @import("stream.nz");
+pub const fields = @import("../fields.nz");
+pub const events = @import("../events.nz");
+pub const connection = @import("connection.nz");
+pub const writer = @import("writer.nz");
+
+test {
+    _ = constants;
+    _ = frame;
+    _ = static_table;
+    _ = huffman;
+    _ = hpack_decoder;
+    _ = hpack_encoder;
+    _ = settings;
+    _ = stream;
+    _ = fields;
+    _ = connection;
+    _ = writer;
+}

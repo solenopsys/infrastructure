@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const block_ipc = b.createModule(.{
-        .root_source_file = b.path("../../libs/ptah-block-ipc/block_ipc.zig"),
+        .root_source_file = b.path("../../libs/ptah-block-ipc/block_ipc.nz"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
     });
     plugin_module.addImport("code", module);
     plugin_module.addImport("plugin_abi", b.createModule(.{
-        .root_source_file = b.path("../../libs/plugin-abi/src/root.zig"),
+        .root_source_file = b.path("../../libs/plugin-abi/src/root.nz"),
         .target = target,
         .optimize = optimize,
     }));

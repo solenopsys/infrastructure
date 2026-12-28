@@ -198,7 +198,7 @@ module.exports = function defineZGrammar(opts) {
       _primary_type: ($) =>
         choice(
           $.primitive_type,
-          $.bounded_string_type,
+          ...(isContract ? [$.bounded_string_type] : []),
           ...(isScript ? [$.generic_type, $.function_type] : []),
           $._type_identifier,
         ),
@@ -326,7 +326,7 @@ module.exports = function defineZGrammar(opts) {
           $.variable_declaration,
           $.if_statement,
           $.for_statement,
-          ...(isScript ? [$.while_statement] : []),
+          ...(isScript ? [$.while_statement, $.throw_statement, $.try_catch_statement] : []),
           $.return_statement,
           $.break_statement,
           $.continue_statement,
@@ -430,6 +430,24 @@ module.exports = function defineZGrammar(opts) {
           field("body", $.block),
         ),
 
+      throw_statement: ($) =>
+        prec.right(seq("throw", field("value", $._expression), optional(";"))),
+
+      try_catch_statement: ($) =>
+        seq(
+          "try",
+          field("body", $.block),
+          choice(
+            seq(
+              "catch",
+              optional(seq("|", field("error", $.identifier), "|")),
+              field("handler", $.block),
+              optional(seq("finally", field("finalizer", $.block))),
+            ),
+            seq("finally", field("finalizer", $.block)),
+          ),
+        ),
+
       return_statement: ($) =>
         prec.right(
           seq("return", optional(field("value", $._expression)), optional(";")),
@@ -476,7 +494,7 @@ module.exports = function defineZGrammar(opts) {
           $._primary_expression,
           $.if_expression,
           $.match_expression,
-          ...(isScript ? [$.function_expression] : []),
+          ...(isScript ? [$.function_expression, $.new_expression] : []),
           $.try_expression,
           ...(isScript ? [$.await_expression] : []),
           $.catch_expression,
@@ -756,11 +774,21 @@ module.exports = function defineZGrammar(opts) {
           ")",
         ),
 
+      new_expression: ($) =>
+        prec.right(
+          PREC.POSTFIX,
+          seq(
+            "new",
+            field("callee", choice($.identifier, $.field_expression)),
+            optional(field("arguments", $.argument_list)),
+          ),
+        ),
+
       unary_expression: ($) =>
         prec.right(
           PREC.UNARY,
           seq(
-            field("operator", choice("not", "!", "~", "-")),
+            field("operator", isScript ? choice("not", "!", "~", "-", "typeof", "delete") : choice("not", "!", "~", "-")),
             field("operand", $._expression),
           ),
         ),
@@ -906,7 +934,8 @@ module.exports = function defineZGrammar(opts) {
           ),
         ),
 
-      identifier: (_) => /[A-Za-z_][A-Za-z0-9_]*/,
+      identifier: (_) =>
+        isScript ? /[A-Za-z_$][A-Za-z0-9_$]*/ : /[A-Za-z_][A-Za-z0-9_]*/,
       _type_identifier: ($) => alias($.identifier, $.type_identifier),
       _field_identifier: ($) => alias($.identifier, $.field_identifier),
     },

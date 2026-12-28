@@ -16,8 +16,8 @@ def main():
     if not 1<=args.replicas<=nodes:raise ValueError('invalid replica count')
     with tempfile.TemporaryDirectory(prefix='tube-service-') as tmp:
         js=Path(tmp)/'tube.js'
-        subprocess.run(['bun','build','--loader','.sz:ts',str(ROOT/'demos/tube/service/tube.sz'),'--target','browser','--outfile',str(js)],check=True)
-        code=subprocess.check_output([str(ROOT/'libs/zRun/zig-out/bin/zrun-compile'),str(js)])
+        subprocess.run(['bun',str(ROOT/'lang/transplit/bun-z-build.mjs'),str(ROOT/'demos/tube/service/tube.sz'),'--target','browser','--outfile',str(js)],check=True)
+        code=subprocess.check_output([str(ROOT/'lang/Z/.zig-cache/host/zrun-compile'),str(js)])
         if not code.startswith(b'ZRUNBC01') or len(code)>4096:raise ValueError('invalid service bytecode')
         digest,=put(profile,[code.ljust(4096,b'\0')],args.replicas,{})
         rpc(profile,[('config','set',['/services/tube',{'hash':digest,'length':len(code)}])])

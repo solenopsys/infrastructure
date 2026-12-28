@@ -1,0 +1,31 @@
+pub const package = {
+    name: "vsr_core",
+    version: "0.1.0",
+    fingerprint: "0x64fd234bd4d0fa8b",
+    dependencies: {
+        donor: { path: "../../donors/vsr", lazy: true },
+    },
+    paths: ["build.sz", "README.md", "src", "tests"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const core = b.module("vsr-core", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+    })
+
+    const tests = b.test("vsr-core-tests", { root_module: core })
+    b.step("test", "Run VSR core tests").dependOn(tests)
+
+    const candidate = b.test("vsr-new-engine", {
+        root: "tests/new_engine.nz",
+        target: target,
+        optimize: optimize,
+        imports: { "vsr-core": core },
+    })
+    b.step("test-candidate", "Run contract tests against vsr-core").dependOn(candidate)
+}

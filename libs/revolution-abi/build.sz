@@ -1,0 +1,9 @@
+pub const package = {
+    name: "revolution-abi",
+    version: "0.1.0",
+    paths: ["build.sz", "root.nz", "hal.nz", "ipc.nz", "owner.nz", "reactor.nz"],
+}
+
+pub fn build(b) {
+    b.module("revolution-abi", { root: "root.nz" })
+}

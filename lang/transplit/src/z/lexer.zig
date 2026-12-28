@@ -43,6 +43,11 @@ pub const Tag = enum {
     kw_undefined,
     kw_async,
     kw_await,
+    kw_throw,
+    kw_finally,
+    kw_new,
+    kw_typeof,
+    kw_delete,
 
     // Punctuation & operators
     l_paren,
@@ -452,7 +457,7 @@ pub const Lexer = struct {
 };
 
 fn isIdentStart(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$';
 }
 
 fn isIdentContinue(c: u8) bool {
@@ -497,6 +502,11 @@ fn keywordOrIdent(text: []const u8) Tag {
         .{ "undefined", .kw_undefined },
         .{ "async", .kw_async },
         .{ "await", .kw_await },
+        .{ "throw", .kw_throw },
+        .{ "finally", .kw_finally },
+        .{ "new", .kw_new },
+        .{ "typeof", .kw_typeof },
+        .{ "delete", .kw_delete },
     });
     return map.get(text) orelse .ident;
 }

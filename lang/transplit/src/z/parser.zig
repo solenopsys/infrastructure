@@ -223,13 +223,14 @@ pub const Parser = struct {
         _ = try self.expect(.l_brace, "expected '{'");
         var fields: std.ArrayList(ast.TypeField) = .empty;
         while (self.cur.tag != .r_brace and self.cur.tag != .eof) {
-            const fname = try self.expect(.ident, "expected field name");
+            const fname_tok = self.cur;
+            const fname = try self.expectIdentOrKeyword();
             _ = try self.expect(.colon, "expected ':'");
             const fty = try self.parseType();
             try fields.append(self.allocator, .{
-                .name = fname.slice(self.src),
+                .name = fname,
                 .ty = fty,
-                .span = spanOf(fname),
+                .span = spanOf(fname_tok),
             });
             _ = self.match(.comma) or self.match(.semicolon);
         }
@@ -452,6 +453,45 @@ pub const Parser = struct {
             .kw_if => return self.parseIfStmt(),
             .kw_for => return self.parseForStmt(),
             .kw_while => return self.parseWhileStmt(),
+            .kw_throw => {
+                if (!self.profile.isScript()) {
+                    return self.fail(error.DisallowedInProfile, "'throw' is disallowed in .cz");
+                }
+                _ = self.advance();
+                const val = try self.parseExpr(0);
+                return .{ .span = spanOf(start), .kind = .{ .throw_stmt = val } };
+            },
+            .kw_try => {
+                if (self.peekNextTag() == .l_brace) {
+                    if (!self.profile.isScript()) {
+                        return self.fail(error.DisallowedInProfile, "try/catch block is disallowed in .cz");
+                    }
+                    _ = self.advance(); // try
+                    const body = try self.parseBlock();
+                    var err_b: ?[]const u8 = null;
+                    var handler: ?[]const ast.Stmt = null;
+                    var fin: ?[]const ast.Stmt = null;
+                    if (self.match(.kw_catch)) {
+                        if (self.match(.pipe)) {
+                            err_b = (try self.expect(.ident, "expected catch error name")).slice(self.src);
+                            _ = try self.expect(.pipe, "expected '|'");
+                        }
+                        handler = try self.parseBlock();
+                    }
+                    if (self.match(.kw_finally)) {
+                        fin = try self.parseBlock();
+                    }
+                    if (handler == null and fin == null) {
+                        return self.fail(error.UnexpectedToken, "expected 'catch' or 'finally' after try block");
+                    }
+                    return .{ .span = spanOf(start), .kind = .{ .try_catch_stmt = .{
+                        .body = body,
+                        .err_binding = err_b,
+                        .handler = handler,
+                        .finalizer = fin,
+                    } } };
+                }
+            },
             .kw_return => {
                 _ = self.advance();
                 var val: ?*const ast.Expr = null;
@@ -525,7 +565,7 @@ pub const Parser = struct {
             }
             var fields: std.ArrayList(ast.ObjectPatternField) = .empty;
             while (self.cur.tag != .r_brace and self.cur.tag != .eof) {
-                const key = (try self.expect(.ident, "expected property name")).slice(self.src);
+                const key = try self.expectIdentOrKeyword();
                 var alias: ?[]const u8 = null;
                 if (self.match(.colon)) {
                     alias = (try self.expect(.ident, "expected alias name")).slice(self.src);
@@ -754,6 +794,13 @@ pub const Parser = struct {
                 _ = self.advance();
                 return self.allocExpr(spanOf(tok), .{ .ident = tok.slice(self.src) });
             },
+            .kw_import => {
+                if (!self.profile.isScript()) {
+                    return self.fail(error.UnexpectedToken, "unexpected 'import' in expression");
+                }
+                _ = self.advance();
+                return self.allocExpr(spanOf(tok), .{ .ident = "import" });
+            },
             .kw_error => {
                 _ = self.advance();
                 _ = try self.expect(.dot, "expected '.' after 'error'");
@@ -777,6 +824,30 @@ pub const Parser = struct {
                 _ = self.advance();
                 const operand = try self.parseExpr(13);
                 return self.allocExpr(spanOf(tok), .{ .unary = .{ .op = .not, .operand = operand } });
+            },
+            .kw_typeof => {
+                if (!self.profile.isScript()) return self.fail(error.DisallowedInProfile, "'typeof' is disallowed in .cz");
+                _ = self.advance();
+                const operand = try self.parseExpr(13);
+                return self.allocExpr(spanOf(tok), .{ .unary = .{ .op = .typeof_op, .operand = operand } });
+            },
+            .kw_delete => {
+                if (!self.profile.isScript()) return self.fail(error.DisallowedInProfile, "'delete' is disallowed in .cz");
+                _ = self.advance();
+                const operand = try self.parseExpr(13);
+                return self.allocExpr(spanOf(tok), .{ .unary = .{ .op = .delete_op, .operand = operand } });
+            },
+            .kw_new => {
+                if (!self.profile.isScript()) return self.fail(error.DisallowedInProfile, "'new' is disallowed in .cz");
+                _ = self.advance();
+                const base_tok = try self.expect(.ident, "expected constructor name after 'new'");
+                var callee = try self.allocExpr(spanOf(base_tok), .{ .ident = base_tok.slice(self.src) });
+                while (self.match(.dot)) {
+                    const fld = try self.expectIdentOrKeyword();
+                    callee = try self.allocExpr(callee.span, .{ .field_access = .{ .obj = callee, .field = fld } });
+                }
+                const args = if (self.cur.tag == .l_paren) try self.parseArgList() else &[_]ast.ArrayElem{};
+                return self.allocExpr(spanOf(tok), .{ .new_expr = .{ .callee = callee, .args = args } });
             },
             .tilde => {
                 _ = self.advance();
@@ -1247,5 +1318,5 @@ fn binaryOpInfo(tag: Tag) ?BinInfo {
 }
 
 fn isKeywordTag(tag: Tag) bool {
-    return @intFromEnum(tag) >= @intFromEnum(Tag.kw_fn) and @intFromEnum(tag) <= @intFromEnum(Tag.kw_await);
+    return @intFromEnum(tag) >= @intFromEnum(Tag.kw_fn) and @intFromEnum(tag) <= @intFromEnum(Tag.kw_delete);
 }

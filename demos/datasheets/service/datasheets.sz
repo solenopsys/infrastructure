@@ -1,39 +1,37 @@
 // Detonation zRun service for Datasheet Search & BuddyBlocks Catalog.
 // Compiled to ZRUNBC01 bytecode via transplit + zrun-compile; zero OS code.
+// Host bindings: __host(payload: string) string, print(payload: string) void
 
-interface HostInput {
-  phase: string;
-  method?: string;
-  args?: any[];
-  state?: any;
-  result?: any;
+type HostInput {
+  phase: string
+  method: string?
+  args: any[]?
+  state: any?
+  result: any?
 }
 
-declare function __host(payload: string): string;
-declare function print(payload: string): void;
-
-function emit(obj: any): void {
+fn emit(obj: any) void {
   print(JSON.stringify(obj));
 }
 
-function normKey(raw: string): string {
-  return String(raw || "").trim().toUpperCase();
+fn normKey(raw: string) string {
+  return String(raw or "").trim().toUpperCase();
 }
 
-function handle(): void {
+fn handle() void {
   const input: HostInput = JSON.parse(__host(""));
 
-  if (input.phase === "result") {
+  if (input.phase == "result") {
     emit({ reply: input.result });
     return;
   }
 
-  const method = input.method || "";
-  const args = input.args || [];
+  const method = input.method or "";
+  const args = input.args or [];
 
-  if (method === "put") {
+  if (method == "put") {
     const rec = args[0];
-    if (!rec || !rec.mpn) {
+    if (not rec or not rec.mpn) {
       emit({ error: "invalid_record" });
       return;
     }
@@ -46,11 +44,11 @@ function handle(): void {
         operationId: "put:" + key,
         value: {
           mpn: rec.mpn,
-          manufacturer: rec.manufacturer || "",
-          category: rec.category || "",
-          description: rec.description || "",
-          pdf_sha256: rec.pdf_sha256 || "",
-          pdf_size: rec.pdf_size || 0,
+          manufacturer: rec.manufacturer or "",
+          category: rec.category or "",
+          description: rec.description or "",
+          pdf_sha256: rec.pdf_sha256 or "",
+          pdf_size: rec.pdf_size or 0,
         },
       },
       state: { method: "put" },
@@ -58,10 +56,10 @@ function handle(): void {
     return;
   }
 
-  if (method === "putManifest") {
-    const sha = String(args[0] || "").trim().toLowerCase();
+  if (method == "putManifest") {
+    const sha = String(args[0] or "").trim().toLowerCase();
     const manifest = args[1];
-    if (!sha || !manifest || manifest.schema !== "datasheet/v1" || !manifest.meta || manifest.meta.length !== 64) {
+    if (not sha or not manifest or manifest.schema != "datasheet/v1" or not manifest.meta or manifest.meta.length != 64) {
       emit({ error: "invalid_manifest" });
       return;
     }
@@ -78,9 +76,9 @@ function handle(): void {
     return;
   }
 
-  if (method === "get") {
+  if (method == "get") {
     const key = normKey(args[0]);
-    if (!key) {
+    if (not key) {
       emit({ error: "missing_key" });
       return;
     }
@@ -91,9 +89,9 @@ function handle(): void {
     return;
   }
 
-  if (method === "manifest") {
-    const sha = String(args[0] || "").trim().toLowerCase();
-    if (!sha) {
+  if (method == "manifest") {
+    const sha = String(args[0] or "").trim().toLowerCase();
+    if (not sha) {
       emit({ error: "missing_sha" });
       return;
     }
@@ -104,13 +102,13 @@ function handle(): void {
     return;
   }
 
-  if (method === "search") {
-    const q = String(args[0] || "").trim();
-    const limit = Number(args[1] || 25);
-    const offset = Number(args[2] || 0);
-    const mode = String(args[3] || "prefix");
+  if (method == "search") {
+    const q = String(args[0] or "").trim();
+    const limit = Number(args[1] or 25);
+    const offset = Number(args[2] or 0);
+    const mode = String(args[3] or "prefix");
 
-    if (mode === "description" && q.length > 0) {
+    if (mode == "description" and q.length > 0) {
       emit({
         query: {
           entity: "parts",
@@ -124,7 +122,7 @@ function handle(): void {
       return;
     }
 
-    if (mode === "manufacturer" && q.length > 0) {
+    if (mode == "manufacturer" and q.length > 0) {
       emit({
         query: {
           entity: "parts",

@@ -1,19 +1,23 @@
-import { ordered, merge, match, page } from "../../../../services/orm";
-import type { Definition } from "../../../../services/nrpc";
-export const service: Definition = {
+import { ordered, merge, matches, page } from "../../../../services/orm"
+import { Definition } from "../../../../services/nrpc"
+
+pub const service: Definition = {
 	migrations: [
-		(tables) => {
-			tables.orders = [];
+		fn(tables) {
+			tables.orders = []
 		},
-		(tables) => {
-			for (const row of tables.orders)
-				if (row.quantity == null) row.quantity = 1;
+		fn(tables) {
+			for (row in tables.orders) {
+				if (row.quantity == null or row.quantity == undefined) {
+					row.quantity = 1
+				}
+			}
 		},
 	],
-	run: (tx, m, a) => {
-		const p = a[0] || {},
-			id = a[0],
-			t = "orders";
+	run: fn(tx, m, a) {
+		const p = a[0] orelse {}
+		const id = a[0]
+		const t = "orders"
 		const statuses = [
 			"draft",
 			"queued",
@@ -22,52 +26,57 @@ export const service: Definition = {
 			"completed",
 			"cancelled",
 			"blocked",
-		];
-		if (m === "createOrder") {
+		]
+		if (m == "createOrder") {
 			if (
-				!p.modelName ||
-				!p.productionMethod ||
-				(p.status && !statuses.some((s) => s === p.status))
-			)
-				throw "invalid_arguments";
-			return tx.insert(t, merge({ quantity: 1, status: "draft" }, p)).id;
+				not p.modelName or
+				not p.productionMethod or
+				(p.status and not statuses.some(fn(s) => s == p.status))
+			) {
+				throw "invalid_arguments"
+			}
+			return tx.insert(t, merge({ quantity: 1, status: "draft" }, p)).id
 		}
-		if (m === "getOrder") return tx.find(t, id);
-		if (m === "patchOrder" || m === "updateStatus") {
-			const patch = m === "patchOrder" ? a[1] : { status: a[1] };
+		if (m == "getOrder") {
+			return tx.find(t, id)
+		}
+		if (m == "patchOrder" or m == "updateStatus") {
+			const patch = if (m == "patchOrder") a[1] else { status: a[1] }
 			if (
-				patch.status !== undefined &&
-				!statuses.some((s) => s === patch.status)
-			)
-				throw "invalid_arguments";
-			const updated = tx.patch(t, id, patch);
-			return m === "patchOrder" ? updated : null;
+				patch.status != undefined and
+				not statuses.some(fn(s) => s == patch.status)
+			) {
+				throw "invalid_arguments"
+			}
+			const updated = tx.patch(t, id, patch)
+			return if (m == "patchOrder") updated else null
 		}
-		if (m === "inspectOrders")
-			return { totalCount: tx.rows(t).filter((r) => match(r, p)).length };
-		if (m === "listOrders") {
-			const group = p.statusGroup;
-			const inGroup = (s: string) =>
-				p.status ||
-				!group ||
-				group === "all" ||
-				group === s ||
-				(group === "queued" && s === "draft") ||
-				(group === "blocked" && (s === "paused" || s === "cancelled"));
+		if (m == "inspectOrders") {
+			return { totalCount: tx.rows(t).filter(fn(r) => matches(r, p)).length }
+		}
+		if (m == "listOrders") {
+			const group = p.statusGroup
+			const inGroup = fn(s: string) =>
+				p.status or
+				not group or
+				group == "all" or
+				group == s or
+				(group == "queued" and s == "draft") or
+				(group == "blocked" and (s == "paused" or s == "cancelled"))
 			const rows = tx
 				.rows(t)
 				.filter(
-					(r) =>
-						inGroup(r.status) &&
-						match(r, {
+					fn(r) =>
+						inGroup(r.status) and
+						matches(r, {
 							requestId: p.requestId,
 							status: p.status,
 							productionMethod: p.productionMethod,
-						}) &&
-						match(r, p.filter || {}),
-				);
-			return page(ordered(rows, "updatedAt", true), p);
+						}) and
+						matches(r, p.filter orelse {}),
+				)
+			return page(ordered(rows, "updatedAt", true), p)
 		}
-		throw "unknown_method";
+		throw "unknown_method"
 	},
-};
+}

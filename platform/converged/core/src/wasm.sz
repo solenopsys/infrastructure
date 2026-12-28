@@ -1,0 +1,194 @@
+/// One WASM instance shared by state, CSS, and ordered-stream framing.
+const encoder = new TextEncoder()
+const decoder = new TextDecoder("utf-8", { fatal: true })
+var core: any = undefined
+var initializing: any = undefined
+const callbacks = new Map()
+var callbackError: any = undefined
+var writes = 0
+
+pub async fn initCore(source: any = undefined) {
+    if (core) {
+        return
+    }
+    if (initializing) {
+        return initializing
+    }
+    const start = async fn() {
+        const input = await (source orelse fetch("/converged-core.wasm"))
+        const is_resp = input and typeof input.arrayBuffer == "function"
+        if (is_resp and not input.ok) {
+            throw new Error(`Cannot load Converged WASM: HTTP ${input.status}`)
+        }
+        const bytes = if (is_resp) await input.arrayBuffer() else input
+        var instance: any = null
+        const result = await WebAssembly.instantiate(bytes, {
+            host: {
+                notify: fn(id: u32, ptr: u32, len: u32) {
+                    try {
+                        const text = decoder.decode(new Uint8Array(instance.exports.memory.buffer, ptr, len))
+                        const cb = callbacks.get(id)
+                        if (cb) {
+                            cb(JSON.parse(text))
+                        }
+                    } catch |err| {
+                        if (callbackError == undefined) {
+                            callbackError = err
+                        }
+                    }
+                },
+            },
+        })
+        instance = result.instance
+        core = instance.exports
+    }
+    initializing = start()
+    try {
+        await initializing
+    } catch |err| {
+        initializing = undefined
+        throw err
+    }
+}
+
+fn getExports() any {
+    if (not core) {
+        throw new Error("Converged WASM is not initialized; await initCore() before creating a surface")
+    }
+    return core
+}
+
+fn withBytes(bytes: any, f: any) any {
+    const c = getExports()
+    const allocation = Math.max(1, bytes.length)
+    const p = c.alloc(allocation)
+    if (not p) {
+        throw new Error("Converged WASM allocation failed")
+    }
+    try {
+        new Uint8Array(c.memory.buffer, p, bytes.length).set(bytes)
+        return f(p, bytes.length)
+    } finally {
+        c.dealloc(p, allocation)
+    }
+}
+
+fn encodeJson(value: any) any {
+    const text = JSON.stringify(if (value == undefined) null else value)
+    if (text == undefined) {
+        throw new TypeError("Converged values must be JSON serializable")
+    }
+    return encoder.encode(text)
+}
+
+pub fn assertSerializable(value: any) {
+    encodeJson(value)
+}
+
+pub fn createNode(value: any, store: bool, callback: any) u32 {
+    const id = withBytes(encodeJson(value), fn(p, n) => getExports().node_create(if (store) 1 else 0, p, n))
+    if (not id) {
+        throw new Error("Converged node allocation failed")
+    }
+    callbacks.set(id, callback)
+    return id
+}
+
+pub fn deleteNode(id: u32) {
+    callbacks.delete(id)
+    getExports().node_delete(id)
+}
+
+pub fn readNode(id: u32) any {
+    const c = getExports()
+    const ptr = c.node_ptr(id)
+    const len = c.node_len(id)
+    if (not ptr or not len) {
+        throw new Error("Invalid Converged node")
+    }
+    return JSON.parse(decoder.decode(new Uint8Array(c.memory.buffer, ptr, len)))
+}
+
+pub fn linkNodes(source: u32, target: u32) {
+    if (not getExports().node_link(source, target)) {
+        throw new Error("Cannot connect Converged nodes")
+    }
+}
+
+pub fn writeNode(id: u32, value: any) {
+    writes += 1
+    try {
+        withBytes(encodeJson(value), fn(p, n) {
+            if (not getExports().node_write(id, p, n)) {
+                throw new Error("Converged propagation failed")
+            }
+        })
+    } finally {
+        writes -= 1
+    }
+    if (writes == 0 and callbackError != undefined) {
+        const err = callbackError
+        callbackError = undefined
+        throw err
+    }
+}
+
+pub fn generateCSS(classes: string) string {
+    return withBytes(encoder.encode(classes), fn(p, n) {
+        const c = getExports()
+        if (not c.css_generate(p, n)) {
+            throw new Error("Invalid Converged CSS class or variant")
+        }
+        return decoder.decode(new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len()))
+    })
+}
+
+pub fn encodeFrame(envelope: any, payload: any) any {
+    return withBytes(envelope, fn(e, en) => withBytes(payload, fn(p, n) {
+        const c = getExports()
+        if (not c.frame_encode(e, en, p, n)) {
+            throw new RangeError("Frame exceeds transport limits")
+        }
+        return new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len()).slice()
+    }))
+}
+
+pub fn frameSize(bytes: any) i32 {
+    return withBytes(bytes, fn(p, n) => getExports().frame_size(p, n))
+}
+
+pub type Envelope {
+    kind: string
+    request_id: string?
+    to: any?
+    from: any?
+    method: string?
+    scope: string?
+    user: string?
+    auth: string?
+    codec: string?
+    seq: u32?
+    fin: bool?
+    deadline_ms: u64?
+    error_code: string?
+}
+
+pub fn encodeEnvelope(value: Envelope) any {
+    return withBytes(encodeJson(value), fn(p, n) {
+        const c = getExports()
+        if (not c.envelope_encode(p, n)) {
+            throw new Error("Invalid NRPC envelope")
+        }
+        return new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len()).slice()
+    })
+}
+
+pub fn decodeEnvelope(bytes: any) Envelope {
+    return withBytes(bytes, fn(p, n) {
+        const c = getExports()
+        if (not c.envelope_decode(p, n)) {
+            throw new Error("Invalid NRPC envelope")
+        }
+        return JSON.parse(decoder.decode(new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len())))
+    })
+}

@@ -1,0 +1,9 @@
+pub const package = {
+    name: "ptah-block-ipc",
+    version: "0.1.0",
+    paths: ["build.sz", "block_ipc.nz"],
+}
+
+pub fn build(b) {
+    b.module("ptah-block-ipc", { root: "block_ipc.nz" })
+}

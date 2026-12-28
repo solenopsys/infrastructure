@@ -5,21 +5,17 @@ var serial_lock: u32 = 0;
 
 pub const core_count: u8 = 1;
 
+extern fn rev_out8(port: u16, value: u8) callconv(.c) void;
+extern fn rev_in8(port: u16) callconv(.c) u8;
+extern fn rev_code_selector() callconv(.c) u16;
+extern fn rev_lidt(ptr: *const anyopaque) callconv(.c) void;
+
 fn out8(port: u16, value: u8) void {
-    asm volatile ("outb %al, %dx"
-        :
-        : [port] "{dx}" (port),
-          [value] "{al}" (value),
-    );
+    rev_out8(port, value);
 }
 
 fn in8(port: u16) u8 {
-    var value: u8 = undefined;
-    asm volatile ("inb %dx, %al"
-        : [value] "={al}" (value),
-        : [port] "{dx}" (port),
-    );
-    return value;
+    return rev_in8(port);
 }
 
 fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
@@ -175,9 +171,7 @@ pub fn maskInterrupts() void {
 pub fn unmaskInterrupts() void {}
 
 fn codeSelector() u16 {
-    return asm volatile ("mov %cs, %[selector]"
-        : [selector] "=r" (-> u16),
-    );
+    return rev_code_selector();
 }
 
 pub fn enableVirtualTimer() void {
@@ -195,10 +189,7 @@ pub fn enableVirtualTimer() void {
     const std = @import("std");
     std.mem.writeInt(u16, idtr_bytes[0..2], @sizeOf(@TypeOf(idt)) - 1, .little);
     std.mem.writeInt(u64, idtr_bytes[2..10], @intFromPtr(&idt), .little);
-    asm volatile ("lidt (%[ptr])"
-        :
-        : [ptr] "r" (&idtr_bytes),
-        : .{ .memory = true });
+    rev_lidt(&idtr_bytes);
 
     // Enable Local APIC and configure one-shot timer on vector 0x40 (divide by 16).
     lapicWrite(lapic_svr_offset, 0x100 | @as(u32, lapic_spurious_vector));

@@ -1,0 +1,30 @@
+/// A surface declares components and projections independently of a renderer.
+pub type Surface {
+    id: string
+    title: string
+    components: any
+    projections: any
+}
+
+pub fn defineSurface(surface: Surface) Surface {
+    return surface
+}
+
+pub fn createRegistry() any {
+    const surfaces = new Map()
+    return {
+        register: fn(surface: Surface) {
+            if (surfaces.has(surface.id)) {
+                throw new Error(`Surface already registered: ${surface.id}`)
+            }
+            surfaces.set(surface.id, surface)
+            return fn() {
+                if (surfaces.get(surface.id) == surface) {
+                    surfaces.delete(surface.id)
+                }
+            }
+        },
+        get: fn(id: string) => surfaces.get(id),
+        list: fn() => Array.from(surfaces.values()),
+    }
+}

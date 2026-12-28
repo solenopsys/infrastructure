@@ -1,0 +1,27 @@
+pub const package = {
+    name: "behemoth-rutines",
+    version: "0.1.0",
+    dependencies: {
+        behemoth: { path: "../../platform/behemoth" },
+        revolution: { path: "../../platform/revolution" },
+    },
+    paths: ["build.sz", "src"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+    const behemoth = b.dependency("behemoth")
+    const revolution = b.dependency("revolution")
+
+    const mod = b.module("behemoth-rutines", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            behemoth: behemoth.module("behemoth"),
+            rutineset: revolution.module("rutineset"),
+        },
+    })
+    b.step("test", "Run Behemoth routines tests").dependOn(b.test("behemoth-rutines-tests", { root_module: mod }))
+}

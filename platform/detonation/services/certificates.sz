@@ -1,0 +1,156 @@
+// Gate adaptation of integration/bl/certificates. Each zRun invocation yields
+// one operation. Only opaque key handles cross the service boundary.
+const r = JSON.parse(__host(""))
+const s = r.state orelse {}
+const result = r.result orelse {}
+
+fn call(service: string, method: string, payload: any) any {
+    s.step = method
+    return { service: service, method: method, payload: payload, state: s }
+}
+
+fn fail(reason: string) any {
+    if (s.challenge) {
+        s.failure = reason
+        return removeChallenge()
+    }
+    return { error: reason }
+}
+
+fn removeChallenge() any {
+    const challenge = s.challenge
+    s.challenge = null
+    return call("gate", "challenge.remove", { token: challenge.token })
+}
+
+fn nextAuthorization() any {
+    if (s.index >= s.order.authorizations.length) {
+        return call("certificates", "key.generateAndCreateCsr", { name: s.name, domains: s.domains })
+    }
+    const auth = s.order.authorizations[s.index]
+    if (auth.status == "valid") {
+        s.index += 1
+        return nextAuthorization()
+    }
+    for (challenge in auth.challenges) {
+        if (challenge.type == "http-01") {
+            s.challenge = challenge
+            s.polls = 0
+            return call("gate", "challenge.publish", challenge)
+        }
+    }
+    return fail("missing_http01")
+}
+
+fn poll(method: string, url: string) any {
+    if (s.polls >= 90) {
+        return fail("timeout")
+    }
+    s.polls += 1
+    const action = call("acme", method, { url: url, keyId: s.keyId })
+    action.delay = 2000
+    return action
+}
+
+fn issueCertificate() any {
+    if (r.error) {
+        return fail(r.error)
+    }
+    if (not s.step) {
+        if (not r.domains or not r.domains.length or not r.email or not r.email.trim()) {
+            return fail("invalid_request")
+        }
+        if (r.challenge and r.challenge != "http-01") {
+            return fail("unsupported_challenge")
+        }
+        s.domains = []
+        for (raw in r.domains) {
+            var domain = raw.trim().toLowerCase()
+            if (domain.slice(-1) == ".") {
+                domain = domain.slice(0, -1)
+            }
+            if (not domain or domain.indexOf("/") >= 0 or domain.indexOf(":") >= 0 or domain.indexOf("*") >= 0) {
+                return fail("invalid_domain")
+            }
+            var duplicate = false
+            for (existing in s.domains) {
+                if (existing == domain) {
+                    duplicate = true
+                }
+            }
+            if (not duplicate) {
+                s.domains.push(domain)
+            }
+        }
+        s.name = r.certificateName orelse s.domains[0]
+        s.email = r.email.trim()
+        s.keyId = r.accountKeyId orelse "gate-default"
+        s.directory = r.directoryUrl orelse "https://acme-v02.api.letsencrypt.org/directory"
+        return call("acme", "directory", { url: s.directory })
+    }
+    if (s.step == "directory") {
+        s.newOrder = result.newOrder
+        return call("acme", "account.ensure", { directoryUrl: s.directory, email: s.email, keyId: s.keyId })
+    }
+    if (s.step == "account.ensure") {
+        s.keyId = result.keyId
+        return call("acme", "order.create", { directoryUrl: s.directory, newOrderUrl: s.newOrder, domains: s.domains, keyId: s.keyId })
+    }
+    if (s.step == "order.create") {
+        s.order = result
+        s.index = 0
+        return nextAuthorization()
+    }
+    if (s.step == "challenge.publish") {
+        return call("acme", "challenge.respond", { url: s.challenge.url, keyId: s.keyId })
+    }
+    if (s.step == "challenge.respond" or s.step == "authorization.poll") {
+        if (result.status == "invalid" or result.status == "deactivated" or result.status == "revoked") {
+            return fail("authorization_failed")
+        }
+        if (s.step == "authorization.poll" and result.status == "valid") {
+            return removeChallenge()
+        }
+        return poll("authorization.poll", s.order.authorizations[s.index].url)
+    }
+    if (s.step == "challenge.remove") {
+        if (s.failure) {
+            return fail(s.failure)
+        }
+        s.index += 1
+        return nextAuthorization()
+    }
+    if (s.step == "key.generateAndCreateCsr") {
+        if (not result.keyHandle or not result.csr) {
+            return fail("invalid_csr")
+        }
+        s.keyHandle = result.keyHandle
+        s.polls = 0
+        return call("acme", "order.finalize", { url: s.order.finalizeUrl, keyId: s.keyId, csr: result.csr })
+    }
+    if (s.step == "order.finalize" or s.step == "order.poll") {
+        if (result.status == "invalid" or result.status == "revoked" or result.status == "deactivated") {
+            return fail("order_failed")
+        }
+        if (result.status != "valid") {
+            return poll("order.poll", s.order.url)
+        }
+        const url = result.certificateUrl orelse result.certificate orelse result.url
+        if (not url) {
+            return fail("missing_certificate_url")
+        }
+        return call("acme", "certificate.download", { url: url, keyId: s.keyId })
+    }
+    if (s.step == "certificate.download") {
+        if (not result.certificate) {
+            return fail("missing_certificate")
+        }
+        return call("certificates", "install", { name: s.name, domains: s.domains, certificate: result.certificate, keyHandle: s.keyHandle })
+    }
+    if (s.step == "install" and result.installed == true) {
+        return { reply: { status: "issued", domains: s.domains, certificateName: s.name } }
+    }
+    return fail("installation_failed")
+}
+
+JSON.stringify(issueCertificate())

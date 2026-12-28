@@ -1,23 +1,32 @@
 // The trusted route supplies the only allowed trunk and tenant.
-declare function __host(name: string): string;
-type Call = {
-  kind: "incoming" | "browser" | "dictation" | "transfer";
-  scope: string;
-  id: number;
-  caller: string;
-  dialed: string;
-  ai: boolean;
-  trunk: boolean;
-};
-type Decision = "ai" | "human" | "reject" | "ignore";
+// Host binding: __host(name: string) string
 
-function decide(call: Call): Decision {
-  if (call.kind === "transfer") {
-    if (call.trunk) return "human";
+type Call {
+  kind: string
+  scope: string
+  id: f64
+  caller: string
+  dialed: string
+  ai: bool
+  trunk: bool
+}
+
+type Decision = string
+
+fn decide(call: Call) Decision {
+  if (call.kind == "transfer") {
+    if (call.trunk) {
+      return "human";
+    }
     return "ignore";
   }
-  if (call.ai) return "ai";
-  if (call.trunk) return "human";
+  if (call.ai) {
+    return "ai";
+  }
+  if (call.trunk) {
+    return "human";
+  }
   return "reject";
 }
+
 decide(JSON.parse(__host("")));

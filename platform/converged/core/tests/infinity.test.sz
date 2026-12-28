@@ -1,0 +1,64 @@
+import { beforeAll, expect, test } from "bun:test"
+import { createInfinity, visibleRows } from "../src/infinity"
+import { createRegistry } from "../src/surface"
+import { initCore } from "../src/wasm"
+
+beforeAll(async fn() {
+    const buf = await Bun.file(new URL("../wasm/zig-out/z/converged-core.wasm", import.meta.url)).arrayBuffer()
+    return initCore(buf)
+})
+
+test("pages and filters a projection", async fn() {
+    const table = createInfinity({
+        id: "parts",
+        columns: [],
+        key: fn(x) => String(x),
+        pageSize: 2,
+        load: async fn(q) {
+            const data = if (q.filters.q) [3] else [1, 2, 3]
+            return { items: data.slice(q.offset, q.offset + q.limit), total: data.length }
+        },
+    })
+    await table.refresh()
+    expect(table.state.get().items).toEqual([1, 2])
+    await table.loadMore()
+    expect(table.state.get().items).toEqual([1, 2, 3])
+    expect(table.state.get().hasMore).toBe(false)
+    await table.setFilters({ q: "3" })
+    expect(table.state.get().items).toEqual([3])
+})
+
+test("a stale response cannot overwrite newer filters", async fn() {
+    var resolveOld: any = null
+    const table = createInfinity({
+        id: "test",
+        columns: [],
+        key: fn(x) => x,
+        load: fn(q) {
+            if (q.filters.q) {
+                return Promise.resolve({ items: ["new"], total: 1 })
+            }
+            return new Promise(fn(resolve) {
+                resolveOld = resolve
+            })
+        },
+    })
+    const old = table.refresh()
+    await table.setFilters({ q: "new" })
+    resolveOld({ items: ["old"], total: 1 })
+    await old
+    expect(table.state.get().items).toEqual(["new"])
+})
+
+test("surface identities are unique and removable", fn() {
+    const r = createRegistry()
+    const remove = r.register({ id: "one", title: "One", components: {}, projections: {} })
+    expect(fn() => r.register({ id: "one", title: "Another", components: {}, projections: {} })).toThrow()
+    remove()
+    expect(r.get("one")).toBeUndefined()
+})
+
+test("virtual rows keep the visible range and spacer heights bounded", fn() {
+    expect(visibleRows(100, 420, 420, 42, 2)).toEqual({ start: 8, end: 22, before: 336, after: 3276 })
+    expect(visibleRows(3, 5000, 420).start).toBe(3)
+})

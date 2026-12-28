@@ -1,0 +1,46 @@
+pub type Call {
+    service: string
+    method: string
+    args: any[]
+    auth: string?
+    deadlineMs: u64?
+}
+
+pub fn invoke(
+    send: any,
+    service: string,
+    method: string,
+    args: any[],
+    auth: string,
+    operationId: string? = null,
+) any {
+    const params = if (operationId) args.concat([{ $nrpc: { operationId: operationId } }]) else args
+    return send({ service: service, method: method, args: params, auth: auth })
+}
+
+pub fn organic(call: Call) any {
+    return JSON.parse(
+        __host(
+            JSON.stringify({
+                op: "plugin.call",
+                plugin: "nrpc",
+                method: "call",
+                payload: call,
+            }),
+        ),
+    )
+}
+
+/// Organic sends the group sequentially over one QUIC connection.
+pub fn organicBatch(requests: Call[]) any {
+    return JSON.parse(
+        __host(
+            JSON.stringify({
+                op: "plugin.call",
+                plugin: "nrpc",
+                method: "callBatch",
+                payload: { requests: requests },
+            }),
+        ),
+    )
+}

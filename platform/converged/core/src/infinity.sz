@@ -1,0 +1,105 @@
+import { createStore } from "./state"
+
+pub type Page {
+    items: any[]
+    total: u32
+}
+
+pub type Query {
+    offset: u32
+    limit: u32
+    filters: any
+    sort: any?
+}
+
+/// Visible fixed-height rows plus a small overscan, independent of the renderer.
+pub fn visibleRows(count: f64, scrollTop: f64, height: f64, rowHeight: f64 = 42, overscan: f64 = 5) any {
+    const raw_start = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
+    const raw_end = Math.min(count, Math.ceil((scrollTop + height) / rowHeight) + overscan)
+    const start = Math.min(raw_start, count)
+    const end = Math.max(start, raw_end)
+    return {
+        start: start,
+        end: end,
+        before: start * rowHeight,
+        after: (count - end) * rowHeight,
+    }
+}
+
+/// An Infinity projection owns paging and query state; rendering is a host concern.
+pub fn createInfinity(definition: any) any {
+    const state = createStore({
+        items: [],
+        total: 0,
+        loading: false,
+        error: null,
+        initialized: false,
+        hasMore: true,
+        filters: {},
+        scrollTop: 0,
+    })
+    var generation = 0
+
+    const load = async fn(append: bool) {
+        const before = state.get()
+        if (append and (before.loading or not before.hasMore)) {
+            return
+        }
+        generation += 1
+        const current = generation
+        const offset = if (append) before.items.length else 0
+        state.set({ ...before, loading: true, error: null })
+        try {
+            const page = await definition.load({
+                offset: offset,
+                limit: definition.pageSize orelse 30,
+                filters: before.filters,
+                sort: before.sort,
+            })
+            if (current != generation) {
+                return
+            }
+            const items = if (append) [...before.items, ...page.items] else page.items
+            state.set({
+                ...state.get(),
+                items: items,
+                total: page.total,
+                loading: false,
+                initialized: true,
+                hasMore: page.items.length > 0 and items.length < page.total,
+            })
+        } catch |err| {
+            if (current != generation) {
+                return
+            }
+            const msg = if (err and err.message) err.message else String(err)
+            state.set({
+                ...state.get(),
+                loading: false,
+                initialized: true,
+                error: msg,
+            })
+        }
+    }
+
+    return {
+        definition: definition,
+        state: state,
+        refresh: fn() => load(false),
+        loadMore: fn() => load(true),
+        setFilters: fn(filters: any) {
+            state.set({ ...state.get(), filters: filters, scrollTop: 0 })
+            return load(false)
+        },
+        setSort: fn(sort: any) {
+            state.set({ ...state.get(), sort: sort, scrollTop: 0 })
+            return load(false)
+        },
+        setScrollTop: fn(scrollTop: f64) {
+            state.set({ ...state.get(), scrollTop: Math.max(0, scrollTop) })
+        },
+        dispose: fn() {
+            generation += 1
+        },
+    }
+}

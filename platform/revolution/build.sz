@@ -16,6 +16,7 @@ pub fn build(b) {
 
     const abi_dep = b.dependency("abi")
     const buddy_dep = b.dependency("buddy")
+    const sql_dep = b.dependency("sql")
     const abi = b.exportModule("revolution-abi", abi_dep.module("revolution-abi"))
 
     const ipc_abi = b.module("ipc_abi", {
@@ -61,12 +62,262 @@ pub fn build(b) {
         },
     })
 
-    b.module("block-store", {
+    const block_store = b.module("block-store", {
         root: buddy_dep.path("src/revolution/sector_store.nz"),
         target: target,
         optimize: optimize,
         imports: { "revolution-abi": abi },
     })
+
+    // Bare-metal x86_64 KVM kernel & MCB1 driver blocks
+    const qemu_target = b.option("baremetal-target", "Bare-metal target triple") or "x86_64-freestanding"
+    const kernel_opt = b.option("kernel-optimize", "Bare-metal kernel optimize mode") or "ReleaseSmall"
+    const device_config_path = b.option("device-config", "Guest device discovery config") or "platforms/qemu_x86_64.nz"
+
+    const device_config = b.createModule({
+        name: "device_config",
+        root: device_config_path,
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const pci_mod = b.createModule({
+        name: "pci",
+        root: "src/pci.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const qemu_ipc = b.module("qemu_ipc_abi", {
+        root: "src/ipc_abi.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: { "revolution-abi": abi },
+    })
+    const qemu_mmu = b.createModule({
+        name: "qemu_mmu",
+        root: "src/hal/mmu.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: { "revolution-abi": abi },
+    })
+    const qemu_net = b.module("qemu_net_abi", {
+        root: "src/net_abi.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: { ipc_abi: qemu_ipc },
+    })
+    const qemu_storage = b.module("qemu_storage_abi", {
+        root: "src/storage_abi.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: { ipc_abi: qemu_ipc },
+    })
+    const qemu_rutineset = b.module("qemu_rutineset", {
+        root: "src/rutineset.nz",
+        target: qemu_target,
+        optimize: kernel_opt,
+        imports: {
+            ipc_abi: qemu_ipc,
+            "revolution-abi": abi,
+            mmu: qemu_mmu,
+        },
+    })
+    const qemu_hal = b.createModule({
+        name: "hal",
+        root: "src/hal/qemu_x86_64/hal.nz",
+        target: qemu_target,
+        optimize: kernel_opt,
+        imports: { mmu: qemu_mmu },
+    })
+    const qemu_nvme = b.createModule({
+        name: "nvme",
+        root: "programs/drivers/storage/nvme.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: {
+            "revolution-abi": abi,
+            storage_abi: qemu_storage,
+            ipc_abi: qemu_ipc,
+            pci: pci_mod,
+        },
+    })
+    const qemu_disk_client = b.createModule({
+        name: "qemu_disk_client",
+        root: "src/disk_client.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: {
+            "revolution-abi": abi,
+            ipc_abi: qemu_ipc,
+            storage_abi: qemu_storage,
+        },
+    })
+    const buddy_store = b.createModule({
+        name: "buddy-store",
+        root: buddy_dep.path("src/store.nz"),
+        target: qemu_target,
+        optimize: kernel_opt,
+    })
+    const qemu_block_store = block_store
+    const sql_abi = b.createModule({
+        name: "sql_abi",
+        root: sql_dep.path("common/abi.zig"),
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const sql_runtime = b.createModule({
+        name: "sql_runtime",
+        root: sql_dep.path("common/runtime.zig"),
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: {
+            ipc_abi: qemu_ipc,
+            sql_abi: sql_abi,
+            storage_abi: qemu_storage,
+        },
+    })
+    const sql_engine_abi = b.createModule({
+        name: "sql_engine_abi",
+        root: sql_dep.path("monolithic/abi.zig"),
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const crypto_options = b.options("crypto_options", {
+        accelerated: false,
+    })
+    const pci_probe_options = b.options("pci_probe_options", {
+        enabled: b.boolOption("pci-probe", "Enable PCI discovery probe", false),
+    })
+    const no_boot_rutines = b.createModule({
+        name: "boot_rutines",
+        root: "src/no_boot_rutines.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+
+    b.module("tcp-service", {
+        root: "programs/tcp_stack.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: {
+            net_abi: qemu_net,
+            ipc_abi: qemu_ipc,
+        },
+    })
+    b.module("http-service", {
+        root: "src/http_service.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: {
+            net_abi: qemu_net,
+            ipc_abi: qemu_ipc,
+        },
+    })
+
+    const qemu_kernel_mod = b.module("qemu_kernel", {
+        root: "src/baremetal.nz",
+        target: qemu_target,
+        optimize: kernel_opt,
+        imports: {
+            pci: pci_mod,
+            crypto_options: crypto_options,
+            pci_probe_options: pci_probe_options,
+            "revolution-abi": abi,
+            net_abi: qemu_net,
+            ipc_abi: qemu_ipc,
+            hal: qemu_hal,
+            boot_rutines: no_boot_rutines,
+            storage_abi: qemu_storage,
+            nvme: qemu_nvme,
+            "disk-client": qemu_disk_client,
+            rutineset: qemu_rutineset,
+            "buddy-store": buddy_store,
+            "block-store": qemu_block_store,
+            sql_abi: sql_abi,
+            sql_runtime: sql_runtime,
+            sql_engine_abi: sql_engine_abi,
+        },
+    })
+    const qemu_kernel = b.exportArtifact("qemu_kernel", b.kernel("microcore-qemu", {
+        root_module: qemu_kernel_mod,
+        asm_files: ["src/hal/qemu_x86_64/boot.S"],
+        linker_script: "src/hal/qemu_x86_64/linker.ld",
+    }))
+    b.step("kernel", "Build x86_64 bare-metal Microcore kernel").dependOn(qemu_kernel)
+
+    // MCB1 native driver blocks
+    const buddy_alloc = b.createModule({
+        name: "buddy_allocator",
+        root: buddy_dep.path("src/allocator.nz"),
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const buddy_fmt = b.createModule({
+        name: "buddy_format",
+        root: buddy_dep.path("src/format.nz"),
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const dma_ring = b.createModule({
+        name: "dma_ring",
+        root: "src/dma_ring.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+    })
+    const disk_boot_abi = b.createModule({
+        name: "disk_boot_abi",
+        root: "src/disk_boot_abi.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: { "revolution-abi": abi },
+    })
+
+    const mcbBaseImports = {
+        "revolution-abi": abi,
+        ipc_abi: qemu_ipc,
+        net_abi: qemu_net,
+        storage_abi: qemu_storage,
+        buddy_allocator: buddy_alloc,
+        buddy_format: buddy_fmt,
+    }
+
+    const hw_mcb = b.exportArtifact("hw_mcb", b.mcb("hw", {
+        root: "programs/hw.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: mcbBaseImports,
+        linker_script: "tools/native_block.ld",
+        pack_script: "tools/pack_mcb.py",
+    }))
+    const virtio_net_mcb = b.exportArtifact("virtio_net_mcb", b.mcb("virtio-net", {
+        root: "programs/drivers/network/virtio_net.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: Object.assign({}, mcbBaseImports, { device_config: device_config }),
+        linker_script: "tools/native_block.ld",
+        pack_script: "tools/pack_mcb.py",
+    }))
+    const virtio_blk_mcb = b.exportArtifact("virtio_blk_mcb", b.mcb("virtio-blk", {
+        root: "programs/drivers/storage/virtio_blk.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: Object.assign({}, mcbBaseImports, { dma_ring: dma_ring, device_config: device_config }),
+        linker_script: "tools/native_block.ld",
+        pack_script: "tools/pack_mcb.py",
+    }))
+    const disk_owner_mcb = b.exportArtifact("disk_boot_owner", b.mcb("disk-owner", {
+        root: "programs/disk_owner.nz",
+        target: qemu_target,
+        optimize: "ReleaseSmall",
+        imports: Object.assign({}, mcbBaseImports, { disk_boot_abi: disk_boot_abi, rutineset: qemu_rutineset }),
+        linker_script: "tools/native_block.ld",
+        pack_script: "tools/pack_mcb.py",
+    }))
+
+    const mcb_step = b.step("mcb", "Build x86_64 Revolution MCB1 driver blocks")
+    mcb_step.dependOn(hw_mcb)
+    mcb_step.dependOn(virtio_net_mcb)
+    mcb_step.dependOn(virtio_blk_mcb)
+    mcb_step.dependOn(disk_owner_mcb)
 
     // Default ZRT1 routines
     const programs = "programs/"

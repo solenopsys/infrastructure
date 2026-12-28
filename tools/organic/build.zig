@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addImport("zrun", zrun);
     exe.root_module.addImport("plugin_abi", b.createModule(.{
-        .root_source_file = b.path("../../libs/plugin-abi/src/root.zig"),
+        .root_source_file = b.path("../../libs/plugin-abi/src/root.nz"),
         .target = target,
         .optimize = optimize,
     }));

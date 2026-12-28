@@ -35,7 +35,8 @@ build_host_tool() {
     fi
 }
 runtime=${ZRUN:-"$host/zrun"}
-if [ -z "${ZRUN:-}" ]; then
+zrun_compile=${ZRUN_COMPILE:-"$host/zrun-compile"}
+if [ -z "${ZRUN:-}" ] || [ -z "${ZRUN_COMPILE:-}" ]; then
     src="$here/../zRun/src"
     if [ ! -f "$src/main.nz" ]; then
         src="$here/../../libs/zRun/src"
@@ -44,8 +45,14 @@ if [ -z "${ZRUN:-}" ]; then
         echo "Set ZRUN to the zRun executable to run build.sz outside the repository." >&2
         exit 1
     fi
-    build_host_tool "$runtime" "$src/main.nz" "$src"
+    if [ -z "${ZRUN:-}" ]; then
+        build_host_tool "$runtime" "$src/main.nz" "$src"
+    fi
+    if [ -z "${ZRUN_COMPILE:-}" ] && [ -f "$src/compile_main.nz" ]; then
+        build_host_tool "$zrun_compile" "$src/compile_main.nz" "$src"
+    fi
 fi
+export ZRUN_COMPILE="$zrun_compile"
 transplit=${ZTRANSPLIT:-"$host/transplit-z"}
 if [ -z "${ZTRANSPLIT:-}" ]; then
     tsrc="$here/../transplit/src/z"

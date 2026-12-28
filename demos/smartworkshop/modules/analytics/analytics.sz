@@ -1,1 +1,3 @@
-export { service } from "./streams.sz";
+import { service as streamsService } from "./streams.sz"
+
+pub const service = streamsService

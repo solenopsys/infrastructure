@@ -1,61 +1,64 @@
-import { ordered, page, match } from "../../../../services/orm";
-import type { Definition } from "../../../../services/nrpc";
-export const service: Definition = {
+import { ordered, page, matches } from "../../../../services/orm"
+import { Definition } from "../../../../services/nrpc"
+
+pub const service: Definition = {
 	layout: "columns",
 	migrations: [
-		(t) => {
-			t.hot = [];
-			t.cold = [];
+		fn(t) {
+			t.hot = []
+			t.cold = []
 		},
 	],
-	run: (tx, m, a) => {
-		const p = a[0],
-			hot = tx.rows("hot"),
-			cold = tx.rows("cold");
-		if (m === "writeBatch" || m === "write") {
-			const batch = m === "write" ? [p] : p;
-			for (const e of batch) {
+	run: fn(tx, m, a) {
+		const p = a[0]
+		const hot = tx.rows("hot")
+		const cold = tx.rows("cold")
+		if (m == "writeBatch" or m == "write") {
+			const batch = if (m == "write") [p] else p
+			for (e in batch) {
 				if (
-					!e.device_id ||
-					!e.param ||
-					typeof e.value !== "number" ||
-					typeof e.ts !== "number"
-				)
-					throw "invalid_arguments";
+					not e.device_id or
+					not e.param or
+					typeof e.value != "number" or
+					typeof e.ts != "number"
+				) {
+					throw "invalid_arguments"
+				}
 				hot.push({
 					ts: e.ts,
 					device_id: e.device_id,
 					param: e.param,
 					value: e.value,
-					unit: e.unit || "",
-				});
+					unit: if (e.unit) e.unit else "",
+				})
 			}
-			tx.dirty = true;
-			return m === "write" ? null : batch.length;
+			tx.dirty = true
+			return if (m == "write") null else batch.length
 		}
-		if (m === "archiveHotToCold") {
-			const count = hot.length;
-			tx.db.tables.cold = cold.concat(hot);
-			tx.db.tables.hot = [];
-			tx.dirty = count > 0;
-			return count;
+		if (m == "archiveHotToCold") {
+			const count = hot.length
+			tx.db.tables.cold = cold.concat(hot)
+			tx.db.tables.hot = []
+			tx.dirty = count > 0
+			return count
 		}
-		if (m === "listCold" || m === "listHot") {
-			const rows = (m === "listCold" ? cold : hot).filter(
-				(r) =>
-					match(r, { device_id: p.device_id, param: p.param }) &&
-					match(r, p.filter || {}) &&
-					(p.from_ts == null || r.ts >= p.from_ts) &&
-					(p.to_ts == null || r.ts <= p.to_ts),
-			);
-			return page(ordered(rows, "ts", true), p);
+		if (m == "listCold" or m == "listHot") {
+			const source = if (m == "listCold") cold else hot
+			const rows = source.filter(
+				fn(r) =>
+					matches(r, { device_id: p.device_id, param: p.param }) and
+					matches(r, p.filter orelse {}) and
+					(p.from_ts == null or p.from_ts == undefined or r.ts >= p.from_ts) and
+					(p.to_ts == null or p.to_ts == undefined or r.ts <= p.to_ts),
+			)
+			return page(ordered(rows, "ts", true), p)
 		}
-		if (m === "getStatistic") {
-			const byDevice: Record<string, number> = {},
-				byParam: Record<string, number> = {};
-			for (const row of hot.concat(cold)) {
-				byDevice[row.device_id] = (byDevice[row.device_id] || 0) + 1;
-				byParam[row.param] = (byParam[row.param] || 0) + 1;
+		if (m == "getStatistic") {
+			const byDevice: any = {}
+			const byParam: any = {}
+			for (row in hot.concat(cold)) {
+				byDevice[row.device_id] = (byDevice[row.device_id] orelse 0) + 1
+				byParam[row.param] = (byParam[row.param] orelse 0) + 1
 			}
 			return {
 				totalHot: hot.length,
@@ -64,8 +67,8 @@ export const service: Definition = {
 				byParam,
 				devices: Object.keys(byDevice).length,
 				parameters: Object.keys(byParam).length,
-			};
+			}
 		}
-		throw "unknown_method";
+		throw "unknown_method"
 	},
-};
+}

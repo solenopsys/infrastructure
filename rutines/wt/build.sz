@@ -1,0 +1,45 @@
+pub const package = {
+    name: "wt",
+    version: "0.5.0",
+    fingerprint: "0x76cf48ebda2e2845",
+    paths: ["build.sz", "LICENSE", "LICENSES", "src", "bench"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+    const external_platform = b.boolOption("external-platform", "Embedding package supplies wt-platform", false)
+
+    const platform = b.createModule({
+        name: "wt-platform",
+        root: "src/platform.nz",
+        target: target,
+        optimize: optimize,
+    })
+
+    const core = b.module("wt-core", {
+        root: "src/quic_core.nz",
+        target: target,
+        optimize: optimize,
+    })
+    if (not external_platform) {
+        core.addImport("wt-platform", platform)
+    }
+
+    const test_platform = b.module("wt-test-platform", {
+        root: "src/test_platform.nz",
+        target: target,
+        optimize: optimize,
+    })
+
+    const tests = b.test("wt-core-tests", {
+        root: "src/quic_core_test.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            "wt-platform": platform,
+            "wt-test-platform": test_platform,
+        },
+    })
+    b.step("test", "Run QUIC protocol tests").dependOn(tests)
+}

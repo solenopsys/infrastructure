@@ -1,0 +1,23 @@
+pub fn tableQuery(version: string, plan: any, rows: any[] = [], page: any = {}) any {
+    const limit = page.limit orelse 100
+    const offset = page.offset orelse 0
+    if (typeof limit != "number" or typeof offset != "number" or
+        limit < 0 or limit > 100 or
+        offset < 0 or offset > 1000000 or
+        offset % 1 != 0 or limit % 1 != 0) {
+        throw "invalid_arguments"
+    }
+    return {
+        entity: "sql",
+        key: version,
+        op: if (plan.kind == "select" or plan.kind == "count") "sqlRead" else "sqlWrite",
+        value: { plan: plan, rows: rows },
+        limit: limit,
+        offset: offset,
+    }
+}
+
+pub fn analyze(query: any) any {
+    query.prefix = "analyze"
+    return query
+}

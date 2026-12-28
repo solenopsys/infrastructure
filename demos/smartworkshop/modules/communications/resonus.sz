@@ -1,31 +1,38 @@
-import { repository } from "../../../../services/repository";
-export const service = repository(
+import { repository } from "../../../../services/repository"
+
+pub const service = repository(
 	{
 		phone_numbers:
 			"getPhoneNumber:get deletePhoneNumber:delete listPhoneNumbers:list",
 		configs:
 			"saveLlmGateConfig:id getLlmGateConfig:get listLlmGateConfigs:all deleteLlmGateConfig:delete",
 	},
-	(tx, m, a) => {
-		const table = "phone_numbers",
-			rows = tx.rows(table);
-		if (m === "getPrimaryPhoneNumber")
-			return (
-				rows.find((r) => r.primary && r.enabled) || rows.find((r) => r.enabled)
-			);
-		if (m === "savePhoneNumber" || m === "updatePhoneNumber") {
-			const data = m === "savePhoneNumber" ? a[0] : a[1];
-			if (data.primary)
-				for (const row of rows)
-					if (row.primary) tx.patch(table, row.id, { primary: false });
-			if (m === "savePhoneNumber") {
-				if (data.enabled == null) data.enabled = true;
-				return tx.insert(table, data).id;
-			}
-			tx.patch(table, a[0], data);
-			return null;
+	fn(tx, m, a) {
+		const table = "phone_numbers"
+		const rows = tx.rows(table)
+		if (m == "getPrimaryPhoneNumber") {
+			return rows.find(fn(r) => r.primary and r.enabled) or rows.find(fn(r) => r.enabled)
 		}
-		throw "unknown_method";
+		if (m == "savePhoneNumber" or m == "updatePhoneNumber") {
+			const data = if (m == "savePhoneNumber") a[0] else a[1]
+			if (data.primary) {
+				for (row in rows) {
+					if (row.primary) {
+						tx.patch(table, row.id, { primary: false })
+					}
+				}
+			}
+			if (m == "savePhoneNumber") {
+				if (data.enabled == null or data.enabled == undefined) {
+					data.enabled = true
+				}
+				return tx.insert(table, data).id
+			}
+			tx.patch(table, a[0], data)
+			return null
+		}
+		throw "unknown_method"
 	},
-);
-service.layout = "kv";
+)
+
+service.layout = "kv"

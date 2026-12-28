@@ -1,9 +1,6 @@
-#!/usr/bin/env bun
-/**
- * Native Bun/TypeScript importer for the Datasheets demo.
- * Compiles service/datasheets.sz to zRun bytecode, compresses web/dist SPA assets
- * and PDFs with LZ4 into BuddyBlocks, and publishes everything over WT/NRPC.
- */
+// Native Bun/Script Z importer for the Datasheets demo.
+// Compiles service/datasheets.sz to zRun bytecode, compresses web/dist SPA assets
+// and PDFs with LZ4 into BuddyBlocks, and publishes everything over WT/NRPC.
 import { dlopen, FFIType, ptr, CString } from "bun:ffi";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "fs";
@@ -13,7 +10,11 @@ import { basename, join, resolve } from "path";
 const ROOT = resolve(import.meta.dir, "../../..");
 const DEMO_DIR = join(ROOT, "demos/datasheets");
 const RD_DIR = join(ROOT, "rd/datasheets-tools");
-const ZRUN_COMPILE = join(ROOT, "libs/zRun/zig-out/bin/zrun-compile");
+const ZRUN_COMPILE = if (existsSync(join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")))
+  join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")
+else
+  join(ROOT, "lang/zRun/zig-out/z/zrun-compile");
+const BUN_Z_BUILD = join(ROOT, "lang/transplit/bun-z-build.mjs");
 const GATEWAY_SO = join(ROOT, "rutines/quic-transport/zig-out/lib/libdetonation_gateway.so");
 
 const LIMIT = 1 << 20;
@@ -33,41 +34,54 @@ const lz4 = dlopen("liblz4.so.1", {
   LZ4_compress_default: { args: [FFIType.ptr, FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
 });
 
-interface Profile {
-  address: string;
-  port: number;
-  packet_size?: number;
-  ca_file: string;
-  auth: string;
-  nodes?: Profile[];
+type Profile {
+  address: string
+  port: f64
+  packet_size: f64?
+  ca_file: string
+  auth: string
+  nodes: Profile[]?
 }
 
-type RpcReq = [service: string, method: string, args: unknown];
+type RpcReq = any[]
 
-function cstr(s: string): Uint8Array {
+type CompressedChunk {
+  block: Uint8Array
+  compressedLen: f64
+}
+
+fn cstr(s: string) Uint8Array {
   const b = new TextEncoder().encode(s + "\0");
   return b;
 }
 
-function sha256Hex(data: Uint8Array): string {
+fn sha256Hex(data: Uint8Array) string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-function padBuddy(data: Uint8Array): Uint8Array {
-  if (data.length === 0 || data.length > LIMIT) throw new Error(`Invalid Buddy block length: ${data.length}`);
-  let size = 4096;
-  while (size < data.length) size <<= 1;
+fn padBuddy(data: Uint8Array) Uint8Array {
+  if (data.length == 0 or data.length > LIMIT) {
+    throw new Error(`Invalid Buddy block length: ${data.length}`);
+  }
+  var size = 4096;
+  while (size < data.length) {
+    size <<= 1;
+  }
   const out = new Uint8Array(size);
   out.set(data);
   return out;
 }
 
-function compressChunk(raw: Uint8Array): { block: Uint8Array; compressedLen: number } {
-  if (raw.length === 0 || raw.length > CHUNK) throw new Error(`Invalid LZ4 chunk size: ${raw.length}`);
+fn compressChunk(raw: Uint8Array) CompressedChunk {
+  if (raw.length == 0 or raw.length > CHUNK) {
+    throw new Error(`Invalid LZ4 chunk size: ${raw.length}`);
+  }
   const bound = lz4.symbols.LZ4_compressBound(raw.length);
   const compBuf = new Uint8Array(bound);
   const n = lz4.symbols.LZ4_compress_default(ptr(raw), ptr(compBuf), raw.length, bound);
-  if (n <= 0) throw new Error("LZ4 compression failed");
+  if (n <= 0) {
+    throw new Error("LZ4 compression failed");
+  }
   const payload = new Uint8Array(8 + n);
   const dv = new DataView(payload.buffer);
   dv.setUint32(0, n, true);
@@ -76,20 +90,22 @@ function compressChunk(raw: Uint8Array): { block: Uint8Array; compressedLen: num
   return { block: padBuddy(payload), compressedLen: n };
 }
 
-function rpc(profile: Profile, requests: RpcReq[]): any[] {
-  if (requests.length < 1 || requests.length > 32) throw new Error("Invalid batch size");
+fn rpc(profile: Profile, requests: RpcReq[]) any[] {
+  if (requests.length < 1 or requests.length > 32) {
+    throw new Error("Invalid batch size");
+  }
   const callsBuf = new ArrayBuffer(requests.length * CALL_STRUCT_SIZE);
   const callsView = new DataView(callsBuf);
   const pinned: Uint8Array[] = [];
   const outputs: Uint8Array[] = [];
 
-  for (let i = 0; i < requests.length; i++) {
+  for (i in 0..requests.length) {
     const [service, method, args] = requests[i];
     const svcBuf = cstr(service);
     const methBuf = cstr(method);
-    const isRaw = args instanceof Uint8Array;
-    const bodyBuf = isRaw ? args : new TextEncoder().encode(JSON.stringify(args));
-    const outCap = method === "put_raw" || method === "put_batch" ? 4096 : 2 * LIMIT;
+    const isRaw = args != null and args.constructor == Uint8Array;
+    const bodyBuf = if (isRaw) args else new TextEncoder().encode(JSON.stringify(args));
+    const outCap = if (method == "put_raw" or method == "put_batch") 4096 else 2 * LIMIT;
     const outBuf = new Uint8Array(outCap);
     pinned.push(svcBuf, methBuf, bodyBuf);
     outputs.push(outBuf);
@@ -99,10 +115,10 @@ function rpc(profile: Profile, requests: RpcReq[]): any[] {
     callsView.setBigUint64(base + 8, BigInt(ptr(methBuf)), true);
     callsView.setBigUint64(base + 16, BigInt(ptr(bodyBuf)), true);
     callsView.setBigUint64(base + 24, BigInt(bodyBuf.length), true);
-    callsView.setUint8(base + 32, isRaw ? 1 : 0);
+    callsView.setUint8(base + 32, if (isRaw) 1 else 0);
     callsView.setBigUint64(base + 40, BigInt(ptr(outBuf)), true);
     callsView.setBigUint64(base + 48, BigInt(outCap), true);
-    callsView.setBigUint64(base + 56, 0n, true);
+    callsView.setBigUint64(base + 56, BigInt(0), true);
   }
 
   const hostBuf = cstr(profile.address);
@@ -118,14 +134,16 @@ function rpc(profile: Profile, requests: RpcReq[]): any[] {
       ptr(authBuf),
       ptr(callsU8),
       BigInt(requests.length),
-      profile.packet_size ?? 8192,
+      profile.packet_size orelse 8192,
     ),
   );
 
   // Keep pinned buffers alive across FFI call.
-  void pinned.length;
+  pinned.length;
 
-  if (status < 0) throw new Error(`QUIC batch failed (${status})`);
+  if (status < 0) {
+    throw new Error(`QUIC batch failed (${status})`);
+  }
   if (status > 0) {
     const idx = status - 1;
     const written = Number(callsView.getBigUint64(idx * CALL_STRUCT_SIZE + 56, true));
@@ -133,45 +151,49 @@ function rpc(profile: Profile, requests: RpcReq[]): any[] {
     throw new Error(`${requests[idx][0]}.${requests[idx][1]} failed: ${msg}`);
   }
 
-  return requests.map((req, i) => {
+  return requests.map(fn(req, i) {
     const written = Number(callsView.getBigUint64(i * CALL_STRUCT_SIZE + 56, true));
     const slice = outputs[i].subarray(0, written);
-    return req[1] === "get_raw" ? slice : JSON.parse(new TextDecoder().decode(slice));
+    return if (req[1] == "get_raw") slice else JSON.parse(new TextDecoder().decode(slice));
   });
 }
 
-function publishBlocks(profile: Profile, items: Array<[string, Uint8Array]>, replicas: number): void {
-  const unique = new Map<string, Uint8Array>();
-  for (const [h, b] of items) unique.set(h, b);
+fn publishBlocks(profile: Profile, items: any[], replicas: f64) void {
+  const unique = new Map();
+  for (item in items) {
+    const [h, b] = item;
+    unique.set(h, b);
+  }
   const entries = Array.from(unique.entries());
-  const local = (profile.nodes?.length ?? 1) === 1;
+  const local = (profile.nodes?.length orelse 1) == 1;
 
-  const groups: Array<Array<[string, Uint8Array]>> = [];
-  for (const entry of entries) {
+  const groups: any[] = [];
+  for (entry in entries) {
     const b = entry[1];
     const last = groups[groups.length - 1];
-    const lastBytes = last ? last.reduce((s, x) => s + x[1].length, 0) : 0;
-    if (!local || !last || last.length === 8 || lastBytes + b.length > LIMIT + 256 * 1024) {
+    const lastBytes = if (last) last.reduce(fn(s, x) => s + x[1].length, 0) else 0;
+    if (not local or not last or last.length == 8 or lastBytes + b.length > LIMIT + 256 * 1024) {
       groups.push([entry]);
     } else {
       last.push(entry);
     }
   }
 
-  for (let i = 0; i < groups.length; i += 8) {
+  var i = 0;
+  while (i < groups.length) {
     const slice = groups.slice(i, i + 8);
-    const calls: RpcReq[] = slice.map((group) => {
-      if (group.length === 1) {
+    const calls: RpcReq[] = slice.map(fn(group) {
+      if (group.length == 1) {
         const body = new Uint8Array(1 + group[0][1].length);
         body[0] = replicas;
         body.set(group[0][1], 1);
         return ["mosaic", "put_raw", body];
       }
-      const totalBytes = group.reduce((s, x) => s + x[1].length, 0);
+      const totalBytes = group.reduce(fn(s, x) => s + x[1].length, 0);
       const body = new Uint8Array(1 + group.length + totalBytes);
       body[0] = group.length;
-      let off = 1 + group.length;
-      for (let j = 0; j < group.length; j++) {
+      var off = 1 + group.length;
+      for (j in 0..group.length) {
         const len = group[j][1].length;
         body[1 + j] = Math.log2(len) - 12;
         body.set(group[j][1], off);
@@ -180,21 +202,24 @@ function publishBlocks(profile: Profile, items: Array<[string, Uint8Array]>, rep
       return ["mosaic", "put_batch", body];
     });
     rpc(profile, calls);
+    i += 8;
   }
 }
 
-function prepareBlob(raw: Uint8Array) {
+fn prepareBlob(raw: Uint8Array) any {
   const blocks: Uint8Array[] = [];
   const hashes: string[] = [];
-  let compressedSize = 0;
-  for (let off = 0; off < raw.length; off += CHUNK) {
+  var compressedSize = 0;
+  var off = 0;
+  while (off < raw.length) {
     const { block, compressedLen } = compressChunk(raw.subarray(off, Math.min(off + CHUNK, raw.length)));
     blocks.push(block);
     hashes.push(sha256Hex(block));
     compressedSize += compressedLen;
+    off += CHUNK;
   }
   return {
-    items: blocks.map((b, i): [string, Uint8Array] => [hashes[i], b]),
+    items: blocks.map(fn(b, i) => [hashes[i], b]),
     meta: {
       codec: "lz4",
       raw_size: raw.length,
@@ -205,18 +230,24 @@ function prepareBlob(raw: Uint8Array) {
   };
 }
 
-function deployService(profile: Profile, replicas: number): void {
+fn deployService(profile: Profile, replicas: f64) void {
   const td = mkdtempSync(join(tmpdir(), "datasheets-svc-"));
   try {
-    const tsSrc = join(DEMO_DIR, "service/datasheets.sz");
+    const szSrc = join(DEMO_DIR, "service/datasheets.sz");
     const jsOut = join(td, "datasheets.js");
-    const build = Bun.spawnSync(["bun", "build", "--loader", ".sz:ts", tsSrc, "--target", "browser", "--outfile", jsOut]);
-    if (build.exitCode !== 0) throw new Error(`bun build failed: ${build.stderr.toString()}`);
+    const build = Bun.spawnSync(["bun", BUN_Z_BUILD, szSrc, "--target", "browser", "--outfile", jsOut]);
+    if (build.exitCode != 0) {
+      throw new Error(`bun build failed: ${build.stderr.toString()}`);
+    }
 
     const comp = Bun.spawnSync([ZRUN_COMPILE, jsOut]);
-    if (comp.exitCode !== 0) throw new Error(`zrun-compile failed: ${comp.stderr.toString()}`);
+    if (comp.exitCode != 0) {
+      throw new Error(`zrun-compile failed: ${comp.stderr.toString()}`);
+    }
     const code = new Uint8Array(comp.stdout);
-    if (code.length > 4096) throw new Error(`zRun bytecode too large: ${code.length}`);
+    if (code.length > 4096) {
+      throw new Error(`zRun bytecode too large: ${code.length}`);
+    }
     const block = padBuddy(code);
     const digest = sha256Hex(block);
     publishBlocks(profile, [[digest, block]], replicas);
@@ -227,21 +258,24 @@ function deployService(profile: Profile, replicas: number): void {
   }
 }
 
-function uploadSpa(profile: Profile, replicas: number): void {
+fn uploadSpa(profile: Profile, replicas: f64) void {
   const dist = join(DEMO_DIR, "web/dist");
-  const fileSpecs: Array<[string[], string, string]> = [
+  const fileSpecs: any[] = [
     [["/", "/index.html"], "index.html", "text/html; charset=utf-8"],
     [["/styles.css"], "styles.css", "text/css; charset=utf-8"],
     [["/main.js"], "main.js", "application/javascript; charset=utf-8"],
     [["/converged-core.wasm"], "converged-core.wasm", "application/wasm"],
   ];
-  const files: Record<string, any> = {};
-  for (const [paths, fname, mime] of fileSpecs) {
+  const files: any = {};
+  for (spec in fileSpecs) {
+    const [paths, fname, mime] = spec;
     const raw = new Uint8Array(readFileSync(join(dist, fname)));
     const { items, meta } = prepareBlob(raw);
     publishBlocks(profile, items, replicas);
     const entry = { mime, ...meta };
-    for (const p of paths) files[p] = entry;
+    for (p in paths) {
+      files[p] = entry;
+    }
     console.log(`[import] Uploaded SPA asset '${fname}' (${raw.length} B -> ${meta.blocks.length} block(s))`);
   }
 
@@ -286,73 +320,94 @@ function uploadSpa(profile: Profile, replicas: number): void {
   console.log(`[import] Published site root block /http/site=${siteHash.slice(0, 12)}... (${siteBlock.length} B)`);
 }
 
-function readZipMember(archivePath: string, member: string): Uint8Array {
+fn readZipMember(archivePath: string, member: string) Uint8Array {
   const res = Bun.spawnSync(["unzip", "-p", archivePath, member]);
-  if (res.exitCode !== 0) throw new Error(`unzip failed for ${member}: ${res.stderr.toString()}`);
+  if (res.exitCode != 0) {
+    throw new Error(`unzip failed for ${member}: ${res.stderr.toString()}`);
+  }
   return new Uint8Array(res.stdout);
 }
 
-function main() {
+fn main() void {
   const args = process.argv.slice(2);
-  let profilePath = "";
-  let archivePath = resolve(ROOT, "../datasheets.zip");
-  let catalogPath = join(RD_DIR, "out/catalog.ndjson");
-  let maxPdfs = 10;
-  let replicas = 1;
+  var profilePath = "";
+  var archivePath = resolve(ROOT, "../datasheets.zip");
+  var catalogPath = join(RD_DIR, "out/catalog.ndjson");
+  var maxPdfs = 10;
+  var replicas = 1;
 
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--profile") profilePath = args[++i];
-    else if (args[i] === "--archive") archivePath = args[++i];
-    else if (args[i] === "--catalog") catalogPath = args[++i];
-    else if (args[i] === "--max-pdfs") maxPdfs = Number(args[++i]);
-    else if (args[i] === "--replicas") replicas = Number(args[++i]);
+  var i = 0;
+  while (i < args.length) {
+    if (args[i] == "--profile") {
+      i += 1;
+      profilePath = args[i];
+    } else if (args[i] == "--archive") {
+      i += 1;
+      archivePath = args[i];
+    } else if (args[i] == "--catalog") {
+      i += 1;
+      catalogPath = args[i];
+    } else if (args[i] == "--max-pdfs") {
+      i += 1;
+      maxPdfs = Number(args[i]);
+    } else if (args[i] == "--replicas") {
+      i += 1;
+      replicas = Number(args[i]);
+    }
+    i += 1;
   }
-  if (!profilePath) {
+  if (not profilePath) {
     console.error("Usage: bun --loader .sz:ts demos/datasheets/tools/import.sz --profile <management.json> [--max-pdfs 10] [--replicas 1]");
     process.exit(1);
   }
 
   const profile: Profile = JSON.parse(readFileSync(profilePath, "utf8"));
-  const nodeCount = profile.nodes?.length ?? 1;
+  const nodeCount = profile.nodes?.length orelse 1;
   const effectiveReplicas = Math.min(replicas, nodeCount);
 
   const t0 = performance.now();
   deployService(profile, effectiveReplicas);
   uploadSpa(profile, effectiveReplicas);
 
-  if (!existsSync(archivePath) || !existsSync(catalogPath)) {
+  if (not existsSync(archivePath) or not existsSync(catalogPath)) {
     console.log(`[import] Skipping PDF import (archive or catalog missing)`);
     return;
   }
 
   const lines = readFileSync(catalogPath, "utf8").split("\n").filter(Boolean);
-  const ingestedPdfs = new Set<string>();
-  let ingestedParts = 0;
-  let pendingBlocks: Array<[string, Uint8Array]> = [];
-  let pendingDbCalls: RpcReq[] = [];
+  const ingestedPdfs = new Set();
+  var ingestedParts = 0;
+  var pendingBlocks: any[] = [];
+  var pendingDbCalls: RpcReq[] = [];
 
-  const flush = () => {
+  const flush = fn() {
     if (pendingBlocks.length > 0) {
       publishBlocks(profile, pendingBlocks, effectiveReplicas);
       pendingBlocks = [];
     }
-    for (let i = 0; i < pendingDbCalls.length; i += 16) {
-      const replies = rpc(profile, pendingDbCalls.slice(i, i + 16));
-      for (const r of replies) {
-        if (r && r.error) throw new Error(`datasheets error: ${JSON.stringify(r)}`);
+    var idx = 0;
+    while (idx < pendingDbCalls.length) {
+      const replies = rpc(profile, pendingDbCalls.slice(idx, idx + 16));
+      for (r in replies) {
+        if (r and r.error) {
+          throw new Error(`datasheets error: ${JSON.stringify(r)}`);
+        }
       }
+      idx += 16;
     }
     pendingDbCalls = [];
   };
 
-  for (const line of lines) {
+  for (line in lines) {
     const rec = JSON.parse(line);
     const sha: string = rec.pdf_sha256;
-    if (!ingestedPdfs.has(sha)) {
-      if (maxPdfs > 0 && ingestedPdfs.size >= maxPdfs) continue;
+    if (not ingestedPdfs.has(sha)) {
+      if (maxPdfs > 0 and ingestedPdfs.size >= maxPdfs) {
+        continue;
+      }
       const pdfBytes = readZipMember(archivePath, rec.pdf_zip_member);
       const { items, meta: content } = prepareBlob(pdfBytes);
-      if (content.sha256 !== sha || pdfBytes.length !== rec.pdf_size) {
+      if (content.sha256 != sha or pdfBytes.length != rec.pdf_size) {
         throw new Error(`Catalog PDF mismatch for ${rec.mpn}`);
       }
       const metaObj = {
@@ -380,17 +435,21 @@ function main() {
       [
         {
           mpn: rec.mpn,
-          manufacturer: rec.manufacturer || "",
-          category: rec.category || "",
-          description: rec.description || "",
+          manufacturer: rec.manufacturer or "",
+          category: rec.category or "",
+          description: rec.description or "",
           pdf_sha256: sha,
-          pdf_size: rec.pdf_size || 0,
+          pdf_size: rec.pdf_size or 0,
         },
       ],
     ]);
-    ingestedParts++;
-    if (pendingDbCalls.length >= 16 || pendingBlocks.length >= 16) flush();
-    if (maxPdfs > 0 && ingestedParts >= maxPdfs * 5) break;
+    ingestedParts += 1;
+    if (pendingDbCalls.length >= 16 or pendingBlocks.length >= 16) {
+      flush();
+    }
+    if (maxPdfs > 0 and ingestedParts >= maxPdfs * 5) {
+      break;
+    }
   }
   flush();
 

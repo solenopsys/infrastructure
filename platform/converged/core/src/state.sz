@@ -1,0 +1,115 @@
+import { assertSerializable, createNode, deleteNode, linkNodes, writeNode } from "./wasm"
+
+/// State is stored in WASM; script holds a stable snapshot and executes callbacks.
+pub fn createStore(initial: any) any {
+    var value = initial
+    const listeners = new Set()
+    const reducers: any[] = []
+    var disposed = false
+
+    const check = fn() {
+        if (disposed) {
+            throw new Error("Converged store has been disposed")
+        }
+    }
+
+    const node = createNode(initial, true, fn() {
+        const snapshot = Array.from(listeners)
+        for (listener in snapshot) {
+            listener()
+        }
+    })
+
+    const api: any = {
+        node: node,
+        get: fn() {
+            check()
+            return value
+        },
+        set: fn(next: any) {
+            check()
+            if (Object.is(value, next)) {
+                return
+            }
+            assertSerializable(next)
+            value = next
+            writeNode(node, next)
+        },
+        subscribe: fn(listener: any) {
+            check()
+            listeners.add(listener)
+            return fn() {
+                listeners.delete(listener)
+            }
+        },
+        on: fn(event: any, reducer: any) {
+            check()
+            const receiver = createNode(null, false, fn(payload: any) {
+                const next = reducer(value, payload)
+                if (not Object.is(value, next)) {
+                    assertSerializable(next)
+                    value = next
+                    writeNode(node, next)
+                }
+            })
+            try {
+                linkNodes(event.node, receiver)
+            } catch |err| {
+                deleteNode(receiver)
+                throw err
+            }
+            reducers.push(receiver)
+            return api
+        },
+        dispose: fn() {
+            if (disposed) {
+                return
+            }
+            disposed = true
+            for (receiver in reducers) {
+                deleteNode(receiver)
+            }
+            listeners.clear()
+            deleteNode(node)
+        },
+    }
+    return api
+}
+
+pub fn createEvent() any {
+    const listeners = new Set()
+    var disposed = false
+    const check = fn() {
+        if (disposed) {
+            throw new Error("Converged event has been disposed")
+        }
+    }
+    const node = createNode(null, false, fn(value: any) {
+        const snapshot = Array.from(listeners)
+        for (listener in snapshot) {
+            listener(value)
+        }
+    })
+    return {
+        node: node,
+        emit: fn(value: any) {
+            check()
+            writeNode(node, value)
+        },
+        subscribe: fn(listener: any) {
+            check()
+            listeners.add(listener)
+            return fn() {
+                listeners.delete(listener)
+            }
+        },
+        dispose: fn() {
+            if (disposed) {
+                return
+            }
+            disposed = true
+            listeners.clear()
+            deleteNode(node)
+        },
+    }
+}

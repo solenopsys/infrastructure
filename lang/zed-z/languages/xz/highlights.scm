@@ -55,7 +55,6 @@
 
 ; Types
 (primitive_type) @type.builtin
-(bounded_string_type "string" @type.builtin)
 (type_identifier) @type
 
 ; JSX Tags & Attributes

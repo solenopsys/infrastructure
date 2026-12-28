@@ -1,0 +1,83 @@
+import { visibleRows } from "./infinity"
+
+/// Bind a React instance to the renderer-independent Infinity projection.
+pub fn createInfinityView(React: any) any {
+    return fn(props: any) {
+        const { controller, onSelect, selectedKey } = props
+        const state = React.useSyncExternalStore(controller.state.subscribe, controller.state.get, controller.state.get)
+        const ref = React.useRef(null)
+        const [height, setHeight] = React.useState(420)
+
+        React.useEffect(fn() {
+            const element = ref.current
+            if (not element) {
+                return
+            }
+            element.scrollTop = controller.state.get().scrollTop
+            const measure = fn() {
+                setHeight(element.clientHeight orelse 420)
+            }
+            measure()
+            const observer = new ResizeObserver(measure)
+            observer.observe(element)
+            return fn() {
+                observer.disconnect()
+            }
+        }, [controller])
+
+        React.useEffect(fn() {
+            if (ref.current and state.scrollTop == 0 and ref.current.scrollTop != 0) {
+                ref.current.scrollTop = 0
+            }
+        }, [state.scrollTop])
+
+        const visible = visibleRows(state.items.length, state.scrollTop, height)
+        const spacer = fn(key: string, pixels: f64) {
+            if (pixels <= 0) {
+                return null
+            }
+            return React.createElement("tr", { key: key, "aria-hidden": true },
+                React.createElement("td", { colSpan: controller.definition.columns.length, style: { height: pixels, padding: 0, border: 0 } })
+            )
+        }
+
+        const headerCells = controller.definition.columns.map(fn(c) => React.createElement("th", { key: c.id }, c.title))
+        const bodyRows = state.items.slice(visible.start, visible.end).map(fn(row) {
+            const key = controller.definition.key(row)
+            const cls = `${if (onSelect) "clickable" else ""} ${if (selectedKey == key) "selected" else ""}`
+            const onClick = if (onSelect) fn() => onSelect(row) else undefined
+            const cells = controller.definition.columns.map(fn(c) => React.createElement("td", { key: c.id }, c.value(row)))
+            return React.createElement("tr", { key: key, className: cls, onClick: onClick }, ...cells)
+        })
+        const emptyRow = if (not state.loading and state.items.length == 0)
+            React.createElement("tr", { key: "empty" },
+                React.createElement("td", { colSpan: controller.definition.columns.length }, state.error orelse "No results")
+            )
+        else
+            null
+
+        return React.createElement("div", {
+            className: "table-wrap infinity-view",
+            ref: ref,
+            onScroll: fn(event: any) {
+                const el = event.currentTarget
+                controller.setScrollTop(el.scrollTop)
+                if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+                    controller.loadMore()
+                }
+            },
+        },
+            React.createElement("table", null,
+                React.createElement("thead", null, React.createElement("tr", null, ...headerCells)),
+                React.createElement("tbody", null, spacer("before", visible.before), ...bodyRows, spacer("after", visible.after), emptyRow)
+            ),
+            if (state.error and state.items.length > 0) React.createElement("p", { role: "alert" }, state.error) else null,
+            if (state.hasMore and state.initialized)
+                React.createElement("button", { type: "button", disabled: state.loading, onClick: fn() => controller.loadMore() },
+                    if (state.loading) "Loading…" else "Load more"
+                )
+            else
+                null
+        )
+    }
+}

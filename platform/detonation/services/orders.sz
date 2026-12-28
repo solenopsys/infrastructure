@@ -1,0 +1,107 @@
+type Order {
+    id: string
+    status: string
+    updated_at: string?
+}
+
+type Request {
+    phase: string
+    method: string
+    args: any[]
+    result: any
+    state: string
+}
+
+const input: Request = JSON.parse(__host(""))
+
+fn valid(s: string) bool {
+    if (typeof s != "string" or s.length < 1 or s.length > 64) {
+        return false
+    }
+    for (i in 0..s.length) {
+        const n = s.charCodeAt(i)
+        const ok = n == 45 or n == 95 or (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122)
+        if (not ok) {
+            return false
+        }
+    }
+    return true
+}
+
+fn toOrder(row: any) Order {
+    return Order {
+        id: row.key,
+        status: row.value.status,
+        updated_at: row.revision,
+    }
+}
+
+fn handle(r: Request) any {
+    if (r.phase == "result") {
+        const data = r.result
+        if (r.state == "create") {
+            return { reply: { id: data.key, updated_at: data.revision } }
+        }
+        if (r.state == "get") {
+            return { reply: { order: toOrder(data) } }
+        }
+        var items: Order[] = []
+        for (i in 0..data.items.length) {
+            items.push(toOrder(data.items[i]))
+        }
+        return { reply: { items: items, total: data.total } }
+    }
+    const bad = { error: "invalid_arguments" }
+    if (r.method != "create" and r.method != "get" and r.method != "list") {
+        return { error: "unknown_method" }
+    }
+    if (r.args.length != 1) {
+        return bad
+    }
+    const a = r.args[0]
+    if (not a or typeof a != "object" or Array.isArray(a)) {
+        return bad
+    }
+    var count = Object.keys(a).length
+    if (r.method == "list") {
+        const offset = if (a.offset == undefined) 0 else a.offset
+        const limit = if (a.limit == undefined) 10 else a.limit
+        if (typeof offset != "number" or offset < 0 or offset > 1000 or offset % 1 != 0 or
+            typeof limit != "number" or limit < 0 or limit > 10 or limit % 1 != 0) {
+            return bad
+        }
+        if (a.offset != undefined) {
+            count -= 1
+        }
+        if (a.limit != undefined) {
+            count -= 1
+        }
+        var filter: any = null
+        if (a.status != undefined) {
+            if (not valid(a.status)) {
+                return bad
+            }
+            filter = { field: "status", equals: a.status }
+            count -= 1
+        }
+        if (count != 0) {
+            return bad
+        }
+        return { state: "list", query: { op: "scan", entity: "orders", offset: offset, limit: limit, filter: filter } }
+    }
+    if (not valid(a.id)) {
+        return bad
+    }
+    if (r.method == "get") {
+        if (count != 1) {
+            return bad
+        }
+        return { state: "get", query: { op: "get", entity: "orders", key: a.id } }
+    }
+    if (count != 3 or a.status != "new" or not valid(a.operationId)) {
+        return bad
+    }
+    return { state: "create", query: { op: "insert", entity: "orders", key: a.id, operationId: a.operationId, value: { status: a.status } } }
+}
+
+JSON.stringify(handle(input))

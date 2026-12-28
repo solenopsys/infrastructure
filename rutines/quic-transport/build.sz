@@ -1,0 +1,69 @@
+pub const package = {
+    name: "quic_transport",
+    version: "0.1.0",
+    fingerprint: "0xb570aa8638282c06",
+    dependencies: {
+        wt: { path: "../wt" },
+        wt_host: { path: "../../tools/wt-host", lazy: true },
+        revolution: { path: "../../platform/revolution" },
+    },
+    paths: ["build.sz", "src", "README.md"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const wt = b.dependency("wt")
+    const revolution = b.dependency("revolution")
+
+    const codec = b.module("quic-codec", {
+        root: "src/codec.nz",
+        target: target,
+        optimize: optimize,
+    })
+
+    const routine = b.module("quic-routine", {
+        root: "src/routine.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            "wt-core": wt.module("wt-core"),
+            rutineset: revolution.module("rutineset"),
+        },
+    })
+
+    const tests = b.test("quic-routine-tests", {
+        root: "src/routine_test.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            "quic-routine": routine,
+            "wt-test-platform": wt.module("wt-test-platform"),
+            rutineset: revolution.module("rutineset"),
+        },
+    })
+    b.step("test", "Run the QUIC IPC tests").dependOn(tests)
+
+    const bench_wt = b.exe("bench-wt", {
+        root: "src/bench_wt.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            "quic-routine": routine,
+            "wt-test-platform": wt.module("wt-test-platform"),
+        },
+    })
+    b.step("bench-wt", "Benchmark raw native wt QUIC throughput").dependOn(b.runArtifact(bench_wt))
+
+    const bench_wt_echo = b.exe("bench-wt-echo", {
+        root: "src/bench_wt_echo.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            "quic-routine": routine,
+            "wt-test-platform": wt.module("wt-test-platform"),
+        },
+    })
+    b.step("bench-wt-echo", "Benchmark raw native wt QUIC Echo req/s").dependOn(b.runArtifact(bench_wt_echo))
+}

@@ -1,0 +1,203 @@
+/// zRun reconstructs a bounded working set. Only changed records cross VSR.
+pub type Snapshot {
+    version: u32
+    revision: u32
+    tables: any
+    receipts: any[]
+}
+
+pub fn migrate(db: Snapshot, migrations: any[]) {
+    if (db.version > migrations.length) {
+        throw "schema_too_new"
+    }
+    while (db.version < migrations.length) {
+        migrations[db.version](db.tables)
+        db.version += 1
+    }
+}
+
+pub fn merge(row: any, patch: any) any {
+    for (key in Object.keys(patch)) {
+        if (key == "__proto__" or key == "constructor" or key == "prototype") {
+            throw "invalid_arguments"
+        }
+        if (key != "id") {
+            row[key] = patch[key]
+        }
+    }
+    return row
+}
+
+pub fn matches(row: any, where: any) bool {
+    for (key in Object.keys(where)) {
+        const x = row[key]
+        const v = where[key]
+        if (typeof v == "object" and v != null) {
+            for (op in Object.keys(v)) {
+                const y = v[op]
+                const failed = match (op) {
+                    "gt" => not (x > y),
+                    "lt" => not (x < y),
+                    "gte" => not (x >= y),
+                    "lte" => not (x <= y),
+                    "eq" => x != y,
+                    "notEq" => x == y,
+                    "in" => not y.some(fn(item) => item == x),
+                    "notIn" => y.some(fn(item) => item == x),
+                    "between" => not (x >= y[0] and x <= y[1]),
+                    "startsWith" => typeof x != "string" or not x.startsWith(y),
+                    "contains" => typeof x != "string" or x.indexOf(y) < 0,
+                    "isNull" => x != null and x != undefined,
+                    "isNotNull" => x == null or x == undefined,
+                    else => true,
+                }
+                if (failed) {
+                    return false
+                }
+            }
+        } else if (v != undefined and x != v) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn page(rows: any[], params: any) any {
+    const offset = params.offset orelse 0
+    const limit = params.limit orelse 100
+    if (offset < 0 or limit < 0 or offset % 1 != 0 or limit % 1 != 0) {
+        throw "invalid_arguments"
+    }
+    return { items: rows.slice(offset, offset + limit), totalCount: rows.length }
+}
+
+pub fn transaction(db: Snapshot, now: string, epochMs: f64) any {
+    const tx: any = {
+        dirty: false,
+        now: now,
+        epochMs: epochMs,
+        db: db,
+        rows: fn(name: string) any[] {
+            const rows = db.tables[name]
+            if (not Array.isArray(rows)) {
+                throw "missing_table"
+            }
+            return rows
+        },
+        find: fn(name: string, id: string) => tx.rows(name).find(fn(r) => r.id == id),
+        insert: fn(name: string, data: any) {
+            if (not data or typeof data != "object" or Array.isArray(data)) {
+                throw "invalid_arguments"
+            }
+            const id = data.id orelse `${name}-${db.revision + 1}-${tx.rows(name).length}`
+            if (tx.find(name, id)) {
+                throw "conflict"
+            }
+            const row = merge({ id: id, createdAt: now, updatedAt: now }, data)
+            db.tables[name] = [row].concat(tx.rows(name))
+            tx.dirty = true
+            return row
+        },
+        patch: fn(name: string, id: string, patch: any) {
+            const row = tx.find(name, id)
+            if (not row) {
+                throw "not_found"
+            }
+            tx.dirty = true
+            merge(row, patch)
+            row.updatedAt = now
+            return row
+        },
+        remove: fn(name: string, id: string) bool {
+            if (not tx.find(name, id)) {
+                return false
+            }
+            db.tables[name] = tx.rows(name).filter(fn(r) => r.id != id)
+            tx.dirty = true
+            return true
+        },
+    }
+    return tx
+}
+
+/// The zRun native array sort does not use a comparator on every build.
+pub fn ordered(rows: any[], field: string, descending: bool) any[] {
+    const result: any[] = []
+    for (row in rows) {
+        var i = result.length
+        result.push(row)
+        while (i > 0 and (if (descending) result[i - 1][field] < row[field] else result[i - 1][field] > row[field])) {
+            result[i] = result[i - 1]
+            i -= 1
+        }
+        result[i] = row
+    }
+    return result
+}
+
+/// Keep row slots stable on prepend.
+pub fn restore(records: any) Snapshot {
+    const header = records.header orelse {
+        version: 0,
+        revision: 0,
+        lengths: {},
+        count: 0,
+    }
+    const tables: any = {}
+    for (name in Object.keys(header.lengths)) {
+        const rows: any[] = []
+        var i = header.lengths[name] - 1
+        while (i >= 0) {
+            rows.push(records[`r_${name}_${i}`])
+            i -= 1
+        }
+        tables[name] = rows
+    }
+    const receipts: any[] = []
+    for (i in 0..header.count) {
+        receipts.push(records[`op_${i}`])
+    }
+    return Snapshot {
+        version: header.version,
+        revision: header.revision,
+        tables: tables,
+        receipts: receipts,
+    }
+}
+
+pub fn changes(db: Snapshot, before: any) any {
+    const lengths: any = {}
+    const live: any = {}
+    const updated: any = {
+        header: {
+            version: db.version,
+            revision: db.revision,
+            lengths: lengths,
+            count: db.receipts.length,
+        },
+    }
+    for (name in Object.keys(db.tables)) {
+        const rows = db.tables[name]
+        lengths[name] = rows.length
+        for (i in 0..rows.length) {
+            const key = `r_${name}_${i}`
+            live[key] = true
+            const row = rows[rows.length - 1 - i]
+            if (JSON.stringify(row) != before[key]) {
+                updated[key] = row
+            }
+        }
+    }
+    for (i in 0..db.receipts.length) {
+        const key = `op_${i}`
+        if (not before[key]) {
+            updated[key] = db.receipts[i]
+        }
+    }
+    for (key in Object.keys(before)) {
+        if (key.startsWith("r_") and not live[key]) {
+            updated[key] = null
+        }
+    }
+    return updated
+}

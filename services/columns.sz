@@ -1,0 +1,85 @@
+pub type ColumnSpec {
+    name: string
+    version: u32
+    fields: any
+    legacy: any?
+    clock: string?
+}
+
+/// Each action crosses the VM boundary once. A page or a scalar comes back.
+pub fn columnEntity(spec: ColumnSpec) any {
+    const key = "" ++ String(spec.version)
+    const entity = spec.name
+    const schemas: any = {}
+    schemas[entity] = spec.fields
+    return {
+        create: fn() => {
+            entity: entity,
+            key: key,
+            op: "createColumns",
+            schemas: schemas,
+            value: spec.legacy orelse {},
+        },
+        append: fn(rows: any[], now: f64, operationId: string) => {
+            entity: entity,
+            key: key,
+            op: "appendColumns",
+            value: rows,
+            operationId: operationId,
+            now: now,
+            prefix: spec.clock orelse "",
+        },
+        seal: fn(operationId: string) => {
+            entity: entity,
+            key: key,
+            op: "sealColumns",
+            operationId: operationId,
+        },
+        scan: fn(range: string, value: any, offset: f64 = 0, limit: f64 = 0) {
+            if (typeof offset != "number" or typeof limit != "number" or
+                offset < 0 or offset > 1000000 or
+                limit < 0 or limit > 100 or
+                offset % 1 != 0 or limit % 1 != 0) {
+                throw "invalid_arguments"
+            }
+            return {
+                entity: entity,
+                key: key,
+                op: "scanColumns",
+                prefix: range,
+                value: value,
+                offset: offset,
+                limit: limit,
+            }
+        },
+    }
+}
+
+pub fn conditions(filter: any, fields: any) any[] {
+    const rules: any[] = []
+    for (name in Object.keys(filter)) {
+        const kind = fields[name]
+        if (kind != "int" and kind != "text") {
+            throw "invalid_arguments"
+        }
+        const val = filter[name]
+        const obj = if (val and typeof val == "object") val else { eq: val }
+        for (op in Object.keys(obj)) {
+            const arg = obj[op]
+            if (op == "between") {
+                if (not Array.isArray(arg) or arg.length != 2) {
+                    throw "invalid_arguments"
+                }
+                rules.push([name, "gte", arg[0]])
+                rules.push([name, "lte", arg[1]])
+            } else {
+                const valid_op = op == "eq" or op == "gt" or op == "gte" or op == "lt" or op == "lte" or op == "contains" or op == "startsWith" or op == "in"
+                if (not valid_op) {
+                    throw "invalid_arguments"
+                }
+                rules.push([name, op, arg])
+            }
+        }
+    }
+    return rules
+}

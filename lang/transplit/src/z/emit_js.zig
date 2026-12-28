@@ -288,6 +288,33 @@ pub const Emitter = struct {
                 try self.emitBlock(ws.body);
                 try self.writeByte('\n');
             },
+            .throw_stmt => |e| {
+                try self.writeIndent();
+                try self.write("throw ");
+                try self.emitExpr(e);
+                try self.write(";\n");
+            },
+            .try_catch_stmt => |tc| {
+                try self.writeIndent();
+                try self.write("try ");
+                try self.emitBlock(tc.body);
+                if (tc.handler) |h| {
+                    try self.write(" catch ");
+                    if (tc.err_binding) |eb| {
+                        try self.writeByte('(');
+                        try self.write(eb);
+                        try self.write(") ");
+                    } else {
+                        try self.write("(__e) ");
+                    }
+                    try self.emitBlock(h);
+                }
+                if (tc.finalizer) |fin| {
+                    try self.write(" finally ");
+                    try self.emitBlock(fin);
+                }
+                try self.writeByte('\n');
+            },
             .return_stmt => |maybe_expr| {
                 if (maybe_expr) |e| {
                     if (e.kind == .try_expr) {
@@ -625,6 +652,8 @@ pub const Emitter = struct {
                     .not => "!",
                     .bit_not => "~",
                     .neg => "-",
+                    .typeof_op => "typeof ",
+                    .delete_op => "delete ",
                 });
                 try self.writeByte('(');
                 try self.emitExpr(u.operand);
@@ -781,6 +810,22 @@ pub const Emitter = struct {
                 try self.emitExpr(c.callee);
                 try self.writeByte('(');
                 for (c.args, 0..) |a, i| {
+                    if (i > 0) try self.write(", ");
+                    switch (a) {
+                        .expr => |e| try self.emitExpr(e),
+                        .spread => |e| {
+                            try self.write("...");
+                            try self.emitExpr(e);
+                        },
+                    }
+                }
+                try self.writeByte(')');
+            },
+            .new_expr => |ne| {
+                try self.write("new ");
+                try self.emitExpr(ne.callee);
+                try self.writeByte('(');
+                for (ne.args, 0..) |a, i| {
                     if (i > 0) try self.write(", ");
                     switch (a) {
                         .expr => |e| try self.emitExpr(e),

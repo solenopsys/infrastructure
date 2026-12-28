@@ -1,9 +1,9 @@
-import type { QueryService } from "../../../../../services/nrpc";
-import type { Row } from "../../../../../services/orm";
-import { columnEntity, conditions } from "../../../../../services/columns";
+import { columnEntity, conditions } from "../../../../../services/columns"
 
-function describe(objectType: string) {
-	if (objectType !== "logs.entry") throw "invalid_arguments";
+fn describe(objectType: string) {
+	if (objectType != "logs.entry") {
+		throw "invalid_arguments"
+	}
 	return {
 		objectType,
 		title: "Logs",
@@ -41,7 +41,7 @@ function describe(objectType: string) {
 		],
 		filterExample: { level: { gte: 2 } },
 		revision: "logs-v1",
-	};
+	}
 }
 
 const fields = {
@@ -50,7 +50,8 @@ const fields = {
 	level: "int",
 	code: "int",
 	message: "text",
-} as const;
+}
+
 const logs = columnEntity({
 	name: "columns",
 	version: 3,
@@ -63,98 +64,122 @@ const logs = columnEntity({
 			{ table: "partition", boundary: "coldCount" },
 		],
 	},
-});
+})
 
-function complete(state: Row, r: Row) {
-	if (state.method === "write") return null;
-	if (state.method === "listHot" || state.method === "listCold")
-		return { items: r.items, totalCount: r.totalCount };
-	if (state.method === "inspectLogs") return { totalCount: r.totalCount };
-	if (state.method === "getStatistic") {
-		const levels = r.groups.level;
+fn complete(state: any, r: any) {
+	if (state.method == "write") {
+		return null
+	}
+	if (state.method == "listHot" or state.method == "listCold") {
+		return { items: r.items, totalCount: r.totalCount }
+	}
+	if (state.method == "inspectLogs") {
+		return { totalCount: r.totalCount }
+	}
+	if (state.method == "getStatistic") {
+		const levels = r.groups.level
 		return {
 			totalHot: r.count - r.sealed,
 			totalCold: r.sealed,
-			errors: levels["3"] || 0,
-			warnings: levels["2"] || 0,
-			byLevel: state.title ? {} : levels,
-			bySource: state.title ? {} : r.groups.source,
-		};
+			errors: levels["3"] orelse 0,
+			warnings: levels["2"] orelse 0,
+			byLevel: if (state.title) {} else levels,
+			bySource: if (state.title) {} else r.groups.source,
+		}
 	}
-	return r;
+	return r
 }
-export const service: QueryService = {
-	handle: (input) => {
-		if (input.phase !== "request")
-			return { reply: complete(input.state, input.result) };
-		const method = input.method,
-			args = input.args;
-		const last = args.length ? args[args.length - 1] : null;
-		const meta = last && last.$nrpc ? last.$nrpc : {};
-		const operationId = meta.operationId || "";
-		if (typeof operationId !== "string" || operationId.length > 128)
-			throw "invalid_arguments";
-		const p = args.length ? args[0] : null;
-		const state = { method, title: false };
-		if (method === "migrate") return { state, query: logs.create() };
-		if (method === "describeSelection") return { reply: describe(p) };
-		if (method === "write" || method === "writeBatch") {
-			const events = method === "write" ? [p] : p;
-			if (!Array.isArray(events)) throw "invalid_arguments";
-			const rows: any[][] = [];
-			for (const e of events) {
+
+pub const service: any = {
+	handle: fn(input) {
+		if (input.phase != "request") {
+			return { reply: complete(input.state, input.result) }
+		}
+		const method = input.method
+		const args = input.args
+		const last = if (args.length > 0) args[args.length - 1] else null
+		const meta = if (last and last.$nrpc) last.$nrpc else {}
+		const operationId = if (meta.operationId) meta.operationId else ""
+		if (typeof operationId != "string" or operationId.length > 128) {
+			throw "invalid_arguments"
+		}
+		const p = if (args.length > 0) args[0] else null
+		const state = { method, title: false }
+		if (method == "migrate") {
+			return { state, query: logs.create() }
+		}
+		if (method == "describeSelection") {
+			return { reply: describe(p) }
+		}
+		if (method == "write" or method == "writeBatch") {
+			const events = if (method == "write") [p] else p
+			if (not Array.isArray(events)) {
+				throw "invalid_arguments"
+			}
+			const rows: any[] = []
+			for (e in events) {
 				if (
-					!e ||
-					typeof e.source !== "string" ||
-					typeof e.message !== "string" ||
-					typeof e.level !== "number" ||
-					typeof e.code !== "number" ||
-					(e.ts != null && typeof e.ts !== "number")
-				)
-					throw "invalid_arguments";
+					not e or
+					typeof e.source != "string" or
+					typeof e.message != "string" or
+					typeof e.level != "number" or
+					typeof e.code != "number" or
+					(e.ts != null and e.ts != undefined and typeof e.ts != "number")
+				) {
+					throw "invalid_arguments"
+				}
 				rows.push([
-					e.ts == null ? null : e.ts,
+					if (e.ts == null or e.ts == undefined) null else e.ts,
 					e.source,
 					e.level,
 					e.code,
 					e.message,
-				]);
+				])
 			}
-			return { state, query: logs.append(rows, input.epochMs, operationId) };
+			return { state, query: logs.append(rows, input.epochMs, operationId) }
 		}
-		if (method === "archiveHotToCold")
-			return { state, query: logs.seal(operationId) };
-		if (method === "getStatistic") {
-			state.title = !!(p && p.some((k: string) => k === "title"));
+		if (method == "archiveHotToCold") {
+			return { state, query: logs.seal(operationId) }
+		}
+		if (method == "getStatistic") {
+			state.title = if (p and p.some(fn(k: string) => k == "title")) true else false
 			return {
 				state,
 				query: logs.scan("", {
-					groups: state.title ? ["level"] : ["level", "source"],
+					groups: if (state.title) ["level"] else ["level", "source"],
 				}),
-			};
+			}
 		}
-		if (method === "inspectLogs")
+		if (method == "inspectLogs") {
 			return {
 				state,
-				query: logs.scan("active", { rules: conditions(p || {}, fields) }),
-			};
-		if (method === "listHot" || method === "listCold") {
-			const q = p || {};
-			const rules = conditions(q.filter || {}, fields);
-			for (const name of ["source", "level", "code"])
-				if (q[name] != null) rules.push([name, "eq", q[name]]);
-			if (q.from_ts != null) rules.push(["ts", "gte", q.from_ts]);
-			if (q.to_ts != null) rules.push(["ts", "lte", q.to_ts]);
+				query: logs.scan("active", { rules: conditions(p orelse {}, fields) }),
+			}
+		}
+		if (method == "listHot" or method == "listCold") {
+			const q = p orelse {}
+			const rules = conditions(q.filter orelse {}, fields)
+			for (name in ["source", "level", "code"]) {
+				if (q[name] != null and q[name] != undefined) {
+					rules.push([name, "eq", q[name]])
+				}
+			}
+			if (q.from_ts != null and q.from_ts != undefined) {
+				rules.push(["ts", "gte", q.from_ts])
+			}
+			if (q.to_ts != null and q.to_ts != undefined) {
+				rules.push(["ts", "lte", q.to_ts])
+			}
 			return {
 				state,
 				query: logs.scan(
-					method === "listHot" ? "active" : "sealed",
+					if (method == "listHot") "active" else "sealed",
 					{ desc: "ts", rules },
-					q.offset || 0,
-					q.limit == null ? 100 : q.limit,
+					q.offset orelse 0,
+					q.limit orelse 100,
 				),
-			};
+			}
 		}
-		throw "unknown_method";
+		throw "unknown_method"
 	},
-};
+}

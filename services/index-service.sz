@@ -1,0 +1,72 @@
+import { tableQuery } from "./table"
+
+/// Index rows contain identifiers and searchable metadata only.
+pub fn indexService(schema: any, routes: any) any {
+    return {
+        handle: fn(input: any) {
+            if (input.phase != "request") {
+                const state = input.state
+                if (state.method == "migrate") {
+                    return { reply: { version: 1, applied: input.result } }
+                }
+                if (state.action == "insert") {
+                    return { reply: state.record }
+                }
+                if (state.action == "delete") {
+                    return { reply: input.result == 1 }
+                }
+                return { reply: input.result }
+            }
+            const method = input.method
+            const args = input.args orelse []
+            const last = if (args.length > 0) args[args.length - 1] else null
+            const meta = if (last and last.$nrpc) last.$nrpc else null
+            if (method == "migrate") {
+                return { state: { method: method }, query: tableQuery("1", { kind: "create", tables: schema }) }
+            }
+            const route = routes[method]
+            if (not route) {
+                throw "unknown_method"
+            }
+            const p = args[0]
+            const fields = route.fields orelse []
+            const rows: any[] = []
+            if (route.action == "insert") {
+                if (not p or typeof p != "object" or Array.isArray(p)) {
+                    throw "invalid_arguments"
+                }
+                const row: string[] = []
+                for (field in fields) {
+                    const value = p[field]
+                    if (typeof value != "string" or not value.trim() or value.length > 512) {
+                        throw "invalid_arguments"
+                    }
+                    row.push(value.trim())
+                }
+                rows.push(row)
+            } else if (route.filter) {
+                if (typeof p != "string" or not p.trim() or p.length > 512) {
+                    throw "invalid_arguments"
+                }
+                rows.push([p.trim()])
+            }
+            const plan: any = { kind: route.action, table: route.table }
+            if (route.action == "insert") {
+                plan.fields = fields
+            }
+            if (route.filter) {
+                plan.filter = route.filter
+            }
+            if (route.order) {
+                plan.order = route.order
+            }
+            const raw_page = if (route.filter) args[1] else p
+            const page_arg = if (route.order) (raw_page orelse {}) else {}
+            const query: any = tableQuery("1", plan, rows, page_arg)
+            if (meta and meta.operationId) {
+                query.operationId = meta.operationId
+            }
+            return { state: { method: method, action: route.action, record: p }, query: query }
+        },
+    }
+}

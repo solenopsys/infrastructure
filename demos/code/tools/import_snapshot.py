@@ -35,8 +35,8 @@ def main():
     if not root.is_dir(): raise ValueError('source must be a directory')
     with tempfile.TemporaryDirectory(prefix='code-demo-') as directory:
         js = Path(directory) / 'code.js'
-        subprocess.run(['bun', 'build', '--loader', '.sz:ts', str(ROOT / 'demos/code/service/code.sz'), '--target', 'browser', '--outfile', str(js)], check=True)
-        code = subprocess.check_output([str(ROOT / 'libs/zRun/zig-out/bin/zrun-compile'), str(js)])
+        subprocess.run(['bun', str(ROOT / 'lang/transplit/bun-z-build.mjs'), str(ROOT / 'demos/code/service/code.sz'), '--target', 'browser', '--outfile', str(js)], check=True)
+        code = subprocess.check_output([str(ROOT / 'lang/Z/.zig-cache/host/zrun-compile'), str(js)])
         if not code.startswith(b'ZRUNBC01') or len(code) > 4096: raise ValueError('invalid service bytecode')
         digest, = put(profile, [code.ljust(4096, b'\0')], args.replicas, {})
         rpc(profile, [('config', 'set', ['/services/code', {'hash': digest, 'length': len(code)}])])

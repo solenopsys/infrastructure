@@ -1,0 +1,94 @@
+import { matches, merge, page } from "./orm"
+
+/// Explicit method routing. Only declared tables and methods are addressable.
+pub fn repository(routes: any, extra: any = null) any {
+    return {
+        migrations: [
+            fn(t) {
+                for (table in Object.keys(routes)) {
+                    t[table] = []
+                }
+            },
+        ],
+        run: fn(tx, method, args) {
+            const p = args[0]
+            const value = args[1]
+            for (table in Object.keys(routes)) {
+                for (route in routes[table].split(" ")) {
+                    const parts = route.split(":")
+                    if (parts[0] != method) {
+                        continue
+                    }
+                    const op = parts[1]
+                    const field = if (parts.length > 2) parts[2] else "id"
+                    const rows = tx.rows(table)
+                    if (op == "create" or op == "id") {
+                        if (field != "id" and p[field] and rows.some(fn(r) => r[field] == p[field])) {
+                            throw "conflict"
+                        }
+                        const row = tx.insert(table, p)
+                        return if (op == "id") row.id else row
+                    }
+                    if (op == "get") {
+                        return rows.find(fn(r) => r[field] == p)
+                    }
+                    if (op == "set") {
+                        const patch: any = {}
+                        patch[field] = value
+                        return tx.patch(table, p, patch)
+                    }
+                    if (op == "update") {
+                        return tx.patch(table, p, value)
+                    }
+                    if (op == "delete") {
+                        return tx.remove(table, p)
+                    }
+                    if (op == "save" or op == "path") {
+                        const id = p[field]
+                        if (not id) {
+                            throw "invalid_arguments"
+                        }
+                        const saved = if (tx.find(table, id)) tx.patch(table, id, p) else tx.insert(table, merge({ id: id }, p))
+                        return if (op == "path") id else saved
+                    }
+                    if (op == "by") {
+                        return rows.filter(fn(r) => r[field] == p)
+                    }
+                    const params = p orelse {}
+                    const filters = params.filter orelse {}
+                    const selected = rows.filter(fn(r) =>
+                        matches(r, filters) and
+                        matches(r, {
+                            status: params.status,
+                            owner: params.owner,
+                            category: params.category,
+                            staffId: params.staffId,
+                            type: params.type,
+                        }) and
+                        (not params.from or r.createdAt >= params.from) and
+                        (not params.to or r.createdAt <= params.to)
+                    )
+                    if (op == "list") {
+                        return page(selected, params)
+                    }
+                    if (op == "all") {
+                        return selected
+                    }
+                    if (op == "enabled") {
+                        return selected.filter(fn(r) => r.enabled)
+                    }
+                    if (op == "total") {
+                        return selected.reduce(fn(sum, r) => sum + r[field], 0)
+                    }
+                    if (op == "count") {
+                        return { totalCount: rows.filter(fn(r) => matches(r, params)).length }
+                    }
+                }
+            }
+            if (extra) {
+                return extra(tx, method, args)
+            }
+            throw "unknown_method"
+        },
+    }
+}

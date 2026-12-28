@@ -205,6 +205,39 @@ lapic_timer_isr:
 lapic_spurious_isr:
     iretq
 
+.global rev_out8
+.type rev_out8, @function
+.balign 16
+rev_out8:
+    movw %di, %dx
+    movb %sil, %al
+    outb %al, %dx
+    ret
+
+.global rev_in8
+.type rev_in8, @function
+.balign 16
+rev_in8:
+    movw %di, %dx
+    xorl %eax, %eax
+    inb %dx, %al
+    ret
+
+.global rev_code_selector
+.type rev_code_selector, @function
+.balign 16
+rev_code_selector:
+    xorl %eax, %eax
+    movw %cs, %ax
+    ret
+
+.global rev_lidt
+.type rev_lidt, @function
+.balign 16
+rev_lidt:
+    lidt (%rdi)
+    ret
+
 .balign 8
 gdt:
     .quad 0

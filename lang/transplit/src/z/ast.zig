@@ -196,6 +196,13 @@ pub const Stmt = struct {
             cond: *const Expr,
             body: []const Stmt,
         },
+        throw_stmt: *const Expr,
+        try_catch_stmt: struct {
+            body: []const Stmt,
+            err_binding: ?[]const u8,
+            handler: ?[]const Stmt,
+            finalizer: ?[]const Stmt,
+        },
         return_stmt: ?*const Expr,
         break_stmt,
         continue_stmt,
@@ -214,6 +221,8 @@ pub const UnaryOp = enum {
     not,
     bit_not,
     neg,
+    typeof_op,
+    delete_op,
 };
 
 pub const BinaryOp = enum {
@@ -335,6 +344,7 @@ pub const Expr = struct {
         opt_field_access: struct { obj: *const Expr, field: []const u8 },
         index_access: struct { obj: *const Expr, index: *const Expr },
         call: struct { callee: *const Expr, args: []const ArrayElem },
+        new_expr: struct { callee: *const Expr, args: []const ArrayElem },
         jsx: JsxElement,
     };
 };

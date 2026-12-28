@@ -1,40 +1,47 @@
-import { page, match } from "../../../../services/orm";
-import type { Definition } from "../../../../services/nrpc";
-export const service: Definition = {
+import { page, matches } from "../../../../services/orm"
+import { Definition } from "../../../../services/nrpc"
+
+pub const service: Definition = {
 	layout: "columns",
 	migrations: [
-		(tables) => {
-			tables.hot = [];
-			tables.cold = [];
+		fn(tables) {
+			tables.hot = []
+			tables.cold = []
 		},
 	],
-	run: (tx, m, a) => {
-		const p = a[0],
-			hot = tx.rows("hot"),
-			cold = tx.rows("cold");
-		if (m === "write" || m === "writeBatch") {
-			const batch = m === "write" ? [p] : p;
-			for (const e of batch) hot.push(e);
-			tx.dirty = true;
-			return m === "write" ? null : batch.length;
+	run: fn(tx, m, a) {
+		const p = a[0]
+		const hot = tx.rows("hot")
+		const cold = tx.rows("cold")
+		if (m == "write" or m == "writeBatch") {
+			const batch = if (m == "write") [p] else p
+			for (e in batch) {
+				hot.push(e)
+			}
+			tx.dirty = true
+			return if (m == "write") null else batch.length
 		}
-		if (m === "listHot" || m === "listCold")
+		if (m == "listHot" or m == "listCold") {
+			const source = if (m == "listHot") hot else cold
 			return page(
-				(m === "listHot" ? hot : cold).filter((r) => match(r, p.filter || {})),
+				source.filter(fn(r) => matches(r, p.filter orelse {})),
 				p,
-			);
-		if (m === "archiveHotToCold") {
-			tx.db.tables.cold = cold.concat(hot);
-			tx.db.tables.hot = [];
-			tx.dirty = hot.length > 0;
-			return hot.length;
+			)
 		}
-		if (m === "inspectLogs" || m === "inspectEvents")
+		if (m == "archiveHotToCold") {
+			tx.db.tables.cold = cold.concat(hot)
+			tx.db.tables.hot = []
+			tx.dirty = hot.length > 0
+			return hot.length
+		}
+		if (m == "inspectLogs" or m == "inspectEvents") {
 			return {
-				totalCount: hot.concat(cold).filter((r) => match(r, p || {})).length,
-			};
-		if (m === "getStatistic")
-			return { totalHot: hot.length, totalCold: cold.length };
-		throw "unknown_method";
+				totalCount: hot.concat(cold).filter(fn(r) => matches(r, p orelse {})).length,
+			}
+		}
+		if (m == "getStatistic") {
+			return { totalHot: hot.length, totalCold: cold.length }
+		}
+		throw "unknown_method"
 	},
-};
+}

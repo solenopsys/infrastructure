@@ -1,0 +1,9 @@
+pub const package = {
+    name: "plugin-abi",
+    version: "0.1.0",
+    paths: ["build.sz", "src"],
+}
+
+pub fn build(b) {
+    b.module("plugin-abi", { root: "src/root.nz" })
+}

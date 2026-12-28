@@ -1,38 +1,75 @@
 // Code's SQL index stores pointers and commit metadata; source bytes live in Mosaic.
-declare function __host(input: string): string;
-declare function print(output: string): void;
+// Host bindings: __host(input: string) string, print(output: string) void
+
 const input = JSON.parse(__host(""));
-function reply(value: any) { print(JSON.stringify(value)); }
-function query(plan: any, rows: any[], limit: number, offset: number, operationId: string) {
-  return {entity:"sql", key:"code1", op:plan.kind === "select" || plan.kind === "count" ? "sqlRead" : "sqlWrite", value:{plan:plan, rows:rows}, limit:limit, offset:offset, operationId:operationId};
+
+fn reply(value: any) void {
+  print(JSON.stringify(value));
 }
-if (input.phase === "result") {
-  reply({reply:input.result});
+
+fn query(plan: any, rows: any[], limit: f64, offset: f64, operationId: string) any {
+  return {
+    entity: "sql",
+    key: "code1",
+    op: if (plan.kind == "select" or plan.kind == "count") "sqlRead" else "sqlWrite",
+    value: { plan: plan, rows: rows },
+    limit: limit,
+    offset: offset,
+    operationId: operationId,
+  };
+}
+
+if (input.phase == "result") {
+  reply({ reply: input.result });
 } else {
-  const method = input.method || "";
-  const args = input.args || [];
+  const method = input.method or "";
+  const args = input.args or [];
   const fields = ["id", "repository", "parent", "tree", "author", "message", "time_ns"];
-  let plan: any = null;
-  let rows: any[] = [];
-  let limit = 30;
-  let offset = 0;
-  let operationId = "";
-  if (method === "migrate") {
-    plan = {kind:"create", tables:[{name:"commits", fields:fields, indexes:[{name:"repository_idx", fields:["repository", "time_ns", "id"]}]}]};
+  var plan: any = null;
+  var rows: any[] = [];
+  var limit = 30;
+  var offset = 0;
+  var operationId = "";
+  if (method == "migrate") {
+    plan = {
+      kind: "create",
+      tables: [{
+        name: "commits",
+        fields: fields,
+        indexes: [{ name: "repository_idx", fields: ["repository", "time_ns", "id"] }],
+      }],
+    };
     operationId = "code-schema-1";
-  } else if (method === "addCommit") {
+  } else if (method == "addCommit") {
     const row = args[0];
-    if (row && row.length === 7) { plan = {kind:"insert", table:"commits", fields:fields}; rows = [row]; operationId = "commit:" + row[0]; }
-  } else if (method === "commits" || method === "count") {
-    const repo = String(args[0] || "");
-    limit = Number(args[1] || 30); offset = Number(args[2] || 0);
-    if (repo && limit > 0 && limit <= 100 && offset >= 0 && offset <= 1000000) {
-      plan = {kind:method === "count" ? "count" : "select", table:"commits", filter:"repository", order:["repository", "time_ns", "id"]}; rows = [[repo]];
+    if (row and row.length == 7) {
+      plan = { kind: "insert", table: "commits", fields: fields };
+      rows = [row];
+      operationId = "commit:" + row[0];
     }
-  } else if (method === "get") {
-    const id = String(args[0] || "");
-    if (id) { plan = {kind:"select", table:"commits", filter:"id"}; rows = [[id]]; }
+  } else if (method == "commits" or method == "count") {
+    const repo = String(args[0] or "");
+    limit = Number(args[1] or 30);
+    offset = Number(args[2] or 0);
+    if (repo and limit > 0 and limit <= 100 and offset >= 0 and offset <= 1000000) {
+      plan = {
+        kind: if (method == "count") "count" else "select",
+        table: "commits",
+        filter: "repository",
+        order: ["repository", "time_ns", "id"],
+      };
+      rows = [[repo]];
+    }
+  } else if (method == "get") {
+    const id = String(args[0] or "");
+    if (id) {
+      plan = { kind: "select", table: "commits", filter: "id" };
+      rows = [[id]];
+    }
   }
-  if (plan) reply({query:query(plan, rows, limit, offset, operationId)});
-  else reply({error:"invalid_arguments"});
+  if (plan) {
+    reply({ query: query(plan, rows, limit, offset, operationId) });
+  } else {
+    reply({ error: "invalid_arguments" });
+  }
 }

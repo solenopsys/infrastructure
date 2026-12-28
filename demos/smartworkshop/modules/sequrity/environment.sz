@@ -1,35 +1,47 @@
-import { repository } from "../../../../services/repository";
-export const service = repository(
+import { repository } from "../../../../services/repository"
+
+pub const service = repository(
 	{
 		users: "",
 	},
-	(tx, m, a) => {
-		const p = a[0],
-			v = a[1];
+	fn(tx, m, a) {
+		const p = a[0]
+		const v = a[1]
 
-		const id = "workshop",
-			t = "users";
+		const id = "workshop"
+		const t = "users"
 		const current =
-			tx.find(t, id) ||
+			tx.find(t, id) or
 			tx.insert(t, {
-				id,
+				id: id,
 				windows: [],
 				locale: "",
 				commands: {},
 				surfaces: {},
 				layouts: [],
-			});
-		if (m === "getCurrent") return current;
-		if (m === "saveLocale") return tx.patch(t, id, { locale: p });
-		if (m === "saveWindows") return tx.patch(t, id, { windows: p });
-		if (m === "saveCommandLayout") return tx.patch(t, id, { commands: p });
-		if (m === "saveSurfaceLayout") return tx.patch(t, id, { surfaces: p });
-		if (m === "saveLayout") {
-			const layouts = current.layouts.filter((r: any) => r.scope !== p);
-			layouts.push({ scope: p, pinned: v.pinned, unpinned: v.unpinned });
-			return tx.patch(t, id, { layouts });
+			})
+		if (m == "getCurrent") {
+			return current
 		}
-		throw "unknown_method";
+		if (m == "saveLocale") {
+			return tx.patch(t, id, { locale: p })
+		}
+		if (m == "saveWindows") {
+			return tx.patch(t, id, { windows: p })
+		}
+		if (m == "saveCommandLayout") {
+			return tx.patch(t, id, { commands: p })
+		}
+		if (m == "saveSurfaceLayout") {
+			return tx.patch(t, id, { surfaces: p })
+		}
+		if (m == "saveLayout") {
+			const layouts = current.layouts.filter(fn(r: any) => r.scope != p)
+			layouts.push({ scope: p, pinned: v.pinned, unpinned: v.unpinned })
+			return tx.patch(t, id, { layouts: layouts })
+		}
+		throw "unknown_method"
 	},
-);
-service.layout = "kv";
+)
+
+service.layout = "kv"

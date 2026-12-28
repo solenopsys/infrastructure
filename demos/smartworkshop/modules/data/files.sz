@@ -1,69 +1,88 @@
-import { ordered, page, match } from "../../../../services/orm";
-import type { Definition } from "../../../../services/nrpc";
-export const service: Definition = {
+import { ordered, page, matches } from "../../../../services/orm"
+
+pub const service: any = {
 	migrations: [
-		(t) => {
-			t.file_metadata = [];
-			t.file_chunks = [];
-			t.file_collections = [];
+		fn(t) {
+			t.file_metadata = []
+			t.file_chunks = []
+			t.file_collections = []
 		},
 	],
-	run: (tx, m, a) => {
-		const p = a[0],
-			files = "file_metadata",
-			chunks = "file_chunks",
-			groups = "file_collections";
-		if (m === "save") return tx.insert(files, p).id;
-		if (m === "saveCollection") return tx.insert(groups, p).id;
-		if (m === "getCollection") return tx.find(groups, p);
-		if (m === "listCollections") return page(tx.rows(groups), p);
-		if (m === "deleteCollection") {
-			tx.remove(groups, p);
-			return null;
+	run: fn(tx, m, a) {
+		const p = a[0]
+		const files = "file_metadata"
+		const chunks = "file_chunks"
+		const groups = "file_collections"
+		if (m == "save") {
+			return tx.insert(files, p).id
 		}
-		if (m === "listByCollection")
-			return tx.rows(files).filter((r) => r.collectionId === p);
-		if (m === "list")
+		if (m == "saveCollection") {
+			return tx.insert(groups, p).id
+		}
+		if (m == "getCollection") {
+			return tx.find(groups, p)
+		}
+		if (m == "listCollections") {
+			return page(tx.rows(groups), p)
+		}
+		if (m == "deleteCollection") {
+			tx.remove(groups, p)
+			return null
+		}
+		if (m == "listByCollection") {
+			return tx.rows(files).filter(fn(r) => r.collectionId == p)
+		}
+		if (m == "list") {
 			return page(
-				tx.rows(files).filter((r) => match(r, p.filter || {})),
+				tx.rows(files).filter(fn(r) => matches(r, p.filter or {})),
 				p,
-			);
-		if (m === "saveChunk") {
-			if (!tx.find(files, p.fileId)) throw "not_found";
+			)
+		}
+		if (m == "saveChunk") {
+			if (not tx.find(files, p.fileId)) {
+				throw "not_found"
+			}
 			if (
 				tx
 					.rows(chunks)
-					.some((r) => r.fileId === p.fileId && r.chunkNumber === p.chunkNumber)
-			)
-				throw "conflict";
-			tx.insert(chunks, p);
-			return p.hash;
+					.some(fn(r) => r.fileId == p.fileId and r.chunkNumber == p.chunkNumber)
+			) {
+				throw "conflict"
+			}
+			tx.insert(chunks, p)
+			return p.hash
 		}
-		if (m === "getChunks" || m === "materialize") {
+		if (m == "getChunks" or m == "materialize") {
 			const rows = ordered(
-				tx.rows(chunks).filter((r) => r.fileId === p),
+				tx.rows(chunks).filter(fn(r) => r.fileId == p),
 				"chunkNumber",
 				false,
-			);
-			if (m === "getChunks") return rows;
-			const metadata = tx.find(files, p);
-			if (!metadata || rows.length !== metadata.chunksCount) throw "incomplete";
+			)
+			if (m == "getChunks") {
+				return rows
+			}
+			const metadata = tx.find(files, p)
+			if (not metadata or rows.length != metadata.chunksCount) {
+				throw "incomplete"
+			}
 			return {
 				ref: { cacheKey: metadata.hash, sizeBytes: metadata.fileSize },
-				metadata,
-				blocks: rows.map((r) => r.hash),
-			};
+				metadata: metadata,
+				blocks: rows.map(fn(r) => r.hash),
+			}
 		}
-		if (m === "get") return tx.find(files, p);
-		if (m === "update") {
-			tx.patch(files, p, a[1]);
-			return null;
+		if (m == "get") {
+			return tx.find(files, p)
 		}
-		if (m === "delete") {
-			tx.remove(files, p);
-			tx.db.tables.file_chunks = tx.rows(chunks).filter((r) => r.fileId !== p);
-			return null;
+		if (m == "update") {
+			tx.patch(files, p, a[1])
+			return null
 		}
-		throw "unknown_method";
+		if (m == "delete") {
+			tx.remove(files, p)
+			tx.db.tables.file_chunks = tx.rows(chunks).filter(fn(r) => r.fileId != p)
+			return null
+		}
+		throw "unknown_method"
 	},
-};
+}

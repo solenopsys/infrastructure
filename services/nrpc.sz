@@ -1,0 +1,85 @@
+import { migrate, transaction, restore, changes } from "./orm"
+
+pub type Definition {
+    layout: string?
+    block: bool?
+    schemas: any?
+    migrations: any[]
+    run: any
+}
+
+pub fn dispatch(input: any, service: any) any {
+    try {
+        if (service.handle) {
+            return service.handle(input)
+        }
+        if (input.phase == "request") {
+            return {
+                state: {
+                    method: input.method,
+                    args: input.args,
+                    time: input.time,
+                    epochMs: input.epochMs,
+                },
+                query: {
+                    entity: service.layout orelse "tables",
+                    op: if (service.block) "readBlock" else "readRows",
+                },
+            }
+        }
+        if (input.state.done) {
+            return { reply: input.state.result }
+        }
+        const req = input.state
+        const args = req.args
+        const method = req.method
+        const meta = if (args.length > 0) args[args.length - 1] else null
+        const opts = if (meta and meta.$nrpc) meta.$nrpc else {}
+        const params = if (meta and meta.$nrpc) args.slice(0, args.length - 1) else args
+        const records = input.result.records orelse {}
+        const before: any = {}
+        for (key in Object.keys(records)) {
+            before[key] = JSON.stringify(records[key])
+        }
+        const db = if (service.block and input.result.snapshot) input.result.snapshot else restore(records)
+        const old = db.version
+        migrate(db, service.migrations)
+        const tx = transaction(db, req.time orelse "", req.epochMs orelse 0)
+        const signature = JSON.stringify([method, params])
+        if (opts.operationId) {
+            const prior = db.receipts.find(fn(r) => r.key == opts.operationId)
+            if (prior) {
+                if (signature != prior.signature) {
+                    throw "conflict"
+                }
+                return { reply: prior.result }
+            }
+        }
+        var result = if (method == "migrate")
+            { version: db.version, applied: db.version - old }
+        else
+            service.run(tx, method, params.concat([null, null, null, null]))
+        if (result == undefined) {
+            result = null
+        }
+        if (not tx.dirty and old == db.version) {
+            return { reply: result }
+        }
+        db.revision += 1
+        if (opts.operationId) {
+            db.receipts.push({ key: opts.operationId, signature: signature, result: result })
+        }
+        return {
+            state: { done: true, result: result },
+            query: {
+                op: if (service.block) "commitBlock" else "commitRows",
+                entity: service.layout orelse "tables",
+                key: input.result.head,
+                schemas: service.schemas orelse null,
+                value: if (service.block) db else changes(db, before),
+            },
+        }
+    } catch |e| {
+        return { error: if (typeof e == "string") e else "invalid_arguments" }
+    }
+}

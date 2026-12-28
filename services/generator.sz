@@ -1,0 +1,26 @@
+/// Build-time adapter for the metadata format emitted by Converged's NRPC generator.
+import { readFileSync, writeFileSync } from "node:fs"
+import { relative, resolve } from "node:path"
+
+pub fn generateClient(modules: string, out: string, name: string, extension: string = "sz") {
+    const source = readFileSync(resolve(modules, "generated/g-" ++ name ++ "/src/index.ts"), "utf8")
+    const start = "export const metadata: ServiceMetadata = "
+    const parts = source.split(start)
+    const raw = if (parts.length > 1) parts[1].split("\n};")[0] else null
+    if (not raw) {
+        throw new Error("Missing service metadata for " ++ name)
+    }
+    const meta = JSON.parse(raw ++ "\n}")
+    if (meta.serviceName != name) {
+        throw new Error("Service name mismatch")
+    }
+    const client = relative(out, resolve(import_dir, "client"))
+    const methods = meta.methods.map(fn(m) {
+        const params = m.parameters.map(fn(_, i) => "p" ++ String(i)).join(", ")
+        return `${m.name}: fn(${params}) => invoke(send, ${JSON.stringify(name)}, ${JSON.stringify(m.name)}, [${params}], auth, operationId)`
+    })
+    writeFileSync(
+        resolve(out, name ++ ".client." ++ extension),
+        `import { invoke } from "${client}"\n\npub fn createClient(send: any, auth: string, operationId: string? = null) any {\n    return {\n        ${methods.join(",\n        ")},\n    }\n}\n`,
+    )
+}
