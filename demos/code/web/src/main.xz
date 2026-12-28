@@ -5,6 +5,7 @@ import { createInfinity } from "../../../../platform/converged/core/src/infinity
 import { createInfinityView } from "../../../../platform/converged/core/src/react";
 import { initCore, generateCSS } from "../../../../platform/converged/core/src/wasm";
 import { createRegistry, defineSurface } from "../../../../platform/converged/core/src/surface";
+import { detectDialect, highlightCode, plainLines } from "./highlight";
 
 const Infinity = createInfinityView(React);
 
@@ -36,6 +37,67 @@ async fn api(path: string) {
     throw new Error(data.error or "Request failed");
   }
   return data;
+}
+
+fn CodeView(props) {
+  const name = props.name;
+  const content = props.content;
+  const dialect = detectDialect(name);
+  const [rendered, setRendered] = useState(fn() => ({
+    lang: dialect or "text",
+    lines: plainLines(content),
+    highlighted: false,
+  }));
+
+  useEffect(fn() {
+    var cancelled = false;
+    setRendered({ lang: dialect or "text", lines: plainLines(content), highlighted: false });
+    if (not dialect) {
+      return fn() { cancelled = true; };
+    }
+    highlightCode(name, content)
+      .then(fn(res) {
+        if (not cancelled) {
+          setRendered({ lang: res.lang, lines: res.lines, highlighted: true });
+        }
+      })
+      .catch(fn(err) {
+        console.warn("Tree-sitter highlight fallback:", err);
+      });
+    return fn() { cancelled = true; };
+  }, [name, content, dialect]);
+
+  return (
+    <div className="code-frame">
+      <div className="code-header">
+        <strong>{name}</strong>
+        <span className="code-meta">
+          {rendered.lines.length} lines
+          {if (dialect) (
+            <span className={`lang-badge ${if (rendered.highlighted) "ready" else ""}`}>
+              tree-sitter · {rendered.lang.toUpperCase()}
+            </span>
+          ) else null}
+        </span>
+      </div>
+      <div className="code-scroll">
+        <table className="code-table">
+          <tbody>
+            {rendered.lines.map(fn(line) => (
+              <tr key={line.num}>
+                <td className="line-num">{line.num}</td>
+                <td className="line-code">
+                  {if (line.tokens.length == 0) "\n" else line.tokens.map(fn(tok, idx) => (
+                    if (tok.cls) <span key={idx} className={tok.cls}>{tok.text}</span> else <span key={idx}>{tok.text}</span>
+                  ))}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 fn App() {
@@ -131,10 +193,7 @@ fn App() {
           </nav>
           {err and <p role="alert">{err}</p>}
           {if (file) (
-            <>
-              <h3>{file.name}</h3>
-              <pre>{file.content}</pre>
-            </>
+            <CodeView name={file.name} content={file.content} />
           ) else (
             <ul>
               {entries.map(fn(e) => (

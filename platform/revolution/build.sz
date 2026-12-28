@@ -121,8 +121,7 @@ pub fn build(b) {
             mmu: qemu_mmu,
         },
     })
-    const qemu_hal = b.createModule({
-        name: "hal",
+    const qemu_hal = b.module("qemu_hal", {
         root: "src/hal/qemu_x86_64/hal.nz",
         target: qemu_target,
         optimize: kernel_opt,

@@ -55,10 +55,21 @@ def main():
                     raw = b''.join(chunks)
                     if len(raw) != file['size'] or 'sha256:' + hashlib.sha256(raw).hexdigest() != file['digest']: raise ValueError('file digest mismatch')
                     self.send({'content': raw.decode('utf-8', errors='replace'), 'size': len(raw)}); return
-                asset = {'/':'index.html', '/index.html':'index.html', '/main.js':'main.js', '/styles.css':'styles.css', '/converged-core.wasm':'converged-core.wasm'}.get(url.path)
+                asset = {
+                    '/': ('index.html', 'text/html; charset=utf-8'),
+                    '/index.html': ('index.html', 'text/html; charset=utf-8'),
+                    '/main.js': ('main.js', 'application/javascript; charset=utf-8'),
+                    '/styles.css': ('styles.css', 'text/css; charset=utf-8'),
+                    '/converged-core.wasm': ('converged-core.wasm', 'application/wasm'),
+                    '/web-tree-sitter.wasm': ('web-tree-sitter.wasm', 'application/wasm'),
+                }.get(url.path)
                 if asset:
-                    mime = {'index.html':'text/html', 'main.js':'application/javascript', 'styles.css':'text/css', 'converged-core.wasm':'application/wasm'}[asset]
-                    self.send((dist / asset).read_bytes(), mime); return
+                    self.send((dist / asset[0]).read_bytes(), asset[1]); return
+                if url.path.startswith('/grammars/'):
+                    name = url.path[len('/grammars/'):]
+                    if re.fullmatch(r'(nz|sz|xz|cz)\.(wasm|scm)', name):
+                        mime = 'application/wasm' if name.endswith('.wasm') else 'text/plain; charset=utf-8'
+                        self.send((dist / 'grammars' / name).read_bytes(), mime); return
                 self.send({'error':'not_found'}, status=404)
             except (ValueError, KeyError) as exc: self.send({'error':str(exc)}, status=400)
             except Exception as exc: self.send({'error':str(exc)}, status=500)

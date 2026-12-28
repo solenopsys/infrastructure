@@ -131,6 +131,9 @@ def boot(store=STORE):
             emulator = shutil.which(name, path=str(HERE / "zig-out/rvtools/usr/bin"))
         if not emulator:
             raise FileNotFoundError(f"Install {name} to run CASE_ARCH={ARCH}")
+        kernel_path = HERE / "zig-out/z" / kernel
+        if not kernel_path.exists():
+            kernel_path = HERE / "zig-out/bin" / kernel
         cmd = [
             emulator,
             *board,
@@ -146,7 +149,7 @@ def boot(store=STORE):
             "-device",
             f"loader,file={image},addr={base + 192 * (1 << 20):#x},force-raw=on",
             "-kernel",
-            str(HERE / "zig-out/bin" / kernel),
+            str(kernel_path),
         ]
         with subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE

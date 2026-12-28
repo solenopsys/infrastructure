@@ -1265,7 +1265,23 @@ pub const Parser = struct {
                 const raw = self.lex.readJsxText();
                 const trimmed = std.mem.trim(u8, raw, " \t\r\n");
                 if (trimmed.len > 0) {
-                    try children.append(self.allocator, .{ .text = trimmed });
+                    const lead_len = @intFromPtr(trimmed.ptr) - @intFromPtr(raw.ptr);
+                    const trail_start = lead_len + trimmed.len;
+                    const lead = raw[0..lead_len];
+                    const trail = raw[trail_start..];
+                    const keep_lead = lead.len > 0 and std.mem.indexOfScalar(u8, lead, '\n') == null;
+                    const keep_trail = trail.len > 0 and std.mem.indexOfScalar(u8, trail, '\n') == null;
+                    if (keep_lead or keep_trail) {
+                        var buf: std.ArrayList(u8) = .empty;
+                        if (keep_lead) try buf.append(self.allocator, ' ');
+                        try buf.appendSlice(self.allocator, trimmed);
+                        if (keep_trail) try buf.append(self.allocator, ' ');
+                        try children.append(self.allocator, .{ .text = buf.items });
+                    } else {
+                        try children.append(self.allocator, .{ .text = trimmed });
+                    }
+                } else if (raw.len > 0 and std.mem.indexOfScalar(u8, raw, '\n') == null) {
+                    try children.append(self.allocator, .{ .text = " " });
                 }
             }
         }

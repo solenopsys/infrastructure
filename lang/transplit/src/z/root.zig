@@ -110,6 +110,10 @@ test "xz: JSX compilation for Converged Native" {
     try std.testing.expect(std.mem.indexOf(u8, js, "__h(\"div\", { class: \"card\", style: \"display: flex\", \"data-id\": \"c1\" }") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "__h(\"button\", { id: \"b1\", onClick: handleClick, disabled: true }, [\"Go\"])") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "__h(null, null, [__h(Badge, { count: props.count }, [])])") != null);
+
+    const react_js = try transpile(gpa, "fn f() { return <><input type=\"text\" /><span>Hi</span></> }", .xz, .{ .jsx_factory = "React.createElement" });
+    defer gpa.free(react_js);
+    try std.testing.expect(std.mem.indexOf(u8, react_js, "React.createElement(React.Fragment, null, React.createElement(\"input\", { type: \"text\" }), React.createElement(\"span\", null, \"Hi\"))") != null);
 }
 
 test "cz: profile rejects while, float, jsx, async" {

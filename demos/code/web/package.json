@@ -3,10 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "../../../lang/Z/z build ../../../platform/converged/core/wasm && bun ../../../lang/transplit/bun-z-build.mjs ./src/main.xz --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ./src/styles.css ./dist/styles.css && cp ../../../platform/converged/core/wasm/zig-out/z/converged-core.wasm ./dist/converged-core.wasm"
+    "build": "../../../lang/Z/z build ../../../platform/converged/core/wasm && bun ../../../lang/transplit/bun-z-build.mjs ./src/main.xz --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ./src/styles.css ./dist/styles.css && cp ../../../platform/converged/core/wasm/zig-out/z/converged-core.wasm ./dist/converged-core.wasm && cp ./node_modules/web-tree-sitter/web-tree-sitter.wasm ./dist/web-tree-sitter.wasm && mkdir -p ./dist/grammars && for g in nz sz xz cz; do cp ../../../lang/zed-z/grammars/$g.wasm ./dist/grammars/$g.wasm && cp ../../../lang/zed-z/languages/$g/highlights.scm ./dist/grammars/$g.scm; done"
   },
   "dependencies": {
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "web-tree-sitter": "^0.27.3"
   }
 }

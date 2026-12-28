@@ -33,7 +33,7 @@ build_grammar() {
         WASMLD="${WASMLD:-$(command -v wasm-ld || echo /usr/lib/llvm21/bin/wasm-ld)}"
         "$CLANG" --target=wasm32-unknown-unknown -Oz -fPIC -fno-builtin \
             -isystem "$tmp/inc" -c "$src" -o "$tmp/$name.o"
-        "$WASMLD" --no-entry --export="tree_sitter_$name" --strip-all --allow-undefined \
+        "$WASMLD" --experimental-pic -shared --no-entry --export="tree_sitter_$name" --strip-all --allow-undefined \
             "$tmp/$name.o" -o "$tmp/$name.wasm"
     fi
     mv "$tmp/$name.wasm" "grammars/$name.wasm"

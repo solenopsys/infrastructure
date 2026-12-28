@@ -1,0 +1,238 @@
+import { Parser, Language, Query } from "web-tree-sitter";
+
+type Token {
+  text: string
+  cls: string
+}
+
+type HighlightLine {
+  num: f64
+  tokens: Token[]
+}
+
+type HighlightResult {
+  lang: string
+  lines: HighlightLine[]
+}
+
+type LoadedLang {
+  language: any
+  query: any
+}
+
+var initPromise: any = null;
+const langCache: any = {};
+
+pub fn detectDialect(filename: string) string? {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".nz") or lower.endsWith(".zig")) {
+    return "nz";
+  }
+  if (lower.endsWith(".xz")) {
+    return "xz";
+  }
+  if (lower.endsWith(".cz")) {
+    return "cz";
+  }
+  if (lower.endsWith(".sz")) {
+    return "sz";
+  }
+  return null;
+}
+
+async fn ensureInit() {
+  if (not initPromise) {
+    initPromise = Parser.init({
+      locateFile: fn() => "/web-tree-sitter.wasm",
+    });
+  }
+  await initPromise;
+}
+
+async fn loadDialect(lang: string) {
+  if (langCache[lang]) {
+    return langCache[lang];
+  }
+  langCache[lang] = (async fn() {
+    await ensureInit();
+    const [language, scmRes] = await Promise.all([
+      Language.load(`/grammars/${lang}.wasm`),
+      fetch(`/grammars/${lang}.scm`),
+    ]);
+    if (not scmRes.ok) {
+      throw new Error(`Failed to load highlights for ${lang}`);
+    }
+    const scm = await scmRes.text();
+    const query = new Query(language, scm);
+    return { language, query };
+  })();
+  return langCache[lang];
+}
+
+fn captureClass(name: string) string {
+  const base = name.split(".")[0];
+  const full = name.replaceAll(".", "-");
+  if (full == base) {
+    return `tok-${base}`;
+  }
+  return `tok-${base} tok-${full}`;
+}
+
+fn capturePriority(name: string) f64 {
+  if (name.startsWith("comment")) {
+    return 100;
+  }
+  if (name == "string.escape") {
+    return 95;
+  }
+  if (name.startsWith("string")) {
+    return 80;
+  }
+  if (name.startsWith("keyword")) {
+    return 70;
+  }
+  if (name.startsWith("function")) {
+    return 65;
+  }
+  if (name.startsWith("type")) {
+    return 60;
+  }
+  if (name == "tag" or name == "attribute") {
+    return 58;
+  }
+  if (name.startsWith("constant") or name == "boolean" or name.startsWith("number")) {
+    return 55;
+  }
+  if (name == "property" or name == "variable.member" or name == "variable.parameter" or name == "variable.builtin") {
+    return 50;
+  }
+  if (name == "operator" or name.startsWith("punctuation")) {
+    return 40;
+  }
+  if (name == "variable") {
+    return 20;
+  }
+  return 30;
+}
+
+fn splitIntoLines(source: string, spans: any[]) HighlightLine[] {
+  const lines: HighlightLine[] = [];
+  var current: Token[] = [];
+  var lineNum = 1;
+  var pos = 0;
+
+  const pushChunk = fn(text: string, cls: string) {
+    if (not text) {
+      return;
+    }
+    const parts = text.split("\n");
+    var i = 0;
+    while (i < parts.length) {
+      if (i > 0) {
+        lines.push({ num: lineNum, tokens: current });
+        lineNum += 1;
+        current = [];
+      }
+      const part = parts[i];
+      if (part.length > 0) {
+        current.push({ text: part, cls });
+      }
+      i += 1;
+    }
+  };
+
+  for (sp in spans) {
+    if (sp.start > pos) {
+      pushChunk(source.slice(pos, sp.start), "");
+    }
+    if (sp.end > sp.start) {
+      pushChunk(source.slice(sp.start, sp.end), sp.cls);
+      pos = sp.end;
+    }
+  }
+  if (pos < source.length) {
+    pushChunk(source.slice(pos), "");
+  }
+  lines.push({ num: lineNum, tokens: current });
+  return lines;
+}
+
+pub fn plainLines(source: string) HighlightLine[] {
+  const raw = source.split("\n");
+  return raw.map(fn(text, idx) => {
+    num: idx + 1,
+    tokens: if (text.length > 0) [{ text, cls: "" }] else [],
+  });
+}
+
+pub async fn highlightCode(filename: string, source: string) {
+  const lang = detectDialect(filename);
+  if (not lang) {
+    return { lang: "text", lines: plainLines(source) };
+  }
+  const { language, query } = await loadDialect(lang);
+  const parser = new Parser();
+  parser.setLanguage(language);
+  const tree = parser.parse(source);
+  try {
+    const captures = query.captures(tree.rootNode);
+    // Flatten overlapping captures into non-overlapping intervals by priority
+    const events: any[] = [];
+    var order = 0;
+    for (cap in captures) {
+      const start = cap.node.startIndex;
+      const end = cap.node.endIndex;
+      if (end <= start) {
+        continue;
+      }
+      const prio = capturePriority(cap.name);
+      const cls = captureClass(cap.name);
+      events.push({ pos: start, kind: 1, prio, order, cls, end });
+      events.push({ pos: end, kind: 0, prio, order, cls, end });
+      order += 1;
+    }
+    events.sort(fn(a, b) {
+      if (a.pos != b.pos) {
+        return a.pos - b.pos;
+      }
+      return a.kind - b.kind;
+    });
+
+    const active: any[] = [];
+    const spans: any[] = [];
+    var cursor = 0;
+    var i = 0;
+    while (i < events.length) {
+      const p = events[i].pos;
+      if (p > cursor and active.length > 0) {
+        var best = active[0];
+        var j = 1;
+        while (j < active.length) {
+          const cand = active[j];
+          if (cand.prio > best.prio or (cand.prio == best.prio and cand.order > best.order)) {
+            best = cand;
+          }
+          j += 1;
+        }
+        spans.push({ start: cursor, end: p, cls: best.cls });
+      }
+      cursor = p;
+      while (i < events.length and events[i].pos == p) {
+        const ev = events[i];
+        if (ev.kind == 1) {
+          active.push(ev);
+        } else {
+          const idx = active.findIndex(fn(x) => x.order == ev.order);
+          if (idx >= 0) {
+            active.splice(idx, 1);
+          }
+        }
+        i += 1;
+      }
+    }
+    return { lang, lines: splitIntoLines(source, spans) };
+  } finally {
+    tree.delete();
+    parser.delete();
+  }
+}

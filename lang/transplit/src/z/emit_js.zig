@@ -842,6 +842,7 @@ pub const Emitter = struct {
     }
 
     fn emitJsx(self: *Emitter, el: ast.JsxElement) anyerror!void {
+        const is_vnode_h = std.mem.eql(u8, self.opts.jsx_factory, "__h");
         try self.write(self.opts.jsx_factory);
         try self.writeByte('(');
         if (el.tag) |tag| {
@@ -853,6 +854,8 @@ pub const Emitter = struct {
             } else {
                 try self.write(tag);
             }
+        } else if (!is_vnode_h and std.mem.startsWith(u8, self.opts.jsx_factory, "React.")) {
+            try self.write("React.Fragment");
         } else {
             try self.write("null");
         }
@@ -897,16 +900,28 @@ pub const Emitter = struct {
             }
         }
 
-        try self.write(", [");
-        for (el.children, 0..) |ch, i| {
-            if (i > 0) try self.write(", ");
-            switch (ch) {
-                .text => |t| try self.emitJsString(t),
-                .expr => |e| try self.emitExpr(e),
-                .elem => |sub| try self.emitJsx(sub),
+        if (is_vnode_h) {
+            try self.write(", [");
+            for (el.children, 0..) |ch, i| {
+                if (i > 0) try self.write(", ");
+                switch (ch) {
+                    .text => |t| try self.emitJsString(t),
+                    .expr => |e| try self.emitExpr(e),
+                    .elem => |sub| try self.emitJsx(sub),
+                }
             }
+            try self.write("])");
+        } else {
+            for (el.children) |ch| {
+                try self.write(", ");
+                switch (ch) {
+                    .text => |t| try self.emitJsString(t),
+                    .expr => |e| try self.emitExpr(e),
+                    .elem => |sub| try self.emitJsx(sub),
+                }
+            }
+            try self.writeByte(')');
         }
-        try self.write("])");
     }
 
     fn emitJsxAttrKey(self: *Emitter, name: []const u8) !void {

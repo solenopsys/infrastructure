@@ -7,11 +7,10 @@ pub const ram_base: usize = switch (arch) {
     else => @compileError("unsupported CASE board"),
 };
 
+extern fn rev_in8(port: u16) callconv(.c) u8;
+
 fn inByte(port: u16) u8 {
-    return asm volatile ("inb %dx, %al"
-        : [value] "={al}" (-> u8),
-        : [port] "{dx}" (port),
-    );
+    return rev_in8(port);
 }
 
 fn mmio(comptime T: type, address: usize) T {

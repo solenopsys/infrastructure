@@ -13,6 +13,28 @@ pub fn build(b) {
     const optimize = b.optimize()
     const rev = b.dependency("revolution")
 
+    const guest_target = b.option("baremetal-target", "Bare-metal target triple") or "x86_64-freestanding"
+    const guest_app = b.createModule({
+        name: "case-guest",
+        root: "src/main.nz",
+        target: guest_target,
+        optimize: "ReleaseFast",
+        imports: {
+            rt: rev.module("qemu_rutineset"),
+            hal: rev.module("qemu_hal"),
+        },
+    })
+    const kernel_mod = rev.module("qemu_kernel")
+    kernel_mod.addImport("boot_rutines", guest_app)
+    const case_kernel = b.kernel("case-kernel", {
+        root_module: kernel_mod,
+        asm_files: [rev.path("src/hal/qemu_x86_64/boot.S")],
+        linker_script: rev.path("src/hal/qemu_x86_64/linker.ld"),
+        output: "case-kernel",
+    })
+    b.step("install", "Build CASE x86_64 Revolution microvm kernel").dependOn(case_kernel)
+    b.step("kernel", "Build CASE x86_64 Revolution microvm kernel").dependOn(case_kernel)
+
     const test_options = b.options("test_options", {
         with_model: b.boolOption("with-model", "Include model tests", false),
     })
