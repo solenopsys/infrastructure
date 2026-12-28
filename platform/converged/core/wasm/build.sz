@@ -1,34 +1,36 @@
-const package = .{
-    .name = .converged_core,
-    .version = "0.1.0",
-    .fingerprint = 0x56a45a7a92f84c16,
-    .paths = .{ "build.sz", "src" },
-};
-
-fn build() void {
-    graph("install");
+pub const package = {
+    name: "converged_core",
+    version: "0.1.0",
+    fingerprint: "0x56a45a7a92f84c16",
+    paths: ["build.sz", "src"],
 }
 
-const native = struct {
-    const std = @import("std");
-    pub fn build(b: *std.Build) void {
-        const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-        const lib = b.addExecutable(.{ .name = "converged-core", .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.nz"), .target = target, .optimize = .small,
-        }) });
-        lib.entry = .disabled;
-        // Compile the donor runtime in the same Wasm module to avoid archive linking.
-        lib.bundle_compiler_rt = false;
-        lib.root_module.addAnonymousImport("compiler_rt", .{
-            .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
-            .target = target,
-            .optimize = .small,
-        });
-        lib.root_module.addImport("nrpc_envelope", b.createModule(.{
-            .root_source_file = b.path("../../../../rutines/quic-transport/src/envelope.zig"),
-            .target = target,
-            .optimize = .small,
-        }));
-        b.installArtifact(lib);
-    }
-};
+pub fn build(b) {
+    const target = "wasm32-freestanding"
+    const optimize = "ReleaseSmall"
+
+    const compiler_rt = b.createModule({
+        name: "compiler_rt",
+        root: b.zigLibPath("compiler_rt.nz"),
+        target: target,
+        optimize: optimize,
+    })
+    const nrpc_envelope = b.createModule({
+        name: "nrpc_envelope",
+        root: "../../../../rutines/quic-transport/src/envelope.zig",
+        target: target,
+        optimize: optimize,
+    })
+    const core = b.createModule({
+        name: "converged-core",
+        root: "src/main.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            compiler_rt: compiler_rt,
+            nrpc_envelope: nrpc_envelope,
+        },
+    })
+    const wasm = b.wasm("converged-core", { root_module: core })
+    b.step("install", "Build Converged Core WASM module").dependOn(wasm)
+}

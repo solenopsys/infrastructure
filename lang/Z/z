@@ -23,25 +23,33 @@ case ${1:-} in
         exec "$here/zig-out/vm/host" "$here/zig-out/vm/guest.elf" "$@"
         ;;
 esac
-# Build the driver and runtime once per compiler or source change.
+# Build host tools (zrun, transplit-z, driver) once per compiler or source change.
 build_host_tool() {
     output=$1
     source=$2
     shift 2
     if [ ! -x "$output" ] || [ "$compiler" -nt "$output" ] ||
-        [ -n "$(find "$@" -type f -name '*.nz' -newer "$output" -print -quit)" ]; then
+        [ -n "$(find "$@" -type f \( -name '*.nz' -o -name '*.zig' \) -newer "$output" -print -quit)" ]; then
         "$compiler" build-exe "$source" -fno-llvm -fno-lld -femit-bin="$output.tmp.$$"
         mv "$output.tmp.$$" "$output"
     fi
 }
 runtime=${ZRUN:-"$host/zrun"}
 if [ -z "${ZRUN:-}" ]; then
-    src="$here/../../libs/zRun/src"
+    src="$here/../zRun/src"
+    if [ ! -f "$src/main.nz" ]; then
+        src="$here/../../libs/zRun/src"
+    fi
     if [ ! -f "$src/main.nz" ]; then
         echo "Set ZRUN to the zRun executable to run build.sz outside the repository." >&2
         exit 1
     fi
     build_host_tool "$runtime" "$src/main.nz" "$src"
 fi
-build_host_tool "$host/driver" "$here/driver.nz" "$here"/*.nz
-exec "$host/driver" "$compiler" "$runtime" "$here/host/linux" "$@"
+transplit=${ZTRANSPLIT:-"$host/transplit-z"}
+if [ -z "${ZTRANSPLIT:-}" ]; then
+    tsrc="$here/../transplit/src/z"
+    build_host_tool "$transplit" "$tsrc/cli.zig" "$tsrc"
+fi
+build_host_tool "$host/driver" "$here/driver.nz" "$here/driver.nz"
+exec "$host/driver" "$compiler" "$runtime" "$transplit" "$here/host/linux" "$@"

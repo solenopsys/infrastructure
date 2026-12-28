@@ -1,0 +1,95 @@
+==================
+UI Script Z component with JSX and match
+==================
+
+type CounterProps {
+    title: string
+    count: i32
+}
+
+pub fn Counter(props: CounterProps) {
+    const onInc = fn() {
+        notify("inc")
+    }
+    return (
+        <div class="card" style="display: flex">
+            <h2>{props.title}</h2>
+            <button onClick={onInc} disabled />
+            <>
+                <span>{`Total: ${props.count}`}</span>
+            </>
+        </div>
+    )
+}
+
+---
+
+(source_file
+  (type_declaration
+    name: (type_identifier)
+    (type_field
+      name: (field_identifier)
+      type: (primitive_type))
+    (type_field
+      name: (field_identifier)
+      type: (primitive_type)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (function_expression
+          parameters: (parameter_list)
+          body: (block
+            (expression_statement
+              (call_expression
+                function: (identifier)
+                arguments: (argument_list
+                  (string_literal)))))))
+      (return_statement
+        value: (parenthesized_expression
+          (jsx_element
+            open_tag: (jsx_opening_element
+              name: (identifier)
+              (jsx_attribute
+                name: (jsx_attribute_name)
+                value: (string_literal))
+              (jsx_attribute
+                name: (jsx_attribute_name)
+                value: (string_literal)))
+            (jsx_element
+              open_tag: (jsx_opening_element
+                name: (identifier))
+              (jsx_expression
+                (field_expression
+                  object: (identifier)
+                  field: (field_identifier)))
+              close_tag: (jsx_closing_element
+                name: (identifier)))
+            (jsx_self_closing_element
+              name: (identifier)
+              (jsx_attribute
+                name: (jsx_attribute_name)
+                value: (jsx_expression
+                  (identifier)))
+              (jsx_attribute
+                name: (jsx_attribute_name)))
+            (jsx_fragment
+              (jsx_element
+                open_tag: (jsx_opening_element
+                  name: (identifier))
+                (jsx_expression
+                  (template_string
+                    (template_chars)
+                    (template_substitution
+                      (field_expression
+                        object: (identifier)
+                        field: (field_identifier)))))
+                close_tag: (jsx_closing_element
+                  name: (identifier))))
+            close_tag: (jsx_closing_element
+              name: (identifier))))))))

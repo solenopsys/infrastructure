@@ -121,8 +121,14 @@ def memory_library(compiler, flags, directory):
     source = (lib / "compiler_rt.nz").read_text()
     begin = source.index("comptime {\n    // Integer routines")
     end = source.index("\n}\n\nvar _fltused", begin)
-    memory = source[source.index('        _ = @import("compiler_rt/memcpy.zig");', begin):
-                    source.index('        _ = @import("compiler_rt/ssp.zig");', begin)]
+    mem_start = '        _ = @import("compiler_rt/memcpy.nz");'
+    if mem_start not in source:
+        mem_start = '        _ = @import("compiler_rt/memcpy.zig");'
+    mem_end = '        _ = @import("compiler_rt/ssp.nz");'
+    if mem_end not in source:
+        mem_end = '        _ = @import("compiler_rt/ssp.zig");'
+    memory = source[source.index(mem_start, begin):
+                    source.index(mem_end, begin)]
     (directory / "compiler_rt").symlink_to((lib / "compiler_rt").resolve())
     rt = directory / "compiler_rt.nz"
     rt.write_text(source[:begin] + "comptime {\n" + memory + source[end:])

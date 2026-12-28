@@ -2,37 +2,62 @@
   "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
   "grammars": [
     {
-      "name": "zig",
-      "camelcase": "Zig",
-      "scope": "source.zig",
-      "file-types": [
-        "zig"
-      ],
-      "highlights": "queries/highlights.scm",
-      "injections": "queries/injections.scm",
-      "injection-regex": "^zig$"
+      "name": "nz",
+      "camelcase": "NativeZ",
+      "scope": "source.nz",
+      "path": "nz",
+      "file-types": ["nz", "zig"],
+      "highlights": "nz/queries/highlights.scm",
+      "injections": "nz/queries/injections.scm",
+      "injection-regex": "^(nz|zig)$"
+    },
+    {
+      "name": "sz",
+      "camelcase": "ScriptZ",
+      "scope": "source.sz",
+      "path": "sz",
+      "file-types": ["sz"],
+      "highlights": "sz/queries/highlights.scm",
+      "injection-regex": "^sz$"
+    },
+    {
+      "name": "xz",
+      "camelcase": "UiScriptZ",
+      "scope": "source.xz",
+      "path": "xz",
+      "file-types": ["xz"],
+      "highlights": "xz/queries/highlights.scm",
+      "injection-regex": "^xz$"
+    },
+    {
+      "name": "cz",
+      "camelcase": "ContractZ",
+      "scope": "source.cz",
+      "path": "cz",
+      "file-types": ["cz"],
+      "highlights": "cz/queries/highlights.scm",
+      "injection-regex": "^cz$"
     }
   ],
   "metadata": {
-    "version": "1.1.2",
+    "version": "0.2.0",
     "license": "MIT",
-    "description": "Zig grammar for tree-sitter",
+    "description": "Tree-sitter grammars for the Z language family (.nz, .sz, .xz, .cz)",
     "authors": [
       {
-        "name": "Amaan Qureshi",
-        "email": "amaanq12@gmail.com"
+        "name": "Solenopsys"
       }
     ],
     "links": {
-      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-zig"
+      "repository": "https://github.com/solenopsys/infrastructure"
     }
   },
   "bindings": {
-    "c": false,
+    "c": true,
     "go": false,
     "node": true,
     "python": false,
-    "rust": true,
+    "rust": false,
     "swift": false,
     "zig": true
   }

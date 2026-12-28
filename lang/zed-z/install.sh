@@ -14,12 +14,35 @@ fi
 mkdir -p grammars "$installed"
 tmp=$(mktemp -d grammars/.build.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-# Expose a separate grammar while the parser still uses Zig's symbol.
-zig cc -target wasm32-wasi -Oz -fPIC -Dtree_sitter_zig=tree_sitter_z \
-    -c ../tree-sitter-z/src/parser.c -o "$tmp/parser.o"
-zig wasm-ld -shared --no-entry --export=tree_sitter_z --strip-all \
-    "$tmp/parser.o" -o "$tmp/z.wasm"
-mv "$tmp/z.wasm" grammars/z.wasm
+
+build_grammar() {
+    name=$1
+    src="../tree-sitter-z/$name/src/parser.c"
+    if [ ! -f "$src" ]; then
+        echo "Missing $src (run npm run generate in lang/tree-sitter-z first)" >&2
+        exit 1
+    fi
+    if command -v zig >/dev/null 2>&1; then
+        zig cc -target wasm32-wasi -Oz -fPIC -c "$src" -o "$tmp/$name.o"
+        zig wasm-ld -shared --no-entry --export="tree_sitter_$name" --strip-all \
+            "$tmp/$name.o" -o "$tmp/$name.wasm"
+    else
+        mkdir -p "$tmp/inc"
+        printf '#pragma once\n#include <stddef.h>\nvoid *malloc(size_t);\nvoid *calloc(size_t, size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\nvoid abort(void);\n' > "$tmp/inc/stdlib.h"
+        CLANG="${CLANG:-$(command -v clang || echo /usr/lib/llvm21/bin/clang)}"
+        WASMLD="${WASMLD:-$(command -v wasm-ld || echo /usr/lib/llvm21/bin/wasm-ld)}"
+        "$CLANG" --target=wasm32-unknown-unknown -Oz -fPIC -fno-builtin \
+            -isystem "$tmp/inc" -c "$src" -o "$tmp/$name.o"
+        "$WASMLD" --no-entry --export="tree_sitter_$name" --strip-all --allow-undefined \
+            "$tmp/$name.o" -o "$tmp/$name.wasm"
+    fi
+    mv "$tmp/$name.wasm" "grammars/$name.wasm"
+}
+
+for g in nz sz xz cz; do
+    build_grammar "$g"
+done
+
 if [ ! -L "$link" ]; then
     ln -s "$root" "$link"
 else

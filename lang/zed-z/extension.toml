@@ -1,14 +1,34 @@
 id = "solenopsys-z"
 name = "Z"
-description = "Syntax highlighting for Native Z, Script Z and Contract Z."
-version = "0.1.0"
+description = "Syntax highlighting for Native Z (.nz), Script Z (.sz), UI Script Z (.xz) and Contract Z (.cz)."
+version = "0.2.0"
 schema_version = 1
 authors = ["Solenopsys"]
 repository = "https://github.com/solenopsys/infrastructure"
 
-languages = ["languages/z"]
+languages = [
+    "languages/nz",
+    "languages/sz",
+    "languages/xz",
+    "languages/cz",
+]
 
-[grammars.z]
+[grammars.nz]
 repository = "https://github.com/solenopsys/infrastructure"
 rev = "0250ef54988974d31c3019e5e19560252b44a330"
-path = "tools/tree-sitter-z"
+path = "lang/tree-sitter-z/nz"
+
+[grammars.sz]
+repository = "https://github.com/solenopsys/infrastructure"
+rev = "0250ef54988974d31c3019e5e19560252b44a330"
+path = "lang/tree-sitter-z/sz"
+
+[grammars.xz]
+repository = "https://github.com/solenopsys/infrastructure"
+rev = "0250ef54988974d31c3019e5e19560252b44a330"
+path = "lang/tree-sitter-z/xz"
+
+[grammars.cz]
+repository = "https://github.com/solenopsys/infrastructure"
+rev = "0250ef54988974d31c3019e5e19560252b44a330"
+path = "lang/tree-sitter-z/cz"

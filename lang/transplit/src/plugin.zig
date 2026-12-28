@@ -13,9 +13,15 @@ fn call(request_ptr: [*]const u8, request_len: usize, response_ptr: *[*]u8, resp
     if (!isStringField(request, "method", "transpile")) return 3;
     const payload = objectField(request, "payload") orelse return 4;
     const source = stringField(payload, "source") orelse return 5;
-    const loader_name = stringField(payload, "loader") orelse "ts";
-    const loader: transplit.options.Loader = if (std.mem.eql(u8, loader_name, "tsx")) .tsx else if (std.mem.eql(u8, loader_name, "jsx")) .jsx else if (std.mem.eql(u8, loader_name, "js")) .js else if (std.mem.eql(u8, loader_name, "ts")) .ts else return 6;
-    const output = transplit.transpile(source, loader, arena_allocator) catch return 7;
+    const loader_name = stringField(payload, "loader") orelse "sz";
+    const output = if (std.mem.eql(u8, loader_name, "sz"))
+        transplit.z.transpile(arena_allocator, source, .sz, .{}) catch return 7
+    else if (std.mem.eql(u8, loader_name, "xz"))
+        transplit.z.transpile(arena_allocator, source, .xz, .{}) catch return 7
+    else blk: {
+        const loader: transplit.options.Loader = if (std.mem.eql(u8, loader_name, "tsx")) .tsx else if (std.mem.eql(u8, loader_name, "jsx")) .jsx else if (std.mem.eql(u8, loader_name, "js")) .js else if (std.mem.eql(u8, loader_name, "ts")) .ts else return 6;
+        break :blk transplit.transpile(source, loader, arena_allocator) catch return 7;
+    };
     const json = std.json.Stringify.valueAlloc(arena_allocator, .{ .code = output }, .{}) catch return 8;
     const owned = allocator.dupe(u8, json) catch return 9;
     response_ptr.* = owned.ptr;

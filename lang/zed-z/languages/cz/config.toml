@@ -1,12 +1,11 @@
-name = "Z"
-grammar = "z"
-path_suffixes = ["nz", "sz", "cz"]
-line_comments = ["// ", "/// ", "//! "]
+name = "Contract Z"
+grammar = "cz"
+path_suffixes = ["cz"]
+line_comments = ["// ", "/// "]
 autoclose_before = ";:.,=}])"
 brackets = [
     { start = "{", end = "}", close = true, newline = true },
     { start = "[", end = "]", close = true, newline = true },
     { start = "(", end = ")", close = true, newline = true },
     { start = "\"", end = "\"", close = true, newline = false, not_in = ["string"] },
-    { start = "'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
 ]

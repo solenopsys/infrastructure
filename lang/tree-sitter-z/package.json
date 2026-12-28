@@ -1,54 +1,22 @@
 {
-  "name": "tree-sitter-zig",
-  "version": "1.1.2",
-  "description": "Zig grammar for tree-sitter",
-  "repository": "https://github.com/tree-sitter-grammars/tree-sitter-zig",
+  "name": "tree-sitter-z",
+  "version": "0.2.0",
+  "gypfile": false,
+  "description": "Tree-sitter grammars for the Z language family (.nz, .sz, .xz, .cz)",
   "license": "MIT",
-  "author": {
-    "name": "Amaan Qureshi",
-    "email": "amaanq12@gmail.com"
-  },
-  "main": "bindings/node",
-  "types": "bindings/node",
-  "keywords": [
-    "incremental",
-    "parsing",
-    "tree-sitter",
-    "zig"
-  ],
-  "files": [
-    "grammar.js",
-    "tree-sitter.json",
-    "binding.gyp",
-    "prebuilds/**",
-    "bindings/node/*",
-    "queries/*",
-    "src/**",
-    "*.wasm"
-  ],
-  "dependencies": {
-    "node-addon-api": "^8.5.0",
-    "node-gyp-build": "^4.8.4"
+  "scripts": {
+    "generate:nz": "cd nz && tree-sitter generate --abi 14",
+    "generate:sz": "cd sz && tree-sitter generate --abi 14",
+    "generate:xz": "cd xz && tree-sitter generate --abi 14",
+    "generate:cz": "cd cz && tree-sitter generate --abi 14",
+    "generate": "npm run generate:nz && npm run generate:sz && npm run generate:xz && npm run generate:cz",
+    "test:nz": "cd nz && tree-sitter test",
+    "test:sz": "cd sz && tree-sitter test",
+    "test:xz": "cd xz && tree-sitter test",
+    "test:cz": "cd cz && tree-sitter test",
+    "test": "npm run test:nz && npm run test:sz && npm run test:xz && npm run test:cz"
   },
   "devDependencies": {
-    "eslint": "^9.17.0",
-    "eslint-config-treesitter": "^1.0.2",
-    "prebuildify": "^6.0.1",
     "tree-sitter-cli": "^0.25.8"
-  },
-  "peerDependencies": {
-    "tree-sitter": "^0.22.4"
-  },
-  "peerDependenciesMeta": {
-    "tree-sitter": {
-      "optional": true
-    }
-  },
-  "scripts": {
-    "install": "node-gyp-build",
-    "lint": "eslint grammar.js",
-    "prestart": "tree-sitter build --wasm",
-    "start": "tree-sitter playground",
-    "test": "node --test bindings/node/*_test.js"
   }
 }

@@ -1,19 +1,15 @@
-const package = .{
-    .name = .buddy,
-    .version = "0.0.0",
-    .fingerprint = 0x1ea787597a2402c1,
-    .minimum_zig_version = "0.17.0",
-    .paths = .{
-        "build.sz",
-        "src",
-        "include",
-    },
-};
+pub const package = {
+    name: "buddy",
+    version: "0.0.0",
+    fingerprint: "0x1ea787597a2402c1",
+    paths: ["build.sz", "src", "include"],
+}
 
-fn build() void {
-    const src = "src/";
-    const libc = true;
-    staticLib("buddy", src ++ "root.nz", libc);
-    sharedLib("buddy_c", src ++ "c_api.nz", libc);
-    tests("buddy_tests", src ++ "store.nz", libc);
+pub fn build(b) {
+    const src = "src/"
+    const buddy_mod = b.module("buddy", { root: src ++ "root.nz", libc: true })
+    b.staticLib("buddy", { root_module: buddy_mod })
+    b.sharedLib("buddy_c", { root: src ++ "c_api.nz", libc: true })
+    const t = b.test("buddy_tests", { root: src ++ "store.nz", libc: true })
+    b.step("test", "Run Buddy unit tests").dependOn(t)
 }

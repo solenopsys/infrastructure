@@ -1,52 +1,34 @@
-const package = .{
-    .name = .membrane,
-    .version = "0.1.0",
-    .fingerprint = 0xee5f2b165a8c7ec1,
-    .minimum_zig_version = "0.17.0",
-    .dependencies = .{
-        .revolution = .{ .path = "../revolution" },
-        .behemoth = .{ .path = "../behemoth" },
-        .expansion = .{ .path = "../expansion" },
+pub const package = {
+    name: "membrane",
+    version: "0.1.0",
+    fingerprint: "0xee5f2b165a8c7ec1",
+    dependencies: {
+        revolution: { path: "../revolution" },
+        behemoth: { path: "../behemoth" },
+        expansion: { path: "../expansion" },
     },
-    .paths = .{
-        "build.sz",
-        "src",
-        "README.md",
-    },
-};
-
-fn build() void {
-    graph("test");
+    paths: ["build.sz", "src", "README.md"],
 }
 
-const native = struct {
-    const std = @import("std");
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
 
-    pub fn build(b: *std.Build) void {
-        const target = b.standardTargetOptions(.{});
-        const optimize = b.standardOptimizeOption(.{});
+    const revolution = b.dependency("revolution")
+    const behemoth = b.dependency("behemoth")
+    const expansion = b.dependency("expansion")
 
-        const revolution = b.dependency("revolution", .{});
-        const behemoth = b.dependency("behemoth", .{ .target = target, .optimize = optimize });
-        const expansion = b.dependency("expansion", .{ .target = target, .optimize = optimize });
+    const membrane = b.module("membrane", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            rutineset: revolution.module("rutineset"),
+            behemoth: behemoth.module("behemoth"),
+            expansion: expansion.module("expansion"),
+        },
+    })
 
-        const membrane_mod = b.addModule("membrane", .{
-            .root_source_file = b.path("src/root.nz"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "rutineset", .module = revolution.module("rutineset") },
-                .{ .name = "behemoth", .module = behemoth.module("behemoth") },
-                .{ .name = "expansion", .module = expansion.module("expansion") },
-            },
-        });
-
-        const tests = b.addTest(.{
-            .root_module = membrane_mod,
-        });
-        const run_tests = b.addRunArtifact(tests);
-
-        const test_step = b.step("test", "Run Membrane gateway ring, admission, cache and RutineSet tests");
-        test_step.dependOn(&run_tests.step);
-    }
-};
+    const tests = b.test("membrane-tests", { root_module: membrane })
+    b.step("test", "Run Membrane gateway ring, admission, cache and RutineSet tests").dependOn(tests)
+}

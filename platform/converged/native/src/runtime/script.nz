@@ -35,6 +35,59 @@ pub const js_prelude =
     \\    return r.found ? __wrap(r.id) : null;
     \\  }
     \\};
+    \\var __handlers = [null];
+    \\function __registerHandler(fn) {
+    \\  __handlers.push(fn);
+    \\  return __handlers.length - 1;
+    \\}
+    \\function __dispatchClick(hid) {
+    \\  var fn = __handlers[hid];
+    \\  if (fn) return fn();
+    \\  return undefined;
+    \\}
+    \\function __h(tag, props, children) {
+    \\  return { tag: tag, props: props, children: children || [] };
+    \\}
+    \\function __mount(vnode, parent) {
+    \\  if (vnode === null || vnode === undefined || vnode === false || vnode === true) return null;
+    \\  if (Array.isArray(vnode)) {
+    \\    for (var i = 0; i < vnode.length; i = i + 1) __mount(vnode[i], parent);
+    \\    return parent;
+    \\  }
+    \\  if (typeof vnode === "string" || typeof vnode === "number") {
+    \\    parent.setText(String(vnode));
+    \\    return parent;
+    \\  }
+    \\  if (typeof vnode.tag === "function") {
+    \\    return __mount(vnode.tag(vnode.props || {}), parent);
+    \\  }
+    \\  if (vnode.tag === null) {
+    \\    var fch = vnode.children || [];
+    \\    for (var j = 0; j < fch.length; j = j + 1) __mount(fch[j], parent);
+    \\    return parent;
+    \\  }
+    \\  var el = document.createElement(vnode.tag);
+    \\  var props = vnode.props;
+    \\  if (props) {
+    \\    var keys = Object.keys(props);
+    \\    for (var k = 0; k < keys.length; k = k + 1) {
+    \\      var name = keys[k];
+    \\      var val = props[name];
+    \\      if (val === null || val === undefined || val === false || name === "key") continue;
+    \\      if (name === "class" || name === "className") el.setClass(String(val));
+    \\      else if (name === "style") el.setStyle(String(val));
+    \\      else if (name === "onClick") el.onClick(typeof val === "function" ? __registerHandler(val) : val);
+    \\      else el.setAttribute(name, val === true ? "true" : String(val));
+    \\    }
+    \\  }
+    \\  var ch = vnode.children || [];
+    \\  for (var m = 0; m < ch.length; m = m + 1) __mount(ch[m], el);
+    \\  parent.appendChild(el);
+    \\  return el;
+    \\}
+    \\function __render(vnode, container) {
+    \\  return __mount(vnode, container || document.body);
+    \\}
     \\
 ;
 
@@ -207,4 +260,39 @@ test "script: zRun host bridge mutates DOM and Canvas 2D surface" {
     try std.testing.expectEqual(@as(u32, 7), tree.nodeConst(b1).click_handler_id);
     try std.testing.expectEqual(@as(usize, 1), canvases.items.len);
     try std.testing.expectEqual(css.Color.rgba(255, 0, 0, 255), canvases.items[0].pixels[0]);
+}
+
+test "script: xz VNode __h/__render mounts components and dispatches onClick" {
+    const gpa = std.testing.allocator;
+    var tree = try dom.DomTree.init(gpa);
+    defer tree.deinit();
+    var canvases: std.ArrayList(paint.Surface) = .empty;
+    defer canvases.deinit(gpa);
+
+    var host = ScriptHost{
+        .allocator = gpa,
+        .tree = &tree,
+        .canvases = &canvases,
+    };
+
+    try host.runScript(
+        \\function Counter(props) {
+        \\  const onInc = function() {
+        \\    const lbl = document.getElementById("count");
+        \\    if (lbl) lbl.setText("clicked:" + props.initial);
+        \\  };
+        \\  return __h("div", { class: "card", style: "display: flex" }, [
+        \\    __h("span", { id: "count" }, [String(props.initial)]),
+        \\    __h("button", { id: "inc", onClick: onInc }, ["+1"])
+        \\  ]);
+        \\}
+        \\__render(__h(Counter, { initial: 5 }, []));
+        \\__dispatchClick(1);
+    );
+
+    const lbl = tree.getElementById("count").?;
+    try std.testing.expectEqualStrings("clicked:5", tree.nodeConst(lbl).text);
+    const btn = tree.getElementById("inc").?;
+    try std.testing.expectEqualStrings("+1", tree.nodeConst(btn).text);
+    try std.testing.expectEqual(@as(u32, 1), tree.nodeConst(btn).click_handler_id);
 }

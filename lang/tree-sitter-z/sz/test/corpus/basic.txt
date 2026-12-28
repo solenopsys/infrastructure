@@ -1,0 +1,171 @@
+==================
+Script Z build script and service functions
+==================
+
+import { createOrdersClient } from "g-orders"
+
+pub const package = {
+    name: "behemoth",
+    version: "0.1.0",
+    paths: ["build.sz", "src"],
+}
+
+type Order {
+    id: string
+    status: string
+    updated_at: string?
+}
+
+enum Status {
+    pending
+    done
+}
+
+error OrderError {
+    invalid_id
+}
+
+pub async fn loadOrders(limit: u32) Order[] {
+    const rows = await client.list({ limit: limit })
+    const msg = `Loaded ${rows.length} orders`
+    var count = 0
+    for (i in 0..rows.length) {
+        count += 1
+    }
+    while (count > 100) {
+        count -= 1
+    }
+    const mapper = fn(r) => Order {
+        id: r.key,
+        status: r.status orelse "new",
+        updated_at: r?.revision,
+    }
+    return rows.map(mapper)
+}
+
+---
+
+(source_file
+  (import_declaration
+    (import_specifier
+      name: (identifier))
+    source: (string_literal))
+  (pub_variable_declaration
+    (variable_declaration
+      name: (identifier)
+      value: (object_literal
+        (object_field_initializer
+          name: (field_identifier)
+          value: (string_literal))
+        (object_field_initializer
+          name: (field_identifier)
+          value: (string_literal))
+        (object_field_initializer
+          name: (field_identifier)
+          value: (array_literal
+            (string_literal)
+            (string_literal))))))
+  (type_declaration
+    name: (type_identifier)
+    (type_field
+      name: (field_identifier)
+      type: (primitive_type))
+    (type_field
+      name: (field_identifier)
+      type: (primitive_type))
+    (type_field
+      name: (field_identifier)
+      type: (optional_type
+        inner: (primitive_type))))
+  (enum_declaration
+    name: (type_identifier)
+    (enum_variant
+      name: (identifier))
+    (enum_variant
+      name: (identifier)))
+  (error_declaration
+    name: (type_identifier)
+    variant: (identifier))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (slice_type
+      element: (type_identifier))
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (await_expression
+          (call_expression
+            function: (field_expression
+              object: (identifier)
+              field: (field_identifier))
+            arguments: (argument_list
+              (object_literal
+                (object_field_initializer
+                  name: (field_identifier)
+                  value: (identifier)))))))
+      (variable_declaration
+        name: (identifier)
+        value: (template_string
+          (template_chars)
+          (template_substitution
+            (field_expression
+              object: (identifier)
+              field: (field_identifier)))
+          (template_chars)))
+      (variable_declaration
+        name: (identifier)
+        value: (integer_literal))
+      (for_statement
+        iterator: (identifier)
+        start: (integer_literal)
+        end: (field_expression
+          object: (identifier)
+          field: (field_identifier))
+        body: (block
+          (assignment_statement
+            left: (identifier)
+            right: (integer_literal))))
+      (while_statement
+        condition: (binary_expression
+          left: (identifier)
+          right: (integer_literal))
+        body: (block
+          (assignment_statement
+            left: (identifier)
+            right: (integer_literal))))
+      (variable_declaration
+        name: (identifier)
+        value: (function_expression
+          parameters: (parameter_list
+            (parameter
+              name: (identifier)))
+          body: (struct_literal
+            type: (identifier)
+            (struct_field_initializer
+              name: (field_identifier)
+              value: (field_expression
+                object: (identifier)
+                field: (field_identifier)))
+            (struct_field_initializer
+              name: (field_identifier)
+              value: (orelse_expression
+                left: (field_expression
+                  object: (identifier)
+                  field: (field_identifier))
+                right: (string_literal)))
+            (struct_field_initializer
+              name: (field_identifier)
+              value: (optional_field_expression
+                object: (identifier)
+                field: (field_identifier))))))
+      (return_statement
+        value: (call_expression
+          function: (field_expression
+            object: (identifier)
+            field: (field_identifier))
+          arguments: (argument_list
+            (identifier)))))))

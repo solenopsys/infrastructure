@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const z = @import("z/root.zig");
 const Parser = @import("js_parser/parser.zig").Parser;
 const js_printer = @import("js_printer/js_printer.zig");
 pub const renamer = @import("js_printer/renamer.zig");
@@ -42,9 +43,15 @@ pub fn main(init: std.process.Init) !void {
         _ = try transpile("", options.Loader.ts, std.heap.page_allocator);
         return;
     };
-    const loader_name = args.next() orelse "ts";
-    const loader: options.Loader = if (std.mem.eql(u8, loader_name, "tsx")) .tsx else if (std.mem.eql(u8, loader_name, "jsx")) .jsx else if (std.mem.eql(u8, loader_name, "js")) .js else .ts;
-    const output = try transpile(code, loader, std.heap.page_allocator);
+    const loader_name = args.next() orelse "sz";
+    const output = if (std.mem.eql(u8, loader_name, "sz"))
+        try z.transpile(std.heap.page_allocator, code, .sz, .{})
+    else if (std.mem.eql(u8, loader_name, "xz"))
+        try z.transpile(std.heap.page_allocator, code, .xz, .{})
+    else blk: {
+        const loader: options.Loader = if (std.mem.eql(u8, loader_name, "tsx")) .tsx else if (std.mem.eql(u8, loader_name, "jsx")) .jsx else if (std.mem.eql(u8, loader_name, "js")) .js else .ts;
+        break :blk try transpile(code, loader, std.heap.page_allocator);
+    };
     var offset: usize = 0;
     while (offset < output.len) {
         offset += std.os.linux.write(1, output[offset..].ptr, output.len - offset);

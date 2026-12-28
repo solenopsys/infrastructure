@@ -144,7 +144,7 @@ test "Evolution end-to-end: 4-validator DAG BFT + detached auth + live Fujin 04_
     const mcb = try compiler.compileFileToMcb(
         gpa,
         io,
-        "../../tools/fujin/examples/04_quote.fjc",
+        "../../lang/fujin/examples/04_quote.cz",
         .x86_64,
         .O2,
         .{},

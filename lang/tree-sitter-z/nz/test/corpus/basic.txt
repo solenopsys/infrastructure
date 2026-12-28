@@ -1,0 +1,36 @@
+==================
+Basic Native Z function
+==================
+
+const std = @import("std");
+
+pub fn add(a: u64, b: u64) u64 {
+    return a + b;
+}
+
+---
+
+(source_file
+  (variable_declaration
+    (identifier)
+    (builtin_function
+      (builtin_identifier)
+      (arguments
+        (string
+          (string_content)))))
+  (function_declaration
+    name: (identifier)
+    (parameters
+      (parameter
+        name: (identifier)
+        type: (builtin_type))
+      (parameter
+        name: (identifier)
+        type: (builtin_type)))
+    type: (builtin_type)
+    body: (block
+      (expression_statement
+        (return_expression
+          (binary_expression
+            left: (identifier)
+            right: (identifier)))))))

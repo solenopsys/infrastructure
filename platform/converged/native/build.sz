@@ -1,72 +1,46 @@
-const package = .{
-    .name = .converged_native,
-    .version = "0.1.0",
-    .fingerprint = 0x74d52d6d96ffa02e,
-    .minimum_zig_version = "0.17.0",
-    .dependencies = .{
-        .zrun = .{ .path = "../../../libs/zRun" },
-        .revolution = .{
-            .path = "../../revolution",
-        },
+pub const package = {
+    name: "converged_native",
+    version: "0.1.0",
+    fingerprint: "0x74d52d6d96ffa02e",
+    dependencies: {
+        zrun: { path: "../../../lang/zRun" },
+        revolution: { path: "../../revolution" },
     },
-    .paths = .{
-        "build.sz",
-        "src",
-        "README.md",
-    },
-};
-
-fn build() void {
-    graph("install");
+    paths: ["build.sz", "src", "README.md"],
 }
 
-const native = struct {
-    const std = @import("std");
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
 
-    pub fn build(b: *std.Build) void {
-        const zrun_sources = b.dependency("zrun", .{}).namedLazyPath("sources");
-        const target = b.standardTargetOptions(.{});
-        const optimize = b.standardOptimizeOption(.{});
+    const zrun = b.dependency("zrun")
+    const revolution = b.dependency("revolution")
+    const zrun_mod = zrun.module("zrun")
+    const rutineset = revolution.module("rutineset")
 
-        const revolution = b.dependency("revolution", .{});
-        const zrun_mod = b.createModule(.{
-            .root_source_file = zrun_sources.path(b, "src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        });
+    const native_mod = b.module("converged-native", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            rutineset: rutineset,
+            zrun: zrun_mod,
+        },
+    })
 
-        const native_mod = b.addModule("converged-native", .{
-            .root_source_file = b.path("src/root.nz"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "rutineset", .module = revolution.module("rutineset") },
-                .{ .name = "zrun", .module = zrun_mod },
-            },
-        });
+    const lib_mod = b.createModule({
+        name: "converged_ui",
+        root: "src/c_window_bridge.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            rutineset: rutineset,
+            zrun: zrun_mod,
+        },
+    })
+    const lib = b.sharedLib("converged_ui", { root_module: lib_mod })
+    b.step("install", "Build Converged native shared library").dependOn(lib)
 
-        const lib_mod = b.createModule(.{
-            .root_source_file = b.path("src/c_window_bridge.nz"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "rutineset", .module = revolution.module("rutineset") },
-                .{ .name = "zrun", .module = zrun_mod },
-            },
-        });
-        const shared_lib = b.addLibrary(.{
-            .name = "converged_ui",
-            .linkage = .dynamic,
-            .root_module = lib_mod,
-        });
-        b.installArtifact(shared_lib);
-
-        const tests = b.addTest(.{
-            .root_module = native_mod,
-        });
-        const run_tests = b.addRunArtifact(tests);
-
-        const test_step = b.step("test", "Run Converged native UI engine, zRun bridge, and Revolution RutineSet tests");
-        test_step.dependOn(&run_tests.step);
-    }
-};
+    const tests = b.test("converged-native-tests", { root_module: native_mod })
+    b.step("test", "Run Converged native UI engine, zRun bridge, and Revolution RutineSet tests").dependOn(tests)
+}

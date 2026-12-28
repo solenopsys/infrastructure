@@ -1,0 +1,145 @@
+==================
+Contract Z deterministic union and match
+==================
+
+union Task {
+    pending { id: u64 }
+    done { id: u64, result: i32 }
+}
+
+type Result {
+    value: i32?
+}
+
+error MathError {
+    overflow
+}
+
+fn resultOf(task: Task) i32? {
+    return match (task) {
+        .pending => null,
+        .done(v) => v.result,
+    }
+}
+
+pub fn process(msg: Task) void {
+    const r = resultOf(msg) orelse 0
+    emit(sender(), Result { value: r })
+}
+
+---
+
+(source_file
+  (union_declaration
+    name: (type_identifier)
+    (union_variant
+      name: (identifier)
+      (type_field
+        name: (field_identifier)
+        type: (primitive_type)))
+    (union_variant
+      name: (identifier)
+      (type_field
+        name: (field_identifier)
+        type: (primitive_type))
+      (type_field
+        name: (field_identifier)
+        type: (primitive_type))))
+  (type_declaration
+    name: (type_identifier)
+    (type_field
+      name: (field_identifier)
+      type: (optional_type
+        inner: (primitive_type))))
+  (error_declaration
+    name: (type_identifier)
+    variant: (identifier))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (optional_type
+      inner: (primitive_type))
+    body: (block
+      (return_statement
+        value: (match_expression
+          subject: (identifier)
+          (match_arm
+            pattern: (match_pattern
+              (variant_pattern
+                name: (identifier)))
+            body: (null_literal))
+          (match_arm
+            pattern: (match_pattern
+              (variant_pattern
+                name: (identifier)
+                binding: (identifier)))
+            body: (field_expression
+              object: (identifier)
+              field: (field_identifier)))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (primitive_type)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (orelse_expression
+          left: (call_expression
+            function: (identifier)
+            arguments: (argument_list
+              (identifier)))
+          right: (integer_literal)))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (argument_list
+            (call_expression
+              function: (identifier)
+              arguments: (argument_list))
+            (struct_literal
+              type: (identifier)
+              (struct_field_initializer
+                name: (field_identifier)
+                value: (identifier)))))))))
+
+==================
+Contract Z rejects while loop
+:error
+==================
+
+pub fn bad(n: u64) void {
+    var i: u64 = 0
+    while (i < n) {
+        i += 1
+    }
+}
+
+---
+
+==================
+Contract Z rejects JSX
+:error
+==================
+
+pub fn bad() void {
+    const x = <div>hi</div>
+}
+
+---
+
+==================
+Contract Z rejects float literal
+:error
+==================
+
+pub fn bad() void {
+    const x = 3.14
+}
+
+---
