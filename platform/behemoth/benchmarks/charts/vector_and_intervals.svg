@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="282" viewBox="0 0 920 282">
+<style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { font: 700 17px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+  .sub { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #8b949e; }
+  .label { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #e6edf3; }
+  .tick { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+  .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e6edf3; }
+  .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .axis { stroke: #30363d; stroke-width: 1; }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="919" height="281" rx="10" />
+<text class="title" x="24" y="30">Vector HNSW Search (Recall@10 = 99.5%) &amp; Booking Conflict Detection</text>
+<text class="sub" x="24" y="48">Linear scale (milliseconds, lower is better) — Behemoth vs SQLite C, SQL-Monster vec0 &amp; libmdbx</text>
+<rect x="24" y="58" width="12" height="12" rx="3" fill="#38bdf8" />
+<text class="legend" x="42" y="68">Behemoth (Z)</text>
+<rect x="138.4" y="58" width="12" height="12" rx="3" fill="#a78bfa" />
+<text class="legend" x="156.4" y="68">SQLite 3.54.1 (C)</text>
+<rect x="288.8" y="58" width="12" height="12" rx="3" fill="#34d399" />
+<text class="legend" x="306.8" y="68">SQL-Monster (Col/Vec)</text>
+<rect x="468.0" y="58" width="12" height="12" rx="3" fill="#fbbf24" />
+<text class="legend" x="486.0" y="68">libmdbx (C)</text>
+<line class="grid" x1="240.0" y1="86" x2="240.0" y2="244" />
+<text class="tick" x="240.0" y="260" text-anchor="middle">0 ms</text>
+<line class="grid" x1="354.0" y1="86" x2="354.0" y2="244" />
+<text class="tick" x="354.0" y="260" text-anchor="middle">14 ms</text>
+<line class="grid" x1="468.0" y1="86" x2="468.0" y2="244" />
+<text class="tick" x="468.0" y="260" text-anchor="middle">28 ms</text>
+<line class="grid" x1="582.0" y1="86" x2="582.0" y2="244" />
+<text class="tick" x="582.0" y="260" text-anchor="middle">42 ms</text>
+<line class="grid" x1="696.0" y1="86" x2="696.0" y2="244" />
+<text class="tick" x="696.0" y="260" text-anchor="middle">56 ms</text>
+<line class="grid" x1="810.0" y1="86" x2="810.0" y2="244" />
+<text class="tick" x="810.0" y="260" text-anchor="middle">70 ms</text>
+<line class="axis" x1="240" y1="86" x2="240" y2="244" />
+<text class="label" x="228" y="128.0" text-anchor="end">B6: 100 Top-10 Vector Search (5k x 64d)</text>
+<rect x="240" y="92" width="259.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — Behemoth (Z): 31.8 ms</title></rect>
+<text class="val" x="506.1" y="105">31.8 ms</text>
+<rect x="240" y="115" width="441.0" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — SQLite 3.54.1 (C): 54.2 ms</title></rect>
+<text class="val" x="688.0" y="128">54.2 ms</text>
+<rect x="240" y="138" width="236.8" height="18" rx="4" fill="#34d399" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — SQL-Monster (Col/Vec): 29.1 ms</title></rect>
+<text class="val" x="483.8" y="151">29.1 ms</text>
+<text class="label" x="228" y="210.0" text-anchor="end">B3: 1k Booking Conflict Checks (50k slots)</text>
+<rect x="240" y="174" width="314.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — Behemoth (Z): 38.6 ms</title></rect>
+<text class="val" x="561.1" y="187">38.6 ms</text>
+<rect x="240" y="197" width="251.8" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — SQLite 3.54.1 (C): 30.9 ms</title></rect>
+<text class="val" x="498.8" y="210">30.9 ms</text>
+<rect x="240" y="220" width="23.5" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — libmdbx (C): 2.88 ms</title></rect>
+<text class="val" x="270.5" y="233">2.88 ms</text>
+</svg>

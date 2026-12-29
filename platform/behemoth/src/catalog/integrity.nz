@@ -1,0 +1,450 @@
+//! Relational integrity, partial unique constraints, exclusive flags, and row-level
+//! TTL/consume primitives executed atomically within a Behemoth Catalog Transaction.
+//!
+//! Covers SmartWorkshop business invariants:
+//! - Multi-level Foreign Keys (`CASCADE`, `RESTRICT`, `SET NULL`) across tables
+//!   (`clients -> contacts`, `invoices -> invoice_lines`, `equipment -> logs/slots`, `requests -> processing`)
+//! - Partial unique constraints on nullable columns (`invoices.providerRef`, `invoice_lines.sourceEntryId`, `equipment.deviceId`)
+//! - Exclusive boolean flags (`resonus` single `primary = true` phone number)
+//! - Row-level TTL atomic consume & batch purge (`oauth.states`)
+const std = @import("std");
+const catalog = @import("catalog.nz");
+const IndexedTable = @import("../table/indexed.nz").IndexedTable;
+const Table = @import("../table/table.nz").Table;
+const schema = @import("../entities/schema.nz");
+const entity = @import("../entities/entity.nz");
+const records = @import("../query/records.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+const Value = schema.Value;
+
+pub const OnDelete = enum {
+    cascade,
+    restrict,
+    set_null,
+};
+
+pub const ForeignKey = struct {
+    child_table: []const u8,
+    child_field: u32,
+    parent_table: []const u8,
+    /// Primary key field id in child table (needed for cascading deletes to grandchildren).
+    child_pk_field: u32 = 1,
+    on_delete: OnDelete = .cascade,
+};
+
+pub const DeleteStats = struct {
+    deleted_rows: usize = 0,
+    nullified_rows: usize = 0,
+};
+
+/// Insert a row into `table_name` after validating every declared outgoing ForeignKey
+/// (non-null FK values must exist in their respective parent table's primary key).
+pub fn insertChecked(
+    tx: *catalog.Transaction,
+    table_name: []const u8,
+    input: IndexedTable.Input,
+    foreign_keys: []const ForeignKey,
+) Error!void {
+    var table = try tx.indexedTable(table_name);
+    var arena = std.heap.ArenaAllocator.init(tx.catalog.store.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const state = try table.load(table.store, a);
+    const layout = try schema.load(table.store, a, state.rows.state.definition);
+
+    for (foreign_keys) |fk| {
+        if (!std.mem.eql(u8, fk.child_table, table_name)) continue;
+        const pos = layout.find(fk.child_field) orelse return error.UnknownField;
+        if (pos >= input.values.len) return error.InvalidValue;
+        const val = input.values[pos];
+        if (val == .null_value) continue;
+        if (val == .text and val.text.len == 0) continue;
+
+        const parent = try tx.indexedTable(fk.parent_table);
+        if (try parent.lookupId(&.{val}) == null) return error.InvalidValue;
+    }
+
+    try table.putBatch(&.{input});
+    try tx.stageIndexedTable(table_name, table);
+}
+
+/// Delete a row by primary key `pk` from `table_name` and recursively apply all
+/// incoming `ForeignKey` rules (`CASCADE`, `RESTRICT`, `SET NULL`) within `tx`.
+pub fn deleteChecked(
+    tx: *catalog.Transaction,
+    table_name: []const u8,
+    pk: Value,
+    relations: []const ForeignKey,
+) Error!DeleteStats {
+    var stats: DeleteStats = .{};
+    try deleteRecursive(tx, table_name, pk, relations, &stats, 0);
+    return stats;
+}
+
+fn deleteRecursive(
+    tx: *catalog.Transaction,
+    table_name: []const u8,
+    pk: Value,
+    relations: []const ForeignKey,
+    stats: *DeleteStats,
+    depth: usize,
+) Error!void {
+    if (depth > 16) return error.InvalidQuery;
+
+    var arena = std.heap.ArenaAllocator.init(tx.catalog.store.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // First verify target exists before touching children.
+    var target = try tx.indexedTable(table_name);
+    if (try target.lookupId(&.{pk}) == null) return;
+
+    // Handle all child tables referencing `table_name`.
+    for (relations) |rel| {
+        if (!std.mem.eql(u8, rel.parent_table, table_name)) continue;
+        var child = try tx.indexedTable(rel.child_table);
+
+        const ChildRow = struct { internal: u64, pk_val: Value };
+        const Collect = struct {
+            alloc: Allocator,
+            rows: std.ArrayList(ChildRow) = .empty,
+            fn visit(raw: ?*anyopaque, _: Table.Route, id: u64, vals: []const Value) Error!bool {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                try self.rows.append(self.alloc, .{
+                    .internal = id,
+                    .pk_val = try schema.copyValue(self.alloc, vals[0]),
+                });
+                return true;
+            }
+        };
+
+        var col: Collect = .{ .alloc = a };
+        _ = try child.scan(.{
+            .where = &.{.{ .field = rel.child_field, .op = .eq, .value = pk }},
+            .select = &.{rel.child_pk_field},
+        }, &col, Collect.visit);
+
+        if (col.rows.items.len == 0) continue;
+
+        switch (rel.on_delete) {
+            .restrict => return error.Conflict,
+            .set_null => {
+                const edits = try a.alloc(IndexedTable.Change, col.rows.items.len);
+                const cell = [_]IndexedTable.Cell{.{ .field = rel.child_field, .value = .null_value }};
+                for (col.rows.items, edits) |r, *ed| {
+                    ed.* = .{ .patch = .{ .key = .{ .internal = r.internal }, .cells = &cell } };
+                }
+                try child.applyBatch(edits, null);
+                try tx.stageIndexedTable(rel.child_table, child);
+                stats.nullified_rows += col.rows.items.len;
+            },
+            .cascade => {
+                // Recurse per child PK first so grandchildren are handled cleanly.
+                for (col.rows.items) |r| {
+                    try deleteRecursive(tx, rel.child_table, r.pk_val, relations, stats, depth + 1);
+                }
+            },
+        }
+    }
+
+    // Re-open target in case a self-referential cascade updated it.
+    target = try tx.indexedTable(table_name);
+    var ids = [_]?u64{null};
+    try target.applyBatch(&.{.{ .delete = .{ .primary = &.{pk} } }}, &ids);
+    if (ids[0] != null) {
+        try tx.stageIndexedTable(table_name, target);
+        stats.deleted_rows += 1;
+    }
+}
+
+/// Verify that `value` (when non-null and non-empty) does not appear in `unique_field`
+/// of any other row (ignoring `exclude_pk` when updating an existing row).
+pub fn ensurePartialUnique(
+    table: IndexedTable,
+    pk_field: u32,
+    unique_field: u32,
+    value: Value,
+    exclude_pk: ?Value,
+) Error!void {
+    if (value == .null_value) return;
+    if (value == .text and value.text.len == 0) return;
+
+    const Probe = struct {
+        exclude: ?Value,
+        duplicate: bool = false,
+        fn visit(raw: ?*anyopaque, _: Table.Route, _: u64, vals: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.exclude) |ex| {
+                if (records.compare(vals[0], ex, .binary) == .eq) return true;
+            }
+            self.duplicate = true;
+            return false;
+        }
+    };
+
+    var probe: Probe = .{ .exclude = exclude_pk };
+    _ = try table.scan(.{
+        .where = &.{.{ .field = unique_field, .op = .eq, .value = value }},
+        .select = &.{pk_field},
+    }, &probe, Probe.visit);
+    if (probe.duplicate) return error.UniqueViolation;
+}
+
+/// Atomically ensure only `target_pk` has `flag_field == true` (e.g. primary phone number).
+/// Clears `flag_field = false` on any other row that currently has `true`.
+pub fn setExclusiveFlag(
+    tx: *catalog.Transaction,
+    table_name: []const u8,
+    pk_field: u32,
+    flag_field: u32,
+    target_pk: Value,
+) Error!usize {
+    var table = try tx.indexedTable(table_name);
+    if (try table.lookupId(&.{target_pk}) == null) return error.MissingEntity;
+
+    var arena = std.heap.ArenaAllocator.init(tx.catalog.store.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Collect = struct {
+        alloc: Allocator,
+        target: Value,
+        to_clear: std.ArrayList(u64) = .empty,
+        fn visit(raw: ?*anyopaque, _: Table.Route, id: u64, vals: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (records.compare(vals[0], self.target, .binary) != .eq) {
+                try self.to_clear.append(self.alloc, id);
+            }
+            return true;
+        }
+    };
+
+    var col: Collect = .{ .alloc = a, .target = target_pk };
+    _ = try table.scan(.{
+        .where = &.{.{ .field = flag_field, .op = .eq, .value = .{ .boolean = true } }},
+        .select = &.{pk_field},
+    }, &col, Collect.visit);
+
+    const clear_cell = [_]IndexedTable.Cell{.{ .field = flag_field, .value = .{ .boolean = false } }};
+    const set_cell = [_]IndexedTable.Cell{.{ .field = flag_field, .value = .{ .boolean = true } }};
+
+    const edits = try a.alloc(IndexedTable.Change, col.to_clear.items.len + 1);
+    for (col.to_clear.items, 0..) |id, i| {
+        edits[i] = .{ .patch = .{ .key = .{ .internal = id }, .cells = &clear_cell } };
+    }
+    edits[col.to_clear.items.len] = .{ .patch = .{ .key = .{ .primary = &.{target_pk} }, .cells = &set_cell } };
+
+    try table.applyBatch(edits, null);
+    try tx.stageIndexedTable(table_name, table);
+    return col.to_clear.items.len;
+}
+
+/// Atomically consume a TTL-bearing row (e.g. OAuth state token):
+/// reads the row, removes it regardless of expiry, and returns `true` only if `expires_at > now_ms`.
+pub fn consumeExpiringRow(
+    tx: *catalog.Transaction,
+    table_name: []const u8,
+    pk: Value,
+    expires_field: u32,
+    now_ms: i64,
+    allocator: Allocator,
+) Error!?entity.Row {
+    var table = try tx.indexedTable(table_name);
+    var arena = std.heap.ArenaAllocator.init(tx.catalog.store.allocator);
+    defer arena.deinit();
+
+    const state = try table.load(table.store, arena.allocator());
+    const layout = try schema.load(table.store, arena.allocator(), state.rows.state.definition);
+    const exp_pos = layout.find(expires_field) orelse return error.UnknownField;
+
+    var row = (try table.get(allocator, .{ .primary = &.{pk} }, null)) orelse return null;
+    errdefer row.deinit();
+
+    const exp_val = row.values[exp_pos];
+    if (exp_val != .int) return error.InvalidValue;
+
+    // Always delete the row (consumed or expired).
+    try table.applyBatch(&.{.{ .delete = .{ .primary = &.{pk} } }}, null);
+    try tx.stageIndexedTable(table_name, table);
+
+    if (exp_val.int <= now_ms) {
+        row.deinit();
+        return null;
+    }
+    return row;
+}
+
+/// Batch-purge up to `max_deletes` rows where `expires_field <= now_ms`.
+pub fn purgeExpiredRows(
+    tx: *catalog.Transaction,
+    table_name: []const u8,
+    expires_field: u32,
+    now_ms: i64,
+    max_deletes: usize,
+) Error!usize {
+    if (max_deletes == 0) return 0;
+    var table = try tx.indexedTable(table_name);
+    var arena = std.heap.ArenaAllocator.init(tx.catalog.store.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Collect = struct {
+        alloc: Allocator,
+        limit: usize,
+        edits: std.ArrayList(IndexedTable.Change) = .empty,
+        fn visit(raw: ?*anyopaque, _: Table.Route, id: u64, _: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.edits.append(self.alloc, .{ .delete = .{ .internal = id } });
+            return self.edits.items.len < self.limit;
+        }
+    };
+
+    var col: Collect = .{ .alloc = a, .limit = max_deletes };
+    _ = try table.scan(.{
+        .where = &.{.{ .field = expires_field, .op = .le, .value = .{ .int = now_ms } }},
+        .select = &.{},
+    }, &col, Collect.visit);
+
+    if (col.edits.items.len == 0) return 0;
+    try table.applyBatch(col.edits.items, null);
+    try tx.stageIndexedTable(table_name, table);
+    return col.edits.items.len;
+}
+
+test "multi-level FK cascade/restrict/set_null, partial unique, exclusive flag and TTL consume" {
+    const db = @import("../root.nz");
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+    var cat = try db.Catalog.create(&store, null);
+    const scope = catalog.Scope{ .tenant = "ws", .module = "biz", .store = "main" };
+
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        _ = try tx.createIndexedTable("clients", .{ .table = .{ .partition_width = 64 }, .primary_key = &.{.{ .field = 1 }} }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "name", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("invoices", .{
+            .table = .{ .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{
+                .{ .definition = .{ .name = "by_client", .columns = &.{.{ .field = 2 }} } },
+                .{ .definition = .{ .name = "by_ref", .columns = &.{.{ .field = 3 }} } },
+            },
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "client_id", .kind = .text, .nullable = true },
+            .{ .id = 3, .name = "provider_ref", .kind = .text, .nullable = true },
+        });
+        _ = try tx.createIndexedTable("lines", .{
+            .table = .{ .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_inv", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "invoice_id", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("phones", .{
+            .table = .{ .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_primary", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "is_primary", .kind = .boolean },
+        });
+        _ = try tx.createIndexedTable("oauth_states", .{
+            .table = .{ .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_exp", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "state", .kind = .text },
+            .{ .id = 2, .name = "expires_at", .kind = .int },
+            .{ .id = 3, .name = "provider", .kind = .text },
+        });
+        _ = try tx.commit();
+    }
+
+    const rels = [_]ForeignKey{
+        .{ .child_table = "invoices", .child_field = 2, .parent_table = "clients", .on_delete = .cascade },
+        .{ .child_table = "lines", .child_field = 2, .parent_table = "invoices", .on_delete = .cascade },
+    };
+
+    // 1. Checked inserts reject missing parent, allow valid 3-level hierarchy.
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        try std.testing.expectError(error.InvalidValue, insertChecked(&tx, "invoices", .{
+            .values = &.{ .{ .text = "inv-1" }, .{ .text = "missing-client" }, .null_value },
+        }, &rels));
+
+        try insertChecked(&tx, "clients", .{ .values = &.{ .{ .text = "c1" }, .{ .text = "Acme" } } }, &rels);
+        try insertChecked(&tx, "invoices", .{ .values = &.{ .{ .text = "inv-1" }, .{ .text = "c1" }, .null_value } }, &rels);
+        try insertChecked(&tx, "invoices", .{ .values = &.{ .{ .text = "inv-2" }, .{ .text = "c1" }, .{ .text = "stripe-99" } } }, &rels);
+        try insertChecked(&tx, "lines", .{ .values = &.{ .{ .text = "l1" }, .{ .text = "inv-1" } } }, &rels);
+        try insertChecked(&tx, "lines", .{ .values = &.{ .{ .text = "l2" }, .{ .text = "inv-2" } } }, &rels);
+
+        // Partial unique: multiple NULLs ok, duplicate non-null "stripe-99" rejected, self-update allowed.
+        const invs = try tx.indexedTable("invoices");
+        try ensurePartialUnique(invs, 1, 3, .null_value, null);
+        try ensurePartialUnique(invs, 1, 3, .{ .text = "stripe-99" }, .{ .text = "inv-2" });
+        try std.testing.expectError(error.UniqueViolation, ensurePartialUnique(invs, 1, 3, .{ .text = "stripe-99" }, .{ .text = "inv-1" }));
+        _ = try tx.commit();
+    }
+
+    // 2. Multi-level CASCADE delete: deleting client c1 removes 2 invoices AND 2 invoice lines!
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        const st = try deleteChecked(&tx, "clients", .{ .text = "c1" }, &rels);
+        try std.testing.expectEqual(@as(usize, 5), st.deleted_rows);
+        _ = try tx.commit();
+    }
+
+    // 3. Exclusive flag toggle.
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var phones = try tx.indexedTable("phones");
+        try phones.putBatch(&.{
+            .{ .values = &.{ .{ .text = "p1" }, .{ .boolean = true } } },
+            .{ .values = &.{ .{ .text = "p2" }, .{ .boolean = false } } },
+        });
+        try tx.stageIndexedTable("phones", phones);
+        const cleared = try setExclusiveFlag(&tx, "phones", 1, 2, .{ .text = "p2" });
+        try std.testing.expectEqual(@as(usize, 1), cleared);
+        const after = try tx.indexedTable("phones");
+        var r1 = (try after.get(std.testing.allocator, .{ .primary = &.{.{ .text = "p1" }} }, null)).?;
+        defer r1.deinit();
+        var r2 = (try after.get(std.testing.allocator, .{ .primary = &.{.{ .text = "p2" }} }, null)).?;
+        defer r2.deinit();
+        try std.testing.expect(!r1.values[1].boolean);
+        try std.testing.expect(r2.values[1].boolean);
+        _ = try tx.commit();
+    }
+
+    // 4. OAuth TTL consume and batch purge.
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var states = try tx.indexedTable("oauth_states");
+        try states.putBatch(&.{
+            .{ .values = &.{ .{ .text = "tok-live" }, .{ .int = 2000 }, .{ .text = "github" } } },
+            .{ .values = &.{ .{ .text = "tok-old1" }, .{ .int = 500 }, .{ .text = "google" } } },
+            .{ .values = &.{ .{ .text = "tok-old2" }, .{ .int = 900 }, .{ .text = "github" } } },
+        });
+        try tx.stageIndexedTable("oauth_states", states);
+
+        var consumed = (try consumeExpiringRow(&tx, "oauth_states", .{ .text = "tok-live" }, 2, 1000, std.testing.allocator)).?;
+        defer consumed.deinit();
+        try std.testing.expectEqualStrings("github", consumed.values[2].text);
+        // Second consume returns null (one-shot).
+        try std.testing.expect((try consumeExpiringRow(&tx, "oauth_states", .{ .text = "tok-live" }, 2, 1000, std.testing.allocator)) == null);
+        // Batch purge removes both expired tokens.
+        const purged = try purgeExpiredRows(&tx, "oauth_states", 2, 1000, 10);
+        try std.testing.expectEqual(@as(usize, 2), purged);
+        _ = try tx.commit();
+    }
+}

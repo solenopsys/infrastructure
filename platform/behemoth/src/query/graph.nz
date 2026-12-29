@@ -1,0 +1,763 @@
+//! Graph and hierarchy traversal algorithms over Behemoth IndexedTable.
+//!
+//! Supports:
+//! - Adjacency-list hierarchies (e.g. classifier trees, threaded comments):
+//!   `roots`, `children`, `descendants` (BFS with depth & cycle guard),
+//!   `ancestors` (O(depth * log N) climb via primary index), `wouldCycle`.
+//! - General directed/weighted edge graphs:
+//!   `bfs`, `shortestPath` (unweighted BFS or Dijkstra when weight_field is set),
+//!   and `topologicalSort` (Kahn's algorithm for DAG validation).
+const std = @import("std");
+const IndexedTable = @import("../table/indexed.nz").IndexedTable;
+const Table = @import("../table/table.nz").Table;
+const schema = @import("../entities/schema.nz");
+const format = @import("../storage/format.nz");
+const tuple = @import("../storage/tuple.nz");
+const records = @import("records.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+const Value = schema.Value;
+
+pub const HierarchySpec = struct {
+    id_field: u32,
+    parent_field: u32,
+    /// Optional predicate filter applied to every visited node.
+    where: []const records.Predicate = &.{},
+    /// Treat empty text `""` as null parent (useful for non-nullable text columns).
+    empty_text_is_root: bool = true,
+    max_depth: usize = 64,
+    max_nodes: usize = 10_000,
+};
+
+pub const EdgeSpec = struct {
+    from_field: u32,
+    to_field: u32,
+    /// Optional numeric (`int`, `uint`, `float`) edge weight for Dijkstra.
+    weight_field: ?u32 = null,
+    where: []const records.Predicate = &.{},
+    max_depth: usize = 64,
+    max_nodes: usize = 10_000,
+};
+
+pub const NodeVisit = struct {
+    id: Value,
+    parent: Value,
+    depth: usize,
+    row_id: u64,
+};
+
+pub const VisitResult = struct {
+    nodes: []const NodeVisit,
+    cycle_detected: bool = false,
+    truncated: bool = false,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *VisitResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const PathResult = struct {
+    found: bool,
+    nodes: []const Value,
+    total_cost: f64,
+    visited_count: usize,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *PathResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const TopoResult = struct {
+    acyclic: bool,
+    order: []const Value,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *TopoResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn isMissingParent(val: Value, empty_text_is_root: bool) bool {
+    return switch (val) {
+        .null_value => true,
+        .text => |s| empty_text_is_root and s.len == 0,
+        else => false,
+    };
+}
+
+fn encodeKey(a: Allocator, val: Value) Error![]u8 {
+    var buf: format.Bytes = .empty;
+    try tuple.appendPart(&buf, a, tuple.fromValue(val), false);
+    return buf.toOwnedSlice(a);
+}
+
+fn toWeight(v: Value) Error!f64 {
+    return switch (v) {
+        .int => |x| if (x < 0) return error.InvalidValue else @as(f64, @floatFromInt(x)),
+        .uint => |x| @as(f64, @floatFromInt(x)),
+        .float => |x| if (!std.math.isFinite(x) or x < 0) return error.InvalidValue else x,
+        else => error.InvalidValue,
+    };
+}
+
+/// Find all root nodes in a hierarchy table (where `parent_field` is null or empty text).
+pub fn roots(table: IndexedTable, allocator: Allocator, spec: HierarchySpec) Error!VisitResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const Collect = struct {
+        alloc: Allocator,
+        spec: HierarchySpec,
+        out: std.ArrayList(NodeVisit) = .empty,
+        truncated: bool = false,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!isMissingParent(values[1], self.spec.empty_text_is_root)) return true;
+            if (self.out.items.len >= self.spec.max_nodes) {
+                self.truncated = true;
+                return false;
+            }
+            try self.out.append(self.alloc, .{
+                .id = try schema.copyValue(self.alloc, values[0]),
+                .parent = .null_value,
+                .depth = 0,
+                .row_id = row_id,
+            });
+            return true;
+        }
+    };
+
+    var col: Collect = .{ .alloc = a, .spec = spec };
+    // Push down predicate when possible (single null check or empty text check).
+    if (!spec.empty_text_is_root) {
+        const preds = try a.alloc(records.Predicate, spec.where.len + 1);
+        @memcpy(preds[0..spec.where.len], spec.where);
+        preds[spec.where.len] = .{ .field = spec.parent_field, .op = .is_null };
+        _ = try table.scan(.{ .where = preds, .select = &.{ spec.id_field, spec.parent_field } }, &col, Collect.visit);
+    } else {
+        _ = try table.scan(.{ .where = spec.where, .select = &.{ spec.id_field, spec.parent_field } }, &col, Collect.visit);
+    }
+
+    return .{
+        .nodes = col.out.items,
+        .truncated = col.truncated,
+        .arena = arena,
+    };
+}
+
+/// Direct children of `parent_id`, using index pushdown on `parent_field = parent_id`.
+pub fn children(table: IndexedTable, allocator: Allocator, spec: HierarchySpec, parent_id: Value) Error!VisitResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const Collect = struct {
+        alloc: Allocator,
+        max_nodes: usize,
+        parent: Value,
+        out: std.ArrayList(NodeVisit) = .empty,
+        truncated: bool = false,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.out.items.len >= self.max_nodes) {
+                self.truncated = true;
+                return false;
+            }
+            try self.out.append(self.alloc, .{
+                .id = try schema.copyValue(self.alloc, values[0]),
+                .parent = self.parent,
+                .depth = 1,
+                .row_id = row_id,
+            });
+            return true;
+        }
+    };
+
+    const parent_copy = try schema.copyValue(a, parent_id);
+    const preds = try a.alloc(records.Predicate, spec.where.len + 1);
+    @memcpy(preds[0..spec.where.len], spec.where);
+    preds[spec.where.len] = .{ .field = spec.parent_field, .op = .eq, .value = parent_copy };
+
+    var col: Collect = .{ .alloc = a, .max_nodes = spec.max_nodes, .parent = parent_copy };
+    _ = try table.scan(.{ .where = preds, .select = &.{spec.id_field} }, &col, Collect.visit);
+
+    return .{
+        .nodes = col.out.items,
+        .truncated = col.truncated,
+        .arena = arena,
+    };
+}
+
+/// BFS traversal of all descendants starting from `root_id` (excluding `root_id` itself
+/// unless `include_root` is true). Uses secondary index on `parent_field` per frontier node.
+pub fn descendants(
+    table: IndexedTable,
+    allocator: Allocator,
+    spec: HierarchySpec,
+    root_id: Value,
+    include_root: bool,
+) Error!VisitResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList(NodeVisit) = .empty;
+
+    const QueueItem = struct { id: Value, depth: usize };
+    var queue: std.ArrayList(QueueItem) = .empty;
+
+    const root_copy = try schema.copyValue(a, root_id);
+    const root_key = try encodeKey(a, root_copy);
+    try visited.put(a, root_key, {});
+
+    if (include_root) {
+        if (try table.get(a, .{ .primary = &.{root_copy} }, &.{ spec.id_field, spec.parent_field })) |row| {
+            var r = row;
+            defer r.deinit();
+            try out.append(a, .{
+                .id = root_copy,
+                .parent = try schema.copyValue(a, r.values[1]),
+                .depth = 0,
+                .row_id = 0,
+            });
+        }
+    }
+    try queue.append(a, .{ .id = root_copy, .depth = 0 });
+
+    const preds = try a.alloc(records.Predicate, spec.where.len + 1);
+    @memcpy(preds[0..spec.where.len], spec.where);
+
+    var cycle_detected = false;
+    var truncated = false;
+    var head: usize = 0;
+
+    const StepCtx = struct {
+        alloc: Allocator,
+        depth: usize,
+        parent: Value,
+        max_nodes: usize,
+        visited: *std.StringHashMapUnmanaged(void),
+        out: *std.ArrayList(NodeVisit),
+        queue: *std.ArrayList(QueueItem),
+        cycle_detected: *bool,
+        truncated: *bool,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const child_id = try schema.copyValue(self.alloc, values[0]);
+            const key = try encodeKey(self.alloc, child_id);
+            const entry = try self.visited.getOrPut(self.alloc, key);
+            if (entry.found_existing) {
+                self.cycle_detected.* = true;
+                return true;
+            }
+            if (self.out.items.len >= self.max_nodes) {
+                self.truncated.* = true;
+                return false;
+            }
+            try self.out.append(self.alloc, .{
+                .id = child_id,
+                .parent = self.parent,
+                .depth = self.depth,
+                .row_id = row_id,
+            });
+            try self.queue.append(self.alloc, .{ .id = child_id, .depth = self.depth });
+            return true;
+        }
+    };
+
+    while (head < queue.items.len and !truncated) : (head += 1) {
+        const cur = queue.items[head];
+        if (cur.depth >= spec.max_depth) continue;
+        preds[spec.where.len] = .{ .field = spec.parent_field, .op = .eq, .value = cur.id };
+        var ctx: StepCtx = .{
+            .alloc = a,
+            .depth = cur.depth + 1,
+            .parent = cur.id,
+            .max_nodes = spec.max_nodes,
+            .visited = &visited,
+            .out = &out,
+            .queue = &queue,
+            .cycle_detected = &cycle_detected,
+            .truncated = &truncated,
+        };
+        _ = try table.scan(.{ .where = preds, .select = &.{spec.id_field} }, &ctx, StepCtx.visit);
+    }
+
+    return .{
+        .nodes = out.items,
+        .cycle_detected = cycle_detected,
+        .truncated = truncated,
+        .arena = arena,
+    };
+}
+
+/// Climb from `node_id` up through `parent_field` to the root using primary-key point lookups.
+/// Returns nodes ordered from `node_id` (depth 0) up to root (depth k).
+pub fn ancestors(table: IndexedTable, allocator: Allocator, spec: HierarchySpec, node_id: Value) Error!VisitResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList(NodeVisit) = .empty;
+    var cycle_detected = false;
+    var truncated = false;
+
+    var cur = try schema.copyValue(a, node_id);
+    var depth: usize = 0;
+    while (true) {
+        if (depth > spec.max_depth or out.items.len >= spec.max_nodes) {
+            truncated = true;
+            break;
+        }
+        const key = try encodeKey(a, cur);
+        const entry = try visited.getOrPut(a, key);
+        if (entry.found_existing) {
+            cycle_detected = true;
+            break;
+        }
+        const found = (try table.get(a, .{ .primary = &.{cur} }, &.{ spec.id_field, spec.parent_field })) orelse break;
+        var row = found;
+        defer row.deinit();
+        const id_copy = try schema.copyValue(a, row.values[0]);
+        const parent_copy = try schema.copyValue(a, row.values[1]);
+        try out.append(a, .{
+            .id = id_copy,
+            .parent = parent_copy,
+            .depth = depth,
+            .row_id = 0,
+        });
+        if (isMissingParent(parent_copy, spec.empty_text_is_root)) break;
+        cur = parent_copy;
+        depth += 1;
+    }
+
+    return .{
+        .nodes = out.items,
+        .cycle_detected = cycle_detected,
+        .truncated = truncated,
+        .arena = arena,
+    };
+}
+
+/// Returns `true` if setting `node_id.parent = new_parent_id` would create a cycle.
+/// O(depth * log N) via primary key lookups.
+pub fn wouldCycle(
+    table: IndexedTable,
+    allocator: Allocator,
+    spec: HierarchySpec,
+    node_id: Value,
+    new_parent_id: Value,
+) Error!bool {
+    if (isMissingParent(new_parent_id, spec.empty_text_is_root)) return false;
+    if (records.compare(node_id, new_parent_id, .binary) == .eq) return true;
+    var anc = try ancestors(table, allocator, spec, new_parent_id);
+    defer anc.deinit();
+    if (anc.cycle_detected) return true;
+    for (anc.nodes) |n| {
+        if (records.compare(n.id, node_id, .binary) == .eq) return true;
+    }
+    return false;
+}
+
+/// General BFS traversal on a directed edge table `(from_field -> to_field)`.
+pub fn bfs(edges: IndexedTable, allocator: Allocator, spec: EdgeSpec, start: Value) Error!VisitResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList(NodeVisit) = .empty;
+    const QItem = struct { id: Value, depth: usize };
+    var queue: std.ArrayList(QItem) = .empty;
+
+    const start_copy = try schema.copyValue(a, start);
+    try visited.put(a, try encodeKey(a, start_copy), {});
+    try out.append(a, .{ .id = start_copy, .parent = .null_value, .depth = 0, .row_id = 0 });
+    try queue.append(a, .{ .id = start_copy, .depth = 0 });
+
+    const preds = try a.alloc(records.Predicate, spec.where.len + 1);
+    @memcpy(preds[0..spec.where.len], spec.where);
+
+    var cycle_detected = false;
+    var truncated = false;
+    var head: usize = 0;
+
+    const Ctx = struct {
+        alloc: Allocator,
+        from: Value,
+        depth: usize,
+        max_nodes: usize,
+        visited: *std.StringHashMapUnmanaged(void),
+        out: *std.ArrayList(NodeVisit),
+        queue: *std.ArrayList(QItem),
+        cycle_detected: *bool,
+        truncated: *bool,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const to_val = try schema.copyValue(self.alloc, values[0]);
+            const key = try encodeKey(self.alloc, to_val);
+            const gop = try self.visited.getOrPut(self.alloc, key);
+            if (gop.found_existing) {
+                self.cycle_detected.* = true;
+                return true;
+            }
+            if (self.out.items.len >= self.max_nodes) {
+                self.truncated.* = true;
+                return false;
+            }
+            try self.out.append(self.alloc, .{
+                .id = to_val,
+                .parent = self.from,
+                .depth = self.depth,
+                .row_id = row_id,
+            });
+            try self.queue.append(self.alloc, .{ .id = to_val, .depth = self.depth });
+            return true;
+        }
+    };
+
+    while (head < queue.items.len and !truncated) : (head += 1) {
+        const cur = queue.items[head];
+        if (cur.depth >= spec.max_depth) continue;
+        preds[spec.where.len] = .{ .field = spec.from_field, .op = .eq, .value = cur.id };
+        var ctx: Ctx = .{
+            .alloc = a,
+            .from = cur.id,
+            .depth = cur.depth + 1,
+            .max_nodes = spec.max_nodes,
+            .visited = &visited,
+            .out = &out,
+            .queue = &queue,
+            .cycle_detected = &cycle_detected,
+            .truncated = &truncated,
+        };
+        _ = try edges.scan(.{ .where = preds, .select = &.{spec.to_field} }, &ctx, Ctx.visit);
+    }
+
+    return .{
+        .nodes = out.items,
+        .cycle_detected = cycle_detected,
+        .truncated = truncated,
+        .arena = arena,
+    };
+}
+
+/// Shortest path on a directed edge table. Uses Dijkstra when `spec.weight_field != null`,
+/// otherwise unit-weight BFS/Dijkstra.
+pub fn shortestPath(
+    edges: IndexedTable,
+    allocator: Allocator,
+    spec: EdgeSpec,
+    start: Value,
+    target: Value,
+) Error!PathResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const start_copy = try schema.copyValue(a, start);
+    const target_copy = try schema.copyValue(a, target);
+    const start_key = try encodeKey(a, start_copy);
+    const target_key = try encodeKey(a, target_copy);
+
+    if (std.mem.eql(u8, start_key, target_key)) {
+        const path = try a.alloc(Value, 1);
+        path[0] = start_copy;
+        return .{ .found = true, .nodes = path, .total_cost = 0, .visited_count = 1, .arena = arena };
+    }
+
+    const State = struct {
+        val: Value,
+        dist: f64,
+        depth: usize,
+        prev_key: ?[]const u8,
+        settled: bool = false,
+    };
+    const HeapItem = struct {
+        key: []const u8,
+        dist: f64,
+        fn less(_: void, x: @This(), y: @This()) std.math.Order {
+            return std.math.order(x.dist, y.dist);
+        }
+    };
+
+    var states: std.StringHashMapUnmanaged(State) = .empty;
+    try states.put(a, start_key, .{ .val = start_copy, .dist = 0, .depth = 0, .prev_key = null });
+
+    var pq = std.PriorityQueue(HeapItem, void, HeapItem.less).empty;
+    defer pq.deinit(a);
+    try pq.push(a, .{ .key = start_key, .dist = 0 });
+
+    const preds = try a.alloc(records.Predicate, spec.where.len + 1);
+    @memcpy(preds[0..spec.where.len], spec.where);
+    var select_buf: [2]u32 = .{ spec.to_field, 0 };
+    const select_fields: []const u32 = if (spec.weight_field) |wf| blk: {
+        select_buf[1] = wf;
+        break :blk select_buf[0..2];
+    } else select_buf[0..1];
+
+    var visited_count: usize = 0;
+
+    const RelaxCtx = struct {
+        alloc: Allocator,
+        cur_key: []const u8,
+        cur_dist: f64,
+        cur_depth: usize,
+        has_weight: bool,
+        max_nodes: usize,
+        states: *std.StringHashMapUnmanaged(State),
+        pq: *std.PriorityQueue(HeapItem, void, HeapItem.less),
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, _: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const w: f64 = if (self.has_weight) try toWeight(values[1]) else 1.0;
+            const next_dist = self.cur_dist + w;
+            const next_val = try schema.copyValue(self.alloc, values[0]);
+            const next_key = try encodeKey(self.alloc, next_val);
+            if (self.states.getPtr(next_key)) |st| {
+                if (next_dist < st.dist) {
+                    st.dist = next_dist;
+                    st.depth = self.cur_depth + 1;
+                    st.prev_key = self.cur_key;
+                    try self.pq.push(self.alloc, .{ .key = next_key, .dist = next_dist });
+                }
+            } else {
+                if (self.states.count() >= self.max_nodes) return false;
+                try self.states.put(self.alloc, next_key, .{
+                    .val = next_val,
+                    .dist = next_dist,
+                    .depth = self.cur_depth + 1,
+                    .prev_key = self.cur_key,
+                });
+                try self.pq.push(self.alloc, .{ .key = next_key, .dist = next_dist });
+            }
+            return true;
+        }
+    };
+
+    while (pq.pop()) |item| {
+        const st = states.getPtr(item.key).?;
+        if (st.settled) continue;
+        st.settled = true;
+        visited_count += 1;
+
+        if (std.mem.eql(u8, item.key, target_key)) {
+            var rev: std.ArrayList(Value) = .empty;
+            var cursor: ?[]const u8 = target_key;
+            while (cursor) |k| {
+                const s = states.get(k).?;
+                try rev.append(a, s.val);
+                cursor = s.prev_key;
+            }
+            std.mem.reverse(Value, rev.items);
+            return .{
+                .found = true,
+                .nodes = rev.items,
+                .total_cost = st.dist,
+                .visited_count = visited_count,
+                .arena = arena,
+            };
+        }
+        if (st.depth >= spec.max_depth) continue;
+
+        preds[spec.where.len] = .{ .field = spec.from_field, .op = .eq, .value = st.val };
+        var ctx: RelaxCtx = .{
+            .alloc = a,
+            .cur_key = item.key,
+            .cur_dist = st.dist,
+            .cur_depth = st.depth,
+            .has_weight = spec.weight_field != null,
+            .max_nodes = spec.max_nodes,
+            .states = &states,
+            .pq = &pq,
+        };
+        _ = try edges.scan(.{ .where = preds, .select = select_fields }, &ctx, RelaxCtx.visit);
+    }
+
+    return .{
+        .found = false,
+        .nodes = &.{},
+        .total_cost = 0,
+        .visited_count = visited_count,
+        .arena = arena,
+    };
+}
+
+/// Deterministic Kahn's topological sort over a directed edge table `(from -> to)`.
+/// Returns `acyclic = false` if any cycle exists in the edge graph.
+pub fn topologicalSort(edges: IndexedTable, allocator: Allocator, spec: EdgeSpec) Error!TopoResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const NodeInfo = struct {
+        val: Value,
+        indegree: usize = 0,
+        adj: std.ArrayList([]const u8) = .empty,
+    };
+    var nodes: std.StringHashMapUnmanaged(NodeInfo) = .empty;
+
+    const LoadCtx = struct {
+        alloc: Allocator,
+        nodes: *std.StringHashMapUnmanaged(NodeInfo),
+
+        fn ensure(self: *@This(), v: Value) Error![]const u8 {
+            const copy = try schema.copyValue(self.alloc, v);
+            const key = try encodeKey(self.alloc, copy);
+            const gop = try self.nodes.getOrPut(self.alloc, key);
+            if (!gop.found_existing) gop.value_ptr.* = .{ .val = copy };
+            return gop.key_ptr.*;
+        }
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, _: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const fk = try self.ensure(values[0]);
+            const tk = try self.ensure(values[1]);
+            try self.nodes.getPtr(fk).?.adj.append(self.alloc, tk);
+            self.nodes.getPtr(tk).?.indegree += 1;
+            return true;
+        }
+    };
+
+    var ctx: LoadCtx = .{ .alloc = a, .nodes = &nodes };
+    _ = try edges.scan(.{ .where = spec.where, .select = &.{ spec.from_field, spec.to_field } }, &ctx, LoadCtx.visit);
+
+    const ReadyOrder = struct {
+        fn less(_: void, x: []const u8, y: []const u8) std.math.Order {
+            return std.mem.order(u8, x, y);
+        }
+    };
+    var ready = std.PriorityQueue([]const u8, void, ReadyOrder.less).empty;
+    defer ready.deinit(a);
+
+    var it = nodes.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.indegree == 0) try ready.push(a, e.key_ptr.*);
+    }
+
+    var order: std.ArrayList(Value) = .empty;
+    while (ready.pop()) |k| {
+        const info = nodes.getPtr(k).?;
+        try order.append(a, info.val);
+        for (info.adj.items) |next_k| {
+            const nxt = nodes.getPtr(next_k).?;
+            nxt.indegree -= 1;
+            if (nxt.indegree == 0) try ready.push(a, next_k);
+        }
+    }
+
+    return .{
+        .acyclic = order.items.len == nodes.count(),
+        .order = order.items,
+        .arena = arena,
+    };
+}
+
+test "hierarchy roots, children, descendants, ancestors and cycle prevention" {
+    const db = @import("../root.nz");
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var nodes = try IndexedTable.create(&store, .{
+        .table = .{ .layout = .row, .partition_width = 64 },
+        .primary_key = &.{.{ .field = 1 }},
+        .indexes = &.{.{ .definition = .{ .name = "by_parent", .columns = &.{.{ .field = 2 }} } }},
+    }, &.{
+        .{ .id = 1, .name = "id", .kind = .text },
+        .{ .id = 2, .name = "parent_id", .kind = .text, .nullable = true },
+        .{ .id = 3, .name = "label", .kind = .text },
+    });
+
+    try nodes.putBatch(&.{
+        .{ .values = &.{ .{ .text = "root" }, .null_value, .{ .text = "Equipment" } } },
+        .{ .values = &.{ .{ .text = "cnc" }, .{ .text = "root" }, .{ .text = "CNC" } } },
+        .{ .values = &.{ .{ .text = "3d" }, .{ .text = "root" }, .{ .text = "3D Print" } } },
+        .{ .values = &.{ .{ .text = "mill" }, .{ .text = "cnc" }, .{ .text = "Milling" } } },
+        .{ .values = &.{ .{ .text = "lathe" }, .{ .text = "cnc" }, .{ .text = "Lathe" } } },
+        .{ .values = &.{ .{ .text = "fdm" }, .{ .text = "3d" }, .{ .text = "FDM" } } },
+    });
+
+    const spec: HierarchySpec = .{ .id_field = 1, .parent_field = 2 };
+
+    var r = try roots(nodes, std.testing.allocator, spec);
+    defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 1), r.nodes.len);
+    try std.testing.expectEqualStrings("root", r.nodes[0].id.text);
+
+    var ch = try children(nodes, std.testing.allocator, spec, .{ .text = "cnc" });
+    defer ch.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ch.nodes.len);
+
+    var desc = try descendants(nodes, std.testing.allocator, spec, .{ .text = "root" }, false);
+    defer desc.deinit();
+    try std.testing.expectEqual(@as(usize, 5), desc.nodes.len);
+    try std.testing.expect(!desc.cycle_detected);
+
+    var anc = try ancestors(nodes, std.testing.allocator, spec, .{ .text = "mill" });
+    defer anc.deinit();
+    try std.testing.expectEqual(@as(usize, 3), anc.nodes.len);
+    try std.testing.expectEqualStrings("mill", anc.nodes[0].id.text);
+    try std.testing.expectEqualStrings("cnc", anc.nodes[1].id.text);
+    try std.testing.expectEqualStrings("root", anc.nodes[2].id.text);
+
+    // Reparenting root under mill would create a cycle; reparenting fdm under cnc would not.
+    try std.testing.expect(try wouldCycle(nodes, std.testing.allocator, spec, .{ .text = "root" }, .{ .text = "mill" }));
+    try std.testing.expect(try wouldCycle(nodes, std.testing.allocator, spec, .{ .text = "cnc" }, .{ .text = "cnc" }));
+    try std.testing.expect(!try wouldCycle(nodes, std.testing.allocator, spec, .{ .text = "fdm" }, .{ .text = "cnc" }));
+}
+
+test "weighted shortest path and deterministic topological sort" {
+    const db = @import("../root.nz");
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var edges = try IndexedTable.create(&store, .{
+        .table = .{ .layout = .row, .partition_width = 64 },
+        .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
+        .indexes = &.{.{ .definition = .{ .name = "by_from", .columns = &.{.{ .field = 1 }} } }},
+    }, &.{
+        .{ .id = 1, .name = "from", .kind = .text },
+        .{ .id = 2, .name = "to", .kind = .text },
+        .{ .id = 3, .name = "cost", .kind = .float },
+    });
+
+    try edges.putBatch(&.{
+        .{ .values = &.{ .{ .text = "A" }, .{ .text = "B" }, .{ .float = 2.0 } } },
+        .{ .values = &.{ .{ .text = "A" }, .{ .text = "C" }, .{ .float = 10.0 } } },
+        .{ .values = &.{ .{ .text = "B" }, .{ .text = "C" }, .{ .float = 3.0 } } },
+        .{ .values = &.{ .{ .text = "C" }, .{ .text = "D" }, .{ .float = 1.0 } } },
+    });
+
+    const spec: EdgeSpec = .{ .from_field = 1, .to_field = 2, .weight_field = 3 };
+    var sp = try shortestPath(edges, std.testing.allocator, spec, .{ .text = "A" }, .{ .text = "D" });
+    defer sp.deinit();
+    try std.testing.expect(sp.found);
+    try std.testing.expectEqual(@as(f64, 6.0), sp.total_cost);
+    try std.testing.expectEqual(@as(usize, 4), sp.nodes.len);
+    try std.testing.expectEqualStrings("B", sp.nodes[1].text);
+
+    var topo = try topologicalSort(edges, std.testing.allocator, spec);
+    defer topo.deinit();
+    try std.testing.expect(topo.acyclic);
+    try std.testing.expectEqual(@as(usize, 4), topo.order.len);
+    try std.testing.expectEqualStrings("A", topo.order[0].text);
+    try std.testing.expectEqualStrings("D", topo.order[3].text);
+
+    // Add cycle D -> A and verify topological sort rejects it.
+    try edges.putBatch(&.{.{ .values = &.{ .{ .text = "D" }, .{ .text = "A" }, .{ .float = 1.0 } } }});
+    var cyclic = try topologicalSort(edges, std.testing.allocator, spec);
+    defer cyclic.deinit();
+    try std.testing.expect(!cyclic.acyclic);
+}

@@ -23,14 +23,21 @@ pub fn build(b) {
         { name: "bench-kv", root: "src/bench/kv.nz", desc: "Load and query one million KV pairs in memory" },
         { name: "bench-catalog", root: "src/bench/catalog.nz", desc: "Load one million orders and query one visible page" },
         { name: "bench-records", root: "src/bench/records.nz", desc: "Load one million indexed records in each format" },
+        { name: "bench-smartworkshop", root: "src/bench/smartworkshop.nz", desc: "SmartWorkshop load and algorithm benchmark (graph, interval, window, FTS, HNSW, GC)" },
     ]
     for (item in benches) {
+        const behemoth_fast = b.createModule({
+            name: `${item.name}_behemoth`,
+            root: "src/root.nz",
+            target: target,
+            optimize: "ReleaseFast",
+        })
         const bm = b.createModule({
             name: item.name,
             root: item.root,
             target: target,
             optimize: "ReleaseFast",
-            imports: { behemoth: behemoth },
+            imports: { behemoth: behemoth_fast },
         })
         const exe = b.runArtifact(b.exe(item.name, { root_module: bm }))
         b.step(item.name, item.desc).dependOn(exe)

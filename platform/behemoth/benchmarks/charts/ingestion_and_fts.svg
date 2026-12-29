@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="610" viewBox="0 0 920 610">
+<style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { font: 700 17px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+  .sub { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #8b949e; }
+  .label { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #e6edf3; }
+  .tick { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+  .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e6edf3; }
+  .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .axis { stroke: #30363d; stroke-width: 1; }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="919" height="609" rx="10" />
+<text class="title" x="24" y="30">Bulk Ingestion (Content-Addressed SHA-256 CoW vs Raw B-Tree) &amp; FTS BM25</text>
+<text class="sub" x="24" y="48">Log10 scale (milliseconds, lower is better) — Behemoth hashes every 4 KiB–1 MiB Merkle block</text>
+<rect x="24" y="58" width="12" height="12" rx="3" fill="#38bdf8" />
+<text class="legend" x="42" y="68">Behemoth (Z)</text>
+<rect x="138.4" y="58" width="12" height="12" rx="3" fill="#a78bfa" />
+<text class="legend" x="156.4" y="68">SQLite 3.54.1 (C)</text>
+<rect x="288.8" y="58" width="12" height="12" rx="3" fill="#34d399" />
+<text class="legend" x="306.8" y="68">SQL-Monster (Col/Vec)</text>
+<rect x="468.0" y="58" width="12" height="12" rx="3" fill="#fbbf24" />
+<text class="legend" x="486.0" y="68">libmdbx (C)</text>
+<line class="grid" x1="240.0" y1="86" x2="240.0" y2="572" />
+<text class="tick" x="240.0" y="588" text-anchor="middle">0.1 ms</text>
+<line class="grid" x1="354.0" y1="86" x2="354.0" y2="572" />
+<text class="tick" x="354.0" y="588" text-anchor="middle">1 ms</text>
+<line class="grid" x1="468.0" y1="86" x2="468.0" y2="572" />
+<text class="tick" x="468.0" y="588" text-anchor="middle">10 ms</text>
+<line class="grid" x1="582.0" y1="86" x2="582.0" y2="572" />
+<text class="tick" x="582.0" y="588" text-anchor="middle">100 ms</text>
+<line class="grid" x1="696.0" y1="86" x2="696.0" y2="572" />
+<text class="tick" x="696.0" y="588" text-anchor="middle">1000 ms</text>
+<line class="grid" x1="810.0" y1="86" x2="810.0" y2="572" />
+<text class="tick" x="810.0" y="588" text-anchor="middle">10000 ms</text>
+<line class="axis" x1="240" y1="86" x2="240" y2="572" />
+<text class="label" x="228" y="128.0" text-anchor="end">B1: 50k Relational Load</text>
+<rect x="240" y="92" width="472.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 50k Relational Load — Behemoth (Z): 1383 ms</title></rect>
+<text class="val" x="719.1" y="105">1383 ms</text>
+<rect x="240" y="115" width="290.4" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 50k Relational Load — SQLite 3.54.1 (C): 35.3 ms</title></rect>
+<text class="val" x="537.4" y="128">35.3 ms</text>
+<rect x="240" y="138" width="285.3" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B1: 50k Relational Load — libmdbx (C): 31.8 ms</title></rect>
+<text class="val" x="532.3" y="151">31.8 ms</text>
+<text class="label" x="228" y="210.0" text-anchor="end">B2: 20k Tree Load</text>
+<rect x="240" y="174" width="383.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 20k Tree Load — Behemoth (Z): 233.3 ms</title></rect>
+<text class="val" x="630.9" y="187">233.3 ms</text>
+<rect x="240" y="197" width="210.4" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 20k Tree Load — SQLite 3.54.1 (C): 7.01 ms</title></rect>
+<text class="val" x="457.4" y="210">7.01 ms</text>
+<rect x="240" y="220" width="204.1" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 20k Tree Load — libmdbx (C): 6.17 ms</title></rect>
+<text class="val" x="451.1" y="233">6.17 ms</text>
+<text class="label" x="228" y="292.0" text-anchor="end">B3: 50k Schedule Load</text>
+<rect x="240" y="256" width="439.6" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 50k Schedule Load — Behemoth (Z): 717.8 ms</title></rect>
+<text class="val" x="686.6" y="269">717.8 ms</text>
+<rect x="240" y="279" width="274.9" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 50k Schedule Load — SQLite 3.54.1 (C): 25.8 ms</title></rect>
+<text class="val" x="521.9" y="292">25.8 ms</text>
+<rect x="240" y="302" width="239.8" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 50k Schedule Load — libmdbx (C): 12.7 ms</title></rect>
+<text class="val" x="486.8" y="315">12.7 ms</text>
+<text class="label" x="228" y="374.0" text-anchor="end">B4: 100k Telemetry Load</text>
+<rect x="240" y="338" width="501.3" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B4: 100k Telemetry Load — Behemoth (Z): 2495 ms</title></rect>
+<text class="val" x="748.3" y="351">2495 ms</text>
+<rect x="240" y="361" width="306.7" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B4: 100k Telemetry Load — SQLite 3.54.1 (C): 49.0 ms</title></rect>
+<text class="val" x="553.7" y="374">49.0 ms</text>
+<rect x="240" y="384" width="346.2" height="18" rx="4" fill="#34d399" opacity="0.92"><title>B4: 100k Telemetry Load — SQL-Monster (Col/Vec): 108.8 ms</title></rect>
+<text class="val" x="593.2" y="397">108.8 ms</text>
+<text class="label" x="228" y="456.0" text-anchor="end">B5: 10k FTS Index Build</text>
+<rect x="240" y="420" width="409.0" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B5: 10k FTS Index Build — Behemoth (Z): 386.9 ms</title></rect>
+<text class="val" x="656.0" y="433">386.9 ms</text>
+<rect x="240" y="443" width="257.2" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B5: 10k FTS Index Build — SQLite 3.54.1 (C): 18.1 ms</title></rect>
+<text class="val" x="504.2" y="456">18.1 ms</text>
+<rect x="240" y="466" width="253.2" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B5: 10k FTS Index Build — libmdbx (C): 16.6 ms</title></rect>
+<text class="val" x="500.2" y="479">16.6 ms</text>
+<text class="label" x="228" y="538.0" text-anchor="end">B5: 200 FTS BM25 AND Queries</text>
+<rect x="240" y="502" width="478.0" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — Behemoth (Z): 1560 ms</title></rect>
+<text class="val" x="725.0" y="515">1560 ms</text>
+<rect x="240" y="525" width="286.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — SQLite 3.54.1 (C): 32.5 ms</title></rect>
+<text class="val" x="533.3" y="538">32.5 ms</text>
+<rect x="240" y="548" width="234.0" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — libmdbx (C): 11.3 ms</title></rect>
+<text class="val" x="481.0" y="561">11.3 ms</text>
+</svg>

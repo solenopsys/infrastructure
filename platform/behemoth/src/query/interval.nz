@@ -1,0 +1,261 @@
+//! Interval overlap, booking conflict detection, and free-gap sweep-line algorithms
+//! over Behemoth IndexedTable (e.g. equipment schedule slots, invoice periods, scheduler windows).
+//!
+//! Uses index pushdown on `(resource_field?, start_field <= range_end)` combined with
+//! `end_field >= range_start` (or strict `<` / `>` for half-open `[start, end)` intervals).
+const std = @import("std");
+const IndexedTable = @import("../table/indexed.nz").IndexedTable;
+const Table = @import("../table/table.nz").Table;
+const schema = @import("../entities/schema.nz");
+const records = @import("records.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+const Value = schema.Value;
+
+pub const Spec = struct {
+    id_field: u32,
+    start_field: u32,
+    end_field: u32,
+    /// Optional partition/resource column (e.g. `equipment_id`).
+    resource_field: ?u32 = null,
+    /// `false` = half-open `[start, end)` (touching slots [10,20) and [20,30) do NOT overlap).
+    /// `true`  = closed `[start, end]` (touching intervals DO overlap).
+    inclusive: bool = false,
+    where: []const records.Predicate = &.{},
+};
+
+pub const Match = struct {
+    id: Value,
+    start: Value,
+    end: Value,
+    row_id: u64,
+};
+
+pub const OverlapResult = struct {
+    matches: []const Match,
+    scan: IndexedTable.ScanStats,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *OverlapResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const Gap = struct {
+    start: i64,
+    end: i64,
+};
+
+pub const GapsResult = struct {
+    gaps: []const Gap,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *GapsResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Validate that an interval is well-formed (`start < end`, or `start <= end` if inclusive).
+pub fn validate(start: Value, end: Value, inclusive: bool) Error!void {
+    const ord = records.compare(start, end, .binary);
+    if (inclusive) {
+        if (ord == .gt) return error.InvalidValue;
+    } else {
+        if (ord != .lt) return error.InvalidValue;
+    }
+}
+
+fn buildPredicates(
+    a: Allocator,
+    spec: Spec,
+    resource: ?Value,
+    range_start: Value,
+    range_end: Value,
+) Error![]const records.Predicate {
+    const extra: usize = @as(usize, 2) + @intFromBool(spec.resource_field != null and resource != null);
+    const preds = try a.alloc(records.Predicate, spec.where.len + extra);
+    @memcpy(preds[0..spec.where.len], spec.where);
+    var idx = spec.where.len;
+    if (spec.resource_field) |rf| {
+        if (resource) |rv| {
+            preds[idx] = .{ .field = rf, .op = .eq, .value = rv };
+            idx += 1;
+        }
+    }
+    // Overlap condition:
+    // half-open [a, b) vs [s, e): a < e AND b > s
+    // closed    [a, b] vs [s, e]: a <= e AND b >= s
+    preds[idx] = .{ .field = spec.start_field, .op = if (spec.inclusive) .le else .lt, .value = range_end };
+    preds[idx + 1] = .{ .field = spec.end_field, .op = if (spec.inclusive) .ge else .gt, .value = range_start };
+    return preds;
+}
+
+/// Find all intervals overlapping `[range_start, range_end]` (optionally scoped to `resource`),
+/// ordered by `(start_field ASC, end_field ASC)`.
+pub fn overlaps(
+    table: IndexedTable,
+    allocator: Allocator,
+    spec: Spec,
+    resource: ?Value,
+    range_start: Value,
+    range_end: Value,
+) Error!OverlapResult {
+    try validate(range_start, range_end, spec.inclusive);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const preds = try buildPredicates(a, spec, resource, range_start, range_end);
+    const Collect = struct {
+        alloc: Allocator,
+        out: std.ArrayList(Match) = .empty,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.out.append(self.alloc, .{
+                .id = try schema.copyValue(self.alloc, values[0]),
+                .start = try schema.copyValue(self.alloc, values[1]),
+                .end = try schema.copyValue(self.alloc, values[2]),
+                .row_id = row_id,
+            });
+            return true;
+        }
+    };
+
+    var col: Collect = .{ .alloc = a };
+    const stats = try table.scan(.{
+        .where = preds,
+        .order_by = &.{ .{ .field = spec.start_field }, .{ .field = spec.end_field } },
+        .select = &.{ spec.id_field, spec.start_field, spec.end_field },
+    }, &col, Collect.visit);
+
+    return .{ .matches = col.out.items, .scan = stats, .arena = arena };
+}
+
+/// Early-exit booking conflict check. Stops on the very first overlapping interval
+/// (ignoring `exclude_id`, useful when resizing/moving an existing schedule slot).
+pub fn hasConflict(
+    table: IndexedTable,
+    allocator: Allocator,
+    spec: Spec,
+    resource: ?Value,
+    range_start: Value,
+    range_end: Value,
+    exclude_id: ?Value,
+) Error!bool {
+    try validate(range_start, range_end, spec.inclusive);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const preds = try buildPredicates(a, spec, resource, range_start, range_end);
+    const Probe = struct {
+        exclude: ?Value,
+        conflict: bool = false,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, _: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.exclude) |ex| {
+                if (records.compare(values[0], ex, .binary) == .eq) return true;
+            }
+            self.conflict = true;
+            return false; // Early exit on first conflict!
+        }
+    };
+
+    // Traverse in descending start order so intervals closest to `range_end` are
+    // checked first — hitting overlaps immediately instead of scanning earlier history.
+    var probe: Probe = .{ .exclude = exclude_id };
+    _ = try table.scan(.{
+        .where = preds,
+        .order_by = &.{.{ .field = spec.start_field, .direction = .desc }},
+        .select = &.{spec.id_field},
+    }, &probe, Probe.visit);
+    return probe.conflict;
+}
+
+/// Sweep-line O(k log k) free-gap finder for integer timestamp intervals (`i64`) within
+/// `[window_start, window_end)`. Returns all unbooked gaps with `end - start >= min_duration`.
+pub fn freeGaps(
+    table: IndexedTable,
+    allocator: Allocator,
+    spec: Spec,
+    resource: ?Value,
+    window_start: i64,
+    window_end: i64,
+    min_duration: i64,
+) Error!GapsResult {
+    if (window_start >= window_end or min_duration <= 0) return error.InvalidValue;
+    var ov = try overlaps(table, allocator, spec, resource, .{ .int = window_start }, .{ .int = window_end });
+    defer ov.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var gaps: std.ArrayList(Gap) = .empty;
+    var cursor: i64 = window_start;
+    for (ov.matches) |m| {
+        if (m.start != .int or m.end != .int) return error.InvalidValue;
+        const s = @max(m.start.int, window_start);
+        const e = @min(m.end.int, window_end);
+        if (s > cursor and s - cursor >= min_duration) {
+            try gaps.append(a, .{ .start = cursor, .end = s });
+        }
+        if (e > cursor) cursor = e;
+    }
+    if (window_end > cursor and window_end - cursor >= min_duration) {
+        try gaps.append(a, .{ .start = cursor, .end = window_end });
+    }
+
+    return .{ .gaps = gaps.items, .arena = arena };
+}
+
+test "equipment schedule conflict detection, overlaps and free gaps" {
+    const db = @import("../root.nz");
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var slots = try IndexedTable.create(&store, .{
+        .table = .{ .layout = .row, .partition_width = 64 },
+        .primary_key = &.{.{ .field = 1 }},
+        .indexes = &.{.{ .definition = .{
+            .name = "by_equip_start",
+            .columns = &.{ .{ .field = 2 }, .{ .field = 3 } },
+        } }},
+    }, &.{
+        .{ .id = 1, .name = "id", .kind = .text },
+        .{ .id = 2, .name = "equipment_id", .kind = .text },
+        .{ .id = 3, .name = "start_at", .kind = .int },
+        .{ .id = 4, .name = "end_at", .kind = .int },
+        .{ .id = 5, .name = "status", .kind = .text },
+    });
+
+    try slots.putBatch(&.{
+        .{ .values = &.{ .{ .text = "s1" }, .{ .text = "cnc-1" }, .{ .int = 100 }, .{ .int = 200 }, .{ .text = "planned" } } },
+        .{ .values = &.{ .{ .text = "s2" }, .{ .text = "cnc-1" }, .{ .int = 250 }, .{ .int = 350 }, .{ .text = "planned" } } },
+        .{ .values = &.{ .{ .text = "s3" }, .{ .text = "cnc-1" }, .{ .int = 300 }, .{ .int = 400 }, .{ .text = "planned" } } },
+        .{ .values = &.{ .{ .text = "s4" }, .{ .text = "cnc-2" }, .{ .int = 120 }, .{ .int = 180 }, .{ .text = "planned" } } },
+    });
+
+    const spec: Spec = .{ .id_field = 1, .resource_field = 2, .start_field = 3, .end_field = 4 };
+
+    // Touching [200, 250) does NOT conflict in half-open mode.
+    try std.testing.expect(!try hasConflict(slots, std.testing.allocator, spec, .{ .text = "cnc-1" }, .{ .int = 200 }, .{ .int = 250 }, null));
+    // Overlapping [150, 220) conflicts on cnc-1, unless s1 itself is excluded.
+    try std.testing.expect(try hasConflict(slots, std.testing.allocator, spec, .{ .text = "cnc-1" }, .{ .int = 150 }, .{ .int = 220 }, null));
+    try std.testing.expect(!try hasConflict(slots, std.testing.allocator, spec, .{ .text = "cnc-1" }, .{ .int = 150 }, .{ .int = 220 }, .{ .text = "s1" }));
+    // Different resource cnc-2 is unaffected by cnc-1 slots at 250..400.
+    try std.testing.expect(!try hasConflict(slots, std.testing.allocator, spec, .{ .text = "cnc-2" }, .{ .int = 250 }, .{ .int = 350 }, null));
+
+    // Free gaps in [0, 500) with min_duration = 60 -> [0, 100) and [400, 500); [200, 250) is 50 < 60.
+    var g = try freeGaps(slots, std.testing.allocator, spec, .{ .text = "cnc-1" }, 0, 500, 60);
+    defer g.deinit();
+    try std.testing.expectEqual(@as(usize, 2), g.gaps.len);
+    try std.testing.expectEqual(@as(i64, 0), g.gaps[0].start);
+    try std.testing.expectEqual(@as(i64, 100), g.gaps[0].end);
+    try std.testing.expectEqual(@as(i64, 400), g.gaps[1].start);
+    try std.testing.expectEqual(@as(i64, 500), g.gaps[1].end);
+}

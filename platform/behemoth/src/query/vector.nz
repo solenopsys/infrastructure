@@ -1,0 +1,736 @@
+//! Persistent HNSW (Hierarchical Navigable Small World) Approximate Nearest Neighbor
+//! vector index backed by Behemoth content-addressed blocks (`Store`).
+//!
+//! Features:
+//! - Distance metrics: `.cosine`, `.dot`, `.l2`
+//! - Optional 4x-compact `u8` scalar quantization per vector
+//! - Filtered ANN search (`tag` pre-filter, e.g. language/tenant/category in AI contexts)
+//! - Deterministic PRNG layer assignment + full binary snapshot persistence (`save` / `open`)
+//! - Exact brute-force `searchExact` reference for recall verification
+const std = @import("std");
+const blocks = @import("../storage/blocks.nz");
+const format = @import("../storage/format.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const Metric = enum(u8) {
+    cosine = 1,
+    dot = 2,
+    l2 = 3,
+};
+
+pub const Options = struct {
+    dim: u32,
+    metric: Metric = .cosine,
+    /// Max bidirectional neighbors per node on layers > 0 (layer 0 uses 2 * m).
+    m: u16 = 16,
+    ef_construction: u16 = 64,
+    quantized: bool = false,
+    seed: u64 = 0x534f4c454e4f5053,
+};
+
+pub const Hit = struct {
+    id: u64,
+    /// Higher is better for `.cosine` and `.dot`; lower is better for `.l2`.
+    /// `distance` is always normalized so LOWER = CLOSER.
+    distance: f32,
+    similarity: f32,
+    tag: u64,
+};
+
+pub const SearchResult = struct {
+    hits: []const Hit,
+    visited: usize,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *SearchResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const Node = struct {
+    id: u64,
+    tag: u64,
+    deleted: bool = false,
+    level: u8,
+    /// Full f32 storage when `quantized == false`, otherwise empty.
+    vec_f32: []f32 = &.{},
+    /// Scalar quantized storage (`min + val * scale`) when `quantized == true`.
+    q_min: f32 = 0,
+    q_scale: f32 = 0,
+    vec_q8: []u8 = &.{},
+    /// Cached L2 norm for fast cosine similarity.
+    norm: f32 = 1.0,
+    /// `neighbors[layer]` stores internal node indices.
+    neighbors: []std.ArrayList(u32),
+
+    fn deinit(self: *Node, a: Allocator) void {
+        if (self.vec_f32.len != 0) a.free(self.vec_f32);
+        if (self.vec_q8.len != 0) a.free(self.vec_q8);
+        for (self.neighbors) |*list| list.deinit(a);
+        a.free(self.neighbors);
+    }
+};
+
+const Cand = struct {
+    idx: u32,
+    dist: f32,
+};
+
+fn minCandOrder(_: void, a: Cand, b: Cand) std.math.Order {
+    return std.math.order(a.dist, b.dist);
+}
+
+fn maxCandOrder(_: void, a: Cand, b: Cand) std.math.Order {
+    return std.math.order(b.dist, a.dist);
+}
+
+const magic = "BHV1";
+
+pub const VectorIndex = struct {
+    allocator: Allocator,
+    options: Options,
+    nodes: std.ArrayList(Node) = .empty,
+    id_to_idx: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    entry_point: ?u32 = null,
+    max_level: u8 = 0,
+    active_count: usize = 0,
+    prng: std.Random.DefaultPrng,
+
+    pub fn init(allocator: Allocator, options: Options) Error!VectorIndex {
+        if (options.dim == 0 or options.m < 2 or options.ef_construction == 0) return error.InvalidSchema;
+        return .{
+            .allocator = allocator,
+            .options = options,
+            .prng = std.Random.DefaultPrng.init(options.seed),
+        };
+    }
+
+    pub fn deinit(self: *VectorIndex) void {
+        for (self.nodes.items) |*n| n.deinit(self.allocator);
+        self.nodes.deinit(self.allocator);
+        self.id_to_idx.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn count(self: *const VectorIndex) usize {
+        return self.active_count;
+    }
+
+    /// Insert or replace vector for `id`. Optional `tag` enables pre-filtered ANN search.
+    pub fn insert(self: *VectorIndex, id: u64, vector: []const f32, tag: u64) Error!void {
+        if (vector.len != self.options.dim) return error.InvalidValue;
+        for (vector) |x| if (!std.math.isFinite(x)) return error.InvalidValue;
+
+        // Tombstone prior entry if updating existing id.
+        if (self.id_to_idx.get(id)) |old_idx| {
+            if (!self.nodes.items[old_idx].deleted) {
+                self.nodes.items[old_idx].deleted = true;
+                self.active_count -= 1;
+            }
+        }
+
+        const level = self.sampleLevel();
+        const idx: u32 = @intCast(self.nodes.items.len);
+
+        var node = try self.makeNode(id, tag, level, vector);
+        errdefer node.deinit(self.allocator);
+
+        try self.nodes.append(self.allocator, node);
+        try self.id_to_idx.put(self.allocator, id, idx);
+        self.active_count += 1;
+
+        if (self.entry_point == null) {
+            self.entry_point = idx;
+            self.max_level = level;
+            return;
+        }
+
+        const q_norm = computeNorm(vector);
+        var ep = self.entry_point.?;
+        var ep_dist = self.distanceToNode(vector, q_norm, &self.nodes.items[ep]);
+
+        // 1. Greedy descent from max_level down to level + 1.
+        var l: i32 = @intCast(self.max_level);
+        while (l > @as(i32, @intCast(level))) : (l -= 1) {
+            const layer: usize = @intCast(l);
+            var improved = true;
+            while (improved) {
+                improved = false;
+                const nbrs = self.nodes.items[ep].neighbors[layer].items;
+                for (nbrs) |nb| {
+                    const d = self.distanceToNode(vector, q_norm, &self.nodes.items[nb]);
+                    if (d < ep_dist) {
+                        ep = nb;
+                        ep_dist = d;
+                        improved = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Beam search and bidirectional linking on layers min(level, max_level) down to 0.
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+
+        var top: i32 = @min(@as(i32, @intCast(level)), @as(i32, @intCast(self.max_level)));
+        while (top >= 0) : (top -= 1) {
+            _ = scratch.reset(.retain_capacity);
+            const layer: usize = @intCast(top);
+            const cands = try self.searchLayer(scratch.allocator(), vector, q_norm, ep, self.options.ef_construction, layer, null);
+            if (cands.items.len > 0) {
+                ep = cands.items[0].idx;
+            }
+            const max_m: usize = if (layer == 0) @as(usize, self.options.m) * 2 else self.options.m;
+            const take = @min(max_m, cands.items.len);
+
+            for (cands.items[0..take]) |c| {
+                if (c.idx == idx) continue;
+                try appendUnique(self.allocator, &self.nodes.items[idx].neighbors[layer], c.idx);
+                try appendUnique(self.allocator, &self.nodes.items[c.idx].neighbors[layer], idx);
+                if (self.nodes.items[c.idx].neighbors[layer].items.len > max_m) {
+                    try self.pruneNeighbors(c.idx, layer, max_m);
+                }
+            }
+        }
+
+        if (level > self.max_level) {
+            self.max_level = level;
+            self.entry_point = idx;
+        }
+    }
+
+    pub fn remove(self: *VectorIndex, id: u64) bool {
+        const idx = self.id_to_idx.get(id) orelse return false;
+        if (self.nodes.items[idx].deleted) return false;
+        self.nodes.items[idx].deleted = true;
+        self.active_count -= 1;
+        return true;
+    }
+
+    /// Approximate k-NN search using HNSW beam search.
+    /// Optional `filter_tag` restricts results to vectors with `node.tag == filter_tag`.
+    pub fn search(
+        self: *const VectorIndex,
+        allocator: Allocator,
+        query: []const f32,
+        k: usize,
+        ef_search: usize,
+        filter_tag: ?u64,
+    ) Error!SearchResult {
+        if (query.len != self.options.dim) return error.InvalidValue;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        if (self.entry_point == null or k == 0 or self.active_count == 0) {
+            return .{ .hits = &.{}, .visited = 0, .arena = arena };
+        }
+
+        const q_norm = computeNorm(query);
+        var ep = self.entry_point.?;
+        var ep_dist = self.distanceToNode(query, q_norm, &self.nodes.items[ep]);
+        var visited_total: usize = 1;
+
+        var l: i32 = @intCast(self.max_level);
+        while (l > 0) : (l -= 1) {
+            const layer: usize = @intCast(l);
+            var improved = true;
+            while (improved) {
+                improved = false;
+                for (self.nodes.items[ep].neighbors[layer].items) |nb| {
+                    visited_total += 1;
+                    const d = self.distanceToNode(query, q_norm, &self.nodes.items[nb]);
+                    if (d < ep_dist) {
+                        ep = nb;
+                        ep_dist = d;
+                        improved = true;
+                    }
+                }
+            }
+        }
+
+        const ef = @max(ef_search, k);
+        const layer0 = try self.searchLayer(a, query, q_norm, ep, ef, 0, &visited_total);
+
+        var hits: std.ArrayList(Hit) = .empty;
+        for (layer0.items) |c| {
+            const n = &self.nodes.items[c.idx];
+            if (n.deleted) continue;
+            if (filter_tag) |ft| if (n.tag != ft) continue;
+            try hits.append(a, .{
+                .id = n.id,
+                .distance = c.dist,
+                .similarity = self.distanceToSimilarity(c.dist),
+                .tag = n.tag,
+            });
+            if (hits.items.len == k) break;
+        }
+
+        return .{ .hits = hits.items, .visited = visited_total, .arena = arena };
+    }
+
+    /// Exact linear brute-force k-NN reference (for recall validation & small partitions).
+    pub fn searchExact(
+        self: *const VectorIndex,
+        allocator: Allocator,
+        query: []const f32,
+        k: usize,
+        filter_tag: ?u64,
+    ) Error!SearchResult {
+        if (query.len != self.options.dim) return error.InvalidValue;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        if (k == 0 or self.active_count == 0) return .{ .hits = &.{}, .visited = 0, .arena = arena };
+
+        const q_norm = computeNorm(query);
+        var all: std.ArrayList(Hit) = .empty;
+        for (self.nodes.items) |*n| {
+            if (n.deleted) continue;
+            if (filter_tag) |ft| if (n.tag != ft) continue;
+            const d = self.distanceToNode(query, q_norm, n);
+            try all.append(a, .{
+                .id = n.id,
+                .distance = d,
+                .similarity = self.distanceToSimilarity(d),
+                .tag = n.tag,
+            });
+        }
+        std.mem.sortUnstable(Hit, all.items, {}, struct {
+            fn less(_: void, x: Hit, y: Hit) bool {
+                if (x.distance != y.distance) return x.distance < y.distance;
+                return x.id < y.id;
+            }
+        }.less);
+        const take = @min(k, all.items.len);
+        return .{ .hits = all.items[0..take], .visited = self.nodes.items.len, .arena = arena };
+    }
+
+    /// Persist the entire HNSW index as a content-addressed Behemoth object (supports >1 MiB via overflow chunks).
+    pub fn save(self: *const VectorIndex, store: *blocks.Store) Error!blocks.Hash {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var buf: format.Bytes = .empty;
+        try buf.appendSlice(a, magic);
+        try format.append(u32, &buf, a, self.options.dim);
+        try buf.append(a, @backingInt(self.options.metric));
+        try format.append(u16, &buf, a, self.options.m);
+        try format.append(u16, &buf, a, self.options.ef_construction);
+        try buf.append(a, @intFromBool(self.options.quantized));
+        try buf.append(a, self.max_level);
+        try format.append(u32, &buf, a, self.entry_point orelse std.math.maxInt(u32));
+        try format.append(u32, &buf, a, @intCast(self.nodes.items.len));
+
+        for (self.nodes.items) |*n| {
+            try format.append(u64, &buf, a, n.id);
+            try format.append(u64, &buf, a, n.tag);
+            try buf.append(a, @intFromBool(n.deleted));
+            try buf.append(a, n.level);
+            try format.append(u32, &buf, a, @bitCast(n.norm));
+            if (self.options.quantized) {
+                try format.append(u32, &buf, a, @bitCast(n.q_min));
+                try format.append(u32, &buf, a, @bitCast(n.q_scale));
+                try buf.appendSlice(a, n.vec_q8);
+            } else {
+                for (n.vec_f32) |v| try format.append(u32, &buf, a, @bitCast(v));
+            }
+            for (n.neighbors) |list| {
+                try format.append(u16, &buf, a, @intCast(list.items.len));
+                for (list.items) |nb| try format.append(u32, &buf, a, nb);
+            }
+        }
+        const h = try store.putObject(.snapshot, buf.items);
+        try store.flush();
+        return h;
+    }
+
+    pub fn open(store: *blocks.Store, allocator: Allocator, snapshot: blocks.Hash) Error!VectorIndex {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const bytes = try store.readObject(arena.allocator(), .snapshot, snapshot);
+        var r: format.Reader = .{ .remaining = bytes };
+        if (!std.mem.eql(u8, try r.take(4), magic)) return error.BadFormat;
+
+        const dim = try r.int(u32);
+        const metric = try format.tag(Metric, try r.int(u8));
+        const m = try r.int(u16);
+        const ef_construction = try r.int(u16);
+        const quantized = (try r.int(u8)) != 0;
+        const max_level = try r.int(u8);
+        const ep_raw = try r.int(u32);
+        const node_count = try r.int(u32);
+
+        var idx = try VectorIndex.init(allocator, .{
+            .dim = dim,
+            .metric = metric,
+            .m = m,
+            .ef_construction = ef_construction,
+            .quantized = quantized,
+        });
+        errdefer idx.deinit();
+        idx.max_level = max_level;
+        idx.entry_point = if (ep_raw == std.math.maxInt(u32)) null else ep_raw;
+
+        try idx.nodes.ensureTotalCapacity(allocator, node_count);
+        for (0..node_count) |ni| {
+            const id = try r.int(u64);
+            const tag = try r.int(u64);
+            const deleted = (try r.int(u8)) != 0;
+            const level = try r.int(u8);
+            const norm: f32 = @bitCast(try r.int(u32));
+
+            var vec_f32: []f32 = &.{};
+            var vec_q8: []u8 = &.{};
+            var q_min: f32 = 0;
+            var q_scale: f32 = 0;
+            if (quantized) {
+                q_min = @bitCast(try r.int(u32));
+                q_scale = @bitCast(try r.int(u32));
+                vec_q8 = try allocator.dupe(u8, try r.take(dim));
+            } else {
+                vec_f32 = try allocator.alloc(f32, dim);
+                for (vec_f32) |*v| v.* = @bitCast(try r.int(u32));
+            }
+            errdefer {
+                if (vec_f32.len != 0) allocator.free(vec_f32);
+                if (vec_q8.len != 0) allocator.free(vec_q8);
+            }
+
+            const neighbors = try allocator.alloc(std.ArrayList(u32), @as(usize, level) + 1);
+            @memset(neighbors, .empty);
+            for (neighbors) |*list| {
+                const nlen = try r.int(u16);
+                try list.ensureTotalCapacity(allocator, nlen);
+                for (0..nlen) |_| list.appendAssumeCapacity(try r.int(u32));
+            }
+
+            idx.nodes.appendAssumeCapacity(.{
+                .id = id,
+                .tag = tag,
+                .deleted = deleted,
+                .level = level,
+                .vec_f32 = vec_f32,
+                .q_min = q_min,
+                .q_scale = q_scale,
+                .vec_q8 = vec_q8,
+                .norm = norm,
+                .neighbors = neighbors,
+            });
+            if (!deleted) {
+                try idx.id_to_idx.put(allocator, id, @intCast(ni));
+                idx.active_count += 1;
+            }
+        }
+        try r.done();
+        return idx;
+    }
+
+    fn makeNode(self: *VectorIndex, id: u64, tag: u64, level: u8, vector: []const f32) Error!Node {
+        const norm = computeNorm(vector);
+        const neighbors = try self.allocator.alloc(std.ArrayList(u32), @as(usize, level) + 1);
+        @memset(neighbors, .empty);
+
+        if (self.options.quantized) {
+            var vmin = vector[0];
+            var vmax = vector[0];
+            for (vector[1..]) |x| {
+                if (x < vmin) vmin = x;
+                if (x > vmax) vmax = x;
+            }
+            const span = vmax - vmin;
+            const scale: f32 = if (span == 0) 0 else span / 255.0;
+            const q = try self.allocator.alloc(u8, vector.len);
+            for (vector, q) |x, *dst| {
+                if (scale == 0) {
+                    dst.* = 0;
+                } else {
+                    const scaled = std.math.clamp((x - vmin) / scale, 0.0, 255.0);
+                    dst.* = @intFromFloat(@round(scaled));
+                }
+            }
+            return .{
+                .id = id,
+                .tag = tag,
+                .level = level,
+                .q_min = vmin,
+                .q_scale = scale,
+                .vec_q8 = q,
+                .norm = norm,
+                .neighbors = neighbors,
+            };
+        } else {
+            const copy = try self.allocator.dupe(f32, vector);
+            return .{
+                .id = id,
+                .tag = tag,
+                .level = level,
+                .vec_f32 = copy,
+                .norm = norm,
+                .neighbors = neighbors,
+            };
+        }
+    }
+
+    fn sampleLevel(self: *VectorIndex) u8 {
+        const u = @max(1e-9, self.prng.random().float(f64));
+        const inv_ln_m = 1.0 / @log(@as(f64, @floatFromInt(self.options.m)));
+        const raw: usize = @intFromFloat(@floor(-@log(u) * inv_ln_m));
+        return @intCast(@min(raw, 15));
+    }
+
+    fn searchLayer(
+        self: *const VectorIndex,
+        a: Allocator,
+        query: []const f32,
+        q_norm: f32,
+        ep: u32,
+        ef: usize,
+        layer: usize,
+        visited_counter: ?*usize,
+    ) Error!std.ArrayList(Cand) {
+        // Flat bitset for O(1) visited checks (zero hashing overhead!).
+        const n_words = (self.nodes.items.len + 63) / 64;
+        const visited_bits = try a.alloc(u64, n_words);
+        @memset(visited_bits, 0);
+        visited_bits[ep >> 6] |= (@as(u64, 1) << @as(u6, @truncate(ep)));
+
+        var candidates = std.PriorityQueue(Cand, void, minCandOrder).empty;
+        var results = std.PriorityQueue(Cand, void, maxCandOrder).empty;
+
+        const ep_dist = self.distanceToNode(query, q_norm, &self.nodes.items[ep]);
+        try candidates.push(a, .{ .idx = ep, .dist = ep_dist });
+        try results.push(a, .{ .idx = ep, .dist = ep_dist });
+
+        while (candidates.pop()) |c| {
+            const worst = results.peek().?;
+            if (c.dist > worst.dist and results.count() >= ef) break;
+
+            const nbrs = self.nodes.items[c.idx].neighbors[layer].items;
+            for (nbrs) |nb| {
+                const word = nb >> 6;
+                const mask = @as(u64, 1) << @as(u6, @truncate(nb));
+                if ((visited_bits[word] & mask) != 0) continue;
+                visited_bits[word] |= mask;
+                if (visited_counter) |vc| vc.* += 1;
+
+                const d = self.distanceToNode(query, q_norm, &self.nodes.items[nb]);
+                if (results.count() < ef or d < results.peek().?.dist) {
+                    try candidates.push(a, .{ .idx = nb, .dist = d });
+                    try results.push(a, .{ .idx = nb, .dist = d });
+                    if (results.count() > ef) _ = results.pop();
+                }
+            }
+        }
+
+        var out: std.ArrayList(Cand) = .empty;
+        try out.ensureTotalCapacity(a, results.count());
+        while (results.pop()) |item| out.appendAssumeCapacity(item);
+        std.mem.reverse(Cand, out.items);
+        return out;
+    }
+
+    fn pruneNeighbors(self: *VectorIndex, node_idx: u32, layer: usize, max_m: usize) Error!void {
+        const list = &self.nodes.items[node_idx].neighbors[layer];
+        const Cmp = struct {
+            idx_ref: *const VectorIndex,
+            origin: *const Node,
+            fn less(ctx: @This(), a: u32, b: u32) bool {
+                const da = ctx.idx_ref.distanceNodes(ctx.origin, &ctx.idx_ref.nodes.items[a]);
+                const db = ctx.idx_ref.distanceNodes(ctx.origin, &ctx.idx_ref.nodes.items[b]);
+                return da < db;
+            }
+        };
+        std.mem.sortUnstable(u32, list.items, Cmp{ .idx_ref = self, .origin = &self.nodes.items[node_idx] }, Cmp.less);
+        list.shrinkRetainingCapacity(max_m);
+    }
+
+    fn distanceToNode(self: *const VectorIndex, query: []const f32, q_norm: f32, node: *const Node) f32 {
+        if (self.options.quantized) {
+            return switch (self.options.metric) {
+                .l2 => blk: {
+                    var sum: f32 = 0;
+                    for (query, node.vec_q8) |qv, b| {
+                        const nv = node.q_min + @as(f32, @floatFromInt(b)) * node.q_scale;
+                        const diff = qv - nv;
+                        sum += diff * diff;
+                    }
+                    break :blk sum;
+                },
+                .dot => blk: {
+                    var dot: f32 = 0;
+                    for (query, node.vec_q8) |qv, b| {
+                        const nv = node.q_min + @as(f32, @floatFromInt(b)) * node.q_scale;
+                        dot += qv * nv;
+                    }
+                    break :blk -dot;
+                },
+                .cosine => blk: {
+                    var dot: f32 = 0;
+                    for (query, node.vec_q8) |qv, b| {
+                        const nv = node.q_min + @as(f32, @floatFromInt(b)) * node.q_scale;
+                        dot += qv * nv;
+                    }
+                    const denom = q_norm * node.norm;
+                    if (denom == 0) break :blk 1.0;
+                    break :blk 1.0 - (dot / denom);
+                },
+            };
+        }
+
+        const nv = node.vec_f32;
+        const Vec8 = @Vector(8, f32);
+        var i: usize = 0;
+        return switch (self.options.metric) {
+            .l2 => blk: {
+                var acc: Vec8 = @splat(0.0);
+                while (i + 8 <= nv.len) : (i += 8) {
+                    const a: Vec8 = query[i..][0..8].*;
+                    const b: Vec8 = nv[i..][0..8].*;
+                    const d = a - b;
+                    acc += d * d;
+                }
+                var sum: f32 = @reduce(.Add, acc);
+                while (i < nv.len) : (i += 1) {
+                    const d = query[i] - nv[i];
+                    sum += d * d;
+                }
+                break :blk sum;
+            },
+            .dot => blk: {
+                var acc: Vec8 = @splat(0.0);
+                while (i + 8 <= nv.len) : (i += 8) {
+                    const a: Vec8 = query[i..][0..8].*;
+                    const b: Vec8 = nv[i..][0..8].*;
+                    acc += a * b;
+                }
+                var dot: f32 = @reduce(.Add, acc);
+                while (i < nv.len) : (i += 1) dot += query[i] * nv[i];
+                break :blk -dot;
+            },
+            .cosine => blk: {
+                var acc: Vec8 = @splat(0.0);
+                while (i + 8 <= nv.len) : (i += 8) {
+                    const a: Vec8 = query[i..][0..8].*;
+                    const b: Vec8 = nv[i..][0..8].*;
+                    acc += a * b;
+                }
+                var dot: f32 = @reduce(.Add, acc);
+                while (i < nv.len) : (i += 1) dot += query[i] * nv[i];
+                const denom = q_norm * node.norm;
+                if (denom == 0) break :blk 1.0;
+                break :blk 1.0 - (dot / denom);
+            },
+        };
+    }
+
+    fn distanceNodes(self: *const VectorIndex, a: *const Node, b: *const Node) f32 {
+        if (!self.options.quantized) {
+            return self.distanceToNode(a.vec_f32, a.norm, b);
+        }
+        var sum: f32 = 0;
+        var dot: f32 = 0;
+        for (a.vec_q8, b.vec_q8) |ab, bb| {
+            const av = a.q_min + @as(f32, @floatFromInt(ab)) * a.q_scale;
+            const bv = b.q_min + @as(f32, @floatFromInt(bb)) * b.q_scale;
+            if (self.options.metric == .l2) {
+                const d = av - bv;
+                sum += d * d;
+            } else {
+                dot += av * bv;
+            }
+        }
+        return switch (self.options.metric) {
+            .l2 => sum,
+            .dot => -dot,
+            .cosine => if (a.norm * b.norm == 0) 1.0 else 1.0 - (dot / (a.norm * b.norm)),
+        };
+    }
+
+    fn distanceToSimilarity(self: *const VectorIndex, dist: f32) f32 {
+        return switch (self.options.metric) {
+            .cosine => 1.0 - dist,
+            .dot => -dist,
+            .l2 => 1.0 / (1.0 + dist),
+        };
+    }
+};
+
+fn computeNorm(v: []const f32) f32 {
+    var sum: f32 = 0;
+    for (v) |x| sum += x * x;
+    return @sqrt(sum);
+}
+
+fn appendUnique(a: Allocator, list: *std.ArrayList(u32), val: u32) Error!void {
+    for (list.items) |x| if (x == val) return;
+    try list.append(a, val);
+}
+
+test "HNSW cosine recall, quantized persistence, tag pre-filter and deletion" {
+    var store = blocks.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var prng = std.Random.DefaultPrng.init(12345);
+    const rand = prng.random();
+    const dim = 32;
+    const n_vecs = 250;
+
+    for ([_]bool{ false, true }) |quantized| {
+        var idx = try VectorIndex.init(std.testing.allocator, .{
+            .dim = dim,
+            .metric = .cosine,
+            .m = 12,
+            .ef_construction = 48,
+            .quantized = quantized,
+        });
+        defer idx.deinit();
+
+        var vecs: [n_vecs][dim]f32 = undefined;
+        for (0..n_vecs) |i| {
+            for (&vecs[i]) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+            try idx.insert(@intCast(i + 1), &vecs[i], @intCast(i % 3)); // 3 language/category tags
+        }
+
+        // Persist into Behemoth Store and reopen from content-addressed Hash.
+        const snap = try idx.save(&store);
+        var reopened = try VectorIndex.open(&store, std.testing.allocator, snap);
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(usize, n_vecs), reopened.count());
+
+        // Verify top-5 recall vs exact search on 10 queries.
+        var hits_matched: usize = 0;
+        const k = 5;
+        for (0..10) |q| {
+            var exact = try reopened.searchExact(std.testing.allocator, &vecs[q], k, null);
+            defer exact.deinit();
+            var approx = try reopened.search(std.testing.allocator, &vecs[q], k, 48, null);
+            defer approx.deinit();
+            try std.testing.expectEqual(@as(usize, k), approx.hits.len);
+            // Query vector itself must be top-1.
+            try std.testing.expectEqual(@as(u64, @intCast(q + 1)), approx.hits[0].id);
+            for (approx.hits) |ah| {
+                for (exact.hits) |eh| {
+                    if (ah.id == eh.id) hits_matched += 1;
+                }
+            }
+        }
+        // Expect >= 90% recall@5 even with 4x u8 quantization.
+        try std.testing.expect(hits_matched >= 45);
+
+        // Tag-filtered search (tag == 1).
+        var filtered = try reopened.search(std.testing.allocator, &vecs[1], 5, 64, 1);
+        defer filtered.deinit();
+        try std.testing.expectEqual(@as(usize, 5), filtered.hits.len);
+        for (filtered.hits) |h| try std.testing.expectEqual(@as(u64, 1), h.tag);
+
+        // Delete id=1 and verify it disappears from search results.
+        try std.testing.expect(reopened.remove(1));
+        var after_del = try reopened.search(std.testing.allocator, &vecs[0], 3, 48, null);
+        defer after_del.deinit();
+        for (after_del.hits) |h| try std.testing.expect(h.id != 1);
+    }
+}

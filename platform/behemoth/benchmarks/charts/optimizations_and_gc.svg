@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="412" viewBox="0 0 920 412">
+<style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .card { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+  .title { font: 700 17px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+  .sub { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #8b949e; }
+  .label { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #e6edf3; }
+  .note { font: 400 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #8b949e; }
+  .tick { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+  .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e6edf3; }
+  .badge { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #34d399; }
+  .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .axis { stroke: #30363d; stroke-width: 1; }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="919" height="411" rx="10" />
+<text class="title" x="24" y="30">Behemoth Round 1 Algorithmic Speedups &amp; Snapshot GC</text>
+<text class="sub" x="24" y="48">Log10 scale (ms, lower is better) — measured before and after Round 1 optimizations</text>
+<rect x="24" y="58" width="12" height="12" rx="3" fill="#f87171" />
+<text class="legend" x="42" y="68">Initial Implementation</text>
+<rect x="200" y="58" width="12" height="12" rx="3" fill="#38bdf8" />
+<text class="legend" x="218" y="68">Optimized (Current)</text>
+<line class="grid" x1="240.0" y1="86" x2="240.0" y2="322" />
+<text class="tick" x="240.0" y="338" text-anchor="middle">1 ms</text>
+<line class="grid" x1="341.0" y1="86" x2="341.0" y2="322" />
+<text class="tick" x="341.0" y="338" text-anchor="middle">10 ms</text>
+<line class="grid" x1="442.0" y1="86" x2="442.0" y2="322" />
+<text class="tick" x="442.0" y="338" text-anchor="middle">100 ms</text>
+<line class="grid" x1="543.0" y1="86" x2="543.0" y2="322" />
+<text class="tick" x="543.0" y="338" text-anchor="middle">1 s</text>
+<line class="grid" x1="644.0" y1="86" x2="644.0" y2="322" />
+<text class="tick" x="644.0" y="338" text-anchor="middle">10 s</text>
+<line class="grid" x1="745.0" y1="86" x2="745.0" y2="322" />
+<text class="tick" x="745.0" y="338" text-anchor="middle">100 s</text>
+<line class="axis" x1="240" y1="86" x2="240" y2="322" />
+<text class="label" x="228" y="108" text-anchor="end">B3: 1k Booking Conflicts</text>
+<text class="note" x="228" y="124" text-anchor="end">DESC index probe</text>
+<rect x="240" y="92" width="327.5" height="18" rx="4" fill="#f87171" opacity="0.88" />
+<text class="val" x="574.5" y="105">1748 ms</text>
+<rect x="240" y="115" width="160.2" height="18" rx="4" fill="#38bdf8" opacity="0.95" />
+<text class="val" x="407.2" y="128">38.6 ms</text>
+<text class="badge" x="900" y="128" text-anchor="end">45.3x faster</text>
+<text class="label" x="228" y="169" text-anchor="end">B5: 200 FTS BM25 AND Queries</text>
+<text class="note" x="228" y="185" text-anchor="end">Packed postings + intersect</text>
+<rect x="240" y="153" width="406.1" height="18" rx="4" fill="#f87171" opacity="0.88" />
+<text class="val" x="653.1" y="166">10493 ms</text>
+<rect x="240" y="176" width="322.5" height="18" rx="4" fill="#38bdf8" opacity="0.95" />
+<text class="val" x="569.5" y="189">1560 ms</text>
+<text class="badge" x="900" y="189" text-anchor="end">6.7x faster</text>
+<text class="label" x="228" y="230" text-anchor="end">B6: 100 Top-10 HNSW Search</text>
+<text class="note" x="228" y="246" text-anchor="end">Bitset + @Vector(8, f32)</text>
+<rect x="240" y="214" width="224.5" height="18" rx="4" fill="#f87171" opacity="0.88" />
+<text class="val" x="471.5" y="227">167.2 ms</text>
+<rect x="240" y="237" width="151.8" height="18" rx="4" fill="#38bdf8" opacity="0.95" />
+<text class="val" x="398.8" y="250">31.8 ms</text>
+<text class="badge" x="900" y="250" text-anchor="end">5.3x faster</text>
+<text class="label" x="228" y="291" text-anchor="end">B6: 5k x 64d HNSW Build</text>
+<text class="note" x="228" y="307" text-anchor="end">Hoisted norm + bitset</text>
+<rect x="240" y="275" width="416.8" height="18" rx="4" fill="#f87171" opacity="0.88" />
+<text class="val" x="663.8" y="288">13388 ms</text>
+<rect x="240" y="298" width="387.4" height="18" rx="4" fill="#38bdf8" opacity="0.95" />
+<text class="val" x="634.4" y="311">6843 ms</text>
+<text class="badge" x="900" y="311" text-anchor="end">2.0x faster</text>
+<rect class="card" x="24" y="356" width="872" height="40" rx="8" />
+<text class="label" x="40" y="380">Snapshot Mark-and-Sweep GC (200 CoW commits): <tspan fill="#34d399">1.53 ms</tspan> · reclaimed <tspan fill="#38bdf8">1857 blocks (99.2%)</tspan>   |   HNSW Recall@10: <tspan fill="#34d399">99.5%</tspan></text>
+</svg>

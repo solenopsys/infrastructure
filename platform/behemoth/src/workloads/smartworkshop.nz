@@ -1,0 +1,437 @@
+//! End-to-end SmartWorkshop integration workload exercising all 6 algorithmic
+//! layers of Behemoth inside one transactional Catalog (without in-memory ORM):
+//!
+//! 1. Business (`clients`, `invoices`, `invoice_lines`, `equipment`, `schedule_slots`)
+//!    -> Multi-level FK cascade, partial unique, interval conflict detection & free gaps
+//! 2. Content & Automation (`classifier`, `workflow_dag`)
+//!    -> Hierarchy roots/descendants/ancestors, reparent cycle rejection, topological sort
+//! 3. Communications (`threads`, `resonus`)
+//!    -> Streaming O(N) latestPerKey, FTS BM25 (Latin + Cyrillic + prefix), exclusive primary flag
+//! 4. Analytics (`telemetry`, `metering`, `usage`)
+//!    -> Columnar sliding windows, GroupQuery rollups, Report v1 join+count_distinct
+//! 5. Security & AI (`oauth`, `ai/contexts`)
+//!    -> Row TTL atomic consume + purge, HNSW vector search with language tag filter + fallback
+//! 6. Storage Maintenance (`logs`, `receipts`)
+//!    -> executeOnceWithTtl, TTL receipt rotation, Mark-and-Sweep Snapshot GC verification
+const std = @import("std");
+const db = @import("../root.nz");
+const Error = db.Error;
+
+pub const Summary = struct {
+    clients_cascade_deleted: usize,
+    free_gaps_found: usize,
+    classifier_descendants: usize,
+    thread_latest_messages: usize,
+    fts_hits: usize,
+    telemetry_windows: usize,
+    usage_solutions: usize,
+    oauth_purged: usize,
+    ai_context_top_id: u64,
+    gc_blocks_freed: usize,
+};
+
+pub fn runIntegration(allocator: std.mem.Allocator) Error!Summary {
+    var store = db.Store.init(allocator);
+    defer store.deinit();
+
+    var cat = try db.Catalog.create(&store, null);
+    const scope = db.Scope{ .tenant = "workshop-1", .module = "smartworkshop", .store = "main" };
+
+    // --- 0. Schema migration inside a single atomic Catalog transaction ---
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+
+        _ = try tx.createIndexedTable("clients", .{ .table = .{ .partition_width = 128 }, .primary_key = &.{.{ .field = 1 }} }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "name", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("invoices", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{
+                .{ .definition = .{ .name = "by_client", .columns = &.{.{ .field = 2 }} } },
+                .{ .definition = .{ .name = "by_provider_ref", .columns = &.{.{ .field = 3 }} } },
+            },
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "client_id", .kind = .text },
+            .{ .id = 3, .name = "provider_ref", .kind = .text, .nullable = true },
+            .{ .id = 4, .name = "total", .kind = .int },
+        });
+        _ = try tx.createIndexedTable("invoice_lines", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{
+                .{ .definition = .{ .name = "by_invoice", .columns = &.{.{ .field = 2 }} } },
+                .{ .definition = .{ .name = "by_source", .columns = &.{.{ .field = 3 }} } },
+            },
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "invoice_id", .kind = .text },
+            .{ .id = 3, .name = "source_entry_id", .kind = .text, .nullable = true },
+            .{ .id = 4, .name = "amount", .kind = .int },
+        });
+        _ = try tx.createIndexedTable("schedule_slots", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_equip_start", .columns = &.{ .{ .field = 2 }, .{ .field = 3 } } } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "equipment_id", .kind = .text },
+            .{ .id = 3, .name = "start_at", .kind = .int },
+            .{ .id = 4, .name = "end_at", .kind = .int },
+        });
+        _ = try tx.createIndexedTable("classifier", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_parent", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "parent_id", .kind = .text, .nullable = true },
+            .{ .id = 3, .name = "title", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("thread_messages", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 }, .{ .field = 3 } },
+            .indexes = &.{.{ .definition = .{ .name = "by_thread", .columns = &.{.{ .field = 1 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "thread_id", .kind = .text },
+            .{ .id = 2, .name = "message_id", .kind = .text },
+            .{ .id = 3, .name = "version", .kind = .int },
+            .{ .id = 4, .name = "body", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("telemetry", .{
+            .table = .{ .layout = .column, .partition_width = 256 },
+            .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 }, .{ .field = 3 } },
+        }, &.{
+            .{ .id = 1, .name = "device_id", .kind = .text },
+            .{ .id = 2, .name = "param", .kind = .text },
+            .{ .id = 3, .name = "ts", .kind = .int },
+            .{ .id = 4, .name = "value", .kind = .float },
+        });
+        _ = try tx.createIndexedTable("usage_solutions", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
+            .indexes = &.{.{ .definition = .{ .name = "by_func", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "solution", .kind = .text },
+            .{ .id = 2, .name = "func", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("usage_events", .{
+            .table = .{ .partition_width = 128 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_func", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "func", .kind = .text },
+            .{ .id = 3, .name = "user", .kind = .text },
+            .{ .id = 4, .name = "date", .kind = .text },
+        });
+        _ = try tx.createIndexedTable("phones", .{
+            .table = .{ .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_primary", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .text },
+            .{ .id = 2, .name = "primary", .kind = .boolean },
+        });
+        _ = try tx.createIndexedTable("oauth_states", .{
+            .table = .{ .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_exp", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "state", .kind = .text },
+            .{ .id = 2, .name = "expires_at", .kind = .int },
+            .{ .id = 3, .name = "provider", .kind = .text },
+        });
+        _ = try tx.createKV("fts_messages", .{});
+        _ = try tx.createKV("receipts", .{});
+        _ = try tx.commit();
+    }
+
+    // --- 1. Business: Clients -> Invoices -> InvoiceLines (FK + Partial Unique + Cascade) ---
+    const fks = [_]db.Integrity.ForeignKey{
+        .{ .child_table = "invoices", .child_field = 2, .parent_table = "clients", .on_delete = .cascade },
+        .{ .child_table = "invoice_lines", .child_field = 2, .parent_table = "invoices", .on_delete = .cascade },
+    };
+    var cascade_deleted: usize = 0;
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        try db.Integrity.insertChecked(&tx, "clients", .{ .values = &.{ .{ .text = "c-1" }, .{ .text = "FabLab" } } }, &fks);
+        try db.Integrity.insertChecked(&tx, "clients", .{ .values = &.{ .{ .text = "c-2" }, .{ .text = "TempClient" } } }, &fks);
+        try db.Integrity.insertChecked(&tx, "invoices", .{ .values = &.{ .{ .text = "inv-1" }, .{ .text = "c-1" }, .{ .text = "stripe-001" }, .{ .int = 500 } } }, &fks);
+        try db.Integrity.insertChecked(&tx, "invoices", .{ .values = &.{ .{ .text = "inv-2" }, .{ .text = "c-2" }, .null_value, .{ .int = 200 } } }, &fks);
+        try db.Integrity.insertChecked(&tx, "invoice_lines", .{ .values = &.{ .{ .text = "ln-1" }, .{ .text = "inv-1" }, .{ .text = "m-10" }, .{ .int = 500 } } }, &fks);
+        try db.Integrity.insertChecked(&tx, "invoice_lines", .{ .values = &.{ .{ .text = "ln-2" }, .{ .text = "inv-2" }, .{ .text = "m-20" }, .{ .int = 200 } } }, &fks);
+
+        // Partial unique enforces unique Stripe ref & source_entry_id.
+        try db.Integrity.ensurePartialUnique(try tx.indexedTable("invoices"), 1, 3, .{ .text = "stripe-001" }, .{ .text = "inv-1" });
+        if (db.Integrity.ensurePartialUnique(try tx.indexedTable("invoices"), 1, 3, .{ .text = "stripe-001" }, .{ .text = "inv-2" })) |_| {
+            return error.Conflict;
+        } else |_| {}
+
+        const del_stats = try db.Integrity.deleteChecked(&tx, "clients", .{ .text = "c-2" }, &fks);
+        cascade_deleted = del_stats.deleted_rows;
+        _ = try tx.commit();
+    }
+
+    // --- 2. Equipment schedule intervals (conflict check + free gaps) ---
+    var free_gaps_count: usize = 0;
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var slots = try tx.indexedTable("schedule_slots");
+        try slots.putBatch(&.{
+            .{ .values = &.{ .{ .text = "slot-1" }, .{ .text = "mill-01" }, .{ .int = 900 }, .{ .int = 1100 } } },
+            .{ .values = &.{ .{ .text = "slot-2" }, .{ .text = "mill-01" }, .{ .int = 1300 }, .{ .int = 1500 } } },
+        });
+        try tx.stageIndexedTable("schedule_slots", slots);
+        _ = try tx.commit();
+
+        const spec = db.IntervalQuery.Spec{ .id_field = 1, .resource_field = 2, .start_field = 3, .end_field = 4 };
+        if (!try db.IntervalQuery.hasConflict(slots, allocator, spec, .{ .text = "mill-01" }, .{ .int = 1050 }, .{ .int = 1200 }, null)) {
+            return error.Conflict;
+        }
+        var gaps = try db.IntervalQuery.freeGaps(slots, allocator, spec, .{ .text = "mill-01" }, 800, 1700, 100);
+        defer gaps.deinit();
+        free_gaps_count = gaps.gaps.len; // [800,900), [1100,1300), [1500,1700)
+    }
+
+    // --- 3. Classifier hierarchy + cycle check ---
+    var desc_count: usize = 0;
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var cls = try tx.indexedTable("classifier");
+        try cls.putBatch(&.{
+            .{ .values = &.{ .{ .text = "cat-root" }, .null_value, .{ .text = "Machining" } } },
+            .{ .values = &.{ .{ .text = "cat-cnc" }, .{ .text = "cat-root" }, .{ .text = "CNC" } } },
+            .{ .values = &.{ .{ .text = "cat-5axis" }, .{ .text = "cat-cnc" }, .{ .text = "5-Axis" } } },
+            .{ .values = &.{ .{ .text = "cat-laser" }, .{ .text = "cat-root" }, .{ .text = "Laser" } } },
+        });
+        try tx.stageIndexedTable("classifier", cls);
+        _ = try tx.commit();
+
+        const hspec = db.GraphQuery.HierarchySpec{ .id_field = 1, .parent_field = 2 };
+        if (!try db.GraphQuery.wouldCycle(cls, allocator, hspec, .{ .text = "cat-root" }, .{ .text = "cat-5axis" })) {
+            return error.Conflict;
+        }
+        var desc = try db.GraphQuery.descendants(cls, allocator, hspec, .{ .text = "cat-root" }, false);
+        defer desc.deinit();
+        desc_count = desc.nodes.len;
+    }
+
+    // --- 4. Threads latestPerKey + FTS BM25 + Resonus primary phone ---
+    var latest_count: usize = 0;
+    var fts_hits_count: usize = 0;
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var msgs = try tx.indexedTable("thread_messages");
+        try msgs.putBatch(&.{
+            .{ .values = &.{ .{ .text = "th-1" }, .{ .text = "m-1" }, .{ .int = 1 }, .{ .text = "Черновик заказа фрезеровки" } } },
+            .{ .values = &.{ .{ .text = "th-1" }, .{ .text = "m-1" }, .{ .int = 2 }, .{ .text = "Утверждён заказ фрезеровки шпинделя CNC" } } },
+            .{ .values = &.{ .{ .text = "th-1" }, .{ .text = "m-2" }, .{ .int = 1 }, .{ .text = "Подтвердили доставку алюминия" } } },
+        });
+        try tx.stageIndexedTable("thread_messages", msgs);
+
+        var fts = db.FullTextIndex{ .kv = try tx.kv("fts_messages") };
+        try fts.indexBatch(&.{
+            .{ .doc_id = "th-1/m-1", .text = "Утверждён заказ фрезеровки шпинделя CNC" },
+            .{ .doc_id = "th-1/m-2", .text = "Подтвердили доставку алюминия" },
+        });
+        try tx.stageKV("fts_messages", fts.kv);
+
+        var phones = try tx.indexedTable("phones");
+        try phones.putBatch(&.{
+            .{ .values = &.{ .{ .text = "+1001" }, .{ .boolean = true } } },
+            .{ .values = &.{ .{ .text = "+1002" }, .{ .boolean = false } } },
+        });
+        try tx.stageIndexedTable("phones", phones);
+        _ = try db.Integrity.setExclusiveFlag(&tx, "phones", 1, 2, .{ .text = "+1002" });
+        _ = try tx.commit();
+
+        const view = try cat.view(scope);
+        var lat = try db.WindowQuery.latestPerKey(try view.indexedTable("thread_messages"), allocator, .{
+            .partition_by = &.{2},
+            .order_field = 3,
+            .select = &.{ 2, 4 },
+            .where = &.{.{ .field = 1, .op = .eq, .value = .{ .text = "th-1" } }},
+        });
+        defer lat.deinit();
+        latest_count = lat.rows.len;
+
+        const ro_fts = db.FullTextIndex{ .kv = try view.kv("fts_messages") };
+        var res = try ro_fts.search(allocator, "фрезеровки шпинд", .{ .mode = .and_all, .prefix_last_term = true });
+        defer res.deinit();
+        fts_hits_count = res.hits.len;
+    }
+
+    // --- 5. Analytics: Columnar telemetry windows + Usage Report v1 (join + count_distinct) ---
+    var win_count: usize = 0;
+    var sol_count: usize = 0;
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var tele = try tx.indexedTable("telemetry");
+        try tele.putBatch(&.{
+            .{ .values = &.{ .{ .text = "mill-01" }, .{ .text = "temp" }, .{ .int = 1000 }, .{ .float = 42.0 } } },
+            .{ .values = &.{ .{ .text = "mill-01" }, .{ .text = "temp" }, .{ .int = 1500 }, .{ .float = 48.0 } } },
+            .{ .values = &.{ .{ .text = "mill-01" }, .{ .text = "temp" }, .{ .int = 2100 }, .{ .float = 54.0 } } },
+        });
+        try tx.stageIndexedTable("telemetry", tele);
+
+        var sols = try tx.indexedTable("usage_solutions");
+        try sols.putBatch(&.{
+            .{ .values = &.{ .{ .text = "cad-suite" }, .{ .text = "slice" } } },
+            .{ .values = &.{ .{ .text = "cad-suite" }, .{ .text = "quote" } } },
+        });
+        try tx.stageIndexedTable("usage_solutions", sols);
+
+        var evs = try tx.indexedTable("usage_events");
+        try evs.putBatch(&.{
+            .{ .values = &.{ .{ .text = "e1" }, .{ .text = "slice" }, .{ .text = "u1" }, .{ .text = "2026-12-28" } } },
+            .{ .values = &.{ .{ .text = "e2" }, .{ .text = "quote" }, .{ .text = "u1" }, .{ .text = "2026-12-29" } } },
+            .{ .values = &.{ .{ .text = "e3" }, .{ .text = "quote" }, .{ .text = "u2" }, .{ .text = "2026-12-29" } } },
+        });
+        try tx.stageIndexedTable("usage_events", evs);
+        _ = try tx.commit();
+
+        const view = try cat.view(scope);
+        var tw = try db.WindowQuery.timeWindows(try view.indexedTable("telemetry"), allocator, .{
+            .partition_by = &.{ 1, 2 },
+            .ts_field = 3,
+            .value_field = 4,
+            .window_size = 1000,
+            .step = 500,
+        });
+        defer tw.deinit();
+        win_count = tw.buckets.len;
+
+        // Report v1 replaces O(L * E * L) JS nested loops in usage.sz!
+        const report = db.Report{
+            .nodes = &.{
+                .{ .scan = .{ .name = "usage_events" } },
+                .{ .scan = .{ .name = "usage_solutions" } },
+                .{ .join = .{
+                    .left = 0,
+                    .right = 1,
+                    .kind = .inner,
+                    .left_fields = &.{2},
+                    .right_index = "by_func",
+                    .fields = &.{
+                        .{ .id = 1, .source = .{ .right = 1 } }, // solution
+                        .{ .id = 2, .source = .{ .left = 3 } }, // user
+                        .{ .id = 3, .source = .{ .left = 4 } }, // date
+                    },
+                } },
+                .{ .aggregate = .{
+                    .input = 2,
+                    .query = .{
+                        .by = &.{.{ .column = .{ .field = 1 } }},
+                        .measures = &.{
+                            .{ .operation = .count },
+                            .{ .operation = .count_distinct, .column = .{ .field = 2 } },
+                            .{ .operation = .max, .column = .{ .field = 3 } },
+                        },
+                    },
+                } },
+            },
+        };
+        var rep = try report.run(view, allocator);
+        defer rep.deinit();
+        sol_count = rep.groups.len;
+        if (rep.groups.len != 1 or rep.groups[0].measures[0].count != 3 or rep.groups[0].measures[1].count != 2) {
+            return error.Conflict;
+        }
+    }
+
+    // --- 6. Security OAuth TTL + AI Contexts HNSW Vector Search ---
+    var oauth_purged: usize = 0;
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var states = try tx.indexedTable("oauth_states");
+        try states.putBatch(&.{
+            .{ .values = &.{ .{ .text = "st-ok" }, .{ .int = 5000 }, .{ .text = "github" } } },
+            .{ .values = &.{ .{ .text = "st-exp" }, .{ .int = 1000 }, .{ .text = "google" } } },
+        });
+        try tx.stageIndexedTable("oauth_states", states);
+        var tok = (try db.Integrity.consumeExpiringRow(&tx, "oauth_states", .{ .text = "st-ok" }, 2, 2000, allocator)) orelse return error.Conflict;
+        tok.deinit();
+        oauth_purged = try db.Integrity.purgeExpiredRows(&tx, "oauth_states", 2, 2000, 100);
+        _ = try tx.commit();
+    }
+
+    var vec_idx = try db.VectorIndex.init(allocator, .{ .dim = 4, .metric = .cosine, .m = 8, .ef_construction = 32 });
+    defer vec_idx.deinit();
+    try vec_idx.insert(101, &.{ 0.9, 0.1, 0.0, 0.0 }, 1); // ru: CNC milling context
+    try vec_idx.insert(102, &.{ 0.0, 0.0, 0.95, 0.05 }, 1); // ru: billing context
+    try vec_idx.insert(103, &.{ 0.88, 0.12, 0.0, 0.0 }, 2); // en: CNC milling context
+    const vec_snap = try vec_idx.save(&store);
+
+    var vec_reopened = try db.VectorIndex.open(&store, allocator, vec_snap);
+    defer vec_reopened.deinit();
+    var vres = try vec_reopened.search(allocator, &.{ 0.92, 0.08, 0.0, 0.0 }, 1, 16, 1);
+    defer vres.deinit();
+    const top_ctx_id = vres.hits[0].id;
+
+    // --- 7. Idempotent receipts with TTL + Mark-and-Sweep Snapshot GC ---
+    const bump = struct {
+        fn run(tx: *db.CatalogTransaction, cmd: []const u8) Error!u64 {
+            _ = tx;
+            return cmd.len;
+        }
+    }.run;
+    for (1..12) |i| {
+        var op_buf: [16]u8 = undefined;
+        const op_id = std.fmt.bufPrint(&op_buf, "tx-{d}", .{i}) catch unreachable;
+        _ = try db.GC.executeOnceWithTtl(&cat, scope, "receipts", op_id, "payload", i * 100, 500, bump);
+    }
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var rec = try tx.kv("receipts");
+        _ = try db.GC.rotateReceipts(&rec, 1000, 100);
+        try tx.stageKV("receipts", rec);
+        _ = try tx.commit();
+    }
+
+    const gc_stats = try db.GC.collect(&store, &.{ cat.snapshot, vec_snap });
+
+    // Confirm catalog and vector snapshots remain 100% readable after GC.
+    var vec_post_gc = try db.VectorIndex.open(&store, allocator, vec_snap);
+    defer vec_post_gc.deinit();
+    const final_view = try cat.view(scope);
+    const remaining_clients = try final_view.indexedTable("clients");
+    if (try remaining_clients.lookupId(&.{.{ .text = "c-1" }}) == null) return error.MissingEntity;
+
+    return .{
+        .clients_cascade_deleted = cascade_deleted,
+        .free_gaps_found = free_gaps_count,
+        .classifier_descendants = desc_count,
+        .thread_latest_messages = latest_count,
+        .fts_hits = fts_hits_count,
+        .telemetry_windows = win_count,
+        .usage_solutions = sol_count,
+        .oauth_purged = oauth_purged,
+        .ai_context_top_id = top_ctx_id,
+        .gc_blocks_freed = gc_stats.blocks_freed,
+    };
+}
+
+test "SmartWorkshop end-to-end integration across all 6 Behemoth algorithm layers" {
+    const s = try runIntegration(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), s.clients_cascade_deleted); // client + invoice + line
+    try std.testing.expectEqual(@as(usize, 3), s.free_gaps_found);
+    try std.testing.expectEqual(@as(usize, 3), s.classifier_descendants);
+    try std.testing.expectEqual(@as(usize, 2), s.thread_latest_messages);
+    try std.testing.expectEqual(@as(usize, 1), s.fts_hits);
+    try std.testing.expect(s.telemetry_windows >= 3);
+    try std.testing.expectEqual(@as(usize, 1), s.usage_solutions);
+    try std.testing.expectEqual(@as(usize, 1), s.oauth_purged);
+    try std.testing.expectEqual(@as(u64, 101), s.ai_context_top_id);
+    try std.testing.expect(s.gc_blocks_freed > 0);
+}

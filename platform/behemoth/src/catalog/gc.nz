@@ -1,0 +1,398 @@
+//! Mark-and-Sweep Snapshot Garbage Collector and TTL Receipt Rotation for Behemoth.
+//!
+//! Addresses unbounded block & idempotency-receipt growth across CoW commits:
+//! - `collect(store, live_roots)` traces every block reachable from a set of live
+//!   root hashes (Catalog, IndexedTable, KV, row/column Table, VectorIndex snapshots,
+//!   schemas, column groups, and overflow chains) and frees all unreachable blocks.
+//! - `executeOnceWithTtl` + `rotateReceipts` bound `executeOnce` idempotency ledgers
+//!   by expiring old receipts after a caller-defined retention window.
+const std = @import("std");
+const blocks = @import("../storage/blocks.nz");
+const format = @import("../storage/format.nz");
+const catalog = @import("catalog.nz");
+const KV = @import("../kv/kv.nz").KV;
+const kv_parts = @import("../kv/partitions.nz");
+const table_parts = @import("../table/partitions.nz");
+const IndexedTable = @import("../table/indexed.nz").IndexedTable;
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+const Hash = blocks.Hash;
+const Store = blocks.Store;
+
+pub const GcStats = struct {
+    blocks_before: usize,
+    blocks_live: usize,
+    blocks_freed: usize,
+    bytes_before: usize,
+    bytes_freed: usize,
+};
+
+const MarkCtx = struct {
+    store: *Store,
+    temp: Allocator,
+    live: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+
+    fn mark(self: *MarkCtx, hash: Hash) Error!bool {
+        if (std.mem.allEqual(u8, &hash, 0)) return false;
+        const gop = try self.live.getOrPut(self.temp, hash);
+        return !gop.found_existing;
+    }
+
+    fn traceOverflow(self: *MarkCtx, head: Hash) Error!void {
+        var cur = head;
+        while (true) {
+            if (!try self.mark(cur)) return;
+            const v = try self.store.view(cur);
+            if (v.kind != .overflow) return error.BadFormat;
+            if (v.payload.len < 33) return error.BadFormat;
+            if (v.payload[0] == 0) return;
+            cur = v.payload[1..33].*;
+        }
+    }
+
+    fn traceRef(self: *MarkCtx, encoded: []const u8) Error!void {
+        if (encoded.len == 0) return;
+        if (encoded[0] == 1) {
+            if (encoded.len != 1 + 8 + 32) return error.BadFormat;
+            try self.traceOverflow(encoded[9..41].*);
+        }
+    }
+
+    fn traceSchema(self: *MarkCtx, hash: Hash) Error!void {
+        if (!try self.mark(hash)) return;
+        const v = try self.store.view(hash);
+        if (v.kind != .schema) return error.BadFormat;
+        try self.traceRef(v.payload);
+        const bytes = try self.store.readRef(self.temp, v.payload);
+        // Schema format begins with `[has_prev:u8][prev_hash?:32B]`.
+        if (bytes.len >= 1 and bytes[0] == 1 and bytes.len >= 33) {
+            try self.traceSchema(bytes[1..33].*);
+        }
+    }
+
+    fn traceTree(self: *MarkCtx, root: Hash, value_mode: enum { raw_ref, catalog_entry, hash32, column_group }) Error!void {
+        if (!try self.mark(root)) return;
+        const v = try self.store.view(root);
+        if (v.kind != .leaf and v.kind != .branch) return error.BadFormat;
+        const count = try format.read(u32, v.payload);
+        const count_size = @sizeOf(u32);
+        const slot_size = @sizeOf(u32);
+
+        for (0..count) |i| {
+            const start = try format.read(u32, v.payload[count_size + i * slot_size ..]);
+            const end = if (i + 1 == count)
+                v.payload.len
+            else
+                try format.read(u32, v.payload[count_size + (i + 1) * slot_size ..]);
+            var r: format.Reader = .{ .remaining = v.payload[start..end] };
+            const key = try r.take(try r.int(u16));
+            try self.traceRef(key);
+            const val = r.remaining;
+
+            if (v.kind == .branch) {
+                if (val.len != 32) return error.BadFormat;
+                try self.traceTree(val[0..32].*, value_mode);
+            } else {
+                switch (value_mode) {
+                    .raw_ref => try self.traceRef(val),
+                    .catalog_entry => {
+                        if (val.len == 33) {
+                            const kind = val[0];
+                            const target = val[1..33].*;
+                            // Catalog Entry Kind: 1=kv, 2=table, 3=migration (zero hash), 4=indexed_table
+                            if (kind == 1 or kind == 2 or kind == 4) {
+                                try self.traceRoot(target);
+                            }
+                        }
+                    },
+                    .hash32 => {
+                        if (val.len == 32) {
+                            try self.traceTree(val[0..32].*, .raw_ref);
+                        }
+                    },
+                    .column_group => {
+                        if (val.len == 32) {
+                            try self.traceColumnPartitionTree(val[0..32].*);
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    fn traceColumnPartitionTree(self: *MarkCtx, root: Hash) Error!void {
+        if (!try self.mark(root)) return;
+        const v = try self.store.view(root);
+        if (v.kind != .leaf and v.kind != .branch) return error.BadFormat;
+        const count = try format.read(u32, v.payload);
+        const count_size = @sizeOf(u32);
+        const slot_size = @sizeOf(u32);
+        for (0..count) |i| {
+            const start = try format.read(u32, v.payload[count_size + i * slot_size ..]);
+            const end = if (i + 1 == count)
+                v.payload.len
+            else
+                try format.read(u32, v.payload[count_size + (i + 1) * slot_size ..]);
+            var r: format.Reader = .{ .remaining = v.payload[start..end] };
+            const key = try r.take(try r.int(u16));
+            try self.traceRef(key);
+            const val = r.remaining;
+            if (v.kind == .branch) {
+                try self.traceColumnPartitionTree(val[0..32].*);
+            } else {
+                if (val.len == 32) {
+                    try self.traceColumnGroup(val[0..32].*);
+                }
+            }
+        }
+    }
+
+    fn traceColumnGroup(self: *MarkCtx, hash: Hash) Error!void {
+        if (!try self.mark(hash)) return;
+        const v = try self.store.view(hash);
+        if (v.kind != .partition_column_group) return error.BadFormat;
+        try self.traceRef(v.payload);
+        const data = try self.store.readRef(self.temp, v.payload);
+        var r: format.Reader = .{ .remaining = data };
+        const def_hash = (try r.take(32))[0..32].*;
+        try self.traceSchema(def_hash);
+        // Occupancy bitmap: 16 * u64 = 128 bytes.
+        _ = try r.take(128);
+        // Determine field count from schema definition.
+        const layout = try @import("../entities/schema.nz").load(self.store, self.temp, def_hash);
+        const nfields = layout.fields.len;
+        const hashes = try r.take(nfields * 32);
+        for (0..nfields) |fi| {
+            const ch = hashes[fi * 32 ..][0..32].*;
+            if (try self.mark(ch)) {
+                const cv = try self.store.view(ch);
+                try self.traceRef(cv.payload);
+            }
+        }
+    }
+
+    fn traceRoot(self: *MarkCtx, hash: Hash) Error!void {
+        if (!try self.mark(hash)) return;
+        const v = try self.store.view(hash);
+        switch (v.kind) {
+            .catalog_snapshot => {
+                if (v.payload.len == 32) {
+                    try self.traceTree(v.payload[0..32].*, .catalog_entry);
+                }
+            },
+            .indexed_table_snapshot => {
+                try self.traceRef(v.payload);
+                const tbl: IndexedTable = .{ .store = self.store, .snapshot = hash };
+                const st = try tbl.load(self.store, self.temp);
+                try self.traceRoot(st.rows.snapshot);
+                for (st.indexes) |idx| try self.traceRoot(idx.root);
+            },
+            .kv_snapshot => {
+                const st = try kv_parts.State.load(self.store, hash);
+                _ = try self.mark(st.partitioning);
+                if (st.root) |r| try self.traceTree(r, .hash32);
+            },
+            .table_snapshot => {
+                const st = try table_parts.State.load(self.store, hash);
+                try self.traceSchema(st.definition);
+                if (st.directory) |dir| try self.traceTree(dir, .hash32);
+            },
+            .column_table_snapshot => {
+                const st = try table_parts.State.load(self.store, hash);
+                try self.traceSchema(st.definition);
+                if (st.directory) |dir| try self.traceTree(dir, .column_group);
+            },
+            .snapshot => {
+                try self.traceRef(v.payload);
+            },
+            .schema => {
+                try self.traceRef(v.payload);
+            },
+            .overflow => {
+                if (v.payload.len >= 33 and v.payload[0] == 1) {
+                    try self.traceOverflow(v.payload[1..33].*);
+                }
+            },
+            .leaf, .branch => try self.traceTree(hash, .raw_ref),
+            .partition_column_group => try self.traceColumnGroup(hash),
+            .column, .column_group, .kv_partitioning => {
+                try self.traceRef(v.payload);
+            },
+        }
+    }
+};
+
+/// Mark-and-Sweep GC over an in-memory (or cached) `Store`.
+/// Retains every block reachable from `live_roots` and frees all orphaned CoW blocks.
+pub fn collect(store: *Store, live_roots: []const Hash) Error!GcStats {
+    if (store.borrowed) return error.StorageFailure;
+    const before_stats = store.stats();
+
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var ctx: MarkCtx = .{ .store = store, .temp = arena.allocator() };
+
+    for (live_roots) |root| try ctx.traceRoot(root);
+
+    // Collect keys to evict first so we do not mutate the map while iterating.
+    var dead: std.ArrayList(Hash) = .empty;
+    var it = store.blocks.keyIterator();
+    while (it.next()) |k| {
+        if (!ctx.live.contains(k.*)) try dead.append(arena.allocator(), k.*);
+    }
+
+    var bytes_freed: usize = 0;
+    for (dead.items) |h| {
+        if (store.blocks.fetchRemove(h)) |removed| {
+            bytes_freed += removed.value.len;
+            store.bytes -= removed.value.len;
+            store.allocator.free(removed.value);
+        }
+    }
+
+    return .{
+        .blocks_before = before_stats.blocks,
+        .blocks_live = store.blocks.count(),
+        .blocks_freed = dead.items.len,
+        .bytes_before = before_stats.bytes,
+        .bytes_freed = bytes_freed,
+    };
+}
+
+/// Idempotent execution with TTL receipt retention (48-byte receipt: sha256 + outcome + expires_at_ms).
+pub const Apply = *const fn (*catalog.Transaction, []const u8) Error!u64;
+
+pub fn executeOnceWithTtl(
+    cat: *catalog.Catalog,
+    scope: catalog.Scope,
+    ledger: []const u8,
+    operation: []const u8,
+    command: []const u8,
+    now_ms: u64,
+    ttl_ms: u64,
+    apply: Apply,
+) Error!u64 {
+    if (operation.len == 0 or command.len == 0) return error.InvalidValue;
+    var tx = try cat.begin(scope);
+    defer tx.deinit();
+    var receipts = try tx.kv(ledger);
+    const a = cat.store.allocator;
+
+    var record: [48]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(command, record[0..32], .{});
+    if (try receipts.get(a, operation)) |old| {
+        defer a.free(old);
+        if (old.len != record.len) return error.BadFormat;
+        if (!std.mem.eql(u8, old[0..32], record[0..32])) return error.Conflict;
+        return std.mem.readInt(u64, old[32..40], .little);
+    }
+    const outcome = try apply(&tx, command);
+    std.mem.writeInt(u64, record[32..40], outcome, .little);
+    std.mem.writeInt(u64, record[40..48], now_ms +| ttl_ms, .little);
+    try receipts.put(operation, &record);
+    try tx.stageKV(ledger, receipts);
+    _ = try tx.commit();
+    return outcome;
+}
+
+/// Prune up to `max_deletes` expired receipts (`expires_at_ms <= now_ms`) from a ledger KV.
+pub fn rotateReceipts(kv: *KV, now_ms: u64, max_deletes: usize) Error!usize {
+    if (max_deletes == 0) return 0;
+    var arena = std.heap.ArenaAllocator.init(kv.store.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Sweep = struct {
+        alloc: Allocator,
+        now: u64,
+        limit: usize,
+        changes: std.ArrayList(KV.Change) = .empty,
+        fn visit(raw: ?*anyopaque, _: KV.Route, key: []const u8, value: []const u8) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.len != 48) return error.BadFormat;
+            const exp = std.mem.readInt(u64, value[40..48], .little);
+            if (exp <= self.now) {
+                try self.changes.append(self.alloc, .{ .key = try self.alloc.dupe(u8, key), .value = null });
+            }
+            return self.changes.items.len < self.limit;
+        }
+    };
+
+    var sweep: Sweep = .{ .alloc = a, .now = now_ms, .limit = max_deletes };
+    _ = try kv.scan(.{}, &sweep, Sweep.visit);
+    if (sweep.changes.items.len == 0) return 0;
+    try kv.applyBatch(sweep.changes.items);
+    return sweep.changes.items.len;
+}
+
+test "snapshot GC reclaims superseded CoW blocks and preserves live row+column+KV+receipts" {
+    const db = @import("../root.nz");
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+    var cat = try db.Catalog.create(&store, null);
+    const scope = catalog.Scope{ .tenant = "ws", .module = "logs", .store = "main" };
+
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        _ = try tx.createKV("receipts", .{});
+        _ = try tx.createIndexedTable("events", .{
+            .table = .{ .layout = .column, .partition_width = 64 },
+            .primary_key = &.{.{ .field = 1 }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .int },
+            .{ .id = 2, .name = "msg", .kind = .text },
+        });
+        _ = try tx.commit();
+    }
+
+    // Perform 25 separate CoW commits with TTL receipts to generate historical blocks.
+    const appendOp = struct {
+        fn run(tx: *catalog.Transaction, cmd: []const u8) Error!u64 {
+            const id = std.mem.readInt(i64, cmd[0..8], .little);
+            var tbl = try tx.indexedTable("events");
+            try tbl.putBatch(&.{.{ .values = &.{ .{ .int = id }, .{ .text = "heartbeat event payload" } } }});
+            try tx.stageIndexedTable("events", tbl);
+            return @intCast(id);
+        }
+    }.run;
+
+    for (1..26) |i| {
+        var op_buf: [16]u8 = undefined;
+        const op_id = try std.fmt.bufPrint(&op_buf, "op-{d}", .{i});
+        var cmd: [8]u8 = undefined;
+        std.mem.writeInt(i64, &cmd, @intCast(i), .little);
+        const res = try executeOnceWithTtl(&cat, scope, "receipts", op_id, &cmd, i * 100, 1000, appendOp);
+        try std.testing.expectEqual(@as(u64, i), res);
+    }
+
+    // Rotate expired receipts at t = 2000 (ops 1..10 have expires_at <= 2000).
+    {
+        var tx = try cat.begin(scope);
+        defer tx.deinit();
+        var rec = try tx.kv("receipts");
+        const pruned = try rotateReceipts(&rec, 2000, 100);
+        try std.testing.expectEqual(@as(usize, 10), pruned);
+        try tx.stageKV("receipts", rec);
+        _ = try tx.commit();
+    }
+
+    // Run Mark-and-Sweep GC retaining only the current catalog snapshot.
+    const gc_stats = try collect(&store, &.{cat.snapshot});
+    try std.testing.expect(gc_stats.blocks_freed > 20);
+    try std.testing.expect(gc_stats.bytes_freed > 0);
+    try std.testing.expect(gc_stats.blocks_live < gc_stats.blocks_before);
+
+    // Verify all 25 rows remain intact and readable after GC!
+    const view = try cat.view(scope);
+    const events = try view.indexedTable("events");
+    var row = (try events.get(std.testing.allocator, .{ .primary = &.{.{ .int = 25 }} }, null)).?;
+    defer row.deinit();
+    try std.testing.expectEqualStrings("heartbeat event payload", row.values[1].text);
+    const stats = try events.scan(.{ .select = &.{} }, null, struct {
+        fn visit(_: ?*anyopaque, _: db.Table.Route, _: u64, _: []const db.Value) Error!bool {
+            return true;
+        }
+    }.visit);
+    try std.testing.expectEqual(@as(usize, 25), stats.matched);
+}

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="364" viewBox="0 0 920 364">
+<style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { font: 700 17px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+  .sub { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #8b949e; }
+  .label { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #e6edf3; }
+  .tick { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+  .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e6edf3; }
+  .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .axis { stroke: #30363d; stroke-width: 1; }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="919" height="363" rx="10" />
+<text class="title" x="24" y="30">Columnar Telemetry Analytics &amp; Window Functions (B4)</text>
+<text class="sub" x="24" y="48">Linear scale (milliseconds, lower is better) — 100,000 telemetry samples across 50 devices</text>
+<rect x="24" y="58" width="12" height="12" rx="3" fill="#38bdf8" />
+<text class="legend" x="42" y="68">Behemoth (Z)</text>
+<rect x="138.4" y="58" width="12" height="12" rx="3" fill="#a78bfa" />
+<text class="legend" x="156.4" y="68">SQLite 3.54.1 (C)</text>
+<rect x="288.8" y="58" width="12" height="12" rx="3" fill="#34d399" />
+<text class="legend" x="306.8" y="68">SQL-Monster (Col/Vec)</text>
+<line class="grid" x1="240.0" y1="86" x2="240.0" y2="326" />
+<text class="tick" x="240.0" y="342" text-anchor="middle">0 ms</text>
+<line class="grid" x1="354.0" y1="86" x2="354.0" y2="326" />
+<text class="tick" x="354.0" y="342" text-anchor="middle">40 ms</text>
+<line class="grid" x1="468.0" y1="86" x2="468.0" y2="326" />
+<text class="tick" x="468.0" y="342" text-anchor="middle">80 ms</text>
+<line class="grid" x1="582.0" y1="86" x2="582.0" y2="326" />
+<text class="tick" x="582.0" y="342" text-anchor="middle">120 ms</text>
+<line class="grid" x1="696.0" y1="86" x2="696.0" y2="326" />
+<text class="tick" x="696.0" y="342" text-anchor="middle">160 ms</text>
+<line class="grid" x1="810.0" y1="86" x2="810.0" y2="326" />
+<text class="tick" x="810.0" y="342" text-anchor="middle">200 ms</text>
+<line class="axis" x1="240" y1="86" x2="240" y2="326" />
+<text class="label" x="228" y="128.0" text-anchor="end">100k Group Aggregation</text>
+<rect x="240" y="92" width="251.2" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>100k Group Aggregation — Behemoth (Z): 88.1 ms</title></rect>
+<text class="val" x="498.2" y="105">88.1 ms</text>
+<rect x="240" y="115" width="53.4" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>100k Group Aggregation — SQLite 3.54.1 (C): 18.7 ms</title></rect>
+<text class="val" x="300.4" y="128">18.7 ms</text>
+<rect x="240" y="138" width="66.6" height="18" rx="4" fill="#34d399" opacity="0.92"><title>100k Group Aggregation — SQL-Monster (Col/Vec): 23.4 ms</title></rect>
+<text class="val" x="313.6" y="151">23.4 ms</text>
+<text class="label" x="228" y="210.0" text-anchor="end">Sliding Time Windows</text>
+<rect x="240" y="174" width="371.5" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>Sliding Time Windows — Behemoth (Z): 130.4 ms</title></rect>
+<text class="val" x="618.5" y="187">130.4 ms</text>
+<rect x="240" y="197" width="45.5" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>Sliding Time Windows — SQLite 3.54.1 (C): 16.0 ms</title></rect>
+<text class="val" x="292.5" y="210">16.0 ms</text>
+<rect x="240" y="220" width="40.5" height="18" rx="4" fill="#34d399" opacity="0.92"><title>Sliding Time Windows — SQL-Monster (Col/Vec): 14.2 ms</title></rect>
+<text class="val" x="287.5" y="233">14.2 ms</text>
+<text class="label" x="228" y="292.0" text-anchor="end">Latest-Per-Key (50 devs)</text>
+<rect x="240" y="256" width="316.4" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>Latest-Per-Key (50 devs) — Behemoth (Z): 111.0 ms</title></rect>
+<text class="val" x="563.4" y="269">111.0 ms</text>
+<rect x="240" y="279" width="152.7" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>Latest-Per-Key (50 devs) — SQLite 3.54.1 (C): 53.6 ms</title></rect>
+<text class="val" x="399.7" y="292">53.6 ms</text>
+<rect x="240" y="302" width="166.4" height="18" rx="4" fill="#34d399" opacity="0.92"><title>Latest-Per-Key (50 devs) — SQL-Monster (Col/Vec): 58.4 ms</title></rect>
+<text class="val" x="413.4" y="315">58.4 ms</text>
+</svg>

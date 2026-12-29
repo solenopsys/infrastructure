@@ -1,0 +1,503 @@
+//! Window, Top-K per group, Latest-Per-Key (DISTINCT ON), and Tumbling/Sliding
+//! time-window aggregation algorithms over Behemoth IndexedTable.
+//!
+//! Designed for O(N) / O(N log K) streaming execution without materializing or sorting
+//! the full table (e.g. threads latest-version read, telemetry rolling windows, top-K orders).
+const std = @import("std");
+const IndexedTable = @import("../table/indexed.nz").IndexedTable;
+const indexing = @import("../table/index.nz");
+const Table = @import("../table/table.nz").Table;
+const schema = @import("../entities/schema.nz");
+const format = @import("../storage/format.nz");
+const tuple = @import("../storage/tuple.nz");
+const records = @import("records.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+const Value = schema.Value;
+
+pub const LatestSpec = struct {
+    partition_by: []const u32,
+    order_field: u32,
+    direction: indexing.Direction = .desc,
+    select: []const u32,
+    where: []const records.Predicate = &.{},
+    filter: ?records.Filter = null,
+};
+
+pub const WindowRow = struct {
+    row_id: u64,
+    rank: Value,
+    values: []const Value,
+};
+
+pub const LatestResult = struct {
+    rows: []const WindowRow,
+    scan: IndexedTable.ScanStats,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *LatestResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const TopKSpec = struct {
+    partition_by: []const u32,
+    order_field: u32,
+    direction: indexing.Direction = .desc,
+    k: usize,
+    select: []const u32,
+    where: []const records.Predicate = &.{},
+    filter: ?records.Filter = null,
+};
+
+pub const TopKGroup = struct {
+    keys: []const Value,
+    rows: []const WindowRow,
+};
+
+pub const TopKResult = struct {
+    groups: []const TopKGroup,
+    scan: IndexedTable.ScanStats,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *TopKResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const TimeWindowSpec = struct {
+    partition_by: []const u32 = &.{},
+    ts_field: u32,
+    value_field: u32,
+    /// Window length in timestamp units (e.g. ms or s).
+    window_size: i64,
+    /// Advance step. `step == window_size` is tumbling; `step < window_size` is sliding.
+    step: i64,
+    where: []const records.Predicate = &.{},
+};
+
+pub const WindowBucket = struct {
+    keys: []const Value,
+    window_start: i64,
+    window_end: i64,
+    count: u64,
+    sum: f64,
+    min: f64,
+    max: f64,
+    first_ts: i64,
+    first_val: f64,
+    last_ts: i64,
+    last_val: f64,
+
+    pub fn avg(self: WindowBucket) f64 {
+        return if (self.count == 0) 0 else self.sum / @as(f64, @floatFromInt(self.count));
+    }
+};
+
+pub const TimeWindowResult = struct {
+    buckets: []const WindowBucket,
+    scan: IndexedTable.ScanStats,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *TimeWindowResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn encodeKeySlice(a: Allocator, values: []const Value) Error![]u8 {
+    var buf: format.Bytes = .empty;
+    for (values) |v| try tuple.appendPart(&buf, a, tuple.fromValue(v), false);
+    return buf.toOwnedSlice(a);
+}
+
+fn isBetter(candidate: Value, current: Value, dir: indexing.Direction) bool {
+    const ord = records.compare(candidate, current, .binary);
+    return switch (dir) {
+        .desc => ord == .gt,
+        .asc => ord == .lt,
+    };
+}
+
+fn asFloat(v: Value) Error!f64 {
+    return switch (v) {
+        .int => |x| @floatFromInt(x),
+        .uint => |x| @floatFromInt(x),
+        .float => |x| x,
+        else => error.InvalidValue,
+    };
+}
+
+/// Streaming O(N) `DISTINCT ON (partition_by) ORDER BY order_field <dir>`.
+/// Retains only the winning row per partition key in memory.
+pub fn latestPerKey(table: IndexedTable, allocator: Allocator, spec: LatestSpec) Error!LatestResult {
+    if (spec.partition_by.len == 0 or spec.select.len == 0) return error.InvalidQuery;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    // Scan projection: [partition_by..., order_field, select...]
+    const proj = try a.alloc(u32, spec.partition_by.len + 1 + spec.select.len);
+    @memcpy(proj[0..spec.partition_by.len], spec.partition_by);
+    proj[spec.partition_by.len] = spec.order_field;
+    @memcpy(proj[spec.partition_by.len + 1 ..], spec.select);
+
+    const State = struct {
+        alloc: Allocator,
+        part_len: usize,
+        sel_len: usize,
+        dir: indexing.Direction,
+        winners: std.StringHashMapUnmanaged(WindowRow) = .empty,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const key = try encodeKeySlice(self.alloc, values[0..self.part_len]);
+            const rank = values[self.part_len];
+            const payload = values[self.part_len + 1 ..];
+
+            const gop = try self.winners.getOrPut(self.alloc, key);
+            if (!gop.found_existing or isBetter(rank, gop.value_ptr.rank, self.dir)) {
+                const copied = try self.alloc.alloc(Value, self.sel_len);
+                for (copied, payload) |*dst, src| dst.* = try schema.copyValue(self.alloc, src);
+                gop.value_ptr.* = .{
+                    .row_id = row_id,
+                    .rank = try schema.copyValue(self.alloc, rank),
+                    .values = copied,
+                };
+            }
+            return true;
+        }
+    };
+
+    var st: State = .{
+        .alloc = a,
+        .part_len = spec.partition_by.len,
+        .sel_len = spec.select.len,
+        .dir = spec.direction,
+    };
+    const stats = try table.scan(.{
+        .where = spec.where,
+        .filter = spec.filter,
+        .select = proj,
+    }, &st, State.visit);
+
+    const out = try a.alloc(WindowRow, st.winners.count());
+    var it = st.winners.valueIterator();
+    var i: usize = 0;
+    while (it.next()) |v| : (i += 1) out[i] = v.*;
+
+    // Deterministic output order by rank according to spec.direction, then row_id.
+    const Cmp = struct {
+        dir: indexing.Direction,
+        fn less(ctx: @This(), x: WindowRow, y: WindowRow) bool {
+            const ord = records.compare(x.rank, y.rank, .binary);
+            if (ord != .eq) return if (ctx.dir == .desc) ord == .gt else ord == .lt;
+            return x.row_id < y.row_id;
+        }
+    };
+    std.mem.sortUnstable(WindowRow, out, Cmp{ .dir = spec.direction }, Cmp.less);
+
+    return .{ .rows = out, .scan = stats, .arena = arena };
+}
+
+/// Bounded O(N log K) Top-K per partition group. Keeps at most K candidates per group.
+pub fn topKPerGroup(table: IndexedTable, allocator: Allocator, spec: TopKSpec) Error!TopKResult {
+    if (spec.k == 0 or spec.select.len == 0) return error.InvalidQuery;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const proj = try a.alloc(u32, spec.partition_by.len + 1 + spec.select.len);
+    @memcpy(proj[0..spec.partition_by.len], spec.partition_by);
+    proj[spec.partition_by.len] = spec.order_field;
+    @memcpy(proj[spec.partition_by.len + 1 ..], spec.select);
+
+    const Bucket = struct {
+        keys: []const Value,
+        items: std.ArrayList(WindowRow) = .empty,
+
+        fn worstIndex(self: *const @This(), dir: indexing.Direction) usize {
+            var worst: usize = 0;
+            for (self.items.items[1..], 1..) |cand, idx| {
+                // Worst is the one that is NOT better than current worst.
+                if (isBetter(self.items.items[worst].rank, cand.rank, dir)) worst = idx;
+            }
+            return worst;
+        }
+    };
+
+    const State = struct {
+        alloc: Allocator,
+        part_len: usize,
+        sel_len: usize,
+        k: usize,
+        dir: indexing.Direction,
+        groups: std.StringHashMapUnmanaged(Bucket) = .empty,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, row_id: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const key = try encodeKeySlice(self.alloc, values[0..self.part_len]);
+            const rank = values[self.part_len];
+            const payload = values[self.part_len + 1 ..];
+
+            const gop = try self.groups.getOrPut(self.alloc, key);
+            if (!gop.found_existing) {
+                const kvals = try self.alloc.alloc(Value, self.part_len);
+                for (kvals, values[0..self.part_len]) |*dst, src| dst.* = try schema.copyValue(self.alloc, src);
+                gop.value_ptr.* = .{ .keys = kvals };
+            }
+            const bucket = gop.value_ptr;
+            if (bucket.items.items.len < self.k) {
+                const copied = try self.alloc.alloc(Value, self.sel_len);
+                for (copied, payload) |*dst, src| dst.* = try schema.copyValue(self.alloc, src);
+                try bucket.items.append(self.alloc, .{
+                    .row_id = row_id,
+                    .rank = try schema.copyValue(self.alloc, rank),
+                    .values = copied,
+                });
+            } else {
+                const w = bucket.worstIndex(self.dir);
+                if (isBetter(rank, bucket.items.items[w].rank, self.dir)) {
+                    const copied = try self.alloc.alloc(Value, self.sel_len);
+                    for (copied, payload) |*dst, src| dst.* = try schema.copyValue(self.alloc, src);
+                    bucket.items.items[w] = .{
+                        .row_id = row_id,
+                        .rank = try schema.copyValue(self.alloc, rank),
+                        .values = copied,
+                    };
+                }
+            }
+            return true;
+        }
+    };
+
+    var st: State = .{
+        .alloc = a,
+        .part_len = spec.partition_by.len,
+        .sel_len = spec.select.len,
+        .k = spec.k,
+        .dir = spec.direction,
+    };
+    const stats = try table.scan(.{
+        .where = spec.where,
+        .filter = spec.filter,
+        .select = proj,
+    }, &st, State.visit);
+
+    const RowCmp = struct {
+        dir: indexing.Direction,
+        fn less(ctx: @This(), x: WindowRow, y: WindowRow) bool {
+            const ord = records.compare(x.rank, y.rank, .binary);
+            if (ord != .eq) return if (ctx.dir == .desc) ord == .gt else ord == .lt;
+            return x.row_id < y.row_id;
+        }
+    };
+
+    const out = try a.alloc(TopKGroup, st.groups.count());
+    var it = st.groups.valueIterator();
+    var i: usize = 0;
+    while (it.next()) |b| : (i += 1) {
+        std.mem.sortUnstable(WindowRow, b.items.items, RowCmp{ .dir = spec.direction }, RowCmp.less);
+        out[i] = .{ .keys = b.keys, .rows = b.items.items };
+    }
+
+    return .{ .groups = out, .scan = stats, .arena = arena };
+}
+
+/// Tumbling (`step == window_size`) or sliding (`step < window_size`) time-window aggregations
+/// partitioned by `partition_by` columns. Tracks count, sum, avg, min, max, first, last per window.
+pub fn timeWindows(table: IndexedTable, allocator: Allocator, spec: TimeWindowSpec) Error!TimeWindowResult {
+    if (spec.window_size <= 0 or spec.step <= 0 or spec.step > spec.window_size) return error.InvalidQuery;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const proj = try a.alloc(u32, spec.partition_by.len + 2);
+    @memcpy(proj[0..spec.partition_by.len], spec.partition_by);
+    proj[spec.partition_by.len] = spec.ts_field;
+    proj[spec.partition_by.len + 1] = spec.value_field;
+
+    const State = struct {
+        alloc: Allocator,
+        part_len: usize,
+        window_size: i64,
+        step: i64,
+        buckets: std.StringHashMapUnmanaged(WindowBucket) = .empty,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, _: u64, values: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const ts_val = values[self.part_len];
+            if (ts_val != .int) return error.InvalidValue;
+            const ts = ts_val.int;
+            const v = try asFloat(values[self.part_len + 1]);
+
+            // A timestamp `ts` belongs to every window `[w, w + size)` such that
+            // `w <= ts < w + size` and `w` is a multiple of `step`.
+            const last_idx = @divFloor(ts, self.step);
+            const span = @divFloor(self.window_size - 1, self.step);
+            const first_idx = last_idx - span;
+
+            var idx = first_idx;
+            while (idx <= last_idx) : (idx += 1) {
+                const w_start = idx * self.step;
+                const w_end = w_start + self.window_size;
+                if (ts < w_start or ts >= w_end) continue;
+
+                var key_buf: format.Bytes = .empty;
+                for (values[0..self.part_len]) |pv| try tuple.appendPart(&key_buf, self.alloc, tuple.fromValue(pv), false);
+                try tuple.appendPart(&key_buf, self.alloc, tuple.fromValue(.{ .int = w_start }), false);
+                const key = try key_buf.toOwnedSlice(self.alloc);
+
+                const gop = try self.buckets.getOrPut(self.alloc, key);
+                if (!gop.found_existing) {
+                    const kvals = try self.alloc.alloc(Value, self.part_len);
+                    for (kvals, values[0..self.part_len]) |*dst, src| dst.* = try schema.copyValue(self.alloc, src);
+                    gop.value_ptr.* = .{
+                        .keys = kvals,
+                        .window_start = w_start,
+                        .window_end = w_end,
+                        .count = 1,
+                        .sum = v,
+                        .min = v,
+                        .max = v,
+                        .first_ts = ts,
+                        .first_val = v,
+                        .last_ts = ts,
+                        .last_val = v,
+                    };
+                } else {
+                    const b = gop.value_ptr;
+                    b.count += 1;
+                    b.sum += v;
+                    if (v < b.min) b.min = v;
+                    if (v > b.max) b.max = v;
+                    if (ts < b.first_ts) {
+                        b.first_ts = ts;
+                        b.first_val = v;
+                    }
+                    if (ts >= b.last_ts) {
+                        b.last_ts = ts;
+                        b.last_val = v;
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    var st: State = .{
+        .alloc = a,
+        .part_len = spec.partition_by.len,
+        .window_size = spec.window_size,
+        .step = spec.step,
+    };
+    const stats = try table.scan(.{ .where = spec.where, .select = proj }, &st, State.visit);
+
+    const out = try a.alloc(WindowBucket, st.buckets.count());
+    var it = st.buckets.valueIterator();
+    var i: usize = 0;
+    while (it.next()) |b| : (i += 1) out[i] = b.*;
+
+    std.mem.sortUnstable(WindowBucket, out, {}, struct {
+        fn less(_: void, x: WindowBucket, y: WindowBucket) bool {
+            for (x.keys, y.keys) |xk, yk| {
+                const ord = records.compare(xk, yk, .binary);
+                if (ord != .eq) return ord == .lt;
+            }
+            return x.window_start < y.window_start;
+        }
+    }.less);
+
+    return .{ .buckets = out, .scan = stats, .arena = arena };
+}
+
+test "latestPerKey, topKPerGroup, and sliding/tumbling telemetry windows" {
+    const db = @import("../root.nz");
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    // 1. Thread message versions -> latestPerKey (replaces O(N^2) readThread).
+    var msgs = try IndexedTable.create(&store, .{
+        .table = .{ .layout = .row, .partition_width = 64 },
+        .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 }, .{ .field = 3 } },
+    }, &.{
+        .{ .id = 1, .name = "thread_id", .kind = .text },
+        .{ .id = 2, .name = "message_id", .kind = .text },
+        .{ .id = 3, .name = "version", .kind = .int },
+        .{ .id = 4, .name = "body", .kind = .text },
+    });
+
+    try msgs.putBatch(&.{
+        .{ .values = &.{ .{ .text = "t1" }, .{ .text = "m1" }, .{ .int = 1 }, .{ .text = "v1" } } },
+        .{ .values = &.{ .{ .text = "t1" }, .{ .text = "m1" }, .{ .int = 3 }, .{ .text = "v3" } } },
+        .{ .values = &.{ .{ .text = "t1" }, .{ .text = "m1" }, .{ .int = 2 }, .{ .text = "v2" } } },
+        .{ .values = &.{ .{ .text = "t1" }, .{ .text = "m2" }, .{ .int = 1 }, .{ .text = "hello" } } },
+    });
+
+    var latest = try latestPerKey(msgs, std.testing.allocator, .{
+        .partition_by = &.{2},
+        .order_field = 3,
+        .select = &.{ 2, 4 },
+        .where = &.{.{ .field = 1, .op = .eq, .value = .{ .text = "t1" } }},
+    });
+    defer latest.deinit();
+    try std.testing.expectEqual(@as(usize, 2), latest.rows.len);
+    try std.testing.expectEqualStrings("m1", latest.rows[0].values[0].text);
+    try std.testing.expectEqualStrings("v3", latest.rows[0].values[1].text);
+    try std.testing.expectEqualStrings("m2", latest.rows[1].values[0].text);
+
+    // 2. Top-2 versions per message.
+    var top2 = try topKPerGroup(msgs, std.testing.allocator, .{
+        .partition_by = &.{2},
+        .order_field = 3,
+        .k = 2,
+        .select = &.{4},
+    });
+    defer top2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), top2.groups.len);
+
+    // 3. Sliding telemetry windows (size=100, step=50).
+    var tele = try IndexedTable.create(&store, .{
+        .table = .{ .layout = .column, .partition_width = 64 },
+        .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
+    }, &.{
+        .{ .id = 1, .name = "device_id", .kind = .text },
+        .{ .id = 2, .name = "ts", .kind = .int },
+        .{ .id = 3, .name = "temp", .kind = .float },
+    });
+    try tele.putBatch(&.{
+        .{ .values = &.{ .{ .text = "d1" }, .{ .int = 10 }, .{ .float = 20.0 } } },
+        .{ .values = &.{ .{ .text = "d1" }, .{ .int = 60 }, .{ .float = 30.0 } } },
+        .{ .values = &.{ .{ .text = "d1" }, .{ .int = 110 }, .{ .float = 50.0 } } },
+    });
+
+    var win = try timeWindows(tele, std.testing.allocator, .{
+        .partition_by = &.{1},
+        .ts_field = 2,
+        .value_field = 3,
+        .window_size = 100,
+        .step = 50,
+    });
+    defer win.deinit();
+    // Window [0, 100) has ts=10 (20) and ts=60 (30) -> avg 25, first 20, last 30.
+    // Window [50, 150) has ts=60 (30) and ts=110 (50) -> avg 40, first 30, last 50.
+    var found_0_100 = false;
+    var found_50_150 = false;
+    for (win.buckets) |b| {
+        if (b.window_start == 0 and b.window_end == 100) {
+            found_0_100 = true;
+            try std.testing.expectEqual(@as(u64, 2), b.count);
+            try std.testing.expectEqual(@as(f64, 25.0), b.avg());
+            try std.testing.expectEqual(@as(f64, 20.0), b.first_val);
+            try std.testing.expectEqual(@as(f64, 30.0), b.last_val);
+        }
+        if (b.window_start == 50 and b.window_end == 150) {
+            found_50_150 = true;
+            try std.testing.expectEqual(@as(u64, 2), b.count);
+            try std.testing.expectEqual(@as(f64, 40.0), b.avg());
+        }
+    }
+    try std.testing.expect(found_0_100 and found_50_150);
+}

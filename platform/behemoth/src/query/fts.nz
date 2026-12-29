@@ -1,0 +1,455 @@
+//! Persistent Full-Text Search (FTS) inverted index with Okapi BM25 scoring
+//! backed directly by a Behemoth KV entity.
+//!
+//! Features:
+//! - Copy-on-Write snapshot durability via `KV` (open/save by 32-byte `Hash`).
+//! - UTF-8 tokenizer with ASCII and Cyrillic case-folding.
+//! - Incremental `indexDoc` (replaces prior terms cleanly), `indexBatch`, `deleteDoc`.
+//! - Exact term AND/OR queries and prefix autocomplete (`prefix_last_term`) with BM25 ranking.
+const std = @import("std");
+const KV = @import("../kv/kv.nz").KV;
+const blocks = @import("../storage/blocks.nz");
+const format = @import("../storage/format.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const Mode = enum { and_all, or_any };
+
+pub const SearchOptions = struct {
+    mode: Mode = .and_all,
+    limit: usize = 20,
+    prefix_last_term: bool = false,
+    k1: f64 = 1.2,
+    b: f64 = 0.75,
+};
+
+pub const Hit = struct {
+    doc_id: []const u8,
+    score: f64,
+    matched_terms: usize,
+};
+
+pub const SearchResult = struct {
+    hits: []const Hit,
+    total_matched: usize,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *SearchResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const DocInput = struct {
+    doc_id: []const u8,
+    text: []const u8,
+};
+
+pub const Stats = struct {
+    doc_count: u64,
+    total_tokens: u64,
+
+    pub fn avgDocLen(self: Stats) f64 {
+        if (self.doc_count == 0) return 0;
+        return @as(f64, @floatFromInt(self.total_tokens)) / @as(f64, @floatFromInt(self.doc_count));
+    }
+};
+
+const meta_key = "\x00meta";
+const doc_prefix = "\x01d/";
+const post_prefix = "\x02p/";
+
+pub const FullTextIndex = struct {
+    kv: KV,
+
+    pub fn create(store: *blocks.Store, options: KV.Options) Error!FullTextIndex {
+        var kv = try KV.create(store, options);
+        var buf: [16]u8 = @splat(0);
+        try kv.put(meta_key, &buf);
+        return .{ .kv = kv };
+    }
+
+    pub fn open(store: *blocks.Store, root: blocks.Hash) Error!FullTextIndex {
+        return .{ .kv = try KV.open(store, root) };
+    }
+
+    pub fn snapshot(self: FullTextIndex) blocks.Hash {
+        return self.kv.snapshot;
+    }
+
+    pub fn stats(self: FullTextIndex, allocator: Allocator) Error!Stats {
+        const raw = (try self.kv.get(allocator, meta_key)) orelse return .{ .doc_count = 0, .total_tokens = 0 };
+        defer allocator.free(raw);
+        if (raw.len != 16) return error.BadFormat;
+        return .{
+            .doc_count = try format.read(u64, raw[0..8]),
+            .total_tokens = try format.read(u64, raw[8..16]),
+        };
+    }
+
+    pub fn indexDoc(self: *FullTextIndex, doc_id: []const u8, text: []const u8) Error!void {
+        return self.indexBatch(&.{.{ .doc_id = doc_id, .text = text }});
+    }
+
+    pub fn indexBatch(self: *FullTextIndex, docs: []const DocInput) Error!void {
+        if (docs.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(self.kv.store.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var st = try self.stats(a);
+        var staged: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+
+        for (docs) |doc| {
+            if (doc.doc_id.len == 0 or std.mem.indexOfScalar(u8, doc.doc_id, 0) != null) return error.InvalidValue;
+            const dkey = try std.mem.concat(a, u8, &.{ doc_prefix, doc.doc_id });
+
+            // Remove old document postings if updating an existing doc_id.
+            const prev_raw: ?[]const u8 = if (staged.get(dkey)) |val| val else try self.kv.get(a, dkey);
+            if (prev_raw) |old| {
+                const old_len = try stageRemoveDoc(a, old, doc.doc_id, &staged);
+                st.doc_count -|= 1;
+                st.total_tokens -|= old_len;
+            }
+
+            // Tokenize new text and count term frequencies.
+            var tf_map: std.StringHashMapUnmanaged(u32) = .empty;
+            var total_len: u32 = 0;
+            var iter = Tokenizer.init(doc.text);
+            var token_buf: [128]u8 = undefined;
+            while (iter.next(&token_buf)) |tok| {
+                total_len +|= 1;
+                const gop = try tf_map.getOrPut(a, tok);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try a.dupe(u8, tok);
+                    gop.value_ptr.* = 1;
+                } else {
+                    gop.value_ptr.* +|= 1;
+                }
+            }
+
+            // Encode document header: [total_len:u32][unique_terms:u32] + [len:u16, term]...
+            var doc_bytes: format.Bytes = .empty;
+            try format.append(u32, &doc_bytes, a, total_len);
+            try format.append(u32, &doc_bytes, a, @intCast(tf_map.count()));
+
+            var it = tf_map.iterator();
+            while (it.next()) |e| {
+                const term = e.key_ptr.*;
+                const tf = e.value_ptr.*;
+                try format.append(u16, &doc_bytes, a, @intCast(term.len));
+                try doc_bytes.appendSlice(a, term);
+
+                const pkey = try postingKey(a, term, doc.doc_id);
+                const pval = try a.alloc(u8, 8);
+                format.write(u32, pval[0..4], tf);
+                format.write(u32, pval[4..8], total_len);
+                try staged.put(a, pkey, pval);
+            }
+
+            try staged.put(a, dkey, doc_bytes.items);
+            st.doc_count += 1;
+            st.total_tokens += total_len;
+        }
+
+        const meta_buf = try a.alloc(u8, 16);
+        format.write(u64, meta_buf[0..8], st.doc_count);
+        format.write(u64, meta_buf[8..16], st.total_tokens);
+        try staged.put(a, meta_key, meta_buf);
+
+        try commitStaged(&self.kv, a, &staged);
+    }
+
+    pub fn deleteDoc(self: *FullTextIndex, doc_id: []const u8) Error!bool {
+        var arena = std.heap.ArenaAllocator.init(self.kv.store.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const dkey = try std.mem.concat(a, u8, &.{ doc_prefix, doc_id });
+        const old = (try self.kv.get(a, dkey)) orelse return false;
+
+        var st = try self.stats(a);
+        var staged: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+        const old_len = try stageRemoveDoc(a, old, doc_id, &staged);
+        try staged.put(a, dkey, null);
+
+        st.doc_count -|= 1;
+        st.total_tokens -|= old_len;
+        const meta_buf = try a.alloc(u8, 16);
+        format.write(u64, meta_buf[0..8], st.doc_count);
+        format.write(u64, meta_buf[8..16], st.total_tokens);
+        try staged.put(a, meta_key, meta_buf);
+
+        try commitStaged(&self.kv, a, &staged);
+        return true;
+    }
+
+    /// Execute a BM25-ranked full-text query against the current snapshot.
+    pub fn search(self: FullTextIndex, allocator: Allocator, query_text: []const u8, options: SearchOptions) Error!SearchResult {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        // Deduplicate query terms while preserving order (so prefix_last_term targets the last token).
+        var qterms: std.ArrayList([]const u8) = .empty;
+        var seen_q: std.StringHashMapUnmanaged(void) = .empty;
+        var iter = Tokenizer.init(query_text);
+        var token_buf: [128]u8 = undefined;
+        while (iter.next(&token_buf)) |tok| {
+            const gop = try seen_q.getOrPut(a, tok);
+            if (!gop.found_existing) {
+                const dup = try a.dupe(u8, tok);
+                gop.key_ptr.* = dup;
+                try qterms.append(a, dup);
+            }
+        }
+        if (qterms.items.len == 0 or options.limit == 0) {
+            return .{ .hits = &.{}, .total_matched = 0, .arena = arena };
+        }
+
+        const st = try self.stats(a);
+        if (st.doc_count == 0) return .{ .hits = &.{}, .total_matched = 0, .arena = arena };
+        const n_docs: f64 = @floatFromInt(st.doc_count);
+        const avgdl = @max(1.0, st.avgDocLen());
+
+        const DocScore = struct {
+            score: f64 = 0,
+            matched_terms: usize = 0,
+        };
+        const PostingInfo = struct {
+            tf: u32,
+            doc_len: u32,
+        };
+        var scores: std.StringHashMapUnmanaged(DocScore) = .empty;
+
+        for (qterms.items, 0..) |term, ti| {
+            const is_prefix = options.prefix_last_term and (ti + 1 == qterms.items.len);
+            const prefix = if (is_prefix)
+                try std.mem.concat(a, u8, &.{ post_prefix, term })
+            else
+                try std.mem.concat(a, u8, &.{ post_prefix, term, "\x00" });
+
+            // Aggregate per-doc (tf, doc_len) directly from posting values (zero extra kv.get calls!).
+            // For AND mode on term > 0, intersect on-the-fly against existing `scores`.
+            const PostCollect = struct {
+                alloc: Allocator,
+                intersect: ?*const std.StringHashMapUnmanaged(DocScore),
+                df_count: usize = 0,
+                tfs: std.StringHashMapUnmanaged(PostingInfo) = .empty,
+
+                fn visit(raw: ?*anyopaque, _: KV.Route, key: []const u8, value: []const u8) Error!bool {
+                    const ctx: *@This() = @ptrCast(@alignCast(raw.?));
+                    if (value.len != 8) return error.BadFormat;
+                    ctx.df_count += 1;
+                    const sep = std.mem.indexOfScalarPos(u8, key, post_prefix.len, 0) orelse return error.BadFormat;
+                    const doc_id = key[sep + 1 ..];
+                    if (ctx.intersect) |prev| {
+                        if (!prev.contains(doc_id)) return true;
+                    }
+                    const tf = try format.read(u32, value[0..4]);
+                    const dl = try format.read(u32, value[4..8]);
+                    const gop = try ctx.tfs.getOrPut(ctx.alloc, doc_id);
+                    if (!gop.found_existing) {
+                        gop.key_ptr.* = try ctx.alloc.dupe(u8, doc_id);
+                        gop.value_ptr.* = .{ .tf = tf, .doc_len = @max(1, dl) };
+                    } else {
+                        gop.value_ptr.tf +|= tf;
+                    }
+                    return true;
+                }
+            };
+
+            const intersect_ref: ?*const std.StringHashMapUnmanaged(DocScore) =
+                if (options.mode == .and_all and ti > 0) &scores else null;
+            var pc: PostCollect = .{ .alloc = a, .intersect = intersect_ref };
+            _ = try self.kv.scan(.{ .keys = .{ .prefix = prefix } }, &pc, PostCollect.visit);
+
+            const df: f64 = @floatFromInt(if (is_prefix) pc.tfs.count() else pc.df_count);
+            if (pc.tfs.count() == 0) {
+                if (options.mode == .and_all) {
+                    return .{ .hits = &.{}, .total_matched = 0, .arena = arena };
+                }
+                continue;
+            }
+            // Okapi BM25 IDF (always strictly positive via +1 inside ln).
+            const idf = @log(1.0 + (n_docs - df + 0.5) / (df + 0.5));
+
+            var pit = pc.tfs.iterator();
+            while (pit.next()) |pe| {
+                const doc_id = pe.key_ptr.*;
+                const tf: f64 = @floatFromInt(pe.value_ptr.tf);
+                const dl = pe.value_ptr.doc_len;
+                const denom = tf + options.k1 * (1.0 - options.b + options.b * (@as(f64, @floatFromInt(dl)) / avgdl));
+                const term_score = idf * (tf * (options.k1 + 1.0)) / denom;
+
+                const gop = try scores.getOrPut(a, doc_id);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = doc_id;
+                    gop.value_ptr.* = .{ .score = term_score, .matched_terms = 1 };
+                } else {
+                    gop.value_ptr.score += term_score;
+                    gop.value_ptr.matched_terms += 1;
+                }
+            }
+        }
+
+        var hits: std.ArrayList(Hit) = .empty;
+        var sit = scores.iterator();
+        while (sit.next()) |e| {
+            if (options.mode == .and_all and e.value_ptr.matched_terms != qterms.items.len) continue;
+            try hits.append(a, .{
+                .doc_id = e.key_ptr.*,
+                .score = e.value_ptr.score,
+                .matched_terms = e.value_ptr.matched_terms,
+            });
+        }
+
+        std.mem.sortUnstable(Hit, hits.items, {}, struct {
+            fn less(_: void, x: Hit, y: Hit) bool {
+                if (x.score != y.score) return x.score > y.score;
+                return std.mem.order(u8, x.doc_id, y.doc_id) == .lt;
+            }
+        }.less);
+
+        const total = hits.items.len;
+        const limit = @min(total, options.limit);
+        return .{
+            .hits = hits.items[0..limit],
+            .total_matched = total,
+            .arena = arena,
+        };
+    }
+};
+
+fn postingKey(a: Allocator, term: []const u8, doc_id: []const u8) Error![]u8 {
+    return std.mem.concat(a, u8, &.{ post_prefix, term, "\x00", doc_id });
+}
+
+fn stageRemoveDoc(
+    a: Allocator,
+    doc_bytes: []const u8,
+    doc_id: []const u8,
+    staged: *std.StringHashMapUnmanaged(?[]const u8),
+) Error!u32 {
+    var reader: format.Reader = .{ .remaining = doc_bytes };
+    const total_len = try reader.int(u32);
+    const term_count = try reader.int(u32);
+    for (0..term_count) |_| {
+        const tlen = try reader.int(u16);
+        const term = try reader.take(tlen);
+        const pkey = try postingKey(a, term, doc_id);
+        try staged.put(a, pkey, null);
+    }
+    return total_len;
+}
+
+fn commitStaged(kv: *KV, a: Allocator, staged: *std.StringHashMapUnmanaged(?[]const u8)) Error!void {
+    const changes = try a.alloc(KV.Change, staged.count());
+    var it = staged.iterator();
+    var i: usize = 0;
+    while (it.next()) |e| : (i += 1) {
+        changes[i] = .{ .key = e.key_ptr.*, .value = e.value_ptr.* };
+    }
+    try kv.applyBatch(changes);
+}
+
+/// UTF-8 word tokenizer with ASCII + Cyrillic lowercase folding.
+pub const Tokenizer = struct {
+    input: []const u8,
+    pos: usize = 0,
+
+    pub fn init(input: []const u8) Tokenizer {
+        return .{ .input = input };
+    }
+
+    pub fn next(self: *Tokenizer, out: []u8) ?[]const u8 {
+        var len: usize = 0;
+        while (self.pos < self.input.len) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(self.input[self.pos]) catch {
+                self.pos += 1;
+                if (len > 0) break;
+                continue;
+            };
+            if (self.pos + cp_len > self.input.len) {
+                self.pos = self.input.len;
+                break;
+            }
+            const cp = std.unicode.utf8Decode(self.input[self.pos .. self.pos + cp_len]) catch {
+                self.pos += 1;
+                if (len > 0) break;
+                continue;
+            };
+            self.pos += cp_len;
+
+            if (foldWordCodepoint(cp)) |folded| {
+                var enc: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(folded, &enc) catch continue;
+                if (len + n <= out.len) {
+                    @memcpy(out[len .. len + n], enc[0..n]);
+                    len += n;
+                }
+            } else if (len > 0) {
+                break;
+            }
+        }
+        return if (len > 0) out[0..len] else null;
+    }
+};
+
+fn foldWordCodepoint(cp: u21) ?u21 {
+    if (cp >= '0' and cp <= '9') return cp;
+    if (cp >= 'a' and cp <= 'z') return cp;
+    if (cp >= 'A' and cp <= 'Z') return cp + 32;
+    // Cyrillic lowercase а..я (U+0430..U+044F) and ё (U+0451)
+    if ((cp >= 0x0430 and cp <= 0x044F) or cp == 0x0451) return cp;
+    // Cyrillic uppercase А..Я (U+0410..U+042F) -> а..я
+    if (cp >= 0x0410 and cp <= 0x042F) return cp + 0x20;
+    // Cyrillic uppercase Ё (U+0401) -> ё (U+0451)
+    if (cp == 0x0401) return 0x0451;
+    return null;
+}
+
+test "FTS BM25 ranking, Cyrillic folding, prefix autocomplete, update and delete" {
+    var store = blocks.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var fts = try FullTextIndex.create(&store, .{});
+    try fts.indexBatch(&.{
+        .{ .doc_id = "log-1", .text = "CNC spindle motor overheating alarm spindle error" },
+        .{ .doc_id = "log-2", .text = "CNC spindle maintenance completed normally" },
+        .{ .doc_id = "log-3", .text = "Фрезерный станок: перегрев шпинделя и остановка" },
+        .{ .doc_id = "log-4", .text = "Invoice #42 paid via Stripe provider" },
+    });
+
+    // BM25 should rank log-1 above log-2 for "spindle" (higher TF) and match "spindle overheating".
+    var r1 = try fts.search(std.testing.allocator, "spindle overheating", .{ .mode = .and_all });
+    defer r1.deinit();
+    try std.testing.expectEqual(@as(usize, 1), r1.hits.len);
+    try std.testing.expectEqualStrings("log-1", r1.hits[0].doc_id);
+
+    var r2 = try fts.search(std.testing.allocator, "spindle", .{ .mode = .and_all });
+    defer r2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), r2.hits.len);
+    try std.testing.expectEqualStrings("log-1", r2.hits[0].doc_id);
+
+    // Cyrillic case-insensitive + prefix autocomplete.
+    var r3 = try fts.search(std.testing.allocator, "ПЕРЕГРЕВ шпинд", .{ .mode = .and_all, .prefix_last_term = true });
+    defer r3.deinit();
+    try std.testing.expectEqual(@as(usize, 1), r3.hits.len);
+    try std.testing.expectEqualStrings("log-3", r3.hits[0].doc_id);
+
+    // Update log-1 -> old term "overheating" must disappear.
+    try fts.indexDoc("log-1", "CNC calibration ok");
+    var r4 = try fts.search(std.testing.allocator, "overheating", .{ .mode = .and_all });
+    defer r4.deinit();
+    try std.testing.expectEqual(@as(usize, 0), r4.hits.len);
+
+    // Delete log-3 and reopen from persisted snapshot hash.
+    try std.testing.expect(try fts.deleteDoc("log-3"));
+    const reopened = try FullTextIndex.open(&store, fts.snapshot());
+    const st = try reopened.stats(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 3), st.doc_count);
+    var r5 = try reopened.search(std.testing.allocator, "шпинделя", .{ .mode = .or_any });
+    defer r5.deinit();
+    try std.testing.expectEqual(@as(usize, 0), r5.hits.len);
+}

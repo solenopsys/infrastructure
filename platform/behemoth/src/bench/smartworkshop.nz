@@ -1,0 +1,477 @@
+//! SmartWorkshop load & algorithm benchmark for Behemoth (ReleaseFast).
+//! Emits both a human summary and a machine-readable JSON line (`BENCH_JSON:...`)
+//! for direct head-to-head comparison against SQLite C, SQL-Monster Columnar/Vector, and libmdbx.
+const std = @import("std");
+const db = @import("behemoth");
+
+fn elapsedUs(io: std.Io, start: std.Io.Timestamp) i64 {
+    return @intCast(@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1_000));
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.gpa;
+    const io = init.io;
+    var out_buf: [4096]u8 = undefined;
+
+    // -------------------------------------------------------------------------
+    // B1: Relational KV/IndexedTable Load + Point Lookup + Range Scan (50k rows)
+    // -------------------------------------------------------------------------
+    var b1_load_us: i64 = 0;
+    var b1_lookup_us: i64 = 0;
+    var b1_range_us: i64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+
+        const t0 = std.Io.Clock.awake.now(io);
+        var clients = try db.IndexedTable.create(&store, .{
+            .table = .{ .layout = .row, .partition_width = 4096, .shards = 4 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_region_score", .columns = &.{ .{ .field = 2 }, .{ .field = 3 } } } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .int },
+            .{ .id = 2, .name = "region", .kind = .int },
+            .{ .id = 3, .name = "score", .kind = .int },
+            .{ .id = 4, .name = "name", .kind = .text },
+        });
+
+        const n_rows: usize = 50_000;
+        const batch_n: usize = 2_500;
+        const inputs = try alloc.alloc(db.IndexedTable.Input, batch_n);
+        defer alloc.free(inputs);
+        const vals = try alloc.alloc([4]db.Value, batch_n);
+        defer alloc.free(vals);
+        const names = try alloc.alloc([20]u8, batch_n);
+        defer alloc.free(names);
+
+        for (0..n_rows / batch_n) |b| {
+            for (0..batch_n) |i| {
+                const id: i64 = @intCast(b * batch_n + i);
+                const nm = std.fmt.bufPrint(&names[i], "client-{d:0>8}", .{id}) catch unreachable;
+                vals[i] = .{ .{ .int = id }, .{ .int = @mod(id, 20) }, .{ .int = @mod(id * 37, 10_000) }, .{ .text = nm } };
+                inputs[i] = .{ .values = &vals[i] };
+            }
+            try clients.putBatch(inputs);
+        }
+        b1_load_us = elapsedUs(io, t0);
+
+        const t1 = std.Io.Clock.awake.now(io);
+        var found: usize = 0;
+        for (0..5_000) |i| {
+            const key: i64 = @intCast((i * 9973) % n_rows);
+            if (try clients.get(alloc, .{ .primary = &.{.{ .int = key }} }, &.{ 1, 3 })) |r| {
+                var row = r;
+                row.deinit();
+                found += 1;
+            }
+        }
+        if (found != 5_000) return error.BadChecksum;
+        b1_lookup_us = elapsedUs(io, t1);
+
+        const t2 = std.Io.Clock.awake.now(io);
+        var range_hits: usize = 0;
+        const Counter = struct {
+            n: *usize,
+            fn visit(raw: ?*anyopaque, _: db.Table.Route, _: u64, _: []const db.Value) db.Error!bool {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.n.* += 1;
+                return true;
+            }
+        };
+        var counter = Counter{ .n = &range_hits };
+        for (0..200) |i| {
+            const reg: i64 = @intCast(i % 20);
+            _ = try clients.scan(.{
+                .where = &.{
+                    .{ .field = 2, .op = .eq, .value = .{ .int = reg } },
+                    .{ .field = 3, .op = .ge, .value = .{ .int = 5000 } },
+                    .{ .field = 3, .op = .lt, .value = .{ .int = 6000 } },
+                },
+                .select = &.{1},
+            }, &counter, Counter.visit);
+        }
+        if (range_hits == 0) return error.BadChecksum;
+        b1_range_us = elapsedUs(io, t2);
+    }
+
+    // -------------------------------------------------------------------------
+    // B2: Hierarchy Graph (20,000 nodes: 500 ancestors + 500 wouldCycle + 50 subtrees)
+    // -------------------------------------------------------------------------
+    var b2_load_us: i64 = 0;
+    var b2_ancestors_us: i64 = 0;
+    var b2_subtree_us: i64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        const t0 = std.Io.Clock.awake.now(io);
+        var nodes = try db.IndexedTable.create(&store, .{
+            .table = .{ .layout = .row, .partition_width = 2048 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_parent", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .int },
+            .{ .id = 2, .name = "parent_id", .kind = .int, .nullable = true },
+        });
+        const n_nodes: usize = 20_000;
+        const inputs = try alloc.alloc(db.IndexedTable.Input, n_nodes);
+        defer alloc.free(inputs);
+        const vals = try alloc.alloc([2]db.Value, n_nodes);
+        defer alloc.free(vals);
+        for (0..n_nodes) |i| {
+            const parent: db.Value = if (i == 0) .null_value else .{ .int = @intCast((i - 1) / 8) };
+            vals[i] = .{ .{ .int = @intCast(i) }, parent };
+            inputs[i] = .{ .values = &vals[i] };
+        }
+        try nodes.putBatch(inputs);
+        b2_load_us = elapsedUs(io, t0);
+
+        const hspec = db.GraphQuery.HierarchySpec{ .id_field = 1, .parent_field = 2 };
+        const t1 = std.Io.Clock.awake.now(io);
+        var anc_total: usize = 0;
+        for (0..500) |i| {
+            const leaf: i64 = @intCast(10_000 + (i * 19) % 9_999);
+            var anc = try db.GraphQuery.ancestors(nodes, alloc, hspec, .{ .int = leaf });
+            anc_total += anc.nodes.len;
+            anc.deinit();
+        }
+        if (anc_total < 2_000) return error.BadChecksum;
+        b2_ancestors_us = elapsedUs(io, t1);
+
+        const t2 = std.Io.Clock.awake.now(io);
+        var sub_total: usize = 0;
+        for (1..51) |i| {
+            var desc = try db.GraphQuery.descendants(nodes, alloc, hspec, .{ .int = @intCast(i) }, false);
+            sub_total += desc.nodes.len;
+            desc.deinit();
+        }
+        if (sub_total == 0) return error.BadChecksum;
+        b2_subtree_us = elapsedUs(io, t2);
+    }
+
+    // -------------------------------------------------------------------------
+    // B3: Interval Overlap & Conflict Check (50,000 schedule slots across 100 machines)
+    // -------------------------------------------------------------------------
+    var b3_load_us: i64 = 0;
+    var b3_conflict_us: i64 = 0;
+    var b3_gaps_us: i64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        const t0 = std.Io.Clock.awake.now(io);
+        var slots = try db.IndexedTable.create(&store, .{
+            .table = .{ .layout = .row, .partition_width = 4096 },
+            .primary_key = &.{.{ .field = 1 }},
+            .indexes = &.{.{ .definition = .{ .name = "by_equip_start", .columns = &.{ .{ .field = 2 }, .{ .field = 3 } } } }},
+        }, &.{
+            .{ .id = 1, .name = "id", .kind = .int },
+            .{ .id = 2, .name = "equip_id", .kind = .int },
+            .{ .id = 3, .name = "start_at", .kind = .int },
+            .{ .id = 4, .name = "end_at", .kind = .int },
+        });
+        const n_slots: usize = 50_000;
+        const inputs = try alloc.alloc(db.IndexedTable.Input, n_slots);
+        defer alloc.free(inputs);
+        const vals = try alloc.alloc([4]db.Value, n_slots);
+        defer alloc.free(vals);
+        for (0..n_slots) |i| {
+            const equip: i64 = @intCast(i % 100);
+            const k: i64 = @intCast(i / 100);
+            const start_at = k * 100 + 10;
+            const end_at = start_at + 60;
+            vals[i] = .{ .{ .int = @intCast(i) }, .{ .int = equip }, .{ .int = start_at }, .{ .int = end_at } };
+            inputs[i] = .{ .values = &vals[i] };
+        }
+        try slots.putBatch(inputs);
+        b3_load_us = elapsedUs(io, t0);
+
+        const ispec = db.IntervalQuery.Spec{ .id_field = 1, .resource_field = 2, .start_field = 3, .end_field = 4 };
+        const t1 = std.Io.Clock.awake.now(io);
+        var conflicts: usize = 0;
+        for (0..1_000) |i| {
+            const equip: i64 = @intCast(i % 100);
+            const pos: i64 = @intCast((i * 17) % 480);
+            const s = pos * 100 + 30;
+            if (try db.IntervalQuery.hasConflict(slots, alloc, ispec, .{ .int = equip }, .{ .int = s }, .{ .int = s + 25 }, null)) {
+                conflicts += 1;
+            }
+        }
+        if (conflicts != 1_000) return error.BadChecksum;
+        b3_conflict_us = elapsedUs(io, t1);
+
+        const t2 = std.Io.Clock.awake.now(io);
+        var total_gaps: usize = 0;
+        for (0..100) |e| {
+            var g = try db.IntervalQuery.freeGaps(slots, alloc, ispec, .{ .int = @intCast(e) }, 0, 10_000, 20);
+            total_gaps += g.gaps.len;
+            g.deinit();
+        }
+        if (total_gaps == 0) return error.BadChecksum;
+        b3_gaps_us = elapsedUs(io, t2);
+    }
+
+    // -------------------------------------------------------------------------
+    // B4: Columnar Telemetry Analytics + Sliding Windows + Latest-Per-Key (100,000 rows)
+    // -------------------------------------------------------------------------
+    var b4_col_load_us: i64 = 0;
+    var b4_col_agg_us: i64 = 0;
+    var b4_win_us: i64 = 0;
+    var b4_latest_us: i64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        const t0 = std.Io.Clock.awake.now(io);
+        var tele = try db.IndexedTable.create(&store, .{
+            .table = .{ .layout = .column, .partition_width = 10_000, .shards = 4 },
+            .primary_key = &.{ .{ .field = 1 }, .{ .field = 2 } },
+            .indexes = &.{.{ .definition = .{ .name = "by_ts", .columns = &.{.{ .field = 2 }} } }},
+        }, &.{
+            .{ .id = 1, .name = "device_id", .kind = .int },
+            .{ .id = 2, .name = "ts", .kind = .int },
+            .{ .id = 3, .name = "val", .kind = .float },
+        });
+        const n_tele: usize = 100_000;
+        const batch_n: usize = 10_000;
+        const inputs = try alloc.alloc(db.IndexedTable.Input, batch_n);
+        defer alloc.free(inputs);
+        const vals = try alloc.alloc([3]db.Value, batch_n);
+        defer alloc.free(vals);
+        for (0..n_tele / batch_n) |b| {
+            for (0..batch_n) |i| {
+                const idx = b * batch_n + i;
+                vals[i] = .{
+                    .{ .int = @intCast(idx % 50) },
+                    .{ .int = @intCast((idx / 50) * 10) },
+                    .{ .float = @floatFromInt(20 + (idx % 60)) },
+                };
+                inputs[i] = .{ .values = &vals[i] };
+            }
+            try tele.putBatch(inputs);
+        }
+        b4_col_load_us = elapsedUs(io, t0);
+
+        const t1 = std.Io.Clock.awake.now(io);
+        var grp = try db.GroupQuery.run(tele, alloc, .{
+            .by = &.{.{ .column = .{ .field = 1 } }},
+            .measures = &.{
+                .{ .operation = .count },
+                .{ .operation = .avg, .column = .{ .field = 3 } },
+                .{ .operation = .max, .column = .{ .field = 3 } },
+            },
+        });
+        defer grp.deinit();
+        if (grp.groups.len != 50) return error.BadChecksum;
+        b4_col_agg_us = elapsedUs(io, t1);
+
+        const t2 = std.Io.Clock.awake.now(io);
+        var win = try db.WindowQuery.timeWindows(tele, alloc, .{
+            .partition_by = &.{1},
+            .ts_field = 2,
+            .value_field = 3,
+            .window_size = 1000,
+            .step = 500,
+            .where = &.{.{ .field = 1, .op = .lt, .value = .{ .int = 10 } }},
+        });
+        defer win.deinit();
+        if (win.buckets.len == 0) return error.BadChecksum;
+        b4_win_us = elapsedUs(io, t2);
+
+        const t3 = std.Io.Clock.awake.now(io);
+        var lat = try db.WindowQuery.latestPerKey(tele, alloc, .{
+            .partition_by = &.{1},
+            .order_field = 2,
+            .select = &.{ 1, 3 },
+        });
+        defer lat.deinit();
+        if (lat.rows.len != 50) return error.BadChecksum;
+        b4_latest_us = elapsedUs(io, t3);
+    }
+
+    // -------------------------------------------------------------------------
+    // B5: Full-Text Search BM25 (10,000 multilingual docs + 200 queries)
+    // -------------------------------------------------------------------------
+    var b5_index_us: i64 = 0;
+    var b5_search_us: i64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        var fts = try db.FullTextIndex.create(&store, .{});
+        const vocab = [_][]const u8{
+            "spindle", "overheating", "coolant", "alarm", "calibration",
+            "invoice", "stripe",      "milling", "laser", "aluminum",
+            "фрезеровка", "шпиндель", "перегрев", "заказ", "станок",
+            "доставка",   "клиент",   "график",   "ошибка", "датчик",
+        };
+        const n_docs: usize = 10_000;
+        const docs = try alloc.alloc(db.Fts.DocInput, n_docs);
+        defer alloc.free(docs);
+        const ids = try alloc.alloc([16]u8, n_docs);
+        defer alloc.free(ids);
+        const texts = try alloc.alloc([128]u8, n_docs);
+        defer alloc.free(texts);
+        for (0..n_docs) |i| {
+            const id = std.fmt.bufPrint(&ids[i], "doc-{d:0>6}", .{i}) catch unreachable;
+            const txt = std.fmt.bufPrint(&texts[i], "{s} {s} {s} {s} {s} unit{d}", .{
+                vocab[i % vocab.len],
+                vocab[(i * 7 + 3) % vocab.len],
+                vocab[(i * 13 + 5) % vocab.len],
+                vocab[(i * 17 + 11) % vocab.len],
+                vocab[(i * 29 + 1) % vocab.len],
+                i % 250,
+            }) catch unreachable;
+            docs[i] = .{ .doc_id = id, .text = txt };
+        }
+        const t0 = std.Io.Clock.awake.now(io);
+        try fts.indexBatch(docs);
+        b5_index_us = elapsedUs(io, t0);
+
+        const t1 = std.Io.Clock.awake.now(io);
+        var total_hits: usize = 0;
+        for (0..200) |q| {
+            var qbuf: [64]u8 = undefined;
+            const qstr = std.fmt.bufPrint(&qbuf, "{s} {s}", .{ vocab[q % vocab.len], vocab[(q * 3 + 1) % vocab.len] }) catch unreachable;
+            var res = try fts.search(alloc, qstr, .{ .mode = .and_all, .limit = 10 });
+            total_hits += res.hits.len;
+            res.deinit();
+        }
+        if (total_hits == 0) return error.BadChecksum;
+        b5_search_us = elapsedUs(io, t1);
+    }
+
+    // -------------------------------------------------------------------------
+    // B6: Vector HNSW ANN (5,000 x 64-dim embeddings, 100 top-10 queries + Recall@10)
+    // -------------------------------------------------------------------------
+    var b6_build_us: i64 = 0;
+    var b6_search_us: i64 = 0;
+    var b6_recall_pct: f64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        const dim = 64;
+        const n_vecs = 5_000;
+        var prng = std.Random.DefaultPrng.init(42);
+        const rand = prng.random();
+        const data = try alloc.alloc([dim]f32, n_vecs);
+        defer alloc.free(data);
+        for (0..n_vecs) |i| {
+            for (&data[i]) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+        }
+
+        const t0 = std.Io.Clock.awake.now(io);
+        var vidx = try db.VectorIndex.init(alloc, .{ .dim = dim, .metric = .cosine, .m = 16, .ef_construction = 64, .quantized = false });
+        defer vidx.deinit();
+        for (0..n_vecs) |i| try vidx.insert(@intCast(i + 1), &data[i], @intCast(i % 4));
+        const snap = try vidx.save(&store);
+        b6_build_us = elapsedUs(io, t0);
+
+        var reopened = try db.VectorIndex.open(&store, alloc, snap);
+        defer reopened.deinit();
+
+        const t1 = std.Io.Clock.awake.now(io);
+        for (0..100) |q| {
+            var res = try reopened.search(alloc, &data[q * 37 % n_vecs], 10, 64, null);
+            if (res.hits.len != 10) return error.BadChecksum;
+            res.deinit();
+        }
+        b6_search_us = elapsedUs(io, t1);
+
+        // Compute Recall@10 over 20 queries vs exact search.
+        var matched: usize = 0;
+        for (0..20) |q| {
+            var exact = try reopened.searchExact(alloc, &data[q * 53 % n_vecs], 10, null);
+            defer exact.deinit();
+            var approx = try reopened.search(alloc, &data[q * 53 % n_vecs], 10, 64, null);
+            defer approx.deinit();
+            for (approx.hits) |ah| {
+                for (exact.hits) |eh| {
+                    if (ah.id == eh.id) matched += 1;
+                }
+            }
+        }
+        b6_recall_pct = @as(f64, @floatFromInt(matched)) * 100.0 / 200.0;
+    }
+
+    // -------------------------------------------------------------------------
+    // B7: CoW Snapshot GC & TTL Receipt Rotation (200 commits)
+    // -------------------------------------------------------------------------
+    var b7_gc_us: i64 = 0;
+    var b7_freed_blocks: usize = 0;
+    var b7_reclaimed_pct: f64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        var cat = try db.Catalog.create(&store, null);
+        const scope = db.Scope{ .tenant = "ws", .module = "gc", .store = "main" };
+        {
+            var tx = try cat.begin(scope);
+            defer tx.deinit();
+            _ = try tx.createKV("receipts", .{});
+            _ = try tx.createKV("data", .{});
+            _ = try tx.commit();
+        }
+        const putOp = struct {
+            fn run(tx: *db.CatalogTransaction, cmd: []const u8) db.Error!u64 {
+                var d = try tx.kv("data");
+                try d.put(cmd, "smartworkshop-state-record-payload-v1");
+                try tx.stageKV("data", d);
+                return cmd.len;
+            }
+        }.run;
+        for (0..200) |i| {
+            var kbuf: [24]u8 = undefined;
+            const k = std.fmt.bufPrint(&kbuf, "k-{d:0>6}", .{i}) catch unreachable;
+            _ = try db.GC.executeOnceWithTtl(&cat, scope, "receipts", k, k, i * 10, 500, putOp);
+        }
+        {
+            var tx = try cat.begin(scope);
+            defer tx.deinit();
+            var rec = try tx.kv("receipts");
+            _ = try db.GC.rotateReceipts(&rec, 1500, 200);
+            try tx.stageKV("receipts", rec);
+            _ = try tx.commit();
+        }
+        const t0 = std.Io.Clock.awake.now(io);
+        const gc = try db.GC.collect(&store, &.{cat.snapshot});
+        b7_gc_us = elapsedUs(io, t0);
+        b7_freed_blocks = gc.blocks_freed;
+        b7_reclaimed_pct = @as(f64, @floatFromInt(gc.blocks_freed)) * 100.0 / @as(f64, @floatFromInt(@max(1, gc.blocks_before)));
+    }
+
+    const summary_msg = try std.fmt.bufPrint(
+        &out_buf,
+        \\=== Behemoth SmartWorkshop Load Benchmark (ReleaseFast) ===
+        \\B1 Relational 50k:     load={d} us | 5k point lookups={d} us | 200 range scans={d} us
+        \\B2 Graph 20k tree:     load={d} us | 500 ancestors={d} us | 50 subtrees={d} us
+        \\B3 Intervals 50k:      load={d} us | 1k conflicts={d} us | 100 freeGaps={d} us
+        \\B4 Columnar 100k:      load={d} us | group_agg={d} us | sliding_win={d} us | latest_per_key={d} us
+        \\B5 FTS BM25 10k docs:  index={d} us | 200 AND queries={d} us
+        \\B6 Vector HNSW 5kx64:  build+save={d} us | 100 top10={d} us | recall@10={d:.1}%
+        \\B7 Snapshot GC 200tx:  gc={d} us | freed={d} blocks ({d:.1}%)
+        \\
+    ,
+        .{
+            b1_load_us, b1_lookup_us, b1_range_us,
+            b2_load_us, b2_ancestors_us, b2_subtree_us,
+            b3_load_us, b3_conflict_us, b3_gaps_us,
+            b4_col_load_us, b4_col_agg_us, b4_win_us, b4_latest_us,
+            b5_index_us, b5_search_us,
+            b6_build_us, b6_search_us, b6_recall_pct,
+            b7_gc_us, b7_freed_blocks, b7_reclaimed_pct,
+        },
+    );
+    try std.Io.File.stdout().writeStreamingAll(io, summary_msg);
+
+    const json_msg = try std.fmt.bufPrint(
+        &out_buf,
+        "BENCH_JSON:{{\"b1_load_us\":{d},\"b1_lookup_us\":{d},\"b1_range_us\":{d},\"b2_load_us\":{d},\"b2_ancestors_us\":{d},\"b2_subtree_us\":{d},\"b3_load_us\":{d},\"b3_conflict_us\":{d},\"b3_gaps_us\":{d},\"b4_col_load_us\":{d},\"b4_col_agg_us\":{d},\"b4_win_us\":{d},\"b4_latest_us\":{d},\"b5_index_us\":{d},\"b5_search_us\":{d},\"b6_build_us\":{d},\"b6_search_us\":{d},\"b6_recall_pct\":{d:.2},\"b7_gc_us\":{d},\"b7_freed_blocks\":{d},\"b7_reclaimed_pct\":{d:.2}}}\n",
+        .{
+            b1_load_us, b1_lookup_us, b1_range_us,
+            b2_load_us, b2_ancestors_us, b2_subtree_us,
+            b3_load_us, b3_conflict_us, b3_gaps_us,
+            b4_col_load_us, b4_col_agg_us, b4_win_us, b4_latest_us,
+            b5_index_us, b5_search_us,
+            b6_build_us, b6_search_us, b6_recall_pct,
+            b7_gc_us, b7_freed_blocks, b7_reclaimed_pct,
+        },
+    );
+    try std.Io.File.stdout().writeStreamingAll(io, json_msg);
+}

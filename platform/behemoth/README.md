@@ -34,3 +34,8 @@ Numbers correspond to the integration scenarios in DATA_WORKLOADS.md. The tests 
 | 14, 15 | [KV](src/tests/kv.nz) | Expiry, prefix cleanup, stale consumers, binary keys, shared chunks and old snapshots |
 | 19, 20 | [Catalog](src/tests/catalog.nz), [Buddy](src/tests/buddy.nz), [plan validation](src/query/report.nz) | Failed publication, schema changes, index updates, reopening durable roots and invalid references |
 | Disk and memory | [Buddy](src/tests/buddy.nz) | Failed flush, restart, repeat archive request, consumed token and a streaming column scan with a 128 KiB read allocator. The Buddy device and its address map are allocated separately. |
+| SmartWorkshop E2E | [SmartWorkshop](src/workloads/smartworkshop.nz) | Graph/hierarchy traversal, interval scheduling conflicts & free gaps, streaming window/top-K, persistent BM25 full-text search, HNSW vector search, multi-level FK/TTL integrity, and Mark-and-Sweep snapshot GC. |
+
+## Benchmarks
+
+See the [SmartWorkshop Comparative Benchmarks Report](benchmarks/README.md) with embedded SVG charts comparing Behemoth (`ReleaseFast`) against SQLite 3.54.1 C, SQL-Monster (Columnar `stanchion` + Vector `vec0`), and `libmdbx`.
