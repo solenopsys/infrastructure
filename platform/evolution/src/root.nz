@@ -8,10 +8,12 @@ pub const executor = @import("executor.nz");
 pub const tiering = @import("tiering.nz");
 pub const contract_graph = @import("contract_graph.nz");
 pub const rutines = @import("rutines.nz");
+pub const chain = @import("chain.nz");
 
 test {
     _ = rutines;
     _ = contract_graph;
+    _ = chain;
 }
 
 /// Minimal Evolution node integrating crypto-agile auth, shared Expansion DAG BFT
@@ -60,7 +62,7 @@ pub const EvolutionNode = struct {
             tx.body.nonce != nonce or nonce == std.math.maxInt(u64)) return false;
         switch (tx.body.action) {
             .call_contract => {
-                if (tx.body.contract != acc.allowed_contract) return false;
+                if (acc.allowed_contract != 0 and tx.body.contract != acc.allowed_contract) return false;
             },
             .recover_account => {
                 return identity.verifyRecoveryProof(&acc.auth, tx.body.digest(), &tx.proof);
@@ -79,13 +81,24 @@ pub const EvolutionNode = struct {
         var exec_res: ?executor.ExecutionResult = null;
         switch (tx.action) {
             .call_contract => |payload| {
-                if (tx.contract != sender_acc.allowed_contract) return error.UnauthorizedContract;
+                if (sender_acc.allowed_contract != 0 and tx.contract != sender_acc.allowed_contract) return error.UnauthorizedContract;
                 exec_res = try self.contracts.executeX86_64(
                     self.allocator,
                     tx.contract,
                     sender_acc.endpoint,
                     payload,
                 );
+            },
+            .deploy_contract => |dc| {
+                try self.state_store.putContractMeta(.{
+                    .id = dc.contract_id,
+                    .owner = tx.sender,
+                    .mcb_hash = dc.mcb_hash,
+                    .active = true,
+                });
+            },
+            .contract_store => |cs| {
+                try self.state_store.putContractStorage(cs.contract_id, cs.key, cs.value);
             },
             .create_account => |ca| {
                 if ((try self.state_store.getAccount(ca.account)) != null) return error.AccountAlreadyExists;

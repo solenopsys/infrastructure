@@ -35,4 +35,18 @@ pub fn build(b) {
 
     const tests = b.test("evolution-tests", { root_module: evolution, cwd: "." })
     b.step("test", "Run Evolution DAG consensus, crypto-agile auth, and Contract Z MCB execution tests").dependOn(tests)
+
+    const bench_mod = b.createModule({
+        name: "evolution-bench-mod",
+        root: "src/bench.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            evolution: evolution,
+            expansion: expansion.module("expansion"),
+            rutineset: revolution.module("rutineset"),
+        },
+    })
+    const bench_exe = b.exe("evolution-bench", { root_module: bench_mod })
+    b.step("bench", "Build Evolution smart-contract load & stress benchmark").dependOn(bench_exe)
 }

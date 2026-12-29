@@ -87,8 +87,21 @@ pub const ContractMeta = struct {
     active: bool = true,
 };
 
+pub const DeployContractAction = struct {
+    contract_id: ContractId,
+    mcb_hash: Hash32,
+};
+
+pub const ContractStorageWrite = struct {
+    contract_id: ContractId,
+    key: Hash32,
+    value: []const u8,
+};
+
 pub const Action = union(enum) {
     call_contract: []const u8,
+    deploy_contract: DeployContractAction,
+    contract_store: ContractStorageWrite,
     create_account: CreateAccountAction,
     transfer: TransferAction,
     rotate_key: RotateKeyAction,
@@ -133,6 +146,16 @@ pub const TxBody = struct {
             .call_contract => |payload| {
                 h.update(&sec.be(@as(u64, payload.len)));
                 h.update(payload);
+            },
+            .deploy_contract => |dc| {
+                h.update(&sec.be(dc.contract_id));
+                h.update(&dc.mcb_hash);
+            },
+            .contract_store => |cs| {
+                h.update(&sec.be(cs.contract_id));
+                h.update(&cs.key);
+                h.update(&sec.be(@as(u64, cs.value.len)));
+                h.update(cs.value);
             },
             .create_account => |ca| {
                 h.update(&identity.encode(ca.account));
@@ -219,11 +242,14 @@ pub const StateStore = struct {
         inner.accounts_kv = try behemoth.KV.create(&inner.store, .{});
         inner.grants_kv = try behemoth.KV.create(&inner.store, .{});
         inner.contracts_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.contract_storage_kv = try behemoth.KV.create(&inner.store, .{});
         inner.receipts_kv = try behemoth.KV.create(&inner.store, .{});
         inner.escrows_kv = try behemoth.KV.create(&inner.store, .{});
         inner.auth_proofs_kv = try behemoth.KV.create(&inner.store, .{});
         inner.endpoints_kv = try behemoth.KV.create(&inner.store, .{});
         inner.cold_index_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.blocks_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.tx_receipts_kv = try behemoth.KV.create(&inner.store, .{});
         return .{ .inner = inner };
     }
 
@@ -248,6 +274,101 @@ pub const StateStore = struct {
         const encoded = encodeAccount(&acc);
         try self.inner.accounts_kv.put(&id_bytes, &encoded);
         try self.inner.endpoints_kv.put(&ep_key, &id_bytes);
+    }
+
+    /// High-throughput block commit: atomically flush an entire batch of updated accounts
+    /// into Behemoth in a single CoW Patricia tree rebuild (`KV.putBatch`).
+    pub fn putAccountsBatch(self: *StateStore, accounts: []const AccountState) !void {
+        if (accounts.len == 0) return;
+        const alloc = self.inner.allocator;
+        const keys = try alloc.alloc([32]u8, accounts.len);
+        defer alloc.free(keys);
+        const vals = try alloc.alloc([account_encoded_size]u8, accounts.len);
+        defer alloc.free(vals);
+        const inputs = try alloc.alloc(behemoth.KV.Input, accounts.len);
+        defer alloc.free(inputs);
+
+        for (accounts, 0..) |*acc, i| {
+            if (acc.id != acc.auth.account) return error.IdentityMismatch;
+            keys[i] = identity.encode(acc.id);
+            vals[i] = encodeAccount(acc);
+            inputs[i] = .{ .key = &keys[i], .value = &vals[i] };
+        }
+        try self.inner.accounts_kv.putBatch(inputs);
+    }
+
+    /// Persistent per-contract key-value storage inside Behemoth (included in `stateRoot()`).
+    pub fn putContractStorage(self: *StateStore, contract_id: ContractId, key: Hash32, value: []const u8) !void {
+        var full_key: [34]u8 = undefined;
+        std.mem.writeInt(u16, full_key[0..2], contract_id, .big);
+        full_key[2..34].* = key;
+        try self.inner.contract_storage_kv.put(&full_key, value);
+    }
+
+    pub fn putContractStorageBatch(self: *StateStore, writes: []const ContractStorageWrite) !void {
+        if (writes.len == 0) return;
+        const alloc = self.inner.allocator;
+        const keys = try alloc.alloc([34]u8, writes.len);
+        defer alloc.free(keys);
+        const inputs = try alloc.alloc(behemoth.KV.Input, writes.len);
+        defer alloc.free(inputs);
+        for (writes, 0..) |w, i| {
+            std.mem.writeInt(u16, keys[i][0..2], w.contract_id, .big);
+            keys[i][2..34].* = w.key;
+            inputs[i] = .{ .key = &keys[i], .value = w.value };
+        }
+        try self.inner.contract_storage_kv.putBatch(inputs);
+    }
+
+    pub fn getContractStorage(self: *const StateStore, allocator: std.mem.Allocator, contract_id: ContractId, key: Hash32) !?[]u8 {
+        var full_key: [34]u8 = undefined;
+        std.mem.writeInt(u16, full_key[0..2], contract_id, .big);
+        full_key[2..34].* = key;
+        return self.inner.contract_storage_kv.get(allocator, &full_key);
+    }
+
+    /// Persist a finalized block header in Behemoth indexed by height (`h:<u64>`) and hash (`b:<Hash32>`).
+    pub fn putBlockBytes(self: *StateStore, height: u64, block_hash: Hash32, raw: []const u8) !void {
+        var hkey: [10]u8 = undefined;
+        hkey[0..2].* = "h:".*;
+        std.mem.writeInt(u64, hkey[2..10], height, .big);
+        var bkey: [34]u8 = undefined;
+        bkey[0..2].* = "b:".*;
+        bkey[2..34].* = block_hash;
+        const inputs = [_]behemoth.KV.Input{
+            .{ .key = &hkey, .value = raw },
+            .{ .key = &bkey, .value = raw },
+        };
+        try self.inner.blocks_kv.putBatch(&inputs);
+    }
+
+    pub fn getBlockBytesByHeight(self: *const StateStore, allocator: std.mem.Allocator, height: u64) !?[]u8 {
+        var hkey: [10]u8 = undefined;
+        hkey[0..2].* = "h:".*;
+        std.mem.writeInt(u64, hkey[2..10], height, .big);
+        return self.inner.blocks_kv.get(allocator, &hkey);
+    }
+
+    pub fn getBlockBytesByHash(self: *const StateStore, allocator: std.mem.Allocator, block_hash: Hash32) !?[]u8 {
+        var bkey: [34]u8 = undefined;
+        bkey[0..2].* = "b:".*;
+        bkey[2..34].* = block_hash;
+        return self.inner.blocks_kv.get(allocator, &bkey);
+    }
+
+    pub fn putTxReceiptsBatch(self: *StateStore, keys: []const Hash32, values: []const []const u8) !void {
+        if (keys.len == 0) return;
+        const alloc = self.inner.allocator;
+        const inputs = try alloc.alloc(behemoth.KV.Input, keys.len);
+        defer alloc.free(inputs);
+        for (keys, values, 0..) |*k, v, i| {
+            inputs[i] = .{ .key = k, .value = v };
+        }
+        try self.inner.tx_receipts_kv.putBatch(inputs);
+    }
+
+    pub fn getTxReceiptBytes(self: *const StateStore, allocator: std.mem.Allocator, tx_digest: Hash32) !?[]u8 {
+        return self.inner.tx_receipts_kv.get(allocator, &tx_digest);
     }
 
     pub fn getAccount(self: *const StateStore, id: identity.AccountId) !?AccountState {
@@ -346,6 +467,7 @@ pub const StateStore = struct {
         h.update(&self.inner.accounts_kv.snapshot);
         h.update(&self.inner.grants_kv.snapshot);
         h.update(&self.inner.contracts_kv.snapshot);
+        h.update(&self.inner.contract_storage_kv.snapshot);
         h.update(&self.inner.receipts_kv.snapshot);
         h.update(&self.inner.escrows_kv.snapshot);
         var out: Hash32 = undefined;
@@ -364,11 +486,14 @@ const Inner = struct {
     accounts_kv: behemoth.KV,
     grants_kv: behemoth.KV,
     contracts_kv: behemoth.KV,
+    contract_storage_kv: behemoth.KV,
     receipts_kv: behemoth.KV,
     escrows_kv: behemoth.KV,
     auth_proofs_kv: behemoth.KV,
     endpoints_kv: behemoth.KV,
     cold_index_kv: behemoth.KV,
+    blocks_kv: behemoth.KV,
+    tx_receipts_kv: behemoth.KV,
 };
 
 const account_encoded_size = 32 + 32 + 32 + 2 + 2 + 2 + 2 + 8 + 16 + 4; // 132 bytes
@@ -488,8 +613,9 @@ fn decodeEscrow(raw: []const u8) !EscrowRecord {
 // Optimistic parallel conflict wave partitioning
 // ============================================================================
 
-/// Partition a batch of transactions into conflict-free parallel execution waves.
-/// Two transactions conflict if their touched accounts (sender, action target, or write_accounts) overlap.
+/// O(N) conflict-serializable wave partitioning for parallel execution.
+/// Preserves strict program order for any two transactions whose touched accounts
+/// (sender, implicit action target, or `write_accounts`) overlap.
 pub fn partitionParallelWaves(
     allocator: std.mem.Allocator,
     txs: []const TxBody,
@@ -499,29 +625,27 @@ pub fn partitionParallelWaves(
         for (waves.items) |*w| w.deinit(allocator);
         waves.deinit(allocator);
     }
+    var last_wave: std.AutoHashMapUnmanaged(identity.AccountId, usize) = .empty;
+    defer last_wave.deinit(allocator);
+    try last_wave.ensureTotalCapacity(allocator, @intCast(txs.len * 2 + 1));
 
-    for (txs, 0..) |tx, tx_idx| {
-        var placed = false;
-        for (waves.items) |*wave| {
-            var conflict = false;
-            for (wave.items) |other_idx| {
-                if (txsConflict(&tx, &txs[other_idx])) {
-                    conflict = true;
-                    break;
-                }
-            }
-            if (!conflict) {
-                try wave.append(allocator, tx_idx);
-                placed = true;
-                break;
-            }
+    for (txs, 0..) |*tx, tx_idx| {
+        var target_wave: usize = 0;
+        if (last_wave.get(tx.sender)) |w| target_wave = @max(target_wave, w + 1);
+        if (implicitTargetAccount(tx)) |imp| {
+            if (last_wave.get(imp)) |w| target_wave = @max(target_wave, w + 1);
         }
-        if (!placed) {
-            var new_wave: std.ArrayList(usize) = .empty;
-            errdefer new_wave.deinit(allocator);
-            try new_wave.append(allocator, tx_idx);
-            try waves.append(allocator, new_wave);
+        for (tx.write_accounts) |wa| {
+            if (last_wave.get(wa)) |w| target_wave = @max(target_wave, w + 1);
         }
+        while (waves.items.len <= target_wave) {
+            try waves.append(allocator, .empty);
+        }
+        try waves.items[target_wave].append(allocator, tx_idx);
+
+        try last_wave.put(allocator, tx.sender, target_wave);
+        if (implicitTargetAccount(tx)) |imp| try last_wave.put(allocator, imp, target_wave);
+        for (tx.write_accounts) |wa| try last_wave.put(allocator, wa, target_wave);
     }
     return waves;
 }

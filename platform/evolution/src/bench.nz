@@ -1,0 +1,441 @@
+//! Evolution Smart-Contract Load & Stress Benchmark.
+//!
+//! Compiles real Contract Z (`.cz`) smart contracts (`04_quote.cz` and `12_contract_z.cz`)
+//! via `lang/fujin` into `-O2` native x86-64 `MCB1` machine code and benchmarks:
+//!   1. Pure native MCB1 Revolution IPC execution scaling (1 / 2 / 4 / 8 threads + P50/P95/P99).
+//!   2. Full end-to-end blockchain load test (20,000 signed contract txs across 20 blocks:
+//!      parallel AuthProof verify -> 4-validator Expansion DAG BFT -> O(N) waves ->
+//!      multi-core MCB1 execution -> Behemoth batch commit -> FinalizedBlock chain -> EVOB1 cold archive).
+//!   3. Contention scaling (0% vs 50% vs 100% hot-account contention).
+//!   4. Crypto-agile auth throughput (Ed25519 vs ML-DSA-44 vs Hybrid ML-DSA-44+SLH-DSA-128f) & cold storage savings.
+const std = @import("std");
+const evo = @import("evolution");
+const expansion = @import("expansion");
+const pq = evo.identity.pq;
+
+fn nowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn f64Ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+fn tps(count: usize, ns: u64) f64 {
+    if (ns == 0) return 0;
+    return @as(f64, @floatFromInt(count)) * 1_000_000_000.0 / @as(f64, @floatFromInt(ns));
+}
+
+fn print(comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    _ = std.os.linux.write(1, s.ptr, s.len);
+}
+
+fn makeQuotePayload(id: u64, amount: u128) [24]u8 {
+    var buf: [24]u8 = @splat(0);
+    std.mem.writeInt(u64, buf[0..8], id, .little);
+    std.mem.writeInt(u128, buf[8..24], amount, .little);
+    return buf;
+}
+
+fn makeCreditPayload(id: u64, amount: u64, bonus: u64) [26]u8 {
+    var buf: [26]u8 = @splat(0);
+    buf[0] = 1; // Action.credit
+    std.mem.writeInt(u64, buf[1..9], id, .little);
+    std.mem.writeInt(u64, buf[9..17], amount, .little);
+    buf[17] = 1;
+    std.mem.writeInt(u64, buf[18..26], bonus, .little);
+    return buf;
+}
+
+pub fn main() !void {
+    const alloc = std.heap.smp_allocator;
+
+    var threaded_io = std.Io.Threaded.init(alloc, .{});
+    defer threaded_io.deinit();
+    const io = threaded_io.io();
+
+    const cpus = std.Thread.getCpuCount() catch 4;
+    print("=== EVOLUTION SMART-CONTRACT LOAD BENCHMARK (CPUs={d}) ===\n", .{cpus});
+
+    // Compile real Contract Z contracts via Fujin (-O2 native x86-64 MCB1)
+    const t_comp = nowNs();
+    const quote_mcb = try evo.compiler.compileFileToMcb(
+        alloc,
+        io,
+        "../../lang/fujin/examples/04_quote.cz",
+        .x86_64,
+        .O2,
+        .{},
+        .{ .revolution_dir = "../revolution" },
+    );
+    const credit_mcb = try evo.compiler.compileFileToMcb(
+        alloc,
+        io,
+        "../../lang/fujin/examples/12_contract_z.cz",
+        .x86_64,
+        .O2,
+        .{},
+        .{ .revolution_dir = "../revolution" },
+    );
+    const comp_ms = f64Ms(nowNs() - t_comp);
+    print("[Compile] 04_quote.cz ({d} B MCB1) + 12_contract_z.cz ({d} B MCB1) in {d:.1} ms\n\n", .{
+        quote_mcb.mcb_bytes.len,
+        credit_mcb.mcb_bytes.len,
+        comp_ms,
+    });
+
+    // ------------------------------------------------------------------------
+    // Benchmark 1: Pure Native MCB1 Execution Throughput (Revolution IPC)
+    // ------------------------------------------------------------------------
+    var reg = evo.executor.ContractRegistry.init(alloc);
+    defer reg.deinit();
+    try reg.deployMcb(10, quote_mcb);
+    try reg.deployMcb(12, credit_mcb);
+
+    const pure_n: usize = 100_000;
+    const quote_p = makeQuotePayload(42, 123_456_789);
+    const credit_p = makeCreditPayload(42, 5_000, 77);
+    const calls = try alloc.alloc(evo.executor.BatchCall, pure_n);
+    defer alloc.free(calls);
+    const compact_out = try alloc.alloc(evo.executor.CompactResult, pure_n);
+    defer alloc.free(compact_out);
+    for (0..pure_n) |i| {
+        calls[i] = if (i % 2 == 0)
+            .{ .contract_id = 10, .sender_ep = 100, .payload = &quote_p }
+        else
+            .{ .contract_id = 12, .sender_ep = 100, .payload = &credit_p };
+    }
+
+    // Measure single-call latency distribution (10,000 samples)
+    const lat_n: usize = 10_000;
+    const lats = try alloc.alloc(u64, lat_n);
+    defer alloc.free(lats);
+    {
+        var session = try evo.executor.WorkerSession.init(&reg);
+        // Warmup
+        for (0..200) |i| _ = try session.execute(calls[i].contract_id, calls[i].sender_ep, calls[i].payload);
+        for (0..lat_n) |i| {
+            const t0 = nowNs();
+            const r = try session.execute(calls[i].contract_id, calls[i].sender_ep, calls[i].payload);
+            lats[i] = nowNs() -| t0;
+            if (!r.handled) return error.ContractFailed;
+        }
+    }
+    std.mem.sort(u64, lats, {}, std.sort.asc(u64));
+    const p50_ns = lats[lat_n / 2];
+    const p95_ns = lats[(lat_n * 95) / 100];
+    const p99_ns = lats[(lat_n * 99) / 100];
+
+    print("[Bench 1] Pure Native MCB1 Execution via Revolution IPC ({d} mixed 04_quote + 12_contract_z calls)\n", .{pure_n});
+    print("  Single-call latency: P50={d} ns ({d:.2} us) | P95={d} ns ({d:.2} us) | P99={d} ns ({d:.2} us)\n", .{
+        p50_ns, @as(f64, @floatFromInt(p50_ns)) / 1000.0,
+        p95_ns, @as(f64, @floatFromInt(p95_ns)) / 1000.0,
+        p99_ns, @as(f64, @floatFromInt(p99_ns)) / 1000.0,
+    });
+
+    const thread_counts = [_]usize{ 1, 2, 4, 8, 16 };
+    var pure_tps: [5]f64 = @splat(0);
+    for (thread_counts, 0..) |tc, idx| {
+        const t0 = nowNs();
+        try reg.executeBatchParallel(alloc, calls, tc, compact_out);
+        const dt = nowNs() -| t0;
+        if (!compact_out[0].handled or !compact_out[pure_n - 1].handled) return error.ContractFailed;
+        pure_tps[idx] = tps(pure_n, dt);
+        print("  threads={d}: {d:.0} calls/sec ({d:.2} ms, {d:.2}x scaling)\n", .{
+            tc,
+            pure_tps[idx],
+            f64Ms(dt),
+            if (pure_tps[0] > 0) pure_tps[idx] / pure_tps[0] else 1.0,
+        });
+    }
+    print("\n", .{});
+
+    // ------------------------------------------------------------------------
+    // Benchmark 2: Full End-to-End Blockchain Load Test (20 blocks x 1,000 txs = 20,000 txs)
+    // ------------------------------------------------------------------------
+    var kps: [4]evo.dag_consensus.KeyPair = undefined;
+    var members: [4]evo.dag_consensus.Member = undefined;
+    for (0..4) |i| {
+        kps[i] = evo.dag_consensus.KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+
+    const num_blocks: usize = 20;
+    const block_txs: usize = 1_000;
+    const total_e2e_txs = num_blocks * block_txs;
+
+    // Pre-generate 1,000 user accounts and 20,000 signed smart-contract transactions once.
+    const user_kps = try alloc.alloc(std.crypto.sign.Ed25519.KeyPair, block_txs);
+    defer alloc.free(user_kps);
+    const user_pks = try alloc.alloc([32]u8, block_txs);
+    defer alloc.free(user_pks);
+    for (0..block_txs) |i| {
+        user_kps[i] = std.crypto.sign.Ed25519.KeyPair.generate(io);
+        user_pks[i] = user_kps[i].public_key.toBytes();
+    }
+
+    const all_bodies = try alloc.alloc(evo.state.TxBody, total_e2e_txs);
+    defer alloc.free(all_bodies);
+    const all_sigs = try alloc.alloc([64]u8, total_e2e_txs);
+    defer alloc.free(all_sigs);
+    const all_proofs = try alloc.alloc(evo.identity.AuthProof, total_e2e_txs);
+    defer alloc.free(all_proofs);
+
+    const write_acct_buf = try alloc.alloc([1]evo.identity.AccountId, block_txs);
+    defer alloc.free(write_acct_buf);
+    for (0..block_txs) |i| write_acct_buf[i] = .{10_000 + i};
+
+    for (0..num_blocks) |b| {
+        for (0..block_txs) |i| {
+            const idx = b * block_txs + i;
+            const body = evo.state.TxBody{
+                .sender = 10_000 + i,
+                .nonce = b,
+                .contract = if (i % 2 == 0) 10 else 12,
+                .write_accounts = if (i % 5 == 0) &write_acct_buf[i] else &.{},
+                .action = if (i % 2 == 0)
+                    .{ .call_contract = &quote_p }
+                else
+                    .{ .call_contract = &credit_p },
+            };
+            all_bodies[idx] = body;
+            all_sigs[idx] = (try user_kps[i].sign(&body.digest(), null)).toBytes();
+            all_proofs[idx] = .{
+                .algorithm = .ed25519_v1,
+                .public_key = &user_pks[i],
+                .signature = &all_sigs[idx],
+            };
+        }
+    }
+
+    print("[Bench 2] Full E2E Blockchain Load Test ({d} blocks x {d} signed contract txs = {d} txs)\n", .{
+        num_blocks, block_txs, total_e2e_txs,
+    });
+    const e2e_threads = [_]usize{ 1, 4, 8, 16 };
+    var ref_head_hash: ?evo.state.Hash32 = null;
+    var ref_state_root: ?evo.state.Hash32 = null;
+    var e2e_tps: [4]f64 = @splat(0);
+
+    for (e2e_threads, 0..) |tc, t_idx| {
+        var node = try evo.EvolutionNode.init(alloc, 1, &members);
+        defer node.deinit();
+
+        const qm = try evo.compiler.compileFileToMcb(alloc, io, "../../lang/fujin/examples/04_quote.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+        const cm = try evo.compiler.compileFileToMcb(alloc, io, "../../lang/fujin/examples/12_contract_z.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+        try node.contracts.deployMcb(10, qm);
+        try node.contracts.deployMcb(12, cm);
+
+        const init_accounts = try alloc.alloc(evo.state.AccountState, block_txs);
+        defer alloc.free(init_accounts);
+        for (0..block_txs) |i| {
+            init_accounts[i] = .{
+                .id = 10_000 + i,
+                .endpoint = @intCast(200 + i),
+                .allowed_contract = 0,
+                .balance = 1_000_000,
+                .auth = evo.identity.AuthPolicy.fromPublicKey(10_000 + i, .ed25519_v1, &user_pks[i]),
+            };
+        }
+        try node.state_store.putAccountsBatch(init_accounts);
+
+        var orch = expansion.orchestrator.Orchestrator.init(alloc);
+        defer orch.deinit();
+        try orch.registerCluster(.{ .id = 1, .region = 1, .owner = 1, .total = .{ .disk_gib = 100 }, .free = .{ .disk_gib = 100 } });
+        var cold = evo.tiering.ExpansionColdArchive.init(alloc, &orch, 1, 1, 1);
+        defer cold.deinit();
+
+        var producer = evo.chain.BlockProducer.init(alloc, &node, &kps, 1, cold.archive());
+        defer producer.deinit();
+
+        var sum_auth: u64 = 0;
+        var sum_cons: u64 = 0;
+        var sum_wave: u64 = 0;
+        var sum_exec: u64 = 0;
+        var sum_commit: u64 = 0;
+        var sum_cold: u64 = 0;
+        var sum_total: u64 = 0;
+
+        for (0..num_blocks) |b| {
+            const start = b * block_txs;
+            const m = try producer.produceBlock(
+                all_bodies[start .. start + block_txs],
+                all_proofs[start .. start + block_txs],
+                tc,
+                10_000 + b * 100,
+            );
+            sum_auth += m.auth_ns;
+            sum_cons += m.consensus_ns;
+            sum_wave += m.wave_partition_ns;
+            sum_exec += m.exec_ns;
+            sum_commit += m.commit_ns;
+            sum_cold += m.cold_ns;
+            sum_total += m.total_ns;
+        }
+
+        const verified_head = try evo.chain.verifyChain(alloc, &node.state_store, num_blocks);
+        const final_sr = node.state_store.stateRoot();
+        if (ref_head_hash) |rh| {
+            if (!std.mem.eql(u8, &rh, &verified_head)) return error.NonDeterministicChainHash;
+            if (!std.mem.eql(u8, &ref_state_root.?, &final_sr)) return error.NonDeterministicStateRoot;
+        } else {
+            ref_head_hash = verified_head;
+            ref_state_root = final_sr;
+        }
+
+        e2e_tps[t_idx] = tps(total_e2e_txs, sum_total);
+        print("  threads={d}: {d:.0} TPS | avg_block={d:.2} ms | total={d:.1} ms | breakdown: auth={d:.1}ms cons={d:.1}ms wave={d:.1}ms exec={d:.1}ms commit={d:.1}ms cold={d:.1}ms | chain_verified=OK\n", .{
+            tc,
+            e2e_tps[t_idx],
+            f64Ms(sum_total) / @as(f64, @floatFromInt(num_blocks)),
+            f64Ms(sum_total),
+            f64Ms(sum_auth),
+            f64Ms(sum_cons),
+            f64Ms(sum_wave),
+            f64Ms(sum_exec),
+            f64Ms(sum_commit),
+            f64Ms(sum_cold),
+        });
+    }
+    print("  Determinism invariant (1T == 4T == 8T == 16T stateRoot & 20-block chain hash): VERIFIED\n\n", .{});
+
+    // ------------------------------------------------------------------------
+    // Benchmark 3: Contention Scaling (0% vs 50% vs 100% hot-account contention)
+    // ------------------------------------------------------------------------
+    print("[Bench 3] Contention Scaling (4 blocks x 1,000 contract txs = 4,000 txs @ 4 threads)\n", .{});
+    const contention_modes = [_]struct { label: []const u8, conflict_pct: usize }{
+        .{ .label = "0% conflict (1000 accounts)", .conflict_pct = 0 },
+        .{ .label = "50% hot-pool (10 hot pools)", .conflict_pct = 50 },
+        .{ .label = "100% single hot account", .conflict_pct = 100 },
+    };
+
+    for (contention_modes) |mode| {
+        var node = try evo.EvolutionNode.init(alloc, 1, &members);
+        defer node.deinit();
+        const qm = try evo.compiler.compileFileToMcb(alloc, io, "../../lang/fujin/examples/04_quote.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+        try node.contracts.deployMcb(10, qm);
+
+        const init_accounts = try alloc.alloc(evo.state.AccountState, block_txs);
+        defer alloc.free(init_accounts);
+        for (0..block_txs) |i| {
+            init_accounts[i] = .{
+                .id = 20_000 + i,
+                .endpoint = @intCast(200 + i),
+                .allowed_contract = 0,
+                .balance = 1_000_000,
+                .auth = evo.identity.AuthPolicy.fromPublicKey(20_000 + i, .ed25519_v1, &user_pks[i]),
+            };
+        }
+        try node.state_store.putAccountsBatch(init_accounts);
+
+        var producer = evo.chain.BlockProducer.init(alloc, &node, &kps, 1, null);
+        defer producer.deinit();
+
+        const c_blocks: usize = 4;
+        var nonces: [block_txs]u64 = @splat(0);
+        const bodies = try alloc.alloc(evo.state.TxBody, block_txs);
+        defer alloc.free(bodies);
+        const sigs = try alloc.alloc([64]u8, block_txs);
+        defer alloc.free(sigs);
+        const proofs = try alloc.alloc(evo.identity.AuthProof, block_txs);
+        defer alloc.free(proofs);
+
+        var total_ns: u64 = 0;
+        var total_waves: u64 = 0;
+        for (0..c_blocks) |b| {
+            for (0..block_txs) |i| {
+                const sender_idx: usize = if (mode.conflict_pct == 100)
+                    0
+                else if (mode.conflict_pct == 50 and i >= 500)
+                    i % 10
+                else
+                    i;
+                const body = evo.state.TxBody{
+                    .sender = 20_000 + sender_idx,
+                    .nonce = nonces[sender_idx],
+                    .contract = 10,
+                    .action = .{ .call_contract = &quote_p },
+                };
+                nonces[sender_idx] += 1;
+                bodies[i] = body;
+                sigs[i] = (try user_kps[sender_idx].sign(&body.digest(), null)).toBytes();
+                proofs[i] = .{ .algorithm = .ed25519_v1, .public_key = &user_pks[sender_idx], .signature = &sigs[i] };
+            }
+            const m = try producer.produceBlock(bodies, proofs, 4, 20_000 + b * 100);
+            total_ns += m.total_ns;
+            total_waves += m.block.wave_count;
+        }
+        print("  {s:<30}: {d:>7.0} TPS | avg_waves/blk={d:>4} | avg_block={d:.2} ms\n", .{
+            mode.label,
+            tps(c_blocks * block_txs, total_ns),
+            total_waves / c_blocks,
+            f64Ms(total_ns) / @as(f64, @floatFromInt(c_blocks)),
+        });
+    }
+    print("\n", .{});
+
+    // ------------------------------------------------------------------------
+    // Benchmark 4: Crypto-Agile Auth Throughput (Ed25519 vs ML-DSA-44 vs Hybrid Post-LLM)
+    // ------------------------------------------------------------------------
+    print("[Bench 4] Crypto-Agile Detached AuthProof Verification & Cold Block Savings\n", .{});
+    const ed_n: usize = 4_000;
+    const ed_msg: evo.state.Hash32 = @splat(0x55);
+    const ed_sig = (try user_kps[0].sign(&ed_msg, null)).toBytes();
+    const ed_pol = evo.identity.AuthPolicy.fromPublicKey(1, .ed25519_v1, &user_pks[0]);
+    const ed_proof = evo.identity.AuthProof{ .algorithm = .ed25519_v1, .public_key = &user_pks[0], .signature = &ed_sig };
+    {
+        const t0 = nowNs();
+        for (0..ed_n) |_| {
+            if (!evo.identity.verifyProof(&ed_pol, ed_msg, &ed_proof)) return error.VerifyFailed;
+        }
+        const dt = nowNs() -| t0;
+        print("  Ed25519 (1T)               : {d:>8.0} verify/s | proof={d} B | cold_tx=32 B ({d:.1}x cold saving)\n", .{
+            tps(ed_n, dt),
+            user_pks[0].len + ed_sig.len,
+            @as(f64, @floatFromInt(user_pks[0].len + ed_sig.len + 32)) / 32.0,
+        });
+    }
+
+    const pq_n: usize = 200;
+    const ml_kp = std.crypto.sign.mldsa.MLDSA44.KeyPair.generate(io);
+    const ml_pk = ml_kp.public_key.toBytes();
+    const ml_sig = (try ml_kp.sign(&ed_msg, null)).toBytes();
+    const ml_pol = evo.identity.AuthPolicy.fromPublicKey(2, .ml_dsa_44_v1, &ml_pk);
+    const ml_proof = evo.identity.AuthProof{ .algorithm = .ml_dsa_44_v1, .public_key = &ml_pk, .signature = &ml_sig };
+    {
+        const t0 = nowNs();
+        for (0..pq_n) |_| {
+            if (!evo.identity.verifyProof(&ml_pol, ed_msg, &ml_proof)) return error.VerifyFailed;
+        }
+        const dt = nowNs() -| t0;
+        print("  ML-DSA-44 PQ (1T)          : {d:>8.0} verify/s | proof={d} B | cold_tx=32 B ({d:.1}x cold saving)\n", .{
+            tps(pq_n, dt),
+            ml_pk.len + ml_sig.len,
+            @as(f64, @floatFromInt(ml_pk.len + ml_sig.len + 32)) / 32.0,
+        });
+    }
+
+    const hyb_n: usize = 20;
+    const hyb_kp = pq.HybridMlDsa44Slh128f.KeyPair.generate(io);
+    const hyb_pk = hyb_kp.publicKeyBytes();
+    const hyb_sig = try hyb_kp.sign(&ed_msg);
+    const hyb_pol = evo.identity.AuthPolicy.fromPublicKey(3, .hybrid_mldsa44_slh128f_v1, &hyb_pk);
+    const hyb_proof = evo.identity.AuthProof{ .algorithm = .hybrid_mldsa44_slh128f_v1, .public_key = &hyb_pk, .signature = &hyb_sig };
+    {
+        const t0 = nowNs();
+        for (0..hyb_n) |_| {
+            if (!evo.identity.verifyProof(&hyb_pol, ed_msg, &hyb_proof)) return error.VerifyFailed;
+        }
+        const dt = nowNs() -| t0;
+        print("  Hybrid ML-DSA+SLH-DSA (1T) : {d:>8.0} verify/s | proof={d} B | cold_tx=32 B ({d:.1}x cold saving)\n", .{
+            tps(hyb_n, dt),
+            hyb_pk.len + hyb_sig.len,
+            @as(f64, @floatFromInt(hyb_pk.len + hyb_sig.len + 32)) / 32.0,
+        });
+    }
+
+    print("\n=== BENCHMARK COMPLETE ===\n", .{});
+}

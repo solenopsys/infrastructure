@@ -1,0 +1,832 @@
+//! Evolution Finalized Block Chain, Parallel Mempool, and Multi-Core Block Producer.
+//!
+//! Strictly layered on top of lower-level components (zero duplication):
+//!   - Consensus: `expansion.consensus.Engine` via `dag_consensus.ChainConsensus`
+//!   - State & block persistence: `Behemoth` CoW/MVCC KVs via `state.StateStore` (`KV.putBatch`)
+//!   - Contract execution: `Revolution` `rt.Runtime` IPC + W^X `MCB1` via `executor.ContractRegistry`
+//!   - Cold history tiering: `Expansion` `ColdArchive` (`EVOB1`) via `tiering.ColdArchive`
+const std = @import("std");
+const builtin = @import("builtin");
+const sec = @import("rutineset").security;
+const root = @import("root.nz");
+const identity = @import("identity.nz");
+const state = @import("state.nz");
+const dag_consensus = @import("dag_consensus.nz");
+const executor = @import("executor.nz");
+const tiering = @import("tiering.nz");
+
+pub const Hash32 = state.Hash32;
+
+pub const TxStatus = enum(u8) {
+    ok = 0,
+    reverted = 1,
+};
+
+pub const TxReceipt = struct {
+    tx_digest: Hash32,
+    block_height: u64,
+    tx_index: u32,
+    status: TxStatus = .ok,
+    gas_used: u64 = 0,
+    emitted_count: u8 = 0,
+    output_hash: Hash32 = @splat(0),
+
+    pub const encoded_size = 32 + 8 + 4 + 1 + 8 + 1 + 32; // 86 bytes
+
+    pub fn encode(self: *const TxReceipt) [encoded_size]u8 {
+        var buf: [encoded_size]u8 = undefined;
+        buf[0..32].* = self.tx_digest;
+        std.mem.writeInt(u64, buf[32..40], self.block_height, .big);
+        std.mem.writeInt(u32, buf[40..44], self.tx_index, .big);
+        buf[44] = @intFromEnum(self.status);
+        std.mem.writeInt(u64, buf[45..53], self.gas_used, .big);
+        buf[53] = self.emitted_count;
+        buf[54..86].* = self.output_hash;
+        return buf;
+    }
+
+    pub fn decode(raw: []const u8) !TxReceipt {
+        if (raw.len != encoded_size) return error.CorruptReceipt;
+        return .{
+            .tx_digest = raw[0..32].*,
+            .block_height = std.mem.readInt(u64, raw[32..40], .big),
+            .tx_index = std.mem.readInt(u32, raw[40..44], .big),
+            .status = std.enums.fromInt(TxStatus, raw[44]) orelse return error.CorruptReceipt,
+            .gas_used = std.mem.readInt(u64, raw[45..53], .big),
+            .emitted_count = raw[53],
+            .output_hash = raw[54..86].*,
+        };
+    }
+};
+
+/// Cryptographically chained finalized Evolution block persisted in Behemoth.
+pub const FinalizedBlock = struct {
+    height: u64,
+    prev_block_hash: Hash32,
+    epoch: u64,
+    round: u64,
+    author: u16,
+    vertex_hash: Hash32,
+    batch_hash: Hash32,
+    tx_root: Hash32,
+    receipts_root: Hash32,
+    state_root: Hash32,
+    tx_count: u32,
+    wave_count: u32,
+    gas_used: u64,
+    timestamp_ms: u64,
+    quorum_signers: u16,
+
+    pub const encoded_size = 8 + 32 + 8 + 8 + 2 + 32 * 5 + 4 + 4 + 8 + 8 + 2; // 244 bytes
+
+    pub fn encode(self: *const FinalizedBlock) [encoded_size]u8 {
+        var buf: [encoded_size]u8 = undefined;
+        std.mem.writeInt(u64, buf[0..8], self.height, .big);
+        buf[8..40].* = self.prev_block_hash;
+        std.mem.writeInt(u64, buf[40..48], self.epoch, .big);
+        std.mem.writeInt(u64, buf[48..56], self.round, .big);
+        std.mem.writeInt(u16, buf[56..58], self.author, .big);
+        buf[58..90].* = self.vertex_hash;
+        buf[90..122].* = self.batch_hash;
+        buf[122..154].* = self.tx_root;
+        buf[154..186].* = self.receipts_root;
+        buf[186..218].* = self.state_root;
+        std.mem.writeInt(u32, buf[218..222], self.tx_count, .big);
+        std.mem.writeInt(u32, buf[222..226], self.wave_count, .big);
+        std.mem.writeInt(u64, buf[226..234], self.gas_used, .big);
+        std.mem.writeInt(u64, buf[234..242], self.timestamp_ms, .big);
+        std.mem.writeInt(u16, buf[242..244], self.quorum_signers, .big);
+        return buf;
+    }
+
+    pub fn decode(raw: []const u8) !FinalizedBlock {
+        if (raw.len != encoded_size) return error.CorruptBlock;
+        return .{
+            .height = std.mem.readInt(u64, raw[0..8], .big),
+            .prev_block_hash = raw[8..40].*,
+            .epoch = std.mem.readInt(u64, raw[40..48], .big),
+            .round = std.mem.readInt(u64, raw[48..56], .big),
+            .author = std.mem.readInt(u16, raw[56..58], .big),
+            .vertex_hash = raw[58..90].*,
+            .batch_hash = raw[90..122].*,
+            .tx_root = raw[122..154].*,
+            .receipts_root = raw[154..186].*,
+            .state_root = raw[186..218].*,
+            .tx_count = std.mem.readInt(u32, raw[218..222], .big),
+            .wave_count = std.mem.readInt(u32, raw[222..226], .big),
+            .gas_used = std.mem.readInt(u64, raw[226..234], .big),
+            .timestamp_ms = std.mem.readInt(u64, raw[234..242], .big),
+            .quorum_signers = std.mem.readInt(u16, raw[242..244], .big),
+        };
+    }
+
+    pub fn blockHash(self: *const FinalizedBlock) Hash32 {
+        const enc = self.encode();
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Evolution/block/v1");
+        h.update(&enc);
+        var out: Hash32 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+pub const BlockMetrics = struct {
+    block: FinalizedBlock,
+    block_hash: Hash32,
+    auth_ns: u64 = 0,
+    consensus_ns: u64 = 0,
+    wave_partition_ns: u64 = 0,
+    exec_ns: u64 = 0,
+    commit_ns: u64 = 0,
+    cold_ns: u64 = 0,
+    total_ns: u64 = 0,
+    contract_calls: usize = 0,
+    offloaded: bool = false,
+};
+
+/// Parallel pre-consensus signature verifier for detached `AuthProof`s (Ed25519 / ML-DSA / SLH-DSA / Hybrid).
+pub fn verifyProofsParallel(
+    allocator: std.mem.Allocator,
+    txs: []const state.TxBody,
+    proofs: []const identity.AuthProof,
+    policies: []const identity.AuthPolicy,
+    worker_count: usize,
+) !bool {
+    if (txs.len != proofs.len or txs.len != policies.len) return false;
+    if (txs.len == 0) return true;
+
+    const n_workers = if (comptime builtin.single_threaded or builtin.os.tag == .freestanding)
+        1
+    else
+        @max(@as(usize, 1), @min(worker_count, txs.len));
+
+    if (n_workers == 1) {
+        for (txs, proofs, policies) |*body, *proof, *pol| {
+            const ok = switch (body.action) {
+                .recover_account => identity.verifyRecoveryProof(pol, body.digest(), proof),
+                else => identity.verifyProof(pol, body.digest(), proof),
+            };
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    const Ctx = struct {
+        txs: []const state.TxBody,
+        proofs: []const identity.AuthProof,
+        policies: []const identity.AuthPolicy,
+        start: usize,
+        end: usize,
+        ok: bool = true,
+
+        fn run(c: *@This()) void {
+            for (c.start..c.end) |i| {
+                const body = &c.txs[i];
+                const valid = switch (body.action) {
+                    .recover_account => identity.verifyRecoveryProof(&c.policies[i], body.digest(), &c.proofs[i]),
+                    else => identity.verifyProof(&c.policies[i], body.digest(), &c.proofs[i]),
+                };
+                if (!valid) {
+                    c.ok = false;
+                    return;
+                }
+            }
+        }
+    };
+
+    const ctxs = try allocator.alloc(Ctx, n_workers);
+    defer allocator.free(ctxs);
+    const threads = try allocator.alloc(?std.Thread, n_workers);
+    defer allocator.free(threads);
+    @memset(threads, null);
+
+    const chunk = (txs.len + n_workers - 1) / n_workers;
+    var spawned: usize = 0;
+    for (0..n_workers) |w| {
+        const start = w * chunk;
+        if (start >= txs.len) break;
+        const end = @min(txs.len, start + chunk);
+        ctxs[w] = .{ .txs = txs, .proofs = proofs, .policies = policies, .start = start, .end = end };
+        if (w == 0) {
+            spawned += 1;
+        } else {
+            threads[w] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[w]});
+            spawned += 1;
+        }
+    }
+    if (spawned > 0) Ctx.run(&ctxs[0]);
+    for (1..spawned) |w| if (threads[w]) |t| t.join();
+    for (0..spawned) |w| if (!ctxs[w].ok) return false;
+    return true;
+}
+
+/// Bounded deduplicating mempool for incoming signed transactions.
+pub const Mempool = struct {
+    allocator: std.mem.Allocator,
+    max_capacity: usize = 65_536,
+    queue: std.ArrayList(state.SignedTx) = .empty,
+    seen: std.AutoHashMapUnmanaged(Hash32, void) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, max_capacity: usize) Mempool {
+        return .{ .allocator = allocator, .max_capacity = max_capacity };
+    }
+
+    pub fn deinit(self: *Mempool) void {
+        self.queue.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+    }
+
+    pub fn len(self: *const Mempool) usize {
+        return self.queue.items.len;
+    }
+
+    pub fn submit(self: *Mempool, tx: state.SignedTx) !bool {
+        if (self.queue.items.len >= self.max_capacity) return error.MempoolFull;
+        const digest = tx.body.digest();
+        if (self.seen.contains(digest)) return false;
+        try self.seen.put(self.allocator, digest, {});
+        try self.queue.append(self.allocator, tx);
+        return true;
+    }
+
+    pub fn drainBatch(
+        self: *Mempool,
+        allocator: std.mem.Allocator,
+        max_txs: usize,
+    ) !struct { bodies: []state.TxBody, proofs: []identity.AuthProof } {
+        const take = @min(max_txs, self.queue.items.len);
+        const bodies = try allocator.alloc(state.TxBody, take);
+        errdefer allocator.free(bodies);
+        const proofs = try allocator.alloc(identity.AuthProof, take);
+        errdefer allocator.free(proofs);
+
+        for (0..take) |i| {
+            bodies[i] = self.queue.items[i].body;
+            proofs[i] = self.queue.items[i].proof;
+            _ = self.seen.remove(bodies[i].digest());
+        }
+        const rem = self.queue.items.len - take;
+        if (rem > 0) {
+            std.mem.copyForwards(state.SignedTx, self.queue.items[0..rem], self.queue.items[take..]);
+        }
+        self.queue.items.len = rem;
+        return .{ .bodies = bodies, .proofs = proofs };
+    }
+};
+
+fn monotonicNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Full end-to-end Evolution block producer driving:
+///   parallel AuthProof verification -> 4-validator Expansion DAG BFT -> O(N) wave scheduling ->
+///   multi-core Revolution MCB1 execution -> atomic Behemoth batch commit ->
+///   Quorum Checkpoint -> FinalizedBlock chaining -> Expansion ColdArchive tiering.
+pub const BlockProducer = struct {
+    allocator: std.mem.Allocator,
+    node: *root.EvolutionNode,
+    committee_keys: []const dag_consensus.KeyPair,
+    epoch: dag_consensus.Epoch = 1,
+    next_round: dag_consensus.Round = 0,
+    prev_round_hashes: std.ArrayList(dag_consensus.VertexHash) = .empty,
+    head_height: u64 = 0,
+    head_hash: Hash32 = @splat(0),
+    cold_archive: ?tiering.ColdArchive = null,
+    /// Offload finalized batches older than `hot_rounds` into Expansion cold storage.
+    hot_rounds: u64 = 4,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        node: *root.EvolutionNode,
+        committee_keys: []const dag_consensus.KeyPair,
+        epoch: dag_consensus.Epoch,
+        cold_archive: ?tiering.ColdArchive,
+    ) BlockProducer {
+        return .{
+            .allocator = allocator,
+            .node = node,
+            .committee_keys = committee_keys,
+            .epoch = epoch,
+            .cold_archive = cold_archive,
+        };
+    }
+
+    pub fn deinit(self: *BlockProducer) void {
+        self.prev_round_hashes.deinit(self.allocator);
+    }
+
+    /// Execute a full finalized block from `(txs, proofs)` with `worker_threads` parallel cores.
+    pub fn produceBlock(
+        self: *BlockProducer,
+        txs: []const state.TxBody,
+        proofs: []const identity.AuthProof,
+        worker_threads: usize,
+        now_ms: u64,
+    ) !BlockMetrics {
+        const t_total_start = monotonicNs();
+        if (txs.len != proofs.len) return error.InvalidProof;
+
+        // 1. Pre-consensus parallel AuthProof verification + nonce/account pre-load.
+        const t_auth_start = monotonicNs();
+        var account_cache: std.AutoHashMapUnmanaged(identity.AccountId, state.AccountState) = .empty;
+        defer account_cache.deinit(self.allocator);
+        try account_cache.ensureTotalCapacity(self.allocator, @intCast(txs.len * 2 + 16));
+
+        const policies = try self.allocator.alloc(identity.AuthPolicy, txs.len);
+        defer self.allocator.free(policies);
+        var next_nonce: std.AutoHashMapUnmanaged(identity.AccountId, u64) = .empty;
+        defer next_nonce.deinit(self.allocator);
+        try next_nonce.ensureTotalCapacity(self.allocator, @intCast(txs.len + 16));
+
+        for (txs, 0..) |*body, i| {
+            const acc = account_cache.get(body.sender) orelse blk: {
+                const loaded = (try self.node.state_store.getAccount(body.sender)) orelse return error.UnknownAccount;
+                try account_cache.put(self.allocator, body.sender, loaded);
+                break :blk loaded;
+            };
+            const expected_nonce = next_nonce.get(body.sender) orelse acc.nonce;
+            if (body.chain_id != self.node.chain_id or body.nonce != expected_nonce or body.key_epoch != acc.auth.key_epoch) {
+                return error.InvalidNonce;
+            }
+            if (body.action == .call_contract and acc.allowed_contract != 0 and body.contract != acc.allowed_contract) {
+                return error.UnauthorizedContract;
+            }
+            policies[i] = acc.auth;
+            try next_nonce.put(self.allocator, body.sender, expected_nonce + 1);
+        }
+
+        const auth_ok = try verifyProofsParallel(self.allocator, txs, proofs, policies, worker_threads);
+        if (!auth_ok) return error.InvalidProof;
+        const t_auth_end = monotonicNs();
+
+        // 2. Inter-cluster Expansion DAG BFT consensus (2-round Mysticeti wave commit).
+        const t_cons_start = monotonicNs();
+        const quorum: usize = self.node.consensus.quorumThreshold();
+        if (self.committee_keys.len < quorum) return error.InsufficientCommittee;
+
+        const r0 = self.next_round;
+        const leader0 = self.node.consensus.leaderForRound(r0);
+        const batch_hash = try self.node.consensus.registerHotBatch(txs);
+        const empty_batch = try self.node.consensus.registerHotBatch(&.{});
+        const p_digest = root.proofDigest(proofs);
+        const empty_p_digest = root.proofDigest(&.{});
+
+        var r0_hashes = try self.allocator.alloc(dag_consensus.VertexHash, quorum);
+        defer self.allocator.free(r0_hashes);
+
+        // Ensure leader0 is always included in the quorum slice of round r0.
+        var signers: [16]dag_consensus.MemberId = undefined;
+        var sc: usize = 0;
+        signers[sc] = leader0;
+        sc += 1;
+        for (0..self.committee_keys.len) |i| {
+            const mid: dag_consensus.MemberId = @intCast(i);
+            if (mid == leader0) continue;
+            if (sc >= quorum) break;
+            signers[sc] = mid;
+            sc += 1;
+        }
+
+        for (0..quorum) |idx| {
+            const author = signers[idx];
+            const v0 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, self.epoch, .{
+                .round = r0,
+                .author = author,
+                .parents = self.prev_round_hashes.items,
+                .batch_hash = if (author == leader0) batch_hash else empty_batch,
+                .detached_proofs_digest = if (author == leader0) p_digest else empty_p_digest,
+            }, self.committee_keys[author]);
+            const res = try self.node.consensus.submitVertex(v0);
+            defer res.deinit(self.allocator);
+            if (res != .accepted) return error.VertexRejected;
+            r0_hashes[idx] = res.accepted;
+        }
+
+        // Round r0 + 1 references r0_hashes -> commits leader0 vertex immediately!
+        const r1 = r0 + 1;
+        var r1_hashes = try self.allocator.alloc(dag_consensus.VertexHash, quorum);
+        defer self.allocator.free(r1_hashes);
+        for (0..quorum) |idx| {
+            const author = signers[idx];
+            const v1 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, self.epoch, .{
+                .round = r1,
+                .author = author,
+                .parents = r0_hashes,
+                .batch_hash = empty_batch,
+                .detached_proofs_digest = empty_p_digest,
+            }, self.committee_keys[author]);
+            const res = try self.node.consensus.submitVertex(v1);
+            defer res.deinit(self.allocator);
+            if (res != .accepted) return error.VertexRejected;
+            r1_hashes[idx] = res.accepted;
+        }
+
+        self.prev_round_hashes.clearRetainingCapacity();
+        try self.prev_round_hashes.appendSlice(self.allocator, r1_hashes);
+        self.next_round = r1 + 1;
+
+        const committed_all = try self.node.consensus.drainCommitted(self.allocator);
+        defer self.allocator.free(committed_all);
+        var committed_opt: ?dag_consensus.CommittedBatch = null;
+        for (committed_all) |cb| {
+            if (std.mem.eql(u8, &cb.batch_hash, &batch_hash)) {
+                committed_opt = cb;
+                break;
+            }
+        }
+        const committed = committed_opt orelse return error.BatchNotCommitted;
+        const t_cons_end = monotonicNs();
+
+        // 3. O(N) conflict-serializable parallel wave partitioning.
+        const t_wave_start = monotonicNs();
+        var waves = try state.partitionParallelWaves(self.allocator, txs);
+        defer {
+            for (waves.items) |*w| w.deinit(self.allocator);
+            waves.deinit(self.allocator);
+        }
+        const t_wave_end = monotonicNs();
+
+        // 4. Multi-core wave execution (lock-free parallel MCB1 native contracts + deterministic state merge).
+        const t_exec_start = monotonicNs();
+        const block_height = self.head_height + 1;
+        const receipts = try self.allocator.alloc(TxReceipt, txs.len);
+        defer self.allocator.free(receipts);
+        var dirty_accounts: std.AutoHashMapUnmanaged(identity.AccountId, state.AccountState) = .empty;
+        defer dirty_accounts.deinit(self.allocator);
+        try dirty_accounts.ensureTotalCapacity(self.allocator, @intCast(txs.len * 2 + 16));
+        var storage_writes: std.ArrayList(state.ContractStorageWrite) = .empty;
+        defer storage_writes.deinit(self.allocator);
+        var wave_calls: std.ArrayList(executor.BatchCall) = .empty;
+        defer wave_calls.deinit(self.allocator);
+        var wave_call_tx_indices: std.ArrayList(usize) = .empty;
+        defer wave_call_tx_indices.deinit(self.allocator);
+
+        var total_gas: u64 = 0;
+        var contract_call_count: usize = 0;
+
+        for (waves.items) |wave| {
+            wave_calls.clearRetainingCapacity();
+            wave_call_tx_indices.clearRetainingCapacity();
+
+            for (wave.items) |tx_idx| {
+                const body = &txs[tx_idx];
+                if (body.action == .call_contract) {
+                    const sender_acc = dirty_accounts.get(body.sender) orelse account_cache.get(body.sender).?;
+                    try wave_calls.append(self.allocator, .{
+                        .contract_id = body.contract,
+                        .sender_ep = sender_acc.endpoint,
+                        .payload = body.action.call_contract,
+                    });
+                    try wave_call_tx_indices.append(self.allocator, tx_idx);
+                }
+            }
+
+            // Execute all native MCB1 contract calls in this conflict-free wave across `worker_threads` cores!
+            const wave_results = try self.allocator.alloc(executor.CompactResult, wave_calls.items.len);
+            defer self.allocator.free(wave_results);
+            if (wave_calls.items.len > 0) {
+                try self.node.contracts.executeBatchParallel(
+                    self.allocator,
+                    wave_calls.items,
+                    worker_threads,
+                    wave_results,
+                );
+                contract_call_count += wave_calls.items.len;
+            }
+
+            // Apply contract execution receipts & deterministic state deltas in canonical wave order.
+            var call_cursor: usize = 0;
+            for (wave.items) |tx_idx| {
+                const body = &txs[tx_idx];
+                var sender_acc = dirty_accounts.get(body.sender) orelse account_cache.get(body.sender).?;
+                if (body.nonce != sender_acc.nonce) return error.InvalidNonce;
+
+                var receipt = TxReceipt{
+                    .tx_digest = body.digest(),
+                    .block_height = block_height,
+                    .tx_index = @intCast(tx_idx),
+                    .status = .ok,
+                    .gas_used = 1_000,
+                };
+
+                switch (body.action) {
+                    .call_contract => {
+                        const res = &wave_results[call_cursor];
+                        call_cursor += 1;
+                        receipt.status = if (res.handled) .ok else .reverted;
+                        receipt.gas_used = res.gas_used;
+                        receipt.emitted_count = res.emitted_count;
+                        receipt.output_hash = res.output_hash;
+                        // Persist deterministic emitted contract output into contract storage when non-empty
+                        // and explicitly requested via `write_accounts` or stateful convention.
+                        if (res.handled and res.first_len > 0 and body.write_accounts.len > 0) {
+                            try storage_writes.append(self.allocator, .{
+                                .contract_id = body.contract,
+                                .key = receipt.tx_digest,
+                                .value = try self.allocator.dupe(u8, res.firstSlice()),
+                            });
+                        }
+                    },
+                    .transfer => |tr| {
+                        if (tr.recipient == body.sender) return error.SelfTransfer;
+                        if (sender_acc.balance < tr.amount) return error.InsufficientBalance;
+                        var rec_acc = dirty_accounts.get(tr.recipient) orelse account_cache.get(tr.recipient) orelse blk: {
+                            const loaded = (try self.node.state_store.getAccount(tr.recipient)) orelse return error.UnknownRecipient;
+                            try account_cache.put(self.allocator, tr.recipient, loaded);
+                            break :blk loaded;
+                        };
+                        sender_acc.balance -= tr.amount;
+                        rec_acc.balance = std.math.add(u128, rec_acc.balance, tr.amount) catch return error.BalanceOverflow;
+                        try dirty_accounts.put(self.allocator, tr.recipient, rec_acc);
+                        receipt.gas_used = 1_200;
+                    },
+                    .contract_store => |cs| {
+                        try storage_writes.append(self.allocator, .{
+                            .contract_id = cs.contract_id,
+                            .key = cs.key,
+                            .value = try self.allocator.dupe(u8, cs.value),
+                        });
+                        receipt.gas_used = 1_500 + @as(u64, cs.value.len) * 8;
+                    },
+                    .deploy_contract => |dc| {
+                        try self.node.state_store.putContractMeta(.{
+                            .id = dc.contract_id,
+                            .owner = body.sender,
+                            .mcb_hash = dc.mcb_hash,
+                            .active = true,
+                        });
+                        receipt.gas_used = 10_000;
+                    },
+                    else => {
+                        // Fall back to canonical single-tx STF for rare administrative ops (escrow/grants/recovery).
+                        // Sync current dirty sender before delegating.
+                        try self.node.state_store.putAccount(sender_acc);
+                        _ = try self.node.applyTxBody(body);
+                        sender_acc = (try self.node.state_store.getAccount(body.sender)).?;
+                        try dirty_accounts.put(self.allocator, body.sender, sender_acc);
+                        receipt.gas_used = 2_500;
+                        receipts[tx_idx] = receipt;
+                        total_gas += receipt.gas_used;
+                        continue;
+                    },
+                }
+
+                sender_acc.nonce += 1;
+                try dirty_accounts.put(self.allocator, body.sender, sender_acc);
+                receipts[tx_idx] = receipt;
+                total_gas += receipt.gas_used;
+            }
+        }
+        const t_exec_end = monotonicNs();
+
+        // 5. Atomic Behemoth batch commit (1 CoW tree rebuild per block instead of N!).
+        const t_commit_start = monotonicNs();
+        defer {
+            for (storage_writes.items) |w| self.allocator.free(w.value);
+        }
+        const dirty_slice = try self.allocator.alloc(state.AccountState, dirty_accounts.count());
+        defer self.allocator.free(dirty_slice);
+        var d_idx: usize = 0;
+        var d_it = dirty_accounts.valueIterator();
+        while (d_it.next()) |acc_ptr| {
+            dirty_slice[d_idx] = acc_ptr.*;
+            d_idx += 1;
+        }
+        try self.node.state_store.putAccountsBatch(dirty_slice);
+        if (storage_writes.items.len > 0) {
+            try self.node.state_store.putContractStorageBatch(storage_writes.items);
+        }
+
+        // Compute deterministic tx_root & receipts_root and persist receipts in one batch.
+        var tx_h = std.crypto.hash.sha2.Sha256.init(.{});
+        var rc_h = std.crypto.hash.sha2.Sha256.init(.{});
+        const rec_keys = try self.allocator.alloc(Hash32, receipts.len);
+        defer self.allocator.free(rec_keys);
+        const rec_encoded = try self.allocator.alloc([TxReceipt.encoded_size]u8, receipts.len);
+        defer self.allocator.free(rec_encoded);
+        const rec_slices = try self.allocator.alloc([]const u8, receipts.len);
+        defer self.allocator.free(rec_slices);
+
+        for (receipts, 0..) |*r, i| {
+            rec_keys[i] = r.tx_digest;
+            rec_encoded[i] = r.encode();
+            rec_slices[i] = &rec_encoded[i];
+            tx_h.update(&r.tx_digest);
+            rc_h.update(&rec_encoded[i]);
+        }
+        try self.node.state_store.putTxReceiptsBatch(rec_keys, rec_slices);
+
+        var tx_root: Hash32 = undefined;
+        tx_h.final(&tx_root);
+        var receipts_root: Hash32 = undefined;
+        rc_h.final(&receipts_root);
+        const state_root = self.node.state_store.stateRoot();
+
+        // Sign 3/4 quorum Checkpoint over finalized (round, state_root).
+        var cp: ?dag_consensus.Checkpoint = null;
+        for (0..quorum) |idx| {
+            const author = signers[idx];
+            const cp_sig = try dag_consensus.Checkpoint.sign(
+                dag_consensus.default_domain,
+                self.epoch,
+                committed.round,
+                state_root,
+                self.committee_keys[author],
+            );
+            if (try self.node.consensus.recordCheckpointVote(committed.round, state_root, author, cp_sig)) |ready| {
+                cp = ready;
+            }
+        }
+        const finalized_cp = cp orelse return error.CheckpointQuorumFailed;
+
+        const block = FinalizedBlock{
+            .height = block_height,
+            .prev_block_hash = self.head_hash,
+            .epoch = self.epoch,
+            .round = committed.round,
+            .author = committed.author,
+            .vertex_hash = committed.vertex_hash,
+            .batch_hash = committed.batch_hash,
+            .tx_root = tx_root,
+            .receipts_root = receipts_root,
+            .state_root = state_root,
+            .tx_count = @intCast(txs.len),
+            .wave_count = @intCast(waves.items.len),
+            .gas_used = total_gas,
+            .timestamp_ms = now_ms,
+            .quorum_signers = finalized_cp.signer_count,
+        };
+        const bhash = block.blockHash();
+        const benc = block.encode();
+        try self.node.state_store.putBlockBytes(block.height, bhash, &benc);
+        self.head_height = block.height;
+        self.head_hash = bhash;
+        const t_commit_end = monotonicNs();
+
+        // 6. Optional Hot/Cold archival of finalized block to Expansion lower-layer storage.
+        const t_cold_start = monotonicNs();
+        var offloaded = false;
+        if (self.cold_archive) |archive| {
+            const keep_from = if (committed.round >= self.hot_rounds) committed.round - self.hot_rounds else 0;
+            _ = try self.node.offloadFinalizedBatch(committed, archive, keep_from);
+            offloaded = true;
+        }
+        const t_cold_end = monotonicNs();
+
+        return .{
+            .block = block,
+            .block_hash = bhash,
+            .auth_ns = t_auth_end -| t_auth_start,
+            .consensus_ns = t_cons_end -| t_cons_start,
+            .wave_partition_ns = t_wave_end -| t_wave_start,
+            .exec_ns = t_exec_end -| t_exec_start,
+            .commit_ns = t_commit_end -| t_commit_start,
+            .cold_ns = t_cold_end -| t_cold_start,
+            .total_ns = monotonicNs() -| t_total_start,
+            .contract_calls = contract_call_count,
+            .offloaded = offloaded,
+        };
+    }
+};
+
+/// Cryptographically verify the entire chain `1..head_height` stored in Behemoth.
+pub fn verifyChain(allocator: std.mem.Allocator, store: *const state.StateStore, head_height: u64) !Hash32 {
+    var prev_hash: Hash32 = @splat(0);
+    var prev_round: u64 = 0;
+    for (1..head_height + 1) |h| {
+        const raw = (try store.getBlockBytesByHeight(allocator, h)) orelse return error.MissingBlock;
+        defer allocator.free(raw);
+        const blk = try FinalizedBlock.decode(raw);
+        if (blk.height != h) return error.HeightMismatch;
+        if (!std.mem.eql(u8, &blk.prev_block_hash, &prev_hash)) return error.BrokenChainLink;
+        if (h > 1 and blk.round <= prev_round) return error.NonMonotonicRound;
+        const hash = blk.blockHash();
+        const by_hash = (try store.getBlockBytesByHash(allocator, hash)) orelse return error.MissingBlockByHash;
+        defer allocator.free(by_hash);
+        if (!std.mem.eql(u8, raw, by_hash)) return error.BlockHashIndexMismatch;
+        prev_hash = hash;
+        prev_round = blk.round;
+    }
+    return prev_hash;
+}
+
+test "Evolution BlockProducer: 8-block chain with live Fujin 04_quote + 12_contract_z, 1-thread vs 4-thread bit-identical stateRoot & blockHash" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const expansion = @import("expansion");
+
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    for (0..4) |i| {
+        kps[i] = dag_consensus.KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+
+    // Compile TWO real Fujin Contract Z smart contracts to native x86-64 MCB1!
+    const quote_mcb_1 = try root.compiler.compileFileToMcb(gpa, io, "../../lang/fujin/examples/04_quote.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+    const quote_mcb_2 = try root.compiler.compileFileToMcb(gpa, io, "../../lang/fujin/examples/04_quote.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+    const credit_mcb_1 = try root.compiler.compileFileToMcb(gpa, io, "../../lang/fujin/examples/12_contract_z.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+    const credit_mcb_2 = try root.compiler.compileFileToMcb(gpa, io, "../../lang/fujin/examples/12_contract_z.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
+
+    var node_seq = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node_seq.deinit();
+    var node_par = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node_par.deinit();
+
+    try node_seq.contracts.deployMcb(10, quote_mcb_1);
+    try node_seq.contracts.deployMcb(12, credit_mcb_1);
+    try node_par.contracts.deployMcb(10, quote_mcb_2);
+    try node_par.contracts.deployMcb(12, credit_mcb_2);
+
+    // Seed 32 distinct user accounts with identical keys on both nodes.
+    const num_accounts = 32;
+    var user_kps: [num_accounts]std.crypto.sign.Ed25519.KeyPair = undefined;
+    var user_pks: [num_accounts][32]u8 = undefined;
+    for (0..num_accounts) |i| {
+        user_kps[i] = std.crypto.sign.Ed25519.KeyPair.generate(io);
+        user_pks[i] = user_kps[i].public_key.toBytes();
+        const acct = state.AccountState{
+            .id = 1000 + i,
+            .endpoint = @intCast(100 + i),
+            .allowed_contract = 0, // Allow calling any deployed contract.
+            .balance = 100_000,
+            .auth = identity.AuthPolicy.fromPublicKey(1000 + i, .ed25519_v1, &user_pks[i]),
+        };
+        try node_seq.state_store.putAccount(acct);
+        try node_par.state_store.putAccount(acct);
+    }
+
+    var orch = expansion.orchestrator.Orchestrator.init(gpa);
+    defer orch.deinit();
+    try orch.registerCluster(.{ .id = 1, .region = 1, .owner = 1, .total = .{ .disk_gib = 100 }, .free = .{ .disk_gib = 100 } });
+    var cold = tiering.ExpansionColdArchive.init(gpa, &orch, 1, 1, 1);
+    defer cold.deinit();
+
+    var prod_seq = BlockProducer.init(gpa, &node_seq, &kps, 1, null);
+    defer prod_seq.deinit();
+    var prod_par = BlockProducer.init(gpa, &node_par, &kps, 1, cold.archive());
+    defer prod_par.deinit();
+
+    // Canonical payloads for `04_quote.cz` (Quote{id, amount}) and `12_contract_z.cz` (Action.credit{tag=1, id, amount, has_bonus=1, bonus=25}).
+    var quote_in: [24]u8 = @splat(0);
+    std.mem.writeInt(u64, quote_in[0..8], 7, .little);
+    std.mem.writeInt(u128, quote_in[8..24], 50_000, .little);
+
+    var credit_in: [26]u8 = @splat(0);
+    credit_in[0] = 1; // Action.credit tag
+    std.mem.writeInt(u64, credit_in[1..9], 9, .little);
+    std.mem.writeInt(u64, credit_in[9..17], 2_000, .little);
+    credit_in[17] = 1; // bonus present
+    std.mem.writeInt(u64, credit_in[18..26], 25, .little);
+
+    var pool = Mempool.init(gpa, 4096);
+    defer pool.deinit();
+
+    var write_acct_buf: [num_accounts][1]identity.AccountId = undefined;
+    for (0..num_accounts) |i| write_acct_buf[i] = .{1000 + i};
+
+    // Produce 8 chained blocks (32 txs/block = 256 contract + transfer + stateful storage txs)!
+    for (0..8) |blk_idx| {
+        var sigs: [num_accounts][64]u8 = undefined;
+        for (0..num_accounts) |i| {
+            const body = state.TxBody{
+                .sender = 1000 + i,
+                .nonce = blk_idx,
+                .contract = if (i % 2 == 0) 10 else 12,
+                .write_accounts = if (i % 4 == 0) &write_acct_buf[i] else &.{},
+                .action = if (i % 2 == 0)
+                    .{ .call_contract = &quote_in }
+                else
+                    .{ .call_contract = &credit_in },
+            };
+            sigs[i] = (try user_kps[i].sign(&body.digest(), null)).toBytes();
+            _ = try pool.submit(.{
+                .body = body,
+                .proof = .{ .algorithm = .ed25519_v1, .public_key = &user_pks[i], .signature = &sigs[i] },
+            });
+        }
+        const batch = try pool.drainBatch(gpa, num_accounts);
+        defer gpa.free(batch.bodies);
+        defer gpa.free(batch.proofs);
+
+        const m_seq = try prod_seq.produceBlock(batch.bodies, batch.proofs, 1, 1000 + blk_idx * 100);
+        const m_par = try prod_par.produceBlock(batch.bodies, batch.proofs, 4, 1000 + blk_idx * 100);
+
+        // INVARIANT: 1-thread vs 4-thread parallel MCB1 execution MUST produce BIT-FOR-BIT IDENTICAL
+        // stateRoot, receiptsRoot, and blockHash on EVERY block!
+        try std.testing.expectEqualSlices(u8, &m_seq.block.state_root, &m_par.block.state_root);
+        try std.testing.expectEqualSlices(u8, &m_seq.block.receipts_root, &m_par.block.receipts_root);
+        try std.testing.expectEqualSlices(u8, &m_seq.block_hash, &m_par.block_hash);
+        try std.testing.expectEqual(@as(u32, 1), m_par.block.wave_count); // All 32 txs ran in 1 parallel wave!
+        try std.testing.expect(m_par.offloaded);
+    }
+
+    // Verify full 8-block cryptographic chain integrity in Behemoth!
+    const head_seq = try verifyChain(gpa, &node_seq.state_store, 8);
+    const head_par = try verifyChain(gpa, &node_par.state_store, 8);
+    try std.testing.expectEqualSlices(u8, &head_seq, &head_par);
+    try std.testing.expectEqualSlices(u8, &prod_par.head_hash, &head_par);
+}

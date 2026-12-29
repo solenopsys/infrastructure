@@ -175,6 +175,88 @@ pub const ContractRegistry = struct {
         return img.mcb_hash;
     }
 
+    pub fn hasContract(self: *const ContractRegistry, id: state.ContractId) bool {
+        return self.images.contains(id);
+    }
+
+    /// Execute a batch of conflict-free contract calls across `worker_count` CPU threads.
+    /// Each worker owns an isolated `WorkerSession` (`rt.Runtime` + zero-alloc IPC scratch)
+    /// executing the shared immutable W^X `RX` `MappedImage`s with zero lock contention.
+    pub fn executeBatchParallel(
+        self: *const ContractRegistry,
+        allocator: std.mem.Allocator,
+        calls: []const BatchCall,
+        worker_count: usize,
+        out: []CompactResult,
+    ) !void {
+        if (calls.len != out.len) return error.LengthMismatch;
+        if (calls.len == 0) return;
+        const n_workers = if (comptime builtin.single_threaded or builtin.os.tag == .freestanding)
+            1
+        else
+            @max(@as(usize, 1), @min(worker_count, calls.len));
+
+        if (n_workers == 1) {
+            var session = try WorkerSession.init(self);
+            for (calls, 0..) |c, i| {
+                out[i] = try session.execute(c.contract_id, c.sender_ep, c.payload);
+            }
+            return;
+        }
+
+        const WorkerCtx = struct {
+            registry: *const ContractRegistry,
+            calls: []const BatchCall,
+            out: []CompactResult,
+            start: usize,
+            end: usize,
+            err: ?anyerror = null,
+
+            fn run(ctx: *@This()) void {
+                var session = WorkerSession.init(ctx.registry) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                for (ctx.start..ctx.end) |idx| {
+                    const c = ctx.calls[idx];
+                    ctx.out[idx] = session.execute(c.contract_id, c.sender_ep, c.payload) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                }
+            }
+        };
+
+        const ctxs = try allocator.alloc(WorkerCtx, n_workers);
+        defer allocator.free(ctxs);
+        const threads = try allocator.alloc(?std.Thread, n_workers);
+        defer allocator.free(threads);
+        @memset(threads, null);
+
+        const chunk = (calls.len + n_workers - 1) / n_workers;
+        var spawned: usize = 0;
+        for (0..n_workers) |w| {
+            const start = w * chunk;
+            if (start >= calls.len) break;
+            const end = @min(calls.len, start + chunk);
+            ctxs[w] = .{ .registry = self, .calls = calls, .out = out, .start = start, .end = end };
+            if (w == 0) {
+                // Run slice 0 on the calling thread to avoid an extra OS thread spawn.
+                spawned += 1;
+            } else {
+                threads[w] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[w]});
+                spawned += 1;
+            }
+        }
+        if (spawned > 0) WorkerCtx.run(&ctxs[0]);
+        for (1..spawned) |w| {
+            if (threads[w]) |t| t.join();
+        }
+        for (0..spawned) |w| {
+            if (ctxs[w].err) |e| return e;
+        }
+    }
+
     /// Dispatch a contract call over Revolution's `rt.Runtime` IPC bus.
     pub fn executeX86_64(
         self: *ContractRegistry,
@@ -360,5 +442,245 @@ const NativeBridge = struct {
     }
     fn stateFn(token: *anyopaque) callconv(.c) *anyopaque {
         return token;
+    }
+};
+
+// ============================================================================
+// Zero-allocation per-core WorkerSession for lock-free parallel MCB1 execution
+// ============================================================================
+
+pub const BatchCall = struct {
+    contract_id: state.ContractId,
+    sender_ep: u16,
+    payload: []const u8,
+};
+
+/// Stack-resident execution summary (avoids per-tx heap allocations on the hot path).
+pub const CompactResult = struct {
+    handled: bool = false,
+    emitted_count: u8 = 0,
+    first_target: u16 = 0,
+    first_kind: u16 = 0,
+    first_len: u16 = 0,
+    first_payload: [256]u8 = @splat(0),
+    output_hash: state.Hash32 = @splat(0),
+    gas_used: u64 = 0,
+
+    pub fn firstSlice(self: *const CompactResult) []const u8 {
+        return self.first_payload[0..self.first_len];
+    }
+};
+
+pub const max_worker_contracts: usize = 16;
+
+/// Thread-local Revolution `rt.Runtime` session executing shared immutable W^X `RX`
+/// MCB1 contracts with zero locks and zero per-call heap allocations.
+pub const WorkerSession = struct {
+    const LocalSlot = struct {
+        used: bool = false,
+        id: abi.ipc.BlockId = 0,
+        ptr: [*]const u8 = undefined,
+        len: u32 = 0,
+    };
+
+    const FastBridge = struct {
+        session: *WorkerSession,
+        rt_ctx: rt.Context,
+        in_payload: []const u8,
+        local_slots: [8]LocalSlot = @splat(.{}),
+
+        fn block(token: *anyopaque, _: *const abi.ipc.Message) callconv(.c) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(token));
+            return @constCast(self.in_payload.ptr);
+        }
+
+        fn registerBlock(token: *anyopaque, id: abi.ipc.BlockId, ptr: [*]u8, len: u32) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(token));
+            for (&self.local_slots) |*s| {
+                if (!s.used or s.id == id) {
+                    s.* = .{ .used = true, .id = id, .ptr = ptr, .len = len };
+                    return .ok;
+                }
+            }
+            return .queue_full;
+        }
+
+        fn send(token: *anyopaque, msg: *const abi.ipc.Message) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(token));
+            const src = for (self.local_slots) |s| {
+                if (s.used and s.id == msg.block_id) break s.ptr[0..s.len];
+            } else return .invalid_configuration;
+            if (self.session.reply_count >= max_emits_per_call) return .queue_full;
+            if (msg.offset + msg.length > src.len or msg.length > 512) return .invalid_configuration;
+            const slot = self.session.reply_count;
+            const dst = self.session.reply_scratch[slot][0..msg.length];
+            @memcpy(dst, src[msg.offset .. msg.offset + msg.length]);
+            const ipc_blk_id: u32 = reply_block_base + @as(u32, @intCast(slot));
+            self.rt_ctx.registerBlock(ipc_blk_id, dst) catch return .invalid_configuration;
+            self.session.reply_targets[slot] = msg.target;
+            self.session.reply_count += 1;
+            self.rt_ctx.send(.{
+                .target = collector_ep,
+                .kind = msg.kind,
+                .request_id = msg.request_id,
+                .block_id = ipc_blk_id,
+                .offset = 0,
+                .length = msg.length,
+                .aux = @intCast(slot),
+            }) catch return .queue_full;
+            return .ok;
+        }
+
+        fn lifecycle(_: *anyopaque, _: abi.owner.Lifecycle, _: abi.rutine_set.Id) callconv(.c) abi.Status {
+            return .unsupported;
+        }
+        fn isRunning(_: *anyopaque, _: abi.rutine_set.Id) callconv(.c) bool {
+            return false;
+        }
+        fn stateFn(token: *anyopaque) callconv(.c) *anyopaque {
+            return token;
+        }
+    };
+
+    registry: *const ContractRegistry,
+    runtime: rt.Runtime = .{},
+    routines_buf: [max_worker_contracts + 1]rt.Routine = undefined,
+    sets_buf: [max_worker_contracts + 1]rt.RutineSet = undefined,
+    set_count: usize = 0,
+    in_scratch: [4096]u8 = @splat(0),
+    reply_scratch: [max_emits_per_call][512]u8 = @splat(@splat(0)),
+    reply_targets: [max_emits_per_call]u16 = @splat(0),
+    reply_count: usize = 0,
+    sender_ep: u16 = 0,
+    result: CompactResult = .{},
+    output_hasher: std.crypto.hash.sha2.Sha256 = undefined,
+    next_req_id: u32 = 1,
+
+    pub fn init(registry: *const ContractRegistry) !WorkerSession {
+        var self = WorkerSession{ .registry = registry };
+        self.routines_buf[0] = .{ .endpoint = collector_ep, .handle = handleWorkerCollector };
+        self.sets_buf[0] = .{ .id = collector_ep, .autostart = true, .routines = self.routines_buf[0..1] };
+        self.set_count = 1;
+
+        var it = registry.images.keyIterator();
+        while (it.next()) |id_ptr| {
+            if (self.set_count >= max_worker_contracts + 1) break;
+            const idx = self.set_count;
+            self.routines_buf[idx] = .{ .endpoint = id_ptr.*, .handle = handleWorkerContract };
+            self.sets_buf[idx] = .{ .id = id_ptr.*, .autostart = true, .routines = self.routines_buf[idx .. idx + 1] };
+            self.set_count += 1;
+        }
+        return self;
+    }
+
+    fn ensureBound(self: *WorkerSession) !void {
+        // Bind runtime pointers to `self`'s final stack address once.
+        if (self.runtime.user_data == @as(?*anyopaque, self)) return;
+        for (0..self.set_count) |i| {
+            self.sets_buf[i].routines = self.routines_buf[i .. i + 1];
+        }
+        try self.runtime.init(self.sets_buf[0..self.set_count], .trusted, self);
+    }
+
+    pub fn execute(self: *WorkerSession, contract_id: state.ContractId, sender_ep: u16, payload: []const u8) !CompactResult {
+        if (payload.len > self.in_scratch.len) return error.PayloadTooLarge;
+        if (!self.registry.images.contains(contract_id)) return error.UnknownContract;
+        try self.ensureBound();
+
+        self.sender_ep = sender_ep;
+        self.reply_count = 0;
+        self.result = .{};
+        self.output_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+        const collector_routine = self.runtime.findRoutine(collector_ep) orelse return error.InvalidConfiguration;
+        const ctx: rt.Context = .{ .runtime = &self.runtime, .routine = collector_routine };
+
+        if (payload.len > 0) {
+            @memcpy(self.in_scratch[0..payload.len], payload);
+            try ctx.registerBlock(input_block_id, self.in_scratch[0..payload.len]);
+        }
+        defer {
+            for (&self.runtime.bus.blocks) |*blk| {
+                if (blk.registered) blk.* = .{};
+            }
+        }
+
+        const req_id = self.next_req_id;
+        self.next_req_id +%= 1;
+
+        try ctx.send(.{
+            .target = contract_id,
+            .kind = 0x6000,
+            .request_id = req_id,
+            .block_id = if (payload.len > 0) input_block_id else 0,
+            .offset = 0,
+            .length = @intCast(payload.len),
+        });
+
+        _ = try self.runtime.tickBatch(rt.Runtime.default_batch_budget);
+        self.output_hasher.final(&self.result.output_hash);
+        // Deterministic gas accounting: base native invocation + per-byte payload + emitted messages.
+        self.result.gas_used = 2_000 + @as(u64, payload.len) * 16 + @as(u64, self.result.emitted_count) * 500;
+        return self.result;
+    }
+
+    fn handleWorkerContract(context: rt.Context, message: rt.Message) rt.Error!void {
+        const self = context.data(WorkerSession);
+        const contract_id: state.ContractId = context.routine.endpoint;
+        const img = self.registry.images.get(contract_id) orelse return error.InvalidConfiguration;
+        const in_slice = if (message.length > 0)
+            (context.block(message) orelse return error.InvalidConfiguration)
+        else
+            &.{};
+
+        var bridge = FastBridge{
+            .session = self,
+            .rt_ctx = context,
+            .in_payload = in_slice,
+        };
+        const ops = abi.rutine.Operations{
+            .send = FastBridge.send,
+            .lifecycle = FastBridge.lifecycle,
+            .is_running = FastBridge.isRunning,
+            .register_block = FastBridge.registerBlock,
+            .block = FastBridge.block,
+            .state = FastBridge.stateFn,
+        };
+        var call = abi.rutine.Call{
+            .endpoint = contract_id,
+            .token = &bridge,
+            .operations = &ops,
+            .message = .{
+                .source = self.sender_ep,
+                .target = contract_id,
+                .kind = message.kind,
+                .request_id = message.request_id,
+                .block_id = message.block_id,
+                .offset = 0,
+                .length = @intCast(in_slice.len),
+            },
+        };
+        const ret = img.entry(@ptrCast(&call), @sizeOf(abi.rutine.Call));
+        self.result.handled = (ret == 1);
+    }
+
+    fn handleWorkerCollector(context: rt.Context, message: rt.Message) rt.Error!void {
+        const self = context.data(WorkerSession);
+        const blk = context.block(message) orelse return error.InvalidConfiguration;
+        const slot_idx: usize = @intCast(message.aux);
+        const logical_target = if (slot_idx < max_emits_per_call) self.reply_targets[slot_idx] else message.target;
+        self.output_hasher.update(&rt.security.be(logical_target));
+        self.output_hasher.update(&rt.security.be(message.kind));
+        self.output_hasher.update(&rt.security.be(@as(u32, @intCast(blk.len))));
+        self.output_hasher.update(blk);
+        if (self.result.emitted_count == 0) {
+            const copy_len = @min(blk.len, self.result.first_payload.len);
+            @memcpy(self.result.first_payload[0..copy_len], blk[0..copy_len]);
+            self.result.first_len = @intCast(copy_len);
+            self.result.first_target = logical_target;
+            self.result.first_kind = message.kind;
+        }
+        self.result.emitted_count +|= 1;
+        context.unregisterBlock(message.block_id) catch {};
     }
 };

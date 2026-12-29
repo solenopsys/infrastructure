@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "description": "Declarative Detonation Ptah Tier-1 WorkloadSpecs for deploying Evolution validator pipeline onto any Detonation cluster.",
+  "workloads": [
+    {
+      "set_id": 60,
+      "name": "evo.auth_verifier",
+      "required_roles": 4,
+      "topology": "per_node",
+      "target": 0,
+      "min_ram_mib": 128,
+      "rebalance_load_permille": 850
+    },
+    {
+      "set_id": 61,
+      "name": "evo.dag_consensus",
+      "required_roles": 4,
+      "topology": "count",
+      "target": 4,
+      "min_ram_mib": 256,
+      "rebalance_load_permille": 850
+    },
+    {
+      "set_id": 62,
+      "name": "evo.state_executor",
+      "required_roles": 4,
+      "topology": "per_core",
+      "target": 0,
+      "min_ram_mib": 256,
+      "rebalance_load_permille": 850
+    },
+    {
+      "set_id": 63,
+      "name": "evo.cold_archiver",
+      "required_roles": 2,
+      "topology": "per_node",
+      "target": 0,
+      "min_ram_mib": 128,
+      "rebalance_load_permille": 850
+    }
+  ]
+}

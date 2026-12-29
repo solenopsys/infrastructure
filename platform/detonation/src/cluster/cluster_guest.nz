@@ -710,7 +710,6 @@ pub fn clusterRequest(_: u64, method: []const u8, body: []const u8, now: u64, wr
                 error.InsufficientQuorum => return "insufficient_quorum",
                 error.CannotRemoveLastMember => return "cannot_remove_last",
                 error.UnknownMember => return "unknown_member",
-                else => return "invalid_arguments",
             };
         }
         try std.json.Stringify.value(.{
@@ -1052,7 +1051,6 @@ pub fn ptahRequest(id: u64, method: []const u8, body: []const u8, now: u64, writ
                 }
                 const removed = staged.removeDynamic(target_set_id) catch |err| switch (err) {
                     error.ImmutableSystemWorkload => return "immutable_workload",
-                    else => return "invalid_arguments",
                 };
                 if (!removed) return "not_found";
             } else {
