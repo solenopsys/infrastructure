@@ -237,16 +237,15 @@ fn outPrint(comptime fmt: []const u8, args: anytype) void {
     _ = std.os.linux.write(1, s.ptr, s.len);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
-    var threaded_io = std.Io.Threaded.init(gpa, .{});
-    defer threaded_io.deinit();
-    const io = threaded_io.io();
-
-    const out_dir: []const u8 = if (std.os.argv.len > 1) std.mem.span(std.os.argv[1]) else "/tmp/converged-ui-preview";
+    const io = init.io;
+    var arg_it = init.minimal.args.iterate();
+    _ = arg_it.next();
+    const out_dir: []const u8 = arg_it.next() orelse "/tmp/converged-ui-preview";
     std.Io.Dir.cwd().createDirPath(io, out_dir) catch {};
 
     outPrint("Converged Host-Native UI Preview (no VM) -> {s}\n", .{out_dir});
