@@ -1,0 +1,392 @@
+//! Multi-node integration test for Detonation's generic RutineSet orchestrator.
+//!
+//! Exercises the full control loop across 4 heterogeneous nodes, each running its
+//! own live Revolution `rt.Runtime`:
+//!   1. Tier-0 immutable bootstrap (`sys.config_store` on `control_plane`, system agents everywhere)
+//!   2. Tier-1 dynamic JSON workload config (`per_core`, `per_node`, `count(1)`, `on_demand(3)`)
+//!   3. `scheduler.reconcile` -> per-node `MultiAgent.reconcile` starting/stopping real `RutineSet`s
+//!   4. `ClusterRouter` delivering IPC messages across nodes (`by_shard`, `local_first`, `least_loaded`)
+//!   5. Node crash (`stale`) -> automatic failover + live runtime migration + clean node rejoin
+const std = @import("std");
+const rt = @import("rutineset");
+const control = @import("control");
+const monitor = control.monitor;
+const workload = control.workload;
+const scheduler = control.scheduler;
+const host_router = control.host_router;
+
+const set_node_owner: rt.SetId = 19; // Local Revolution Owner lifecycle endpoint on every node
+const set_ptah_ctrl: rt.SetId = workload.SystemSet.ptah;
+const set_config_store: rt.SetId = workload.SystemSet.config_store;
+const set_data_shard: rt.SetId = 50;
+const set_edge_gw: rt.SetId = 51;
+const set_singleton: rt.SetId = 52;
+const set_burst: rt.SetId = 53;
+
+const cmd_ping: u16 = 0x610;
+const cmd_pong: u16 = 0x611;
+
+const NodeState = struct {
+    node_id: u8 = 0,
+    handled_by_set: [64]u32 = @splat(0),
+    pongs: u32 = 0,
+};
+
+fn handleManaged(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (message.kind == rt.started) return;
+    if (message.kind != cmd_ping) return;
+    const st = context.data(NodeState);
+    if (context.routine.endpoint < st.handled_by_set.len) {
+        st.handled_by_set[context.routine.endpoint] += 1;
+    }
+    if (message.source != 0) {
+        try context.send(.{
+            .target = message.source,
+            .kind = cmd_pong,
+            .request_id = message.request_id,
+            .aux = st.node_id,
+        });
+    }
+}
+
+fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (message.kind == cmd_pong) {
+        context.data(NodeState).pongs += 1;
+    }
+}
+
+fn makeSet(id: rt.SetId, autostart: bool, manages: bool, handler: anytype) rt.RutineSet {
+    return .{
+        .id = id,
+        .autostart = autostart,
+        .routines = &.{.{
+            .endpoint = id,
+            .handle = handler,
+            .manages_sets = manages,
+        }},
+    };
+}
+
+const node_catalog = [_]rt.RutineSet{
+    makeSet(set_node_owner, true, true, handlePtah),
+    makeSet(workload.SystemSet.bootstrap, true, false, handleManaged),
+    makeSet(workload.SystemSet.monitor, true, false, handleManaged),
+    makeSet(set_ptah_ctrl, false, false, handleManaged),
+    makeSet(workload.SystemSet.host_router, true, false, handleManaged),
+    makeSet(workload.SystemSet.mosaic, true, false, handleManaged),
+    makeSet(set_config_store, false, false, handleManaged),
+    makeSet(set_data_shard, false, false, handleManaged),
+    makeSet(set_edge_gw, false, false, handleManaged),
+    makeSet(set_singleton, false, false, handleManaged),
+    makeSet(set_burst, false, false, handleManaged),
+};
+
+const SimulatedNode = struct {
+    id: u8,
+    vcpus: u8,
+    roles: u32,
+    ram_mib: u64,
+    alive: bool = true,
+    runtime: rt.Runtime = .{},
+    state: NodeState = .{},
+    sampler: monitor.Sampler = .{},
+
+    fn init(self: *SimulatedNode, id: u8, vcpus: u8, roles: u32, ram_mib: u64) !void {
+        self.* = .{ .id = id, .vcpus = vcpus, .roles = roles, .ram_mib = ram_mib, .state = .{ .node_id = id } };
+        try self.runtime.init(&node_catalog, .trusted, &self.state);
+    }
+
+    fn ownerContext(self: *SimulatedNode) rt.Context {
+        const routine = self.runtime.findRoutine(set_node_owner).?;
+        return .{ .runtime = &self.runtime, .routine = routine };
+    }
+
+    fn heartbeat(self: *SimulatedNode, table: *monitor.Table(4), now: u64) void {
+        if (!self.alive) return;
+        const rep = self.sampler.sample(&self.runtime, now, 1_000_000_000, .{
+            .vcpus = self.vcpus,
+            .kv_heap_bytes = self.ram_mib * 1024 * 1024,
+            .kv_heap_used_bytes = 32 * 1024 * 1024,
+            .state_volume_bytes = 128 * 1024 * 1024,
+            .applied_operation = 1,
+            .roles = self.roles,
+        }) orelse return;
+        table.record(self.id, rep, now);
+    }
+
+    fn applyPlan(self: *SimulatedNode, plan: *const scheduler.ClusterPlan, specs: []const workload.WorkloadSpec) !usize {
+        if (!self.alive) return 0;
+        var buf: [workload.max_total_workloads]scheduler.Assignment = undefined;
+        const assignments = plan.assignmentsForNode(self.id, specs, &buf);
+        const changed = try scheduler.MultiAgent.reconcile(self.ownerContext(), assignments);
+        try self.runtime.tick();
+        return changed;
+    }
+
+    fn isSetRunning(self: *SimulatedNode, set_id: rt.SetId) bool {
+        return self.ownerContext().isRunning(set_id);
+    }
+};
+
+test "Detonation multi-node integration: two-tier bootstrap, per_core/per_node/count/on_demand, live IPC routing and failover" {
+    const gpa = std.testing.allocator;
+    const nodes = try gpa.alloc(SimulatedNode, 4);
+    defer gpa.free(nodes);
+
+    // 4 heterogeneous nodes in one Detonation cluster:
+    //   0: control_plane + compute (4 vCPU)
+    //   1: storage (4 vCPU)
+    //   2: storage + compute (8 vCPU)
+    //   3: edge (2 vCPU)
+    try nodes[0].init(0, 4, monitor.Role.control_plane | monitor.Role.compute, 512);
+    try nodes[1].init(1, 4, monitor.Role.storage, 1024);
+    try nodes[2].init(2, 8, monitor.Role.storage | monitor.Role.compute, 1024);
+    try nodes[3].init(3, 2, monitor.Role.edge, 256);
+
+    var table: monitor.Table(4) = .{};
+    var now: u64 = 10 * monitor.period_ns;
+    for (nodes) |*n| n.heartbeat(&table, now);
+
+    // Phase 1: Boot with ONLY Tier-0 immutable bootstrap manifest (before any Tier-1 config is loaded).
+    var reg = workload.Registry.init();
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    var specs = reg.merged(&specs_buf);
+    var plan = scheduler.reconcile(4, specs, &table, now, null, &.{});
+    for (nodes) |*n| _ = try n.applyPlan(&plan, specs);
+
+    // Tier-0 Ptah orchestrator AND config_store run ONLY on control_plane node 0, NEVER on worker nodes!
+    try std.testing.expect(nodes[0].isSetRunning(set_ptah_ctrl));
+    try std.testing.expect(nodes[0].isSetRunning(set_config_store));
+    for (1..4) |worker_i| {
+        try std.testing.expect(!nodes[worker_i].isSetRunning(set_ptah_ctrl));
+        try std.testing.expect(!nodes[worker_i].isSetRunning(set_config_store));
+    }
+
+    // Phase 2: Load Tier-1 declarative JSON workloads into Registry (as published via config_store).
+    const tier1_json =
+        \\{"version":1,"workloads":[
+        \\  {"set_id":50,"name":"storage.shard","required_roles":2,"topology":"per_core","min_ram_mib":64},
+        \\  {"set_id":51,"name":"edge.listener","required_roles":8,"topology":"per_node","min_ram_mib":16},
+        \\  {"set_id":52,"name":"cluster.singleton","required_roles":4,"topology":"count","target":1,"min_ram_mib":32},
+        \\  {"set_id":53,"name":"burst.worker","required_roles":4,"topology":"on_demand","target":3,"min_ram_mib":16}
+        \\]}
+    ;
+    try reg.loadDynamicJson(gpa, tier1_json);
+    specs = reg.merged(&specs_buf);
+
+    now += monitor.period_ns;
+    for (nodes) |*n| n.heartbeat(&table, now);
+    plan = scheduler.reconcile(4, specs, &table, now, &plan, &.{});
+    for (nodes) |*n| _ = try n.applyPlan(&plan, specs);
+
+    // Verify exact live rt.Runtime states across all 4 heterogeneous nodes!
+    try std.testing.expect(!nodes[0].isSetRunning(set_data_shard));
+    try std.testing.expect(nodes[1].isSetRunning(set_data_shard)); // 4 cores
+    try std.testing.expect(nodes[2].isSetRunning(set_data_shard)); // 8 cores
+    try std.testing.expect(!nodes[3].isSetRunning(set_data_shard));
+    try std.testing.expectEqual(@as(usize, 12), plan.countForSet(set_data_shard));
+
+    try std.testing.expect(nodes[3].isSetRunning(set_edge_gw));
+    try std.testing.expect(!nodes[0].isSetRunning(set_edge_gw));
+
+    // Singleton (52) chose node 2 (8 vCPU compute); on_demand burst (53) is scaled to 0!
+    try std.testing.expect(nodes[2].isSetRunning(set_singleton));
+    try std.testing.expect(!nodes[0].isSetRunning(set_singleton));
+    for (nodes) |*n| try std.testing.expect(!n.isSetRunning(set_burst));
+
+    // Phase 3: Route live IPC requests across nodes via ClusterRouter (`by_shard` & `least_loaded`).
+    const router = host_router.ClusterRouter.build(4, &plan, &table, now);
+    for (0..12) |key| {
+        const tgt = router.resolve(set_data_shard, .by_shard, 0, key).?;
+        try nodes[tgt.node_id].ownerContext().send(.{
+            .target = tgt.set_id,
+            .kind = cmd_ping,
+            .request_id = @intCast(key + 1),
+        });
+    }
+    for (nodes) |*n| {
+        for (0..12) |_| try n.runtime.tick();
+    }
+    // Node 1 owns 4 shards -> 4 handled; Node 2 owns 8 shards -> 8 handled!
+    try std.testing.expectEqual(@as(u32, 4), nodes[1].state.handled_by_set[set_data_shard]);
+    try std.testing.expectEqual(@as(u32, 8), nodes[2].state.handled_by_set[set_data_shard]);
+    try std.testing.expectEqual(@as(u32, 4), nodes[1].state.pongs);
+    try std.testing.expectEqual(@as(u32, 8), nodes[2].state.pongs);
+
+    // Phase 4: Demand burst activates `on_demand` worker (53) on live runtimes, then scales back to 0!
+    plan = scheduler.reconcile(4, specs, &table, now, &plan, &.{.{ .set_id = set_burst, .desired_active = 2, .preferred_node = 0 }});
+    for (nodes) |*n| _ = try n.applyPlan(&plan, specs);
+    try std.testing.expect(nodes[0].isSetRunning(set_burst));
+    try std.testing.expect(nodes[2].isSetRunning(set_burst));
+
+    plan = scheduler.reconcile(4, specs, &table, now, &plan, &.{});
+    for (nodes) |*n| _ = try n.applyPlan(&plan, specs);
+    for (nodes) |*n| try std.testing.expect(!n.isSetRunning(set_burst));
+
+    // Phase 5: Node 2 crashes (stops heartbeating -> becomes `stale`).
+    nodes[2].alive = false;
+    now += monitor.stale_ns;
+    for (nodes) |*n| n.heartbeat(&table, now);
+
+    plan = scheduler.reconcile(4, specs, &table, now, &plan, &.{});
+    for (nodes) |*n| _ = try n.applyPlan(&plan, specs);
+
+    // Singleton (52) automatically migrated to surviving compute node 0 and is RUNNING in node 0's rt.Runtime!
+    try std.testing.expect(nodes[0].isSetRunning(set_singleton));
+    const router_failover = host_router.ClusterRouter.build(4, &plan, &table, now);
+    try std.testing.expectEqual(@as(u8, 0), router_failover.resolve(set_singleton, .least_loaded, 3, 1).?.node_id);
+    // All remaining 4 data shards route strictly to surviving storage node 1!
+    try std.testing.expectEqual(@as(usize, 4), router_failover.liveCount(set_data_shard));
+    for (0..8) |key| {
+        try std.testing.expectEqual(@as(u8, 1), router_failover.resolve(set_data_shard, .by_shard, 3, key).?.node_id);
+    }
+
+    // Phase 6: Node 2 recovers and rejoins -> storage shards automatically expand back to 12 cores!
+    nodes[2].alive = true;
+    now += monitor.period_ns;
+    for (nodes) |*n| n.heartbeat(&table, now);
+    plan = scheduler.reconcile(4, specs, &table, now, &plan, &.{});
+    for (nodes) |*n| _ = try n.applyPlan(&plan, specs);
+    try std.testing.expectEqual(@as(usize, 12), plan.countForSet(set_data_shard));
+    // Stickiness keeps singleton running on node 0 (no needless migration!) and stops stale copy on node 2!
+    try std.testing.expect(nodes[0].isSetRunning(set_singleton));
+    try std.testing.expect(!nodes[2].isSetRunning(set_singleton));
+}
+
+test "Ptah (control_plane) dispatches signed RVS1 wire frames to bare Revolution worker nodes with epoch fencing" {
+    const t = std.testing;
+    const ns = rt.node_state;
+    const hs = rt.hash_set;
+
+    // 1. Build a real content-addressed RST1 RutineSet package (manifest + code block).
+    var code_page: hs.Page = @splat(0);
+    code_page[0..4].* = "SHRD".*;
+    const code_hash = hs.digest(&code_page);
+
+    var manifest_page: hs.Page = @splat(0);
+    manifest_page[0..4].* = "RST1".*;
+    manifest_page[4] = 1;
+    manifest_page[8..40].* = code_hash;
+    const manifest_hash = hs.digest(&manifest_page);
+
+    const WorkerBuddy = struct {
+        pages: [4]hs.Page = @splat(@splat(0)),
+        hashes: [4]hs.Hash = @splat(@splat(0)),
+        count: usize = 0,
+        fn get(ctx: *anyopaque, h: hs.Hash, out: *hs.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..self.count) |i| if (std.mem.eql(u8, &self.hashes[i], &h)) {
+                out.* = self.pages[i];
+                return;
+            };
+            return error.NotFound;
+        }
+        fn put(ctx: *anyopaque, h: hs.Hash, data: *const hs.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..self.count) |i| if (std.mem.eql(u8, &self.hashes[i], &h)) return;
+            self.pages[self.count] = data.*;
+            self.hashes[self.count] = h;
+            self.count += 1;
+        }
+    };
+
+    const WorkerApp = struct {
+        last_status: u32 = 999,
+        fn handleWt(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+            if (msg.kind == @backingInt(ns.IpcKind.wire_reply)) {
+                ctx.data(@This()).last_status = msg.status;
+            }
+        }
+        fn handleShard(_: rt.Context, _: rt.Message) rt.Error!void {}
+        fn resolve(code: *const hs.Page, ep: rt.Endpoint) !rt.Routine {
+            if (!std.mem.eql(u8, code[0..4], "SHRD")) return error.UnknownCode;
+            return .{ .endpoint = ep, .handle = handleShard };
+        }
+    };
+
+    const ptah_key = rt.security.PrivateKey.generate(t.io);
+
+    // 2. Stand up a BARE Revolution worker node (node 1, storage role — NO VSR, NO Ptah, NO Detonation!).
+    var w_buddy = WorkerBuddy{};
+    var w_domains = try rt.domains.Tree.init(.{ .cpus = 0b1111, .first_page = 1, .pages = 256, .rights = rt.domains.Grant.all });
+    var w_app = WorkerApp{};
+    var w_exec = ns.Executor{
+        .authority = ptah_key.public_key.toBytes(),
+        .store = .{ .context = &w_buddy, .get = WorkerBuddy.get, .put = WorkerBuddy.put },
+        .resolver = WorkerApp.resolve,
+        .domains = &w_domains,
+    };
+    var w_rt: rt.Runtime = .{};
+    const ep_wt: rt.Endpoint = 10;
+    const ep_state: rt.Endpoint = 12;
+    try w_rt.init(&.{
+        .{ .id = ep_wt, .autostart = true, .routines = &.{.{ .endpoint = ep_wt, .handle = WorkerApp.handleWt, .user_data = &w_app }} },
+        .{ .id = ep_state, .autostart = true, .routines = &.{.{ .endpoint = ep_state, .handle = ns.Executor.handleIpc, .manages_sets = true, .user_data = &w_exec }} },
+    }, .trusted, &w_app);
+
+    const wt_ctx = rt.Context{ .runtime = &w_rt, .routine = w_rt.findRoutine(ep_wt).? };
+    const deliver = struct {
+        fn send(ctx: rt.Context, r: *rt.Runtime, frame: []u8, req_id: u32) !void {
+            _ = ctx.unregisterBlock(7100) catch {};
+            try ctx.registerBlock(7100, frame);
+            try ctx.send(.{
+                .target = ep_state,
+                .kind = @backingInt(ns.IpcKind.wire_command),
+                .request_id = req_id,
+                .block_id = 7100,
+                .length = @intCast(frame.len),
+            });
+            for (0..4) |_| try r.tick();
+        }
+    }.send;
+
+    // 3. On control_plane (node 0), Ptah computes ClusterPlan for a storage shard (set 50).
+    var reg = workload.Registry.init();
+    try reg.upsertDynamic((try workload.WorkloadSpec.init(50, "data.shard", monitor.Role.storage, .per_core, 0, false)).withCodeHash(manifest_hash));
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    const specs = reg.merged(&specs_buf);
+
+    var mon: monitor.Table(2) = .{};
+    const now: u64 = 10 * monitor.period_ns;
+    var rep0 = std.mem.zeroes(monitor.Report);
+    rep0.interval_ns = monitor.period_ns;
+    rep0.vcpus = 2;
+    rep0.roles = monitor.Role.control_plane;
+    var rep1 = rep0;
+    rep1.vcpus = 4;
+    rep1.roles = monitor.Role.storage;
+    mon.record(0, rep0, now);
+    mon.record(1, rep1, now);
+
+    const plan = scheduler.reconcile(2, specs, &mon, now, null, &.{});
+    try t.expectEqual(@as(usize, 1), plan.countOnNode(workload.SystemSet.ptah, 0));
+    try t.expectEqual(@as(usize, 0), plan.countOnNode(workload.SystemSet.ptah, 1));
+
+    // 4. Ptah delivers Buddy blocks + signed RVS1 apply_state(epoch=10) to bare Revolution worker 1!
+    var wire_buf: [ns.header_size + 32 + 4096]u8 = undefined;
+    const put_m = try ns.encodePutBlock(&wire_buf, 10, manifest_hash, &manifest_page, ptah_key);
+    try deliver(wt_ctx, &w_rt, wire_buf[0..put_m.len], 1);
+    try t.expectEqual(@backingInt(ns.StatusCode.ok), w_app.last_status);
+
+    const put_c = try ns.encodePutBlock(&wire_buf, 10, code_hash, &code_page, ptah_key);
+    try deliver(wt_ctx, &w_rt, wire_buf[0..put_c.len], 2);
+    try t.expectEqual(@backingInt(ns.StatusCode.ok), w_app.last_status);
+
+    const apply_frame = try plan.encodeNodeStateFrame(1, 10, specs, ptah_key, &wire_buf);
+    try deliver(wt_ctx, &w_rt, wire_buf[0..apply_frame.len], 3);
+    try t.expectEqual(@backingInt(ns.StatusCode.ok), w_app.last_status);
+    try t.expect(w_rt.isRunning(50));
+
+    // 5. Old partitioned Ptah leader with stale epoch=9 is fenced out by bare Revolution!
+    const empty_plan = scheduler.ClusterPlan{};
+    const stale_frame = try empty_plan.encodeNodeStateFrame(1, 9, specs, ptah_key, &wire_buf);
+    try deliver(wt_ctx, &w_rt, wire_buf[0..stale_frame.len], 4);
+    try t.expectEqual(@backingInt(ns.StatusCode.stale_epoch), w_app.last_status);
+    try t.expect(w_rt.isRunning(50));
+
+    // 6. Newer epoch=11 removes set 50 -> bare Revolution stops it cleanly!
+    const stop_frame = try empty_plan.encodeNodeStateFrame(1, 11, specs, ptah_key, &wire_buf);
+    try deliver(wt_ctx, &w_rt, wire_buf[0..stop_frame.len], 5);
+    try t.expectEqual(@backingInt(ns.StatusCode.ok), w_app.last_status);
+    try t.expect(!w_rt.isRunning(50));
+}

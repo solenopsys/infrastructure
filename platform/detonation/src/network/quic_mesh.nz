@@ -704,6 +704,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .mosaic = gatewayMosaic,
             .configuration = gatewayConfig,
             .ptah = gatewayPtah,
+            .node_state = gatewayNodeState,
             .script = gatewayScripts,
             .h3 = .{ .engine = &http_engine },
         };
@@ -1071,6 +1072,87 @@ fn ingressRequest(id: u64, owner: http_app.OwnerTag, request: http_app.Request) 
 fn gatewayPtah(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
     return cluster.jobRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
+}
+
+const NodeQuotaEntry = struct {
+    set_id: rt.SetId = 0,
+    quota: rt.node_state.Quota = .{},
+};
+var node_quotas: [16]NodeQuotaEntry = @splat(.{});
+
+fn getNodeQuota(set_id: rt.SetId) rt.node_state.Quota {
+    for (node_quotas) |q| if (q.set_id == set_id) return q.quota;
+    return .{};
+}
+
+fn setNodeQuota(set_id: rt.SetId, quota: rt.node_state.Quota) bool {
+    for (&node_quotas) |*q| if (q.set_id == set_id) {
+        q.quota = quota;
+        return true;
+    };
+    for (&node_quotas) |*q| if (q.set_id == 0) {
+        q.* = .{ .set_id = set_id, .quota = quota };
+        return true;
+    };
+    return false;
+}
+
+fn gatewayNodeState(_: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (std.mem.eql(u8, method, "status")) {
+        var rows: [16]rt.Runtime.SetStats = undefined;
+        const sets_view = runtime.snapshot(&rows);
+        try writer.writeAll("{\"ok\":true,\"sets\":[");
+        for (sets_view, 0..) |row, i| {
+            if (i > 0) try writer.writeByte(',');
+            const q = getNodeQuota(row.id);
+            try std.json.Stringify.value(.{
+                .id = row.id,
+                .routines = row.routine_count,
+                .running = row.running,
+                .handled = row.handled,
+                .handler_ticks = row.handler_ticks,
+                .quota = .{
+                    .cpu_mask = q.cpu_mask,
+                    .ram_pages = q.ram_pages,
+                    .cpu_weight = q.cpu_weight,
+                },
+            }, .{}, writer);
+        }
+        try writer.writeAll("]}");
+        return "";
+    }
+    if (std.mem.eql(u8, method, "set_quota")) {
+        const Args = struct { set_id: u16, cpu_mask: u64 = 1, ram_pages: u32 = 16, cpu_weight: u8 = 1 };
+        const parsed = std.json.parseFromSlice(Args, arena.allocator(), body, .{ .ignore_unknown_fields = true }) catch return "invalid_arguments";
+        defer parsed.deinit();
+        const a = parsed.value;
+        const q = rt.node_state.Quota{ .cpu_mask = a.cpu_mask, .ram_pages = a.ram_pages, .cpu_weight = a.cpu_weight };
+        if (a.set_id == 0 or !q.valid()) return "invalid_arguments";
+        if (!setNodeQuota(a.set_id, q)) return "capacity_exceeded";
+        try std.json.Stringify.value(.{ .ok = true, .set_id = a.set_id, .quota = q }, .{}, writer);
+        return "";
+    }
+    if (std.mem.eql(u8, method, "start") or std.mem.eql(u8, method, "stop")) {
+        const parsed = std.json.parseFromSlice([1]u16, arena.allocator(), body, .{}) catch return "invalid_arguments";
+        defer parsed.deinit();
+        const set_id = parsed.value[0];
+        if (set_id == 0) return "invalid_arguments";
+        if (std.mem.eql(u8, method, "start")) {
+            runtime.start(set_id) catch |err| switch (err) {
+                error.UnknownSet => return "unknown_set",
+                else => return "failed",
+            };
+        } else {
+            if (set_id == udp_endpoint or set_id == gates_endpoint) return "protected_set";
+            runtime.stop(set_id) catch |err| switch (err) {
+                error.UnknownSet => return "unknown_set",
+                else => return "failed",
+            };
+        }
+        try std.json.Stringify.value(.{ .ok = true, .set_id = set_id, .running = runtime.isRunning(set_id) }, .{}, writer);
+        return "";
+    }
+    return "unknown_method";
 }
 
 fn gatewayConfig(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {

@@ -1,10 +1,12 @@
 pub const buddy_crypto = @import("buddy_crypto.nz");
 pub const security = @import("security.nz");
+pub const node_state = @import("node_state.nz");
 test {
     _ = security;
     _ = security.pq;
     _ = buddy_crypto;
     _ = hash_set;
+    _ = node_state;
 }
 pub const hash_set = @import("hash_set.nz");
 pub const domains = @import("domains.nz");

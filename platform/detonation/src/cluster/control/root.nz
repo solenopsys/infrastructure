@@ -1,0 +1,17 @@
+//! Pure Detonation cluster control-plane module:
+//!   - `monitor`: node capability/role & load telemetry
+//!   - `workload`: two-tier declarative WorkloadSpec (Tier-0 immutable bootstrap + Tier-1 dynamic)
+//!   - `ptah` (`scheduler`): cluster orchestrator running strictly on `control_plane` quorum nodes
+//!   - `host_router`: payload-agnostic cluster service & shard router
+pub const monitor = @import("monitor.nz");
+pub const workload = @import("workload.nz");
+pub const ptah = @import("scheduler.nz");
+pub const scheduler = ptah;
+pub const host_router = @import("host_router.nz");
+
+test {
+    _ = monitor;
+    _ = workload;
+    _ = ptah;
+    _ = host_router;
+}

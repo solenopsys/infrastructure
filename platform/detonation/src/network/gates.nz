@@ -41,6 +41,7 @@ pub const Gateway = struct {
     mosaic: Request,
     configuration: Request,
     ptah: Request,
+    node_state: ?Request = null,
     script: *const fn (u64, []const u8, []const u8, []const u8, *std.Io.Writer) anyerror!?[]const u8,
     h3: ?h3_gateway.Server = null,
     control_port: u16 = 0,
@@ -242,6 +243,8 @@ pub const Gateway = struct {
         else
             env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))
             "unauthorized"
+        else if (std.mem.eql(u8, env.to.service, "node") and self.node_state != null)
+            (try self.node_state.?(call_id, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "ptah"))
             (try self.ptah(call_id, env.method, request.message.payload, &writer)) orelse return false
         else if (std.mem.eql(u8, env.to.service, "mosaic"))

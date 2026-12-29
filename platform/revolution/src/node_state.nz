@@ -1,0 +1,804 @@
+//! Minimal Bare Revolution Node Control API & IPC Handler (`RVS1`).
+//!
+//! Revolution is strictly a simple, cluster-agnostic executor (zero VSR/Detonation logic).
+//! Its external API consists of just 5 core primitives + status inspection:
+//!   1. `put_block(hash, page)`            — verify SHA-256 & store 4 KiB Buddy block locally
+//!   2. `delete_block(hash)`               — delete a Buddy block from local storage
+//!   3. `start_by_hash(set, hash, quota)`  — install & start a RutineSet from local blocks
+//!                                           (returns `missing_block` if any block is absent)
+//!   4. `stop_set(set_id)`                 — stop a RutineSet and release Owner domain resources
+//!   5. `set_quota(set_id, quota)`         — update CPU mask, RAM page limit, and weight
+//!   6. `query_status()`                   — inspect epoch, running sets, quotas, and restarts
+//!
+//! Also supports batch `apply_state(epoch, entries[])` built directly over `start_by_hash`/`stop_set`
+//! so a higher-level orchestrator (such as Detonation Ptah) can push full node state in one frame.
+const std = @import("std");
+const rt = @import("rutineset.nz");
+const sec = @import("security.nz");
+const hs = @import("hash_set.nz");
+const Store = @import("revolution-abi").storage.BlockStore;
+
+pub const wire_magic = "RVS1";
+pub const status_magic = "RVST";
+pub const max_desired_sets: usize = 16;
+pub const header_size: usize = 80; // 4 magic + 1 op + 1 count + 2 rsv + 8 epoch + 64 sig
+pub const quota_wire_size: usize = 13; // 8 cpu_mask + 4 ram_pages + 1 cpu_weight
+pub const entry_wire_size: usize = 37 + quota_wire_size; // 50 bytes
+pub const status_entry_size: usize = 7 + quota_wire_size; // 20 bytes
+
+pub const Opcode = enum(u8) {
+    apply_state = 1,
+    put_block = 2,
+    query_status = 3,
+    delete_block = 4,
+    start_by_hash = 5,
+    stop_set = 6,
+    set_quota = 7,
+};
+
+pub const StatusCode = enum(u32) {
+    ok = 0,
+    invalid_frame = 1,
+    access_denied = 2,
+    stale_epoch = 3,
+    corrupt_block = 4,
+    storage_error = 5,
+    capacity_exceeded = 6,
+    missing_block = 7,
+    unknown_set = 8,
+    unsupported = 9,
+};
+
+pub const SlotState = enum(u8) {
+    stopped = 0,
+    running = 1,
+    failed = 2,
+};
+
+pub const IpcKind = enum(u16) {
+    wire_command = 0x7400,
+    wire_reply = 0x7401,
+    watchdog_tick = 0x7403,
+};
+
+/// Resource quota enforced by the local Revolution Owner for a RutineSet.
+pub const Quota = struct {
+    cpu_mask: u64 = 1,
+    ram_pages: u32 = 16,
+    cpu_weight: u8 = 1,
+
+    pub fn valid(self: Quota) bool {
+        return self.cpu_mask != 0 and self.ram_pages > 0 and self.cpu_weight > 0;
+    }
+
+    pub fn writeTo(self: Quota, dst: *[quota_wire_size]u8) void {
+        std.mem.writeInt(u64, dst[0..8], self.cpu_mask, .big);
+        std.mem.writeInt(u32, dst[8..12], self.ram_pages, .big);
+        dst[12] = self.cpu_weight;
+    }
+
+    pub fn readFrom(src: *const [quota_wire_size]u8) Quota {
+        return .{
+            .cpu_mask = std.mem.readInt(u64, src[0..8], .big),
+            .ram_pages = std.mem.readInt(u32, src[8..12], .big),
+            .cpu_weight = src[12],
+        };
+    }
+};
+
+pub const DesiredEntry = struct {
+    set_id: rt.SetId,
+    base_endpoint: rt.Endpoint,
+    desired_running: bool,
+    manifest_hash: hs.Hash = @splat(0),
+    quota: Quota = .{},
+};
+
+pub const StatusEntry = struct {
+    set_id: rt.SetId = 0,
+    state: SlotState = .stopped,
+    restarts: u32 = 0,
+    quota: Quota = .{},
+};
+
+pub const NodeStatus = struct {
+    epoch: u64 = 0,
+    entries: [max_desired_sets]StatusEntry = undefined,
+    len: usize = 0,
+
+    pub fn items(self: *const NodeStatus) []const StatusEntry {
+        return self.entries[0..self.len];
+    }
+};
+
+fn frameDigest(frame: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("Revolution/NodeState/v2");
+    h.update(frame[0..16]);
+    if (frame.len > header_size) h.update(frame[header_size..]);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn signHeader(buf: []u8, keypair: sec.PrivateKey) !void {
+    const digest = frameDigest(buf);
+    buf[16..80].* = (try keypair.sign(&digest, null)).toBytes();
+}
+
+fn verifyFrame(pk: sec.PublicKey, frame: []const u8) bool {
+    if (frame.len < header_size) return false;
+    const digest = frameDigest(frame);
+    return sec.verify(pk, &digest, frame[16..80].*);
+}
+
+fn writeHeader(out: []u8, op: Opcode, count: u8, epoch: u64) void {
+    @memcpy(out[0..4], wire_magic);
+    out[4] = @backingInt(op);
+    out[5] = count;
+    out[6] = 0;
+    out[7] = 0;
+    std.mem.writeInt(u64, out[8..16], epoch, .big);
+}
+
+fn writeEntry(dst: *[entry_wire_size]u8, e: DesiredEntry) void {
+    std.mem.writeInt(u16, dst[0..2], e.set_id, .big);
+    std.mem.writeInt(u16, dst[2..4], e.base_endpoint, .big);
+    dst[4] = @intFromBool(e.desired_running);
+    dst[5..37].* = e.manifest_hash;
+    e.quota.writeTo(dst[37..50]);
+}
+
+fn readEntry(src: *const [entry_wire_size]u8) DesiredEntry {
+    return .{
+        .set_id = std.mem.readInt(u16, src[0..2], .big),
+        .base_endpoint = std.mem.readInt(u16, src[2..4], .big),
+        .desired_running = src[4] != 0,
+        .manifest_hash = src[5..37].*,
+        .quota = Quota.readFrom(src[37..50]),
+    };
+}
+
+/// 1. Encode signed `put_block` command delivering a 4 KiB Buddy block.
+pub fn encodePutBlock(out: []u8, epoch: u64, block_hash: hs.Hash, page: *const hs.Page, authority: sec.PrivateKey) ![]const u8 {
+    const total = header_size + 32 + 4096;
+    if (out.len < total) return error.NoSpaceLeft;
+    writeHeader(out, .put_block, 1, epoch);
+    out[header_size..][0..32].* = block_hash;
+    out[header_size + 32 ..][0..4096].* = page.*;
+    try signHeader(out[0..total], authority);
+    return out[0..total];
+}
+
+/// 2. Encode signed `delete_block` command removing a Buddy block by SHA-256.
+pub fn encodeDeleteBlock(out: []u8, epoch: u64, block_hash: hs.Hash, authority: sec.PrivateKey) ![]const u8 {
+    const total = header_size + 32;
+    if (out.len < total) return error.NoSpaceLeft;
+    writeHeader(out, .delete_block, 1, epoch);
+    out[header_size..][0..32].* = block_hash;
+    try signHeader(out[0..total], authority);
+    return out[0..total];
+}
+
+/// 3. Encode signed `start_by_hash` command (blocks must already exist locally in Buddy).
+pub fn encodeStartByHash(out: []u8, epoch: u64, entry: DesiredEntry, authority: sec.PrivateKey) ![]const u8 {
+    const total = header_size + entry_wire_size;
+    if (out.len < total) return error.NoSpaceLeft;
+    var e = entry;
+    e.desired_running = true;
+    writeHeader(out, .start_by_hash, 1, epoch);
+    writeEntry(out[header_size..][0..entry_wire_size], e);
+    try signHeader(out[0..total], authority);
+    return out[0..total];
+}
+
+/// 4. Encode signed `stop_set` command.
+pub fn encodeStopSet(out: []u8, epoch: u64, set_id: rt.SetId, authority: sec.PrivateKey) ![]const u8 {
+    const total = header_size + 2;
+    if (out.len < total) return error.NoSpaceLeft;
+    writeHeader(out, .stop_set, 1, epoch);
+    std.mem.writeInt(u16, out[header_size..][0..2], set_id, .big);
+    try signHeader(out[0..total], authority);
+    return out[0..total];
+}
+
+/// 5. Encode signed `set_quota` command updating CPU mask, RAM pages, and weight.
+pub fn encodeSetQuota(out: []u8, epoch: u64, set_id: rt.SetId, quota: Quota, authority: sec.PrivateKey) ![]const u8 {
+    const total = header_size + 2 + quota_wire_size;
+    if (out.len < total) return error.NoSpaceLeft;
+    writeHeader(out, .set_quota, 1, epoch);
+    std.mem.writeInt(u16, out[header_size..][0..2], set_id, .big);
+    quota.writeTo(out[header_size + 2 ..][0..quota_wire_size]);
+    try signHeader(out[0..total], authority);
+    return out[0..total];
+}
+
+/// 6. Encode signed `query_status` command.
+pub fn encodeQueryStatus(out: []u8, epoch: u64, authority: sec.PrivateKey) ![]const u8 {
+    if (out.len < header_size) return error.NoSpaceLeft;
+    writeHeader(out, .query_status, 0, epoch);
+    try signHeader(out[0..header_size], authority);
+    return out[0..header_size];
+}
+
+/// Batch `apply_state` frame built over the same `DesiredEntry` + `Quota` records.
+pub fn encodeApplyState(out: []u8, epoch: u64, entries: []const DesiredEntry, authority: sec.PrivateKey) ![]const u8 {
+    if (entries.len > max_desired_sets) return error.InvalidConfiguration;
+    const total = header_size + entries.len * entry_wire_size;
+    if (out.len < total) return error.NoSpaceLeft;
+    writeHeader(out, .apply_state, @intCast(entries.len), epoch);
+    for (entries, 0..) |e, i| {
+        const off = header_size + i * entry_wire_size;
+        writeEntry(out[off..][0..entry_wire_size], e);
+    }
+    try signHeader(out[0..total], authority);
+    return out[0..total];
+}
+
+pub fn encodeStatus(out: []u8, status: *const NodeStatus) ![]const u8 {
+    const total = 16 + status.len * status_entry_size;
+    if (out.len < total) return error.NoSpaceLeft;
+    @memcpy(out[0..4], status_magic);
+    out[4] = @intCast(status.len);
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    std.mem.writeInt(u64, out[8..16], status.epoch, .big);
+    for (status.items(), 0..) |e, i| {
+        const off = 16 + i * status_entry_size;
+        std.mem.writeInt(u16, out[off..][0..2], e.set_id, .big);
+        out[off + 2] = @backingInt(e.state);
+        std.mem.writeInt(u32, out[off + 3 ..][0..4], e.restarts, .big);
+        e.quota.writeTo(out[off + 7 ..][0..quota_wire_size]);
+    }
+    return out[0..total];
+}
+
+pub fn decodeStatus(bytes: []const u8) !NodeStatus {
+    if (bytes.len < 16 or !std.mem.eql(u8, bytes[0..4], status_magic)) return error.InvalidFrame;
+    const count = bytes[4];
+    if (count > max_desired_sets or bytes.len != 16 + @as(usize, count) * status_entry_size) return error.InvalidFrame;
+    var st: NodeStatus = .{
+        .epoch = std.mem.readInt(u64, bytes[8..16], .big),
+        .len = count,
+    };
+    for (0..count) |i| {
+        const off = 16 + i * status_entry_size;
+        st.entries[i] = .{
+            .set_id = std.mem.readInt(u16, bytes[off..][0..2], .big),
+            .state = std.enums.fromInt(SlotState, bytes[off + 2]) orelse return error.InvalidFrame,
+            .restarts = std.mem.readInt(u32, bytes[off + 3 ..][0..4], .big),
+            .quota = Quota.readFrom(bytes[off + 7 ..][0..quota_wire_size]),
+        };
+    }
+    return st;
+}
+
+const ManagedSlot = struct {
+    active: bool = false,
+    set_id: rt.SetId = 0,
+    base_endpoint: rt.Endpoint = 0,
+    manifest_hash: hs.Hash = @splat(0),
+    quota: Quota = .{},
+    domain_id: ?rt.domains.Id = null,
+    desired_running: bool = false,
+    installed: bool = false,
+    state: SlotState = .stopped,
+    restarts: u32 = 0,
+};
+
+/// Minimal node-local Revolution executor: blocks + RutineSets + quotas.
+/// Zero cluster logic, zero network block fetching.
+pub const Executor = struct {
+    authority: sec.PublicKey,
+    store: Store,
+    /// Optional local Buddy block-delete hook (for `delete_block` / GC).
+    delete_block_fn: ?*const fn (*anyopaque, hs.Hash) anyerror!bool = null,
+    resolver: hs.DynamicInstaller.NativeResolver,
+    domains: *rt.domains.Tree,
+    parent_domain: rt.domains.Id = rt.domains.root,
+    next_page_base: u64 = 1,
+    max_restarts: u32 = 5,
+
+    current_epoch: u64 = 0,
+    slots: [max_desired_sets]ManagedSlot = @splat(.{}),
+    reply_buf: [16 + max_desired_sets * status_entry_size]u8 = @splat(0),
+    reply_len: usize = 0,
+    tx_block_seq: u32 = 1,
+
+    pub fn handleWireFrame(self: *Executor, context: rt.Context, frame: []const u8) StatusCode {
+        if (frame.len < header_size or !std.mem.eql(u8, frame[0..4], wire_magic)) return .invalid_frame;
+        if (!verifyFrame(self.authority, frame)) return .access_denied;
+
+        const op = std.enums.fromInt(Opcode, frame[4]) orelse return .invalid_frame;
+        const epoch = std.mem.readInt(u64, frame[8..16], .big);
+
+        if (op != .query_status and epoch < self.current_epoch) return .stale_epoch;
+
+        switch (op) {
+            .query_status => {
+                if (frame.len != header_size) return .invalid_frame;
+                const st = self.snapshotStatus(context);
+                const encoded = encodeStatus(&self.reply_buf, &st) catch return .invalid_frame;
+                self.reply_len = encoded.len;
+                return .ok;
+            },
+            .put_block => {
+                if (frame.len != header_size + 32 + 4096) return .invalid_frame;
+                const expected_hash: hs.Hash = frame[header_size..][0..32].*;
+                const page_ptr: *const hs.Page = @ptrCast(frame[header_size + 32 ..][0..4096].ptr);
+                if (!std.mem.eql(u8, &expected_hash, &hs.digest(page_ptr))) return .corrupt_block;
+                self.store.put(self.store.context, expected_hash, page_ptr) catch return .storage_error;
+                self.current_epoch = epoch;
+                return .ok;
+            },
+            .delete_block => {
+                if (frame.len != header_size + 32) return .invalid_frame;
+                const del_fn = self.delete_block_fn orelse return .unsupported;
+                const target_hash: hs.Hash = frame[header_size..][0..32].*;
+                const removed = del_fn(self.store.context, target_hash) catch return .storage_error;
+                self.current_epoch = epoch;
+                return if (removed) .ok else .missing_block;
+            },
+            .start_by_hash => {
+                if (frame.len != header_size + entry_wire_size) return .invalid_frame;
+                const entry = readEntry(frame[header_size..][0..entry_wire_size]);
+                if (entry.set_id == 0 or !entry.quota.valid()) return .invalid_frame;
+                const code = self.startEntry(context, entry);
+                if (code == .ok) self.current_epoch = epoch;
+                return code;
+            },
+            .stop_set => {
+                if (frame.len != header_size + 2) return .invalid_frame;
+                const set_id = std.mem.readInt(u16, frame[header_size..][0..2], .big);
+                if (set_id == 0) return .invalid_frame;
+                const code = self.stopSet(context, set_id);
+                if (code == .ok) self.current_epoch = epoch;
+                return code;
+            },
+            .set_quota => {
+                if (frame.len != header_size + 2 + quota_wire_size) return .invalid_frame;
+                const set_id = std.mem.readInt(u16, frame[header_size..][0..2], .big);
+                const quota = Quota.readFrom(frame[header_size + 2 ..][0..quota_wire_size]);
+                if (set_id == 0 or !quota.valid()) return .invalid_frame;
+                const slot = self.findSlot(set_id) orelse return .unknown_set;
+                slot.quota = quota;
+                self.current_epoch = epoch;
+                return .ok;
+            },
+            .apply_state => {
+                const count = frame[5];
+                if (count > max_desired_sets or frame.len != header_size + @as(usize, count) * entry_wire_size) {
+                    return .invalid_frame;
+                }
+                for (0..count) |i| {
+                    const off = header_size + i * entry_wire_size;
+                    const e = readEntry(frame[off..][0..entry_wire_size]);
+                    if (e.set_id == 0 or !e.quota.valid()) return .invalid_frame;
+                    if (e.desired_running) {
+                        const code = self.startEntry(context, e);
+                        if (code != .ok) return code;
+                    } else {
+                        _ = self.stopSet(context, e.set_id);
+                    }
+                }
+                self.current_epoch = epoch;
+                return .ok;
+            },
+        }
+    }
+
+    /// Local Revolution watchdog: restarts any desired-running RutineSet that stopped unexpectedly.
+    pub fn watchdogTick(self: *Executor, context: rt.Context) void {
+        for (&self.slots) |*slot| {
+            if (!slot.active or !slot.desired_running or !slot.installed) continue;
+            if (!context.isRunning(slot.set_id)) {
+                if (slot.restarts >= self.max_restarts) {
+                    slot.state = .failed;
+                    continue;
+                }
+                slot.restarts += 1;
+                context.start(slot.set_id) catch {
+                    slot.state = .failed;
+                    continue;
+                };
+                slot.state = .running;
+            }
+        }
+    }
+
+    pub fn snapshotStatus(self: *const Executor, context: rt.Context) NodeStatus {
+        var out: NodeStatus = .{ .epoch = self.current_epoch };
+        for (self.slots) |slot| {
+            if (!slot.active) continue;
+            var st = slot.state;
+            if (slot.installed and slot.desired_running and context.isRunning(slot.set_id)) {
+                st = .running;
+            }
+            out.entries[out.len] = .{
+                .set_id = slot.set_id,
+                .state = st,
+                .restarts = slot.restarts,
+                .quota = slot.quota,
+            };
+            out.len += 1;
+        }
+        return out;
+    }
+
+    fn findSlot(self: *Executor, set_id: rt.SetId) ?*ManagedSlot {
+        for (&self.slots) |*slot| {
+            if (slot.active and slot.set_id == set_id) return slot;
+        }
+        return null;
+    }
+
+    fn ensureSlot(self: *Executor, set_id: rt.SetId) ?*ManagedSlot {
+        if (self.findSlot(set_id)) |s| return s;
+        for (&self.slots) |*slot| {
+            if (!slot.active) {
+                slot.* = .{ .active = true, .set_id = set_id };
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    fn startEntry(self: *Executor, context: rt.Context, entry: DesiredEntry) StatusCode {
+        const slot = self.ensureSlot(entry.set_id) orelse return .capacity_exceeded;
+        slot.base_endpoint = if (entry.base_endpoint != 0) entry.base_endpoint else entry.set_id;
+        slot.manifest_hash = entry.manifest_hash;
+        slot.quota = entry.quota;
+        slot.desired_running = true;
+
+        const already_known = slot.installed or context.isRunning(slot.set_id) or hasSet(context.runtime, slot.set_id);
+        if (!already_known) {
+            if (!self.allBlocksPresent(slot.manifest_hash)) return .missing_block;
+            const grant: rt.domains.Grant = .{
+                .cpus = slot.quota.cpu_mask,
+                .first_page = self.next_page_base,
+                .pages = slot.quota.ram_pages,
+            };
+            const dom_id = hs.DynamicInstaller.installByHash(
+                context.runtime,
+                self.domains,
+                self.parent_domain,
+                grant,
+                self.store,
+                slot.set_id,
+                slot.manifest_hash,
+                slot.base_endpoint,
+                true,
+                self.resolver,
+            ) catch |err| switch (err) {
+                error.NotFound => return .missing_block,
+                error.CorruptBlock => return .corrupt_block,
+                else => return .storage_error,
+            };
+            self.next_page_base += slot.quota.ram_pages;
+            slot.domain_id = dom_id;
+            slot.installed = true;
+            slot.state = .running;
+            return .ok;
+        }
+
+        slot.installed = true;
+        if (!context.isRunning(slot.set_id)) {
+            context.start(slot.set_id) catch {
+                slot.state = .failed;
+                return .storage_error;
+            };
+        }
+        slot.state = .running;
+        return .ok;
+    }
+
+    fn stopSet(self: *Executor, context: rt.Context, set_id: rt.SetId) StatusCode {
+        const slot = self.findSlot(set_id) orelse {
+            if (!hasSet(context.runtime, set_id)) return .unknown_set;
+            context.stop(set_id) catch return .storage_error;
+            return .ok;
+        };
+        slot.desired_running = false;
+        slot.restarts = 0;
+        if (context.isRunning(set_id)) {
+            context.stop(set_id) catch return .storage_error;
+        }
+        slot.state = .stopped;
+        return .ok;
+    }
+
+    fn allBlocksPresent(self: *const Executor, manifest_hash: hs.Hash) bool {
+        var root_page: hs.Page = undefined;
+        hs.read(self.store, manifest_hash, &root_page) catch return false;
+        const manifest: *const hs.Manifest = @ptrCast(&root_page);
+        if (!std.mem.eql(u8, &manifest.magic, "RST1") or manifest.count == 0 or manifest.count > 8) return false;
+        var code_page: hs.Page = undefined;
+        for (manifest.members[0..manifest.count]) |m| {
+            hs.read(self.store, m.code, &code_page) catch return false;
+        }
+        return true;
+    }
+
+    fn hasSet(runtime: *const rt.Runtime, set_id: rt.SetId) bool {
+        for (runtime.sets[0..runtime.set_count]) |s| {
+            if (s.id == set_id) return true;
+        }
+        return false;
+    }
+
+    /// Standard Revolution IPC handler (`WT -> IPC -> NodeStateHandler -> Owner`).
+    pub fn handleIpc(context: rt.Context, message: rt.Message) rt.Error!void {
+        const self = context.data(Executor);
+        switch (message.kind) {
+            @backingInt(IpcKind.wire_command) => {
+                const frame = context.block(message) orelse {
+                    try sendWireReply(context, message, .invalid_frame, null);
+                    return;
+                };
+                self.reply_len = 0;
+                const code = self.handleWireFrame(context, frame);
+                if (message.block_id != 0) _ = context.unregisterBlock(message.block_id) catch {};
+                if (code == .ok and self.reply_len > 0) {
+                    const bid = 9500 +% self.tx_block_seq;
+                    self.tx_block_seq +%= 1;
+                    context.registerBlock(bid, self.reply_buf[0..self.reply_len]) catch {};
+                    try sendWireReply(context, message, code, .{ .block_id = bid, .length = @intCast(self.reply_len) });
+                } else {
+                    try sendWireReply(context, message, code, null);
+                }
+            },
+            @backingInt(IpcKind.watchdog_tick) => {
+                self.watchdogTick(context);
+            },
+            else => {},
+        }
+    }
+
+    fn sendWireReply(
+        context: rt.Context,
+        req: rt.Message,
+        status: StatusCode,
+        payload: ?struct { block_id: u32, length: u32 },
+    ) rt.Error!void {
+        if (req.source == 0) return;
+        try context.send(.{
+            .target = req.source,
+            .kind = @backingInt(IpcKind.wire_reply),
+            .request_id = req.request_id,
+            .status = @backingInt(status),
+            .block_id = if (payload) |p| p.block_id else 0,
+            .length = if (payload) |p| p.length else 0,
+        });
+    }
+};
+
+// ============================================================================
+// Unit & Isolated Bare-Revolution Integration Tests (ZERO Detonation imports!)
+// ============================================================================
+
+test "RVS1 wire codec enforces Ed25519 signature, quotas, and status round-trip" {
+    const t = std.testing;
+    const auth = sec.PrivateKey.generate(t.io);
+    const other = sec.PrivateKey.generate(t.io);
+
+    var buf: [512]u8 = undefined;
+    const q = Quota{ .cpu_mask = 0b0011, .ram_pages = 32, .cpu_weight = 4 };
+    const frame = try encodeStartByHash(&buf, 7, .{
+        .set_id = 50,
+        .base_endpoint = 50,
+        .desired_running = true,
+        .manifest_hash = @splat(0xaa),
+        .quota = q,
+    }, auth);
+
+    try t.expect(verifyFrame(auth.public_key.toBytes(), frame));
+    try t.expect(!verifyFrame(other.public_key.toBytes(), frame));
+    buf[header_size + 1] ^= 0x01;
+    try t.expect(!verifyFrame(auth.public_key.toBytes(), frame));
+
+    var st = NodeStatus{ .epoch = 7, .len = 1 };
+    st.entries[0] = .{ .set_id = 50, .state = .running, .restarts = 2, .quota = q };
+    var sbuf: [256]u8 = undefined;
+    const enc = try encodeStatus(&sbuf, &st);
+    const dec = try decodeStatus(enc);
+    try t.expectEqual(@as(u64, 7), dec.epoch);
+    try t.expectEqual(SlotState.running, dec.items()[0].state);
+    try t.expectEqual(@as(u32, 2), dec.items()[0].restarts);
+    try t.expectEqual(q, dec.items()[0].quota);
+}
+
+test "Isolated bare Revolution API: put_block, delete_block, start_by_hash with quota, set_quota, crash restart, stop, fencing" {
+    const t = std.testing;
+
+    const LocalBuddy = struct {
+        pages: [8]hs.Page = @splat(@splat(0)),
+        hashes: [8]hs.Hash = @splat(@splat(0)),
+        present: [8]bool = @splat(false),
+
+        fn get(ctx: *anyopaque, h: hs.Hash, out: *hs.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..self.pages.len) |i| {
+                if (self.present[i] and std.mem.eql(u8, &self.hashes[i], &h)) {
+                    out.* = self.pages[i];
+                    return;
+                }
+            }
+            return error.NotFound;
+        }
+        fn put(ctx: *anyopaque, h: hs.Hash, data: *const hs.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..self.pages.len) |i| if (self.present[i] and std.mem.eql(u8, &self.hashes[i], &h)) return;
+            for (0..self.pages.len) |i| {
+                if (!self.present[i]) {
+                    self.pages[i] = data.*;
+                    self.hashes[i] = h;
+                    self.present[i] = true;
+                    return;
+                }
+            }
+            return error.OutOfMemory;
+        }
+        fn del(ctx: *anyopaque, h: hs.Hash) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..self.pages.len) |i| {
+                if (self.present[i] and std.mem.eql(u8, &self.hashes[i], &h)) {
+                    self.present[i] = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    var code_page: hs.Page = @splat(0);
+    code_page[0..4].* = "APP1".*;
+    const code_hash = hs.digest(&code_page);
+
+    var manifest_page: hs.Page = @splat(0);
+    manifest_page[0..4].* = "RST1".*;
+    manifest_page[4] = 1;
+    manifest_page[8..40].* = code_hash;
+    const manifest_hash = hs.digest(&manifest_page);
+
+    const ep_wt: rt.Endpoint = 10;
+    const ep_state_ctrl: rt.Endpoint = 12;
+    const ep_workload: rt.Endpoint = 50;
+
+    const Harness = struct {
+        last_reply_status: u32 = 999,
+        last_status: ?NodeStatus = null,
+        workload_hits: u32 = 0,
+
+        fn handleWt(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+            const self = ctx.data(@This());
+            if (msg.kind == @backingInt(IpcKind.wire_reply)) {
+                self.last_reply_status = msg.status;
+                if (msg.block_id != 0 and msg.length > 0) {
+                    if (ctx.block(msg)) |bytes| self.last_status = decodeStatus(bytes) catch null;
+                    _ = ctx.unregisterBlock(msg.block_id) catch {};
+                }
+            } else if (msg.kind == 0x8002) {
+                self.workload_hits += msg.aux;
+            }
+        }
+        fn handleApp(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+            if (msg.kind == 0x8001) {
+                try ctx.send(.{ .target = msg.source, .kind = 0x8002, .request_id = msg.request_id, .aux = msg.aux * 2 });
+            }
+        }
+        fn resolve(code: *const hs.Page, ep: rt.Endpoint) !rt.Routine {
+            if (!std.mem.eql(u8, code[0..4], "APP1")) return error.UnknownCode;
+            return .{ .endpoint = ep, .handle = handleApp };
+        }
+    };
+
+    const authority = sec.PrivateKey.generate(t.io);
+    const attacker = sec.PrivateKey.generate(t.io);
+
+    var buddy = LocalBuddy{};
+    var domain_tree = try rt.domains.Tree.init(.{ .cpus = 0b1111, .first_page = 1, .pages = 256, .rights = rt.domains.Grant.all });
+    var harness = Harness{};
+    var executor = Executor{
+        .authority = authority.public_key.toBytes(),
+        .store = .{ .context = &buddy, .get = LocalBuddy.get, .put = LocalBuddy.put },
+        .delete_block_fn = LocalBuddy.del,
+        .resolver = Harness.resolve,
+        .domains = &domain_tree,
+    };
+
+    var runtime: rt.Runtime = .{};
+    try runtime.init(&.{
+        .{ .id = ep_wt, .autostart = true, .routines = &.{.{ .endpoint = ep_wt, .handle = Harness.handleWt, .user_data = &harness }} },
+        .{ .id = ep_state_ctrl, .autostart = true, .routines = &.{.{ .endpoint = ep_state_ctrl, .handle = Executor.handleIpc, .manages_sets = true, .user_data = &executor }} },
+    }, .trusted, &harness);
+
+    const wt_ctx = rt.Context{ .runtime = &runtime, .routine = runtime.findRoutine(ep_wt).? };
+    var wire_buf: [header_size + 32 + 4096]u8 = undefined;
+
+    const sendFrame = struct {
+        fn call(ctx: rt.Context, r: *rt.Runtime, frame_slice: []u8, req_id: u32) !void {
+            try ctx.registerBlock(7000 + req_id, frame_slice);
+            try ctx.send(.{
+                .target = ep_state_ctrl,
+                .kind = @backingInt(IpcKind.wire_command),
+                .request_id = req_id,
+                .block_id = 7000 + req_id,
+                .length = @intCast(frame_slice.len),
+            });
+            for (0..4) |_| try r.tick();
+        }
+    }.call;
+
+    const initial_quota = Quota{ .cpu_mask = 0b0001, .ram_pages = 16, .cpu_weight = 2 };
+
+    // 1. Unauthorized command -> access_denied.
+    const bad = try encodeStartByHash(&wire_buf, 1, .{ .set_id = ep_workload, .base_endpoint = ep_workload, .desired_running = true, .manifest_hash = manifest_hash, .quota = initial_quota }, attacker);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..bad.len], 1);
+    try t.expectEqual(@backingInt(StatusCode.access_denied), harness.last_reply_status);
+
+    // 2. start_by_hash BEFORE blocks are uploaded -> immediately returns missing_block!
+    const missing = try encodeStartByHash(&wire_buf, 1, .{ .set_id = ep_workload, .base_endpoint = ep_workload, .desired_running = true, .manifest_hash = manifest_hash, .quota = initial_quota }, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..missing.len], 2);
+    try t.expectEqual(@backingInt(StatusCode.missing_block), harness.last_reply_status);
+    try t.expect(!runtime.isRunning(ep_workload));
+
+    // 3. put_block(manifest) + put_block(code) -> then start_by_hash succeeds!
+    const p1 = try encodePutBlock(&wire_buf, 1, manifest_hash, &manifest_page, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..p1.len], 3);
+    try t.expectEqual(@backingInt(StatusCode.ok), harness.last_reply_status);
+
+    const p2 = try encodePutBlock(&wire_buf, 1, code_hash, &code_page, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..p2.len], 4);
+    try t.expectEqual(@backingInt(StatusCode.ok), harness.last_reply_status);
+
+    const s1 = try encodeStartByHash(&wire_buf, 2, .{ .set_id = ep_workload, .base_endpoint = ep_workload, .desired_running = true, .manifest_hash = manifest_hash, .quota = initial_quota }, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..s1.len], 5);
+    try t.expectEqual(@backingInt(StatusCode.ok), harness.last_reply_status);
+    try t.expect(runtime.isRunning(ep_workload));
+
+    // 4. Live IPC work to launched RutineSet 50.
+    try wt_ctx.send(.{ .target = ep_workload, .kind = 0x8001, .request_id = 55, .aux = 21 });
+    for (0..4) |_| try runtime.tick();
+    try t.expectEqual(@as(u32, 42), harness.workload_hits);
+
+    // 5. set_quota updates CPU mask, RAM pages, and weight dynamically!
+    const updated_quota = Quota{ .cpu_mask = 0b0011, .ram_pages = 32, .cpu_weight = 5 };
+    const sq = try encodeSetQuota(&wire_buf, 3, ep_workload, updated_quota, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..sq.len], 6);
+    try t.expectEqual(@backingInt(StatusCode.ok), harness.last_reply_status);
+
+    // 6. Crash -> local watchdog restarts it; query_status reflects updated quota & restarts=1.
+    try runtime.stop(ep_workload);
+    try wt_ctx.send(.{ .target = ep_state_ctrl, .kind = @backingInt(IpcKind.watchdog_tick) });
+    for (0..4) |_| try runtime.tick();
+    try t.expect(runtime.isRunning(ep_workload));
+
+    const qs = try encodeQueryStatus(&wire_buf, 3, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..qs.len], 7);
+    const st = harness.last_status.?;
+    try t.expectEqual(@as(u64, 3), st.epoch);
+    try t.expectEqual(SlotState.running, st.items()[0].state);
+    try t.expectEqual(@as(u32, 1), st.items()[0].restarts);
+    try t.expectEqual(updated_quota, st.items()[0].quota);
+
+    // 7. Stale epoch=2 (< 3) rejected with stale_epoch.
+    const stale = try encodeStopSet(&wire_buf, 2, ep_workload, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..stale.len], 8);
+    try t.expectEqual(@backingInt(StatusCode.stale_epoch), harness.last_reply_status);
+
+    // 8. stop_set at epoch=4 + delete_block removes Buddy block cleanly!
+    const stp = try encodeStopSet(&wire_buf, 4, ep_workload, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..stp.len], 9);
+    try t.expectEqual(@backingInt(StatusCode.ok), harness.last_reply_status);
+    try t.expect(!runtime.isRunning(ep_workload));
+
+    const del1 = try encodeDeleteBlock(&wire_buf, 5, code_hash, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..del1.len], 10);
+    try t.expectEqual(@backingInt(StatusCode.ok), harness.last_reply_status);
+
+    // Deleting already-deleted block returns missing_block!
+    const del2 = try encodeDeleteBlock(&wire_buf, 5, code_hash, authority);
+    try sendFrame(wt_ctx, &runtime, wire_buf[0..del2.len], 11);
+    try t.expectEqual(@backingInt(StatusCode.missing_block), harness.last_reply_status);
+}

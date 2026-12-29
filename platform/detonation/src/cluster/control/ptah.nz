@@ -7,9 +7,12 @@ const envelope = codec.envelope;
 const rt = @import("rutineset");
 
 const worker = @import("ptah_worker.nz");
+const scheduler = @import("control").scheduler;
 pub const set_id = worker.set_id;
 pub const service = "ptah";
 pub const max_managed_sets: usize = 16;
+pub const Assignment = scheduler.Assignment;
+pub const MultiAgent = scheduler.MultiAgent;
 
 pub const Method = enum {
     status,
@@ -65,31 +68,6 @@ pub fn decode(bytes: []const u8) !struct { kind: envelope.Kind, request: Request
 pub fn legacyAssignmentKey(index: u8) [5]u8 {
     return .{ 'p', 't', 'a', 'h', index };
 }
-
-pub const Assignment = struct {
-    set_id: rt.SetId,
-    desired_running: bool,
-};
-
-/// Multi-set Ptah reconciler managing arbitrary configured `RutineSet` assignments on a node.
-pub const MultiAgent = struct {
-    pub fn reconcile(context: rt.Context, assignments: []const Assignment) rt.Error!usize {
-        var changed: usize = 0;
-        for (assignments) |a| {
-            if (a.set_id == 0) return error.InvalidConfiguration;
-            const running = context.isRunning(a.set_id);
-            if (running != a.desired_running) {
-                if (a.desired_running) {
-                    try context.start(a.set_id);
-                } else {
-                    try context.stop(a.set_id);
-                }
-                changed += 1;
-            }
-        }
-        return changed;
-    }
-};
 
 pub const Agent = struct {
     ready: bool = false,

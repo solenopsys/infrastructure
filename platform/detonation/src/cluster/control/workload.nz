@@ -1,0 +1,366 @@
+//! Declarative two-tier RutineSet workload model for Detonation.
+//!
+//! Detonation is strictly workload-agnostic: every program (database shards,
+//! edge gateways, network agents, or user/platform services) is described by
+//! the exact same `WorkloadSpec` (`set_id`, `code_hash`, `required_roles`,
+//! `topology`, and resource bounds).
+//!
+//! To cleanly solve the control-plane bootstrap problem (our etcd analog —
+//! `vsr-core` + metadata `Behemoth` — must be running before mutable cluster
+//! configs can be read from it), workloads are split into two tiers managed by
+//! one unified reconciler:
+//!   - Tier 0 (`bootstrap_specs`): immutable built-in cluster genesis manifest
+//!     (bootstrap, monitor, ptah, host_router, mosaic, config_store). Cannot be
+//!     modified or deleted via dynamic config updates.
+//!   - Tier 1 (`dynamic`): mutable workloads persisted in `config_store`
+//!     (`/cluster/workloads`) and replicated via VSR quorum.
+const std = @import("std");
+const rt = @import("rutineset");
+const monitor = @import("monitor.nz");
+
+pub const Role = monitor.Role;
+pub const Hash = [32]u8;
+
+pub const max_name_len: usize = 32;
+pub const max_dynamic_workloads: usize = 32;
+pub const max_total_workloads: usize = bootstrap_specs.len + max_dynamic_workloads;
+
+/// Reserved immutable Tier-0 system RutineSet IDs.
+pub const SystemSet = struct {
+    pub const bootstrap: rt.SetId = 20;
+    pub const monitor: rt.SetId = 21;
+    pub const ptah: rt.SetId = 22;
+    pub const host_router: rt.SetId = 23;
+    pub const gates: rt.SetId = 24;
+    pub const mosaic: rt.SetId = 25;
+    /// Replicated cluster config/metadata store (vsr-core + metadata Behemoth, etcd analog).
+    pub const config_store: rt.SetId = 26;
+};
+
+/// Placement topology orthogonal to node type/role selection.
+pub const Topology = union(enum) {
+    /// One instance pinned to every CPU core (0..vcpus-1) on each matching node
+    /// (e.g. thread-per-core storage/query shards).
+    per_core,
+    /// One instance on every matching node (e.g. control agents, edge listeners).
+    per_node,
+    /// Fixed number of instances spread across matching fresh nodes (`count = 1` => singleton).
+    count: u16,
+    /// Elastic activation from 0 up to `max` instances driven by queue/request demand.
+    on_demand: u16,
+};
+
+pub const WorkloadSpec = struct {
+    set_id: rt.SetId,
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
+    code_hash: Hash = @splat(0),
+    /// Bitmask of `monitor.Role` flags required on candidate nodes (`0` = any node).
+    required_roles: u32 = Role.any,
+    topology: Topology = .per_node,
+    min_ram_mib: u32 = 0,
+    /// CPU load threshold (permille 0..1000) above which movable workloads may rebalance.
+    rebalance_load_permille: u32 = 850,
+    immutable: bool = false,
+
+    pub fn init(
+        set_id: rt.SetId,
+        name_str: []const u8,
+        required_roles: u32,
+        topology: Topology,
+        min_ram_mib: u32,
+        immutable: bool,
+    ) !WorkloadSpec {
+        if (set_id == 0 or name_str.len == 0 or name_str.len > max_name_len) return error.InvalidWorkloadSpec;
+        switch (topology) {
+            .count => |n| if (n == 0) return error.InvalidWorkloadSpec,
+            .on_demand => |m| if (m == 0) return error.InvalidWorkloadSpec,
+            .per_core, .per_node => {},
+        }
+        var spec = WorkloadSpec{
+            .set_id = set_id,
+            .required_roles = required_roles,
+            .topology = topology,
+            .min_ram_mib = min_ram_mib,
+            .immutable = immutable,
+        };
+        @memcpy(spec.name_buf[0..name_str.len], name_str);
+        spec.name_len = @intCast(name_str.len);
+        return spec;
+    }
+
+    pub fn name(self: *const WorkloadSpec) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    pub fn withCodeHash(self: WorkloadSpec, hash: Hash) WorkloadSpec {
+        var copy = self;
+        copy.code_hash = hash;
+        return copy;
+    }
+
+    pub fn matchesNode(self: *const WorkloadSpec, report: *const monitor.Report) bool {
+        if (report.vcpus == 0) return false;
+        const roles = report.effectiveRoles();
+        if ((roles & self.required_roles) != self.required_roles) return false;
+        const min_bytes = @as(u64, self.min_ram_mib) * 1024 * 1024;
+        if (min_bytes > 0 and report.freeHeapBytes() < min_bytes) return false;
+        return true;
+    }
+};
+
+fn comptimeSpec(
+    set_id: rt.SetId,
+    comptime name_str: []const u8,
+    required_roles: u32,
+    topology: Topology,
+) WorkloadSpec {
+    var spec = WorkloadSpec{
+        .set_id = set_id,
+        .required_roles = required_roles,
+        .topology = topology,
+        .immutable = true,
+    };
+    @memcpy(spec.name_buf[0..name_str.len], name_str);
+    spec.name_len = name_str.len;
+    return spec;
+}
+
+/// Tier-0 immutable cluster bootstrap manifest.
+/// Always active from node boot before Tier-1 mutable configs can be read from `config_store`.
+///
+/// Crucially, `sys.ptah` (the cluster orchestrator) and `sys.config_store` (VSR quorum / etcd analog)
+/// are restricted strictly to `Role.control_plane` nodes (typically 3..7 nodes), NOT every worker node,
+/// so VSR consensus stays fast even in 100+ node clusters. Worker nodes rely on Revolution (`Owner` /
+/// `Reactor`) to run assigned `RutineSet`s locally.
+pub const bootstrap_specs = [_]WorkloadSpec{
+    comptimeSpec(SystemSet.bootstrap, "sys.bootstrap", Role.any, .per_node),
+    comptimeSpec(SystemSet.monitor, "sys.monitor", Role.any, .per_node),
+    comptimeSpec(SystemSet.host_router, "sys.host_router", Role.any, .per_node),
+    comptimeSpec(SystemSet.mosaic, "sys.mosaic", Role.any, .per_node),
+    comptimeSpec(SystemSet.ptah, "sys.ptah", Role.control_plane, .per_node),
+    comptimeSpec(SystemSet.config_store, "sys.config_store", Role.control_plane, .per_node),
+};
+
+pub fn isProtectedSetId(set_id: rt.SetId) bool {
+    for (bootstrap_specs) |spec| {
+        if (spec.set_id == set_id) return true;
+    }
+    return false;
+}
+
+pub fn isProtectedName(name_str: []const u8) bool {
+    for (bootstrap_specs) |spec| {
+        if (std.mem.eql(u8, spec.name(), name_str)) return true;
+    }
+    return false;
+}
+
+/// Merged two-tier cluster workload registry (Tier-0 immutable + Tier-1 mutable).
+pub const Registry = struct {
+    dynamic: [max_dynamic_workloads]WorkloadSpec = undefined,
+    dynamic_len: usize = 0,
+
+    pub fn init() Registry {
+        return .{};
+    }
+
+    pub fn upsertDynamic(self: *Registry, raw_spec: WorkloadSpec) !void {
+        if (raw_spec.set_id == 0 or raw_spec.name_len == 0) return error.InvalidWorkloadSpec;
+        if (isProtectedSetId(raw_spec.set_id) or isProtectedName(raw_spec.name())) {
+            return error.ImmutableSystemWorkload;
+        }
+        switch (raw_spec.topology) {
+            .count => |n| if (n == 0) return error.InvalidWorkloadSpec,
+            .on_demand => |m| if (m == 0) return error.InvalidWorkloadSpec,
+            .per_core, .per_node => {},
+        }
+        var spec = raw_spec;
+        spec.immutable = false;
+
+        // Update existing entry by set_id (reject name collision with a different set_id).
+        for (self.dynamic[0..self.dynamic_len]) |*existing| {
+            if (existing.set_id != spec.set_id and std.mem.eql(u8, existing.name(), spec.name())) {
+                return error.DuplicateWorkloadName;
+            }
+        }
+        for (self.dynamic[0..self.dynamic_len]) |*existing| {
+            if (existing.set_id == spec.set_id) {
+                existing.* = spec;
+                return;
+            }
+        }
+        if (self.dynamic_len >= max_dynamic_workloads) return error.WorkloadRegistryFull;
+        self.dynamic[self.dynamic_len] = spec;
+        self.dynamic_len += 1;
+    }
+
+    pub fn removeDynamic(self: *Registry, set_id: rt.SetId) !bool {
+        if (isProtectedSetId(set_id)) return error.ImmutableSystemWorkload;
+        for (0..self.dynamic_len) |i| {
+            if (self.dynamic[i].set_id == set_id) {
+                self.dynamic[i] = self.dynamic[self.dynamic_len - 1];
+                self.dynamic_len -= 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Collect merged view (`Tier 0 ∪ Tier 1`) sorted deterministically by `set_id`.
+    pub fn merged(self: *const Registry, out: *[max_total_workloads]WorkloadSpec) []const WorkloadSpec {
+        var n: usize = 0;
+        for (bootstrap_specs) |s| {
+            out[n] = s;
+            n += 1;
+        }
+        for (self.dynamic[0..self.dynamic_len]) |s| {
+            out[n] = s;
+            n += 1;
+        }
+        std.mem.sort(WorkloadSpec, out[0..n], {}, struct {
+            fn less(_: void, a: WorkloadSpec, b: WorkloadSpec) bool {
+                return a.set_id < b.set_id;
+            }
+        }.less);
+        return out[0..n];
+    }
+
+    /// Serialize Tier-1 mutable workloads to canonical JSON for storage in `config_store` (`/cluster/workloads`).
+    pub fn encodeDynamicJson(self: *const Registry, writer: *std.Io.Writer) !void {
+        try writer.writeAll("{\"version\":1,\"workloads\":[");
+        for (self.dynamic[0..self.dynamic_len], 0..) |spec, i| {
+            if (i > 0) try writer.writeByte(',');
+            const hex = std.fmt.bytesToHex(spec.code_hash, .lower);
+            const topo_name: []const u8 = switch (spec.topology) {
+                .per_core => "per_core",
+                .per_node => "per_node",
+                .count => "count",
+                .on_demand => "on_demand",
+            };
+            const topo_val: u16 = switch (spec.topology) {
+                .per_core, .per_node => 0,
+                .count => |c| c,
+                .on_demand => |m| m,
+            };
+            try std.json.Stringify.value(.{
+                .set_id = spec.set_id,
+                .name = spec.name(),
+                .code_hash = hex[0..],
+                .required_roles = spec.required_roles,
+                .topology = topo_name,
+                .target = topo_val,
+                .min_ram_mib = spec.min_ram_mib,
+                .rebalance_load_permille = spec.rebalance_load_permille,
+            }, .{}, writer);
+        }
+        try writer.writeAll("]}");
+    }
+
+    /// Replace Tier-1 workloads atomically from JSON stored in `config_store`.
+    /// Rejects malformed JSON or any entry attempting to touch Tier-0 system sets.
+    pub fn loadDynamicJson(self: *Registry, allocator: std.mem.Allocator, json_bytes: []const u8) !void {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return error.InvalidWorkloadSpec;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidWorkloadSpec;
+        const arr_val = parsed.value.object.get("workloads") orelse return error.InvalidWorkloadSpec;
+        if (arr_val != .array) return error.InvalidWorkloadSpec;
+
+        var staging = Registry.init();
+        for (arr_val.array.items) |item| {
+            if (item != .object) return error.InvalidWorkloadSpec;
+            const obj = item.object;
+            const set_id_v = obj.get("set_id") orelse return error.InvalidWorkloadSpec;
+            const name_v = obj.get("name") orelse return error.InvalidWorkloadSpec;
+            const topo_v = obj.get("topology") orelse return error.InvalidWorkloadSpec;
+            if (set_id_v != .integer or set_id_v.integer <= 0 or set_id_v.integer > 65535) return error.InvalidWorkloadSpec;
+            if (name_v != .string or topo_v != .string) return error.InvalidWorkloadSpec;
+
+            const target_u16: u16 = if (obj.get("target")) |tv| blk: {
+                if (tv != .integer or tv.integer < 0 or tv.integer > 65535) return error.InvalidWorkloadSpec;
+                break :blk @intCast(tv.integer);
+            } else 0;
+
+            const topology: Topology = if (std.mem.eql(u8, topo_v.string, "per_core"))
+                .per_core
+            else if (std.mem.eql(u8, topo_v.string, "per_node"))
+                .per_node
+            else if (std.mem.eql(u8, topo_v.string, "count"))
+                .{ .count = target_u16 }
+            else if (std.mem.eql(u8, topo_v.string, "on_demand"))
+                .{ .on_demand = target_u16 }
+            else
+                return error.InvalidWorkloadSpec;
+
+            const roles_u32: u32 = if (obj.get("required_roles")) |rv| blk: {
+                if (rv != .integer or rv.integer < 0 or rv.integer > std.math.maxInt(u32)) return error.InvalidWorkloadSpec;
+                break :blk @intCast(rv.integer);
+            } else Role.any;
+
+            const min_ram: u32 = if (obj.get("min_ram_mib")) |mv| blk: {
+                if (mv != .integer or mv.integer < 0 or mv.integer > std.math.maxInt(u32)) return error.InvalidWorkloadSpec;
+                break :blk @intCast(mv.integer);
+            } else 0;
+
+            var spec = try WorkloadSpec.init(@intCast(set_id_v.integer), name_v.string, roles_u32, topology, min_ram, false);
+            if (obj.get("rebalance_load_permille")) |rl| {
+                if (rl != .integer or rl.integer < 0 or rl.integer > 1000) return error.InvalidWorkloadSpec;
+                spec.rebalance_load_permille = @intCast(rl.integer);
+            }
+            if (obj.get("code_hash")) |hv| {
+                if (hv != .string or hv.string.len != 64) return error.InvalidWorkloadSpec;
+                _ = std.fmt.hexToBytes(&spec.code_hash, hv.string) catch return error.InvalidWorkloadSpec;
+            }
+            try staging.upsertDynamic(spec);
+        }
+        self.* = staging;
+    }
+};
+
+test "Tier-0 bootstrap manifest is immutable and Tier-1 JSON round-trips cleanly" {
+    var reg = Registry.init();
+
+    // Attempt to overwrite or delete Tier-0 config_store (etcd analog) must be rejected.
+    const forged = try WorkloadSpec.init(SystemSet.config_store, "evil.override", Role.any, .per_node, 0, false);
+    try std.testing.expectError(error.ImmutableSystemWorkload, reg.upsertDynamic(forged));
+    try std.testing.expectError(error.ImmutableSystemWorkload, reg.removeDynamic(SystemSet.config_store));
+
+    // Attempt to hijack a Tier-0 name under a different set_id must also be rejected.
+    const hijacked_name = try WorkloadSpec.init(90, "sys.monitor", Role.any, .per_node, 0, false);
+    try std.testing.expectError(error.ImmutableSystemWorkload, reg.upsertDynamic(hijacked_name));
+
+    // Valid Tier-1 workloads: per_core storage shards, edge gateways, singleton coordinator, on_demand worker.
+    const hash_a: Hash = @splat(0xab);
+    try reg.upsertDynamic((try WorkloadSpec.init(50, "data.shard", Role.storage, .per_core, 64, false)).withCodeHash(hash_a));
+    try reg.upsertDynamic(try WorkloadSpec.init(51, "edge.gateway", Role.edge, .per_node, 16, false));
+    try reg.upsertDynamic(try WorkloadSpec.init(52, "coord.leader", Role.compute, .{ .count = 1 }, 32, false));
+    try reg.upsertDynamic(try WorkloadSpec.init(53, "worker.burst", Role.compute, .{ .on_demand = 4 }, 16, false));
+
+    // JSON round-trip (as stored in replicated_kv / config_store).
+    var buf: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try reg.encodeDynamicJson(&writer);
+
+    var reloaded = Registry.init();
+    try reloaded.loadDynamicJson(std.testing.allocator, writer.buffered());
+    try std.testing.expectEqual(@as(usize, 4), reloaded.dynamic_len);
+
+    var merged_buf: [max_total_workloads]WorkloadSpec = undefined;
+    const all = reloaded.merged(&merged_buf);
+    try std.testing.expectEqual(bootstrap_specs.len + 4, all.len);
+    // Verify code_hash survived JSON round-trip.
+    var found_shard = false;
+    for (all) |s| {
+        if (s.set_id == 50) {
+            try std.testing.expectEqualSlices(u8, &hash_a, &s.code_hash);
+            try std.testing.expectEqual(Topology.per_core, s.topology);
+            found_shard = true;
+        }
+    }
+    try std.testing.expect(found_shard);
+
+    // Malicious JSON attempting to inject Tier-0 set_id=26 must fail atomically without mutating `reloaded`.
+    const malicious = "{\"version\":1,\"workloads\":[{\"set_id\":26,\"name\":\"hijack\",\"topology\":\"per_node\"}]}";
+    try std.testing.expectError(error.ImmutableSystemWorkload, reloaded.loadDynamicJson(std.testing.allocator, malicious));
+    try std.testing.expectEqual(@as(usize, 4), reloaded.dynamic_len);
+}

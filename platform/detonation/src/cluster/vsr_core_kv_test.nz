@@ -299,3 +299,106 @@ test "Detonation KV replays committed journal entries when Behemoth lags on rest
     defer allocator.free(value);
     try std.testing.expectEqualStrings("b", value);
 }
+
+test "Two-tier Detonation workload config replicates across 3 VSR+Behemoth nodes, survives restart, and reconciles identically" {
+    const control = @import("control");
+    const monitor = control.monitor;
+    const workload = control.workload;
+    const scheduler = control.scheduler;
+
+    var network = Network{};
+    defer {
+        for (&network.guests) |*guest| {
+            guest.stop();
+            allocator.free(guest.bytes);
+        }
+        for (network.packets.items) |p| allocator.free(p.bytes);
+        network.packets.deinit(allocator);
+    }
+    for (&network.guests, 0..) |*guest, i| {
+        const bytes = try allocator.alloc(u8, protocol_size + kv_size);
+        @memset(bytes, 0);
+        guest.* = .{ .bytes = bytes, .index = @intCast(i), .count = 3, .network = &network };
+        try guest.start(true);
+    }
+    for (0..80) |_| try network.tick();
+    const leader_idx: usize = for (&network.guests, 0..) |*g, i| {
+        if (g.replica.node.role == .leader) break i;
+    } else return error.NoLeader;
+
+    // Build Tier-1 declarative workload manifest (per_core storage shards + count(1) coordinator).
+    var reg = workload.Registry.init();
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(50, "data.shard", monitor.Role.storage, .per_core, 64, false));
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(52, "cluster.coord", monitor.Role.compute, .{ .count = 1 }, 32, false));
+
+    var json_buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&json_buf);
+    try reg.encodeDynamicJson(&w);
+    const json_bytes = w.buffered();
+
+    // Persist Tier-1 JSON into the Tier-0 replicated config_store (VSR + Behemoth) under "workloads/v1".
+    const key = "workloads/v1";
+    const cmd = try allocator.alloc(u8, 3 + key.len + json_bytes.len);
+    defer allocator.free(cmd);
+    cmd[0] = @backingInt(kv.Command.put);
+    std.mem.writeInt(u16, cmd[1..3], @intCast(key.len), .little);
+    @memcpy(cmd[3..][0..key.len], key);
+    @memcpy(cmd[3 + key.len ..], json_bytes);
+
+    const op = try network.guests[leader_idx].replica.proposeRequest(401, cmd);
+    for (0..100) |_| try network.tick();
+
+    // Full cold restart of all 3 VSR+Behemoth nodes from disk!
+    for (&network.guests) |*guest| guest.stop();
+    for (&network.guests) |*guest| try guest.start(false);
+    for (0..100) |_| try network.tick();
+
+    // Build identical cluster telemetry across the 3 nodes (node 0: control+compute, node 1: storage 4c, node 2: storage+compute 8c).
+    var samples: monitor.Table(3) = .{};
+    const now: u64 = 10 * monitor.period_ns;
+    var r0 = std.mem.zeroes(monitor.Report);
+    r0.interval_ns = monitor.period_ns;
+    r0.kv_heap_bytes = 512 * 1024 * 1024;
+    r0.vcpus = 4;
+    r0.roles = monitor.Role.control_plane | monitor.Role.compute;
+    var r1 = r0;
+    r1.vcpus = 4;
+    r1.roles = monitor.Role.storage;
+    var r2 = r0;
+    r2.vcpus = 8;
+    r2.roles = monitor.Role.storage | monitor.Role.compute;
+    samples.record(0, r0, now);
+    samples.record(1, r1, now);
+    samples.record(2, r2, now);
+
+    // Every restarted replica reloads Tier-1 from durable Behemoth, enforces Tier-0 immutability,
+    // and computes the exact same deterministic ClusterPlan!
+    var plans: [3]scheduler.ClusterPlan = undefined;
+    for (&network.guests, 0..) |*guest, i| {
+        try std.testing.expectEqual(op, guest.state.operation());
+        const stored = (try guest.state.get(allocator, key)) orelse return error.MissingValue;
+        defer allocator.free(stored);
+
+        var loaded = workload.Registry.init();
+        try loaded.loadDynamicJson(allocator, stored);
+        // Verify Tier-0 config_store remains immutable on every replica!
+        try std.testing.expectError(
+            error.ImmutableSystemWorkload,
+            loaded.removeDynamic(workload.SystemSet.config_store),
+        );
+        var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+        const specs = loaded.merged(&specs_buf);
+        plans[i] = scheduler.reconcile(3, specs, &samples, now, null, &.{});
+        try std.testing.expectEqual(@as(usize, 12), plans[i].countForSet(50)); // 4 + 8 per_core shards
+        try std.testing.expectEqual(@as(usize, 1), plans[i].countForSet(52));  // 1 singleton coordinator
+        try std.testing.expectEqual(@as(usize, 1), plans[i].countOnNode(workload.SystemSet.config_store, 0));
+    }
+
+    // All 3 replicas produce bit-for-bit identical placement plans!
+    try std.testing.expectEqual(plans[0].len, plans[1].len);
+    try std.testing.expectEqual(plans[0].len, plans[2].len);
+    for (0..plans[0].len) |p_idx| {
+        try std.testing.expectEqual(plans[0].placements[p_idx], plans[1].placements[p_idx]);
+        try std.testing.expectEqual(plans[0].placements[p_idx], plans[2].placements[p_idx]);
+    }
+}

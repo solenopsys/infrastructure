@@ -1,0 +1,527 @@
+//! Ptah — deterministic cluster workload orchestrator & reconciler for Detonation.
+//!
+//! Architectural boundary:
+//!   - **Revolution** runs and isolates `RutineSet`s locally on each node (`Owner` / `Reactor`).
+//!   - **Ptah** runs ONLY on the small `control_plane` quorum (3..7 nodes), never on every worker
+//!     in a 100+ node cluster, computing the deterministic `ClusterPlan` from:
+//!       * declarative `WorkloadSpec`s (Tier-0 immutable bootstrap ∪ Tier-1 dynamic config),
+//!       * live `monitor.Table` telemetry (`fresh/stale`, `roles`, `vcpus`, `freeHeap`, `cpuLoad`),
+//!       * previous `ClusterPlan` (for stickiness / minimal churn),
+//!       * active demand signals (for `on_demand` elastic scale-from-zero workloads).
+//!
+//! Because `reconcile()` is completely deterministic and allocation-free, every `control_plane`
+//! replica produces bit-for-bit identical `(node_id, core_id, shard_id)` assignments to push to
+//! worker nodes' Revolution runtimes.
+const std = @import("std");
+const rt = @import("rutineset");
+const monitor = @import("monitor.nz");
+const workload = @import("workload.nz");
+
+pub const max_placements: usize = 512;
+
+pub const Assignment = struct {
+    set_id: rt.SetId,
+    desired_running: bool,
+};
+
+/// Thin node-side Revolution lifecycle adapter applying Ptah's assigned `RutineSet`
+/// states via the local `Owner` (`context.start` / `context.stop`).
+pub const MultiAgent = struct {
+    pub fn reconcile(context: rt.Context, assignments: []const Assignment) rt.Error!usize {
+        var changed: usize = 0;
+        for (assignments) |a| {
+            if (a.set_id == 0) return error.InvalidConfiguration;
+            const running = context.isRunning(a.set_id);
+            if (running != a.desired_running) {
+                if (a.desired_running) {
+                    try context.start(a.set_id);
+                } else {
+                    try context.stop(a.set_id);
+                }
+                changed += 1;
+            }
+        }
+        return changed;
+    }
+};
+
+/// Single scheduled RutineSet instance pinned to a node (and specific core for `per_core`).
+pub const Placement = struct {
+    set_id: rt.SetId,
+    node_id: u8,
+    /// CPU core / Reactor index (0..vcpus-1 for `per_core`, 0 for node-level topologies).
+    core_id: u8 = 0,
+    /// Contiguous deterministic shard/instance ordinal within `set_id` (0..count-1).
+    shard_id: u16 = 0,
+    code_hash: workload.Hash = @splat(0),
+};
+
+/// Demand signal driving `on_demand(max)` workloads (queue depth / active requests).
+pub const Demand = struct {
+    set_id: rt.SetId,
+    desired_active: u16 = 0,
+    /// Optional preferred node for data-local activation (e.g. node holding input block).
+    preferred_node: ?u8 = null,
+};
+
+pub const ClusterPlan = struct {
+    placements: [max_placements]Placement = undefined,
+    len: usize = 0,
+    /// True if any workload could not reach its full desired target due to insufficient healthy/matching nodes.
+    degraded: bool = false,
+
+    pub fn items(self: *const ClusterPlan) []const Placement {
+        return self.placements[0..self.len];
+    }
+
+    pub fn append(self: *ClusterPlan, p: Placement) bool {
+        if (self.len >= max_placements) {
+            self.degraded = true;
+            return false;
+        }
+        self.placements[self.len] = p;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn countForSet(self: *const ClusterPlan, set_id: rt.SetId) usize {
+        var n: usize = 0;
+        for (self.items()) |p| if (p.set_id == set_id) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn countOnNode(self: *const ClusterPlan, set_id: rt.SetId, node_id: u8) usize {
+        var n: usize = 0;
+        for (self.items()) |p| if (p.set_id == set_id and p.node_id == node_id) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn totalOnNode(self: *const ClusterPlan, node_id: u8) usize {
+        var n: usize = 0;
+        for (self.items()) |p| if (p.node_id == node_id) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn placementsForNode(self: *const ClusterPlan, node_id: u8, out: []Placement) []const Placement {
+        var n: usize = 0;
+        for (self.items()) |p| {
+            if (p.node_id == node_id and n < out.len) {
+                out[n] = p;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
+    /// Build the exact `Assignment` list for `node_id` covering all declared workloads
+    /// (assigned => `desired_running = true`, unassigned => `desired_running = false`).
+    pub fn assignmentsForNode(
+        self: *const ClusterPlan,
+        node_id: u8,
+        specs: []const workload.WorkloadSpec,
+        out: []Assignment,
+    ) []const Assignment {
+        var n: usize = 0;
+        for (specs) |spec| {
+            if (n >= out.len) break;
+            out[n] = .{
+                .set_id = spec.set_id,
+                .desired_running = self.countOnNode(spec.set_id, node_id) > 0,
+            };
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// Encode and sign a bare-Revolution `RVS1` `apply_state` wire frame for `node_id`.
+    /// Ptah (running on the control_plane quorum) pushes this signed frame over WT/QUIC
+    /// to the target worker node's `Revolution` `NodeStateHandler` — worker nodes never
+    /// participate in VSR consensus or cluster scheduling.
+    pub fn encodeNodeStateFrame(
+        self: *const ClusterPlan,
+        node_id: u8,
+        plan_epoch: u64,
+        specs: []const workload.WorkloadSpec,
+        authority: rt.security.PrivateKey,
+        out_buf: []u8,
+    ) ![]const u8 {
+        var entries: [rt.node_state.max_desired_sets]rt.node_state.DesiredEntry = undefined;
+        var count: usize = 0;
+        for (specs) |spec| {
+            if (workload.isProtectedSetId(spec.set_id)) continue;
+            if (count >= entries.len) break;
+            entries[count] = .{
+                .set_id = spec.set_id,
+                .base_endpoint = spec.set_id,
+                .desired_running = self.countOnNode(spec.set_id, node_id) > 0,
+                .manifest_hash = spec.code_hash,
+            };
+            count += 1;
+        }
+        return rt.node_state.encodeApplyState(out_buf, plan_epoch, entries[0..count], authority);
+    }
+};
+
+/// Reconcile desired `specs` against live `samples` at timestamp `now`.
+pub fn reconcile(
+    comptime capacity: usize,
+    specs: []const workload.WorkloadSpec,
+    samples: *const monitor.Table(capacity),
+    now: u64,
+    prev: ?*const ClusterPlan,
+    demands: []const Demand,
+) ClusterPlan {
+    var plan: ClusterPlan = .{};
+    var node_assigned: [capacity]u16 = @splat(0);
+
+    for (specs) |spec| {
+        switch (spec.topology) {
+            .per_core => {
+                var shard: u16 = 0;
+                for (0..capacity) |ni| {
+                    const node_id: u8 = @intCast(ni);
+                    const rep = samples.freshReport(node_id, now) orelse continue;
+                    if (!spec.matchesNode(rep)) continue;
+                    for (0..rep.vcpus) |core| {
+                        if (!plan.append(.{
+                            .set_id = spec.set_id,
+                            .node_id = node_id,
+                            .core_id = @intCast(core),
+                            .shard_id = shard,
+                            .code_hash = spec.code_hash,
+                        })) break;
+                        shard += 1;
+                        node_assigned[ni] += 1;
+                    }
+                }
+            },
+            .per_node => {
+                var shard: u16 = 0;
+                for (0..capacity) |ni| {
+                    const node_id: u8 = @intCast(ni);
+                    const rep = samples.freshReport(node_id, now) orelse continue;
+                    if (!spec.matchesNode(rep)) continue;
+                    if (!plan.append(.{
+                        .set_id = spec.set_id,
+                        .node_id = node_id,
+                        .core_id = 0,
+                        .shard_id = shard,
+                        .code_hash = spec.code_hash,
+                    })) break;
+                    shard += 1;
+                    node_assigned[ni] += 1;
+                }
+            },
+            .count => |target| {
+                scheduleCount(capacity, &plan, &node_assigned, spec, target, null, samples, now, prev);
+            },
+            .on_demand => |max_active| {
+                var desired: u16 = 0;
+                var preferred: ?u8 = null;
+                for (demands) |d| {
+                    if (d.set_id == spec.set_id) {
+                        desired = @min(max_active, d.desired_active);
+                        preferred = d.preferred_node;
+                        break;
+                    }
+                }
+                if (desired > 0) {
+                    scheduleCount(capacity, &plan, &node_assigned, spec, desired, preferred, samples, now, prev);
+                }
+            },
+        }
+    }
+    return plan;
+}
+
+fn scheduleCount(
+    comptime capacity: usize,
+    plan: *ClusterPlan,
+    node_assigned: *[capacity]u16,
+    spec: workload.WorkloadSpec,
+    target: u16,
+    preferred_node: ?u8,
+    samples: *const monitor.Table(capacity),
+    now: u64,
+    prev: ?*const ClusterPlan,
+) void {
+    // Check if there is a cool eligible node available for load rebalancing.
+    var coolest_load: u32 = 1001;
+    var eligible_count: usize = 0;
+    for (0..capacity) |ni| {
+        const rep = samples.freshReport(@intCast(ni), now) orelse continue;
+        if (!spec.matchesNode(rep)) continue;
+        eligible_count += 1;
+        const load = rep.cpuLoadPermille();
+        if (load < coolest_load) coolest_load = load;
+    }
+    if (eligible_count == 0) {
+        plan.degraded = true;
+        return;
+    }
+
+    var placed: u16 = 0;
+    var set_per_node: [capacity]u16 = @splat(0);
+    var rebalanced_one = false;
+
+    // 1. Stickiness pass: keep healthy, matching placements from `prev` unless
+    //    the host node became stale, lost capability, or is overloaded while a cool peer exists.
+    if (prev) |old| {
+        for (old.items()) |p| {
+            if (placed >= target) break;
+            if (p.set_id != spec.set_id) continue;
+            if (p.node_id >= capacity) continue;
+            const rep = samples.freshReport(p.node_id, now) orelse continue;
+            if (!spec.matchesNode(rep)) continue;
+
+            const load = rep.cpuLoadPermille();
+            const overloaded = !rebalanced_one and
+                eligible_count > 1 and
+                load >= spec.rebalance_load_permille and
+                coolest_load + 200 <= load;
+            if (overloaded) {
+                // Evict at most one overloaded instance per reconcile cycle to avoid thrashing.
+                rebalanced_one = true;
+                continue;
+            }
+
+            if (!plan.append(.{
+                .set_id = spec.set_id,
+                .node_id = p.node_id,
+                .core_id = 0,
+                .shard_id = placed,
+                .code_hash = spec.code_hash,
+            })) return;
+            set_per_node[p.node_id] += 1;
+            node_assigned[p.node_id] += 1;
+            placed += 1;
+        }
+    }
+
+    // 2. Placement pass: fill remaining instances using anti-affinity + data locality + load score.
+    while (placed < target) {
+        var best_node: ?u8 = null;
+        var best_same_set: u16 = std.math.maxInt(u16);
+        var best_score: i64 = std.math.minInt(i64);
+
+        for (0..capacity) |ni| {
+            const node_id: u8 = @intCast(ni);
+            const rep = samples.freshReport(node_id, now) orelse continue;
+            if (!spec.matchesNode(rep)) continue;
+
+            const same = set_per_node[ni];
+            const locality_bonus: i64 = if (preferred_node != null and preferred_node.? == node_id and same == 0) 500_000 else 0;
+            const load: i64 = @intCast(rep.cpuLoadPermille());
+            const vcpus: i64 = @intCast(rep.vcpus);
+            const spread_penalty: i64 = @as(i64, node_assigned[ni]) * 40;
+            const score: i64 = locality_bonus + vcpus * 1000 - load * 4 - spread_penalty;
+
+            // Strict anti-affinity first (prefer nodes with fewer instances of this same set_id),
+            // then highest resource/locality score.
+            if (best_node == null or same < best_same_set or (same == best_same_set and score > best_score)) {
+                best_node = node_id;
+                best_same_set = same;
+                best_score = score;
+            }
+        }
+
+        const chosen = best_node orelse {
+            plan.degraded = true;
+            return;
+        };
+        if (!plan.append(.{
+            .set_id = spec.set_id,
+            .node_id = chosen,
+            .core_id = 0,
+            .shard_id = placed,
+            .code_hash = spec.code_hash,
+        })) return;
+        set_per_node[chosen] += 1;
+        node_assigned[chosen] += 1;
+        placed += 1;
+    }
+}
+
+fn makeReport(vcpus: u8, roles: u32, free_mib: u64, load_permille: u32) monitor.Report {
+    var r = std.mem.zeroes(monitor.Report);
+    r.interval_ns = monitor.period_ns;
+    r.kv_heap_bytes = (free_mib + 64) * 1024 * 1024;
+    r.kv_heap_used_bytes = 64 * 1024 * 1024;
+    r.vcpus = vcpus;
+    r.roles = roles;
+    if (load_permille > 0) {
+        r.set_count = 1;
+        const busy: u64 = @intCast(@as(u128, load_permille) * monitor.period_ns * vcpus / 1000);
+        r.sets[0] = .{ .id = 99, .routines = 1, .running = 1, .desired = 2, .messages = 1, .handler_ns = busy, .reserved = @splat(0) };
+    }
+    return r;
+}
+
+test "Scheduler places per_core shards, role-filtered per_node, anti-affine count(N), and fails over stale nodes" {
+    var reg = workload.Registry.init();
+    // Storage shards: 1 per CPU core on storage nodes.
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(50, "data.shard", monitor.Role.storage, .per_core, 128, false));
+    // Edge listener: 1 per edge node.
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(51, "edge.http", monitor.Role.edge, .per_node, 32, false));
+    // Singleton coordinator: 1 instance on compute nodes.
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(52, "cluster.coord", monitor.Role.compute, .{ .count = 1 }, 64, false));
+    // Distributed workers: 2 instances spread across compute nodes.
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(53, "compute.worker", monitor.Role.compute, .{ .count = 2 }, 64, false));
+
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    const specs = reg.merged(&specs_buf);
+
+    // 4 heterogeneous nodes:
+    //   node 0: control_plane + compute (4 vCPU, 512 MiB free)
+    //   node 1: storage (4 vCPU, 1024 MiB free)
+    //   node 2: storage + compute (8 vCPU, 1024 MiB free)
+    //   node 3: edge (2 vCPU, 256 MiB free)
+    var table: monitor.Table(4) = .{};
+    const t0: u64 = 10 * monitor.period_ns;
+    table.record(0, makeReport(4, monitor.Role.control_plane | monitor.Role.compute, 512, 100), t0);
+    table.record(1, makeReport(4, monitor.Role.storage, 1024, 50), t0);
+    table.record(2, makeReport(8, monitor.Role.storage | monitor.Role.compute, 1024, 50), t0);
+    table.record(3, makeReport(2, monitor.Role.edge, 256, 50), t0);
+
+    const plan1 = reconcile(4, specs, &table, t0, null, &.{});
+    try std.testing.expect(!plan1.degraded);
+
+    // Tier-0 config_store AND Ptah orchestrator run ONLY on control_plane (node 0), never on workers!
+    try std.testing.expectEqual(@as(usize, 1), plan1.countForSet(workload.SystemSet.config_store));
+    try std.testing.expectEqual(@as(usize, 1), plan1.countOnNode(workload.SystemSet.config_store, 0));
+    try std.testing.expectEqual(@as(usize, 1), plan1.countForSet(workload.SystemSet.ptah));
+    try std.testing.expectEqual(@as(usize, 1), plan1.countOnNode(workload.SystemSet.ptah, 0));
+    try std.testing.expectEqual(@as(usize, 0), plan1.countOnNode(workload.SystemSet.ptah, 1));
+    try std.testing.expectEqual(@as(usize, 0), plan1.countOnNode(workload.SystemSet.ptah, 2));
+    try std.testing.expectEqual(@as(usize, 0), plan1.countOnNode(workload.SystemSet.ptah, 3));
+
+    // Tier-1 per_core data.shard (set 50) runs 4 cores on node 1 + 8 cores on node 2 = 12 shards!
+    try std.testing.expectEqual(@as(usize, 12), plan1.countForSet(50));
+    try std.testing.expectEqual(@as(usize, 4), plan1.countOnNode(50, 1));
+    try std.testing.expectEqual(@as(usize, 8), plan1.countOnNode(50, 2));
+    try std.testing.expectEqual(@as(usize, 0), plan1.countOnNode(50, 0));
+    try std.testing.expectEqual(@as(usize, 0), plan1.countOnNode(50, 3));
+
+    // Tier-1 per_node edge.http (set 51) runs ONLY on edge node 3.
+    try std.testing.expectEqual(@as(usize, 1), plan1.countForSet(51));
+    try std.testing.expectEqual(@as(usize, 1), plan1.countOnNode(51, 3));
+
+    // Tier-1 count(2) compute.worker (set 53) spreads 1 each across nodes 0 and 2 (anti-affinity).
+    try std.testing.expectEqual(@as(usize, 2), plan1.countForSet(53));
+    try std.testing.expectEqual(@as(usize, 1), plan1.countOnNode(53, 0));
+    try std.testing.expectEqual(@as(usize, 1), plan1.countOnNode(53, 2));
+
+    // Singleton cluster.coord (set 52) chose node 2 (8 vCPU, lower load).
+    try std.testing.expectEqual(@as(usize, 1), plan1.countOnNode(52, 2));
+
+    // Node 2 goes STALE (crashes at t1 = t0 + stale_ns). Only nodes 0, 1, 3 heartbeat!
+    const t1 = t0 + monitor.stale_ns;
+    table.record(0, makeReport(4, monitor.Role.control_plane | monitor.Role.compute, 512, 100), t1);
+    table.record(1, makeReport(4, monitor.Role.storage, 1024, 50), t1);
+    table.record(3, makeReport(2, monitor.Role.edge, 256, 50), t1);
+
+    const plan2 = reconcile(4, specs, &table, t1, &plan1, &.{});
+    // Singleton (set 52) automatically failed over from dead node 2 to surviving compute node 0!
+    try std.testing.expectEqual(@as(usize, 1), plan2.countForSet(52));
+    try std.testing.expectEqual(@as(usize, 1), plan2.countOnNode(52, 0));
+    // Shards on storage dropped cleanly to node 1's 4 cores (zero placements on dead node 2).
+    try std.testing.expectEqual(@as(usize, 4), plan2.countForSet(50));
+    try std.testing.expectEqual(@as(usize, 0), plan2.totalOnNode(2));
+    // compute.worker maintains desired count=2 by placing both on surviving compute node 0.
+    try std.testing.expectEqual(@as(usize, 2), plan2.countForSet(53));
+    try std.testing.expectEqual(@as(usize, 2), plan2.countOnNode(53, 0));
+}
+
+test "Scheduler handles on_demand scale-to-zero, data-local activation, and CPU overload rebalancing" {
+    var reg = workload.Registry.init();
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(60, "burst.fn", monitor.Role.compute, .{ .on_demand = 3 }, 16, false));
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(61, "svc.steady", monitor.Role.compute, .{ .count = 1 }, 16, false));
+
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    const specs = reg.merged(&specs_buf);
+
+    var table: monitor.Table(3) = .{};
+    const t0: u64 = 10 * monitor.period_ns;
+    table.record(0, makeReport(4, monitor.Role.control_plane | monitor.Role.compute, 512, 50), t0);
+    table.record(1, makeReport(4, monitor.Role.compute, 512, 50), t0);
+    table.record(2, makeReport(4, monitor.Role.compute, 512, 50), t0);
+
+    // Idle: on_demand scales to 0!
+    const p_idle = reconcile(3, specs, &table, t0, null, &.{});
+    try std.testing.expectEqual(@as(usize, 0), p_idle.countForSet(60));
+    try std.testing.expectEqual(@as(usize, 1), p_idle.countForSet(61));
+    const steady_node = blk: {
+        for (p_idle.items()) |p| if (p.set_id == 61) break :blk p.node_id;
+        unreachable;
+    };
+
+    // Burst with preferred_node=2 (data-local block): activates 1 instance specifically on node 2!
+    const p_burst1 = reconcile(3, specs, &table, t0, &p_idle, &.{.{ .set_id = 60, .desired_active = 1, .preferred_node = 2 }});
+    try std.testing.expectEqual(@as(usize, 1), p_burst1.countForSet(60));
+    try std.testing.expectEqual(@as(usize, 1), p_burst1.countOnNode(60, 2));
+
+    // Demand spikes to 10 -> capped at max=3, spread 1 per node.
+    const p_burst3 = reconcile(3, specs, &table, t0, &p_burst1, &.{.{ .set_id = 60, .desired_active = 10 }});
+    try std.testing.expectEqual(@as(usize, 3), p_burst3.countForSet(60));
+
+    // Demand drops back to 0 -> back to 0 running instances!
+    const p_cool = reconcile(3, specs, &table, t0, &p_burst3, &.{});
+    try std.testing.expectEqual(@as(usize, 0), p_cool.countForSet(60));
+
+    // Overload rebalancing: spike `steady_node` to 95% CPU load while peers stay at 5%.
+    const t1 = t0 + monitor.period_ns;
+    for (0..3) |ni| {
+        const load: u32 = if (ni == steady_node) 950 else 50;
+        const role: u32 = if (ni == 0) monitor.Role.control_plane | monitor.Role.compute else monitor.Role.compute;
+        table.record(@intCast(ni), makeReport(4, role, 512, load), t1);
+    }
+    const p_rebal = reconcile(3, specs, &table, t1, &p_cool, &.{});
+    try std.testing.expectEqual(@as(usize, 1), p_rebal.countForSet(61));
+    try std.testing.expectEqual(@as(usize, 0), p_rebal.countOnNode(61, steady_node));
+}
+
+test "Ptah orchestrates 100+ node cluster while confining Ptah & config_store strictly to 3 control_plane nodes" {
+    var reg = workload.Registry.init();
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(50, "data.shard", monitor.Role.storage, .per_core, 64, false));
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(51, "edge.gw", monitor.Role.edge, .per_node, 16, false));
+
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    const specs = reg.merged(&specs_buf);
+
+    // 103 nodes: 3 control_plane (nodes 0..2), 80 storage workers (nodes 3..82, 2 vCPU each), 20 edge workers (nodes 83..102).
+    const total_nodes = 103;
+    var table: monitor.Table(total_nodes) = .{};
+    const now: u64 = 10 * monitor.period_ns;
+    for (0..3) |i| table.record(@intCast(i), makeReport(4, monitor.Role.control_plane, 512, 50), now);
+    for (3..83) |i| table.record(@intCast(i), makeReport(2, monitor.Role.storage, 512, 50), now);
+    for (83..103) |i| table.record(@intCast(i), makeReport(2, monitor.Role.edge, 256, 50), now);
+
+    // Only plan Ptah + config_store + Tier-1 workloads (simulate full cluster view).
+    var subset_buf: [4]workload.WorkloadSpec = undefined;
+    var n_sub: usize = 0;
+    for (specs) |s| {
+        if (s.set_id == workload.SystemSet.ptah or s.set_id == workload.SystemSet.config_store or s.set_id == 50 or s.set_id == 51) {
+            subset_buf[n_sub] = s;
+            n_sub += 1;
+        }
+    }
+    const plan = reconcile(total_nodes, subset_buf[0..n_sub], &table, now, null, &.{});
+    try std.testing.expect(!plan.degraded);
+
+    // Ptah and config_store stay strictly on the 3 control_plane nodes — NEVER deployed onto the 100 workers!
+    try std.testing.expectEqual(@as(usize, 3), plan.countForSet(workload.SystemSet.ptah));
+    try std.testing.expectEqual(@as(usize, 3), plan.countForSet(workload.SystemSet.config_store));
+    for (3..total_nodes) |w| {
+        try std.testing.expectEqual(@as(usize, 0), plan.countOnNode(workload.SystemSet.ptah, @intCast(w)));
+        try std.testing.expectEqual(@as(usize, 0), plan.countOnNode(workload.SystemSet.config_store, @intCast(w)));
+    }
+    // All 80 storage workers x 2 cores = 160 shards; all 20 edge workers = 20 gateways.
+    try std.testing.expectEqual(@as(usize, 160), plan.countForSet(50));
+    try std.testing.expectEqual(@as(usize, 20), plan.countForSet(51));
+}

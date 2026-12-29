@@ -1,5 +1,11 @@
 pub const network_app = @import("quic-test");
 const rt = @import("rutineset");
+const control = @import("control");
+pub const Monitor = control.monitor;
+pub const Workload = control.workload;
+pub const Ptah = control.ptah;
+pub const Scheduler = control.scheduler;
+pub const HostRouter = control.host_router;
 
 pub const enabled = true;
 pub const isolation: rt.Isolation = .trusted;
@@ -235,4 +241,12 @@ test "RouteTable publishes, updates, resolves and revokes arbitrary native servi
     try std.testing.expectEqual(@as(?rt.Endpoint, 70), table.lookup("evolution.auth"));
     try std.testing.expect(table.revoke("evolution.auth"));
     try std.testing.expect(table.lookup("evolution.auth") == null);
+}
+
+test {
+    _ = Monitor;
+    _ = Workload;
+    _ = Scheduler;
+    _ = HostRouter;
+    _ = @import("tests/orchestration_test.nz");
 }

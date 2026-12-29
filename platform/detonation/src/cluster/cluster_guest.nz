@@ -6,15 +6,20 @@ const Configuration = @import("config/config_api.nz").Controller;
 const Mosaic = @import("mosaic_controller.nz").Controller;
 const hw = @import("artifacts/hw.nz");
 const GuestHeap = @import("guest-heap").GuestHeap;
-const monitor = @import("control/monitor.nz");
+const control_mod = @import("control");
+const monitor = control_mod.monitor;
 const ptah = @import("control/ptah.nz");
+const workload = control_mod.workload;
+const scheduler = control_mod.scheduler;
+const host_router = control_mod.host_router;
 const rt = @import("rutineset");
 const storage = @import("revolution-abi").storage;
 const SectorDevice = storage.SectorDevice;
 
 pub const enabled = true;
-pub const max_replicas = 3;
+pub const max_replicas = 7;
 pub const managed_set = ptah.set_id;
+pub const workloads_key = "workloads/v1";
 pub const wire_limit = core.wire.frame_size_max;
 pub const WireSend = *const fn (index: u8, channel: u2, bytes: []const u8) void;
 
@@ -121,7 +126,7 @@ pub fn init(options: struct {
     api_test: bool,
     kv_test: bool,
 }) !void {
-    if ((options.count != 1 and options.count != max_replicas) or options.index >= options.count)
+    if (options.count == 0 or options.count > max_replicas or options.index >= options.count)
         return error.InvalidClusterMembership;
     index = options.index;
     replica_count = options.count;
@@ -377,6 +382,10 @@ var desired_assignment: ?bool = null;
 var api_phase: u8 = 0;
 var api_retry_at: u64 = 0;
 var ptah_agent: ptah.Agent = .{};
+var workload_registry: workload.Registry = workload.Registry.init();
+var cluster_plan: scheduler.ClusterPlan = .{};
+var cluster_router: host_router.ClusterRouter = .{};
+var node_roles: u32 = monitor.Role.general;
 var reopened = false;
 var recovery_requested = false;
 var recovery_op: u64 = 0;
@@ -441,6 +450,23 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
             else => return err,
         };
         if (changed) std.log.warn("PTAH node={} set={} running={}", .{ index, managed_set, desired });
+
+        // Reconcile Tier-0 (immutable) ∪ Tier-1 (mutable `/workloads/v1`) declarative RutineSets.
+        if (state.get(allocator, workloads_key) catch null) |raw_workloads| {
+            defer allocator.free(raw_workloads);
+            workload_registry.loadDynamicJson(allocator, raw_workloads) catch {};
+            var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+            const specs = workload_registry.merged(&specs_buf);
+            cluster_plan = scheduler.reconcile(max_replicas, specs, &monitor_samples, clock_ns, &cluster_plan, &.{});
+            cluster_router = host_router.ClusterRouter.build(max_replicas, &cluster_plan, &monitor_samples, clock_ns);
+            var assign_buf: [workload.max_total_workloads]scheduler.Assignment = undefined;
+            const assignments = cluster_plan.assignmentsForNode(index, specs, &assign_buf);
+            for (assignments) |a| {
+                // Only apply dynamic Tier-1 sets here; Tier-0 sets stay managed by static bootstrap.
+                if (workload.isProtectedSetId(a.set_id)) continue;
+                _ = ptah.MultiAgent.reconcile(context, &.{a}) catch {};
+            }
+        }
         seen_assignment = state.operation();
     }
 
@@ -526,6 +552,7 @@ pub fn reportNode(runtime: *const rt.Runtime, now: u64, frequency: u64, vcpus: u
         .kv_heap_used_bytes = heap.used_bytes,
         .state_volume_bytes = protocol_size + kv_size,
         .applied_operation = state.operation(),
+        .roles = node_roles,
     }) orelse return;
     sample.setDesired(managed_set, desired_assignment);
     monitor_samples.record(index, sample, now);
@@ -546,6 +573,14 @@ pub fn receiveControl(peer: u8, bytes: []const u8, now: u64) void {
 
 pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
     try monitor_samples.writeJson(now, replica_count, writer);
+}
+
+pub fn setNodeRoles(roles: u32) void {
+    node_roles = roles;
+}
+
+pub fn resolveServiceRoute(set_id: rt.SetId, policy: host_router.RoutingPolicy, routing_key: u64) ?host_router.RouteTarget {
+    return cluster_router.resolve(set_id, policy, index, routing_key);
 }
 
 pub fn nodeNumber() u8 {

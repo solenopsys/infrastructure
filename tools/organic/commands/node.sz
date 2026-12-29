@@ -1,0 +1,180 @@
+// Organic `node` section: connect directly to any Revolution/Detonation node over existing WT/QUIC NRPC
+// using its initial disk auth key (`management.json` or explicit `addr`/`port`/`auth`/`ca`).
+import {
+  createCommandProcessor,
+  optionalString,
+  ORGANIC_PLUGINS,
+  plugin,
+  requiredString,
+} from "../base.sz";
+
+fn runNodeCtl(args: string[], root: string) any {
+  const fullArgs = [
+    "--preload",
+    `${root}/lang/transplit/bun-z-plugin.mjs`,
+    `${root}/tools/organic/scripts/node_ctl.sz`,
+  ].concat(args);
+  return plugin(ORGANIC_PLUGINS.execute).command("run", {
+    command: "bun",
+    args: fullArgs,
+    cwd: root,
+  });
+}
+
+fn appendTargetArgs(args: string[], input: any) void {
+  const profile = optionalString(input, "profile");
+  if (profile) {
+    args.push("--profile", profile);
+  }
+  const dir = optionalString(input, "dir");
+  if (dir) {
+    args.push("--dir", dir);
+  }
+  const addr = optionalString(input, "addr");
+  if (addr) {
+    args.push("--addr", addr);
+  }
+  if (input.port != undefined) {
+    args.push("--port", String(input.port));
+  }
+  const auth = optionalString(input, "auth");
+  if (auth) {
+    args.push("--auth", auth);
+  }
+  const ca = optionalString(input, "ca");
+  if (ca) {
+    args.push("--ca", ca);
+  }
+}
+
+fn formatOutput(result: any) any {
+  const out = (result.stdout or "").trim();
+  const err = (result.stderr or "").trim();
+  if (out) {
+    try {
+      return { view: "json", value: JSON.parse(out) };
+    } catch {}
+  }
+  const text = [out, err, result.error].filter(Boolean).join("\n");
+  return {
+    view: "text",
+    text: if (result.exitCode == undefined) text else `${text}\nexit code: ${result.exitCode}`,
+  };
+}
+
+const status = {
+  name: "status",
+  description: "Inspect live RutineSets and hardware of a node over WT/QUIC using its disk key.",
+  usage: "organic node status '{\"profile\":\".zig-cache/.../management.json\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["status"];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const startSet = {
+  name: "start-set",
+  description: "Start a RutineSet on the node via Revolution Owner over WT/QUIC.",
+  usage: "organic node start-set '{\"profile\":\"...\",\"set_id\":40}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["start-set", "--set-id", String(input.set_id)];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const stopSet = {
+  name: "stop-set",
+  description: "Stop a RutineSet on the node via Revolution Owner over WT/QUIC.",
+  usage: "organic node stop-set '{\"profile\":\"...\",\"set_id\":40}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["stop-set", "--set-id", String(input.set_id)];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const setQuota = {
+  name: "set-quota",
+  description: "Configure CPU mask, RAM pages, and weight quota for a RutineSet over WT/QUIC.",
+  usage: "organic node set-quota '{\"profile\":\"...\",\"set_id\":26,\"cpu_mask\":3,\"ram_pages\":32,\"cpu_weight\":4}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = [
+      "set-quota",
+      "--set-id",
+      String(input.set_id),
+      "--cpu-mask",
+      String(input.cpu_mask orelse 1),
+      "--ram-pages",
+      String(input.ram_pages orelse 16),
+      "--cpu-weight",
+      String(input.cpu_weight orelse 1),
+    ];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const putBlock = {
+  name: "put-block",
+  description: "Upload a Buddy block to the node over WT/QUIC and return its SHA-256.",
+  usage: "organic node put-block '{\"profile\":\"...\",\"file\":\"path/to/data\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["put-block", "--file", requiredString(input, "file")];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const getBlock = {
+  name: "get-block",
+  description: "Fetch and SHA-256 verify a Buddy block from the node over WT/QUIC.",
+  usage: "organic node get-block '{\"profile\":\"...\",\"hash\":\"<64-hex>\",\"out\":\"/tmp/out.blk\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["get-block", "--hash", requiredString(input, "hash")];
+    const out = optionalString(input, "out");
+    if (out) {
+      args.push("--out", out);
+    }
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const call = {
+  name: "call",
+  description: "Invoke any NRPC service method directly on the node over WT/QUIC.",
+  usage: "organic node call '{\"profile\":\"...\",\"service\":\"echo\",\"method\":\"ping\",\"args\":[]}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = [
+      "call",
+      "--service",
+      requiredString(input, "service"),
+      "--method",
+      requiredString(input, "method"),
+      "--args",
+      JSON.stringify(input.args orelse []),
+    ];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+pub fn createSection() any {
+  return createCommandProcessor("node", [status, startSet, stopSet, setQuota, putBlock, getBlock, call]);
+}

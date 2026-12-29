@@ -72,6 +72,7 @@ fn main() void {
   const sections = [
     ["infra", join(ROOT, "tools/organic/commands/infra.sz")],
     ["app", join(ROOT, "tools/organic/commands/app.sz")],
+    ["node", join(ROOT, "tools/organic/commands/node.sz")],
     ["code", join(ROOT, "tools/organic/commands/code.sz")],
     ["revolution-image", join(ROOT, "tools/organic/commands/revolution-image.sz")],
   ];

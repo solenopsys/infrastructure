@@ -373,109 +373,112 @@ fn writePages(store: *Store, temp: Allocator, kind: blocks.Kind, entries: []cons
     if (page_count == 0) return &.{};
     const children = try temp.alloc(Child, page_count);
 
-    // Small batches stay zero-overhead single-threaded.
-    if (page_count < 16 or store.borrowed) {
+    // Small batches, borrowed stores, or single-threaded/freestanding kernels stay single-threaded.
+    const can_spawn = comptime (!@import("builtin").single_threaded and @import("builtin").os.tag != .freestanding);
+    if (!can_spawn or page_count < 16 or store.borrowed) {
         for (spans.items, children) |sp, *child| {
             child.* = try writePage(store, kind, entries[sp.start..sp.end]);
         }
         return children;
     }
 
-    // Parallel Buddy-block framing + SHA-256 hashing across independent pages in this level!
-    const raw_blocks = try temp.alloc([]u8, page_count);
-    var allocated: usize = 0;
-    var transferred: usize = 0;
-    errdefer for (raw_blocks[transferred..allocated]) |blk_buf| store.allocator.free(blk_buf);
-    for (0..page_count) |p| {
-        raw_blocks[p] = try store.allocator.alloc(u8, blocks.min_size);
-        allocated += 1;
-    }
-    const hashes = try temp.alloc(Hash, page_count);
+    if (comptime can_spawn) {
+        // Parallel Buddy-block framing + SHA-256 hashing across independent pages in this level!
+        const raw_blocks = try temp.alloc([]u8, page_count);
+        var allocated: usize = 0;
+        var transferred: usize = 0;
+        errdefer for (raw_blocks[transferred..allocated]) |blk_buf| store.allocator.free(blk_buf);
+        for (0..page_count) |p| {
+            raw_blocks[p] = try store.allocator.alloc(u8, blocks.min_size);
+            allocated += 1;
+        }
+        const hashes = try temp.alloc(Hash, page_count);
 
-    const Worker = struct {
-        kind: blocks.Kind,
-        entries: []const Entry,
-        spans: []const PageSpan,
-        raw_blocks: [][]u8,
-        hashes: []Hash,
+        const Worker = struct {
+            kind: blocks.Kind,
+            entries: []const Entry,
+            spans: []const PageSpan,
+            raw_blocks: [][]u8,
+            hashes: []Hash,
 
-        fn run(w: @This()) void {
-            const hdr_size: usize = 12;
-            for (w.spans, w.raw_blocks, w.hashes) |sp, blk_buf, *digest| {
-                const slice = w.entries[sp.start..sp.end];
-                const payload = blk_buf[hdr_size..];
-                var cursor = count_size + slice.len * slot_size;
-                format.write(u32, payload, @intCast(slice.len));
-                for (slice, 0..) |entry, index| {
-                    format.write(u32, payload[count_size + index * slot_size ..], @intCast(cursor));
-                    format.write(u16, payload[cursor..], @intCast(entry.key.len));
-                    cursor += @sizeOf(u16);
-                    @memcpy(payload[cursor..][0..entry.key.len], entry.key);
-                    cursor += entry.key.len;
-                    @memcpy(payload[cursor..][0..entry.value.len], entry.value);
-                    cursor += entry.value.len;
+            fn run(w: @This()) void {
+                const hdr_size: usize = 12;
+                for (w.spans, w.raw_blocks, w.hashes) |sp, blk_buf, *digest| {
+                    const slice = w.entries[sp.start..sp.end];
+                    const payload = blk_buf[hdr_size..];
+                    var cursor = count_size + slice.len * slot_size;
+                    format.write(u32, payload, @intCast(slice.len));
+                    for (slice, 0..) |entry, index| {
+                        format.write(u32, payload[count_size + index * slot_size ..], @intCast(cursor));
+                        format.write(u16, payload[cursor..], @intCast(entry.key.len));
+                        cursor += @sizeOf(u16);
+                        @memcpy(payload[cursor..][0..entry.key.len], entry.key);
+                        cursor += entry.key.len;
+                        @memcpy(payload[cursor..][0..entry.value.len], entry.value);
+                        cursor += entry.value.len;
+                    }
+                    @memcpy(blk_buf[0..4], "BHM1");
+                    blk_buf[4] = @backingInt(w.kind);
+                    blk_buf[5] = 0;
+                    blk_buf[6] = 0;
+                    blk_buf[7] = 0;
+                    format.write(u32, blk_buf[8..12], @intCast(cursor));
+                    const used = hdr_size + cursor;
+                    if (used < blk_buf.len) @memset(blk_buf[used..], 0);
+                    std.crypto.hash.sha2.Sha256.hash(blk_buf, digest, .{});
                 }
-                @memcpy(blk_buf[0..4], "BHM1");
-                blk_buf[4] = @backingInt(w.kind);
-                blk_buf[5] = 0;
-                blk_buf[6] = 0;
-                blk_buf[7] = 0;
-                format.write(u32, blk_buf[8..12], @intCast(cursor));
-                const used = hdr_size + cursor;
-                if (used < blk_buf.len) @memset(blk_buf[used..], 0);
-                std.crypto.hash.sha2.Sha256.hash(blk_buf, digest, .{});
+            }
+        };
+
+        const worker_count: usize = @min(@as(usize, 4), @max(@as(usize, 1), page_count / 8));
+        const chunk = (page_count + worker_count - 1) / worker_count;
+        var threads: [4]?std.Thread = @splat(null);
+        var spawned: usize = 0;
+
+        var t_idx: usize = 1;
+        while (t_idx < worker_count) : (t_idx += 1) {
+            const s = t_idx * chunk;
+            if (s >= page_count) break;
+            const e = @min(page_count, s + chunk);
+            const task = Worker{
+                .kind = kind,
+                .entries = entries,
+                .spans = spans.items[s..e],
+                .raw_blocks = raw_blocks[s..e],
+                .hashes = hashes[s..e],
+            };
+            threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{task}) catch null;
+            if (threads[spawned] == null) {
+                task.run();
+            } else {
+                spawned += 1;
             }
         }
-    };
 
-    const worker_count: usize = @min(@as(usize, 4), @max(@as(usize, 1), page_count / 8));
-    const chunk = (page_count + worker_count - 1) / worker_count;
-    var threads: [4]?std.Thread = @splat(null);
-    var spawned: usize = 0;
-
-    var t_idx: usize = 1;
-    while (t_idx < worker_count) : (t_idx += 1) {
-        const s = t_idx * chunk;
-        if (s >= page_count) break;
-        const e = @min(page_count, s + chunk);
-        const task = Worker{
+        const first_end = @min(page_count, chunk);
+        (Worker{
             .kind = kind,
             .entries = entries,
-            .spans = spans.items[s..e],
-            .raw_blocks = raw_blocks[s..e],
-            .hashes = hashes[s..e],
-        };
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{task}) catch null;
-        if (threads[spawned] == null) {
-            task.run();
-        } else {
-            spawned += 1;
+            .spans = spans.items[0..first_end],
+            .raw_blocks = raw_blocks[0..first_end],
+            .hashes = hashes[0..first_end],
+        }).run();
+
+        for (threads[0..spawned]) |maybe_t| {
+            if (maybe_t) |th| th.join();
         }
-    }
 
-    const first_end = @min(page_count, chunk);
-    (Worker{
-        .kind = kind,
-        .entries = entries,
-        .spans = spans.items[0..first_end],
-        .raw_blocks = raw_blocks[0..first_end],
-        .hashes = hashes[0..first_end],
-    }).run();
-
-    for (threads[0..spawned]) |maybe_t| {
-        if (maybe_t) |th| th.join();
-    }
-
-    // Publish all pre-hashed Buddy blocks into Store (zero extra copy, zero double hash).
-    // Transfer ownership one by one; the unified errdefer frees only un-transferred blocks.
-    for (0..page_count) |p| {
-        const blk_buf = raw_blocks[p];
-        transferred = p + 1;
-        try store.putPrehashedOwned(blk_buf, hashes[p]);
-        children[p] = .{
-            .max_key = entries[spans.items[p].end - 1].key,
-            .hash = hashes[p],
-        };
+        // Publish all pre-hashed Buddy blocks into Store (zero extra copy, zero double hash).
+        // Transfer ownership one by one; the unified errdefer frees only un-transferred blocks.
+        for (0..page_count) |p| {
+            const blk_buf = raw_blocks[p];
+            transferred = p + 1;
+            try store.putPrehashedOwned(blk_buf, hashes[p]);
+            children[p] = .{
+                .max_key = entries[spans.items[p].end - 1].key,
+                .hash = hashes[p],
+            };
+        }
     }
     return children;
 }

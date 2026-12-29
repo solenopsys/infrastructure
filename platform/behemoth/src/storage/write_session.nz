@@ -370,36 +370,42 @@ fn hashLevelParallel(
         }
     };
 
-    const actual = @min(worker_count, 8);
-    var threads: [8]?std.Thread = @splat(null);
-    const chunk = (ids.len + actual - 1) / actual;
+    const can_spawn = comptime (!@import("builtin").single_threaded and @import("builtin").os.tag != .freestanding);
+    if (comptime !can_spawn) {
+        (Task{ .pool = pool, .drafts = drafts, .ids = ids, .hashes = hashes }).run();
+        return;
+    } else {
+        const actual = @min(worker_count, 8);
+        var threads: [8]?std.Thread = @splat(null);
+        const chunk = (ids.len + actual - 1) / actual;
 
-    var spawned: usize = 0;
-    var t_idx: usize = 1;
-    while (t_idx < actual) : (t_idx += 1) {
-        const start = t_idx * chunk;
-        if (start >= ids.len) break;
-        const end = @min(ids.len, start + chunk);
-        threads[spawned] = std.Thread.spawn(.{}, Task.run, .{Task{
-            .pool = pool,
-            .drafts = drafts,
-            .ids = ids[start..end],
-            .hashes = hashes,
-        }}) catch null;
-        if (threads[spawned] == null) {
-            // Fallback inline if thread spawn fails.
-            (Task{ .pool = pool, .drafts = drafts, .ids = ids[start..end], .hashes = hashes }).run();
-        } else {
-            spawned += 1;
+        var spawned: usize = 0;
+        var t_idx: usize = 1;
+        while (t_idx < actual) : (t_idx += 1) {
+            const start = t_idx * chunk;
+            if (start >= ids.len) break;
+            const end = @min(ids.len, start + chunk);
+            threads[spawned] = std.Thread.spawn(.{}, Task.run, .{Task{
+                .pool = pool,
+                .drafts = drafts,
+                .ids = ids[start..end],
+                .hashes = hashes,
+            }}) catch null;
+            if (threads[spawned] == null) {
+                // Fallback inline if thread spawn fails.
+                (Task{ .pool = pool, .drafts = drafts, .ids = ids[start..end], .hashes = hashes }).run();
+            } else {
+                spawned += 1;
+            }
         }
-    }
 
-    // Main thread hashes slice 0.
-    const first_end = @min(ids.len, chunk);
-    (Task{ .pool = pool, .drafts = drafts, .ids = ids[0..first_end], .hashes = hashes }).run();
+        // Main thread hashes slice 0.
+        const first_end = @min(ids.len, chunk);
+        (Task{ .pool = pool, .drafts = drafts, .ids = ids[0..first_end], .hashes = hashes }).run();
 
-    for (threads[0..spawned]) |maybe_t| {
-        if (maybe_t) |th| th.join();
+        for (threads[0..spawned]) |maybe_t| {
+            if (maybe_t) |th| th.join();
+        }
     }
 }
 

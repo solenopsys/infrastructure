@@ -6,6 +6,18 @@ const max_sets = 16;
 pub const period_ns = std.time.ns_per_s;
 pub const stale_ns = 4 * period_ns;
 
+/// Capability/role bitmask reported by every node in a Detonation cluster.
+/// Higher bits (5..31) are available for custom cluster-defined node classes.
+pub const Role = struct {
+    pub const any: u32 = 0;
+    pub const control_plane: u32 = 1 << 0;
+    pub const storage: u32 = 1 << 1;
+    pub const compute: u32 = 1 << 2;
+    pub const edge: u32 = 1 << 3;
+    pub const gpu: u32 = 1 << 4;
+    pub const general: u32 = control_plane | storage | compute | edge;
+};
+
 const Set = extern struct {
     handler_ns: u64,
     messages: u64,
@@ -24,8 +36,25 @@ pub const Report = extern struct {
     applied_operation: u64,
     vcpus: u8,
     set_count: u8,
-    reserved: [6]u8,
+    reserved: [2]u8,
+    roles: u32,
     sets: [max_sets]Set,
+
+    pub fn effectiveRoles(self: *const Report) u32 {
+        return if (self.roles == 0) Role.general else self.roles;
+    }
+
+    pub fn freeHeapBytes(self: *const Report) u64 {
+        return self.kv_heap_bytes -| self.kv_heap_used_bytes;
+    }
+
+    pub fn cpuLoadPermille(self: *const Report) u32 {
+        if (self.interval_ns == 0) return 0;
+        var busy: u64 = 0;
+        for (self.sets[0..self.set_count]) |set| busy +|= set.handler_ns;
+        const denom: u128 = @as(u128, self.interval_ns) * @max(@as(u128, 1), @as(u128, self.vcpus));
+        return @intCast(@min(@as(u128, 1000), @as(u128, busy) * 1000 / denom));
+    }
 
     pub fn setDesired(self: *Report, id: rt.SetId, desired: ?bool) void {
         const value = desired orelse return;
@@ -56,6 +85,7 @@ pub const Sampler = struct {
         kv_heap_used_bytes: u64,
         state_volume_bytes: u64,
         applied_operation: u64,
+        roles: u32 = Role.general,
     }) ?Report {
         if (frequency == 0) return null;
         if (self.previous_ns) |previous| if (now -| previous < period_ns) return null;
@@ -66,6 +96,7 @@ pub const Sampler = struct {
         report.state_volume_bytes = resources.state_volume_bytes;
         report.applied_operation = resources.applied_operation;
         report.vcpus = resources.vcpus;
+        report.roles = resources.roles;
         var rows: [max_sets]rt.Runtime.SetStats = undefined;
         const sets = runtime.snapshot(&rows);
         report.set_count = @intCast(sets.len);
@@ -89,10 +120,12 @@ pub const Sampler = struct {
 
 pub fn Table(comptime capacity: usize) type {
     return struct {
+        pub const max_nodes = capacity;
         const Entry = struct { report: Report, received_ns: u64 };
         const NodeView = struct {
             node_id: u8,
             role: []const u8 = "replica",
+            roles_mask: u32 = 0,
             freshness: []const u8,
             age_ms: ?u64 = null,
             vcpus: ?u8 = null,
@@ -118,6 +151,20 @@ pub fn Table(comptime capacity: usize) type {
             if (index < capacity) self.entries[index] = .{ .report = report, .received_ns = now };
         }
 
+        pub fn isFresh(self: *const @This(), index: u8, now: u64) bool {
+            if (index >= capacity) return false;
+            const entry = self.entries[index] orelse return false;
+            return now -| entry.received_ns < stale_ns;
+        }
+
+        pub fn freshReport(self: *const @This(), index: u8, now: u64) ?*const Report {
+            if (index >= capacity) return null;
+            if (self.entries[index]) |*entry| {
+                if (now -| entry.received_ns < stale_ns) return &entry.report;
+            }
+            return null;
+        }
+
         pub fn writeJson(self: *const @This(), now: u64, count: usize, writer: *std.Io.Writer) !void {
             var sets: [capacity][max_sets]SetView = undefined;
             var nodes: [capacity]NodeView = undefined;
@@ -128,6 +175,7 @@ pub fn Table(comptime capacity: usize) type {
                     const report = &sample.report;
                     const age = now -| sample.received_ns;
                     node.freshness = if (age >= stale_ns) "stale" else "fresh";
+                    node.roles_mask = report.effectiveRoles();
                     node.age_ms = age / std.time.ns_per_ms;
                     node.vcpus = report.vcpus;
                     node.kv_heap_bytes = report.kv_heap_bytes;
@@ -163,4 +211,27 @@ pub fn Table(comptime capacity: usize) type {
             try std.json.Stringify.value(.{ .version = @as(u8, 1), .totals = totals, .nodes = nodes[0..count] }, .{}, writer);
         }
     };
+}
+
+test "Monitor Report preserves wire size, decodes role bitmasks, and computes load/free RAM" {
+    var report = std.mem.zeroes(Report);
+    report.interval_ns = period_ns;
+    report.kv_heap_bytes = 512 * 1024 * 1024;
+    report.kv_heap_used_bytes = 128 * 1024 * 1024;
+    report.vcpus = 4;
+    report.roles = Role.storage | Role.compute;
+    report.set_count = 1;
+    report.sets[0] = .{ .id = 50, .routines = 1, .running = 1, .desired = 2, .messages = 10, .handler_ns = 2 * period_ns, .reserved = @splat(0) };
+
+    const decoded = Report.decode(std.mem.asBytes(&report)).?;
+    try std.testing.expectEqual(Role.storage | Role.compute, decoded.effectiveRoles());
+    try std.testing.expectEqual(@as(u64, 384 * 1024 * 1024), decoded.freeHeapBytes());
+    // 2s busy across 4 vCPUs during 1s interval => 500 permille (50% cluster CPU on that node).
+    try std.testing.expectEqual(@as(u32, 500), decoded.cpuLoadPermille());
+
+    var table: Table(4) = .{};
+    table.record(1, decoded, 10 * period_ns);
+    try std.testing.expect(table.isFresh(1, 13 * period_ns));
+    try std.testing.expect(!table.isFresh(1, 14 * period_ns));
+    try std.testing.expect(table.freshReport(1, 14 * period_ns) == null);
 }

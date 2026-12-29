@@ -4,7 +4,7 @@ const rt = @import("rutineset");
 const hs = rt.hash_set;
 const Page = hs.Page;
 const Hash = hs.Hash;
-const monitor = @import("monitor.nz");
+const monitor = @import("control").monitor;
 pub const Task = hs.Task;
 const Store = @import("revolution-abi").storage.BlockStore;
 

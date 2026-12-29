@@ -1,0 +1,183 @@
+//! Payload-agnostic cluster service & shard router (`HostRouter`) for Detonation.
+//!
+//! Translates a `ClusterPlan` + live `monitor.Table` into fast routing lookups for
+//! any `RutineSet` without knowing anything about the application payload:
+//!   - `by_shard`: deterministic modulo routing across contiguous `shard_id`s
+//!     (e.g. `per_core` data shards).
+//!   - `least_loaded`: picks the freshest, least-loaded replica (tie-breaking via
+//!     `routing_key` round-robin so concurrent requests spread evenly).
+//!   - `local_first`: prefers a healthy local instance on `local_node`, falling back
+//!     to the least-loaded remote node.
+const std = @import("std");
+const rt = @import("rutineset");
+const monitor = @import("monitor.nz");
+const scheduler = @import("scheduler.nz");
+
+pub const RoutingPolicy = enum {
+    by_shard,
+    least_loaded,
+    local_first,
+};
+
+pub const RouteTarget = struct {
+    set_id: rt.SetId,
+    node_id: u8,
+    core_id: u8,
+    shard_id: u16,
+    load_permille: u32,
+};
+
+pub const ClusterRouter = struct {
+    targets: [scheduler.max_placements]RouteTarget = undefined,
+    len: usize = 0,
+
+    /// Rebuild live routing table from the current `ClusterPlan`, filtering out
+    /// any instance hosted on a `stale` node.
+    pub fn build(
+        comptime capacity: usize,
+        plan: *const scheduler.ClusterPlan,
+        samples: *const monitor.Table(capacity),
+        now: u64,
+    ) ClusterRouter {
+        var router: ClusterRouter = .{};
+        for (plan.items()) |p| {
+            const rep = samples.freshReport(p.node_id, now) orelse continue;
+            if (router.len >= router.targets.len) break;
+            router.targets[router.len] = .{
+                .set_id = p.set_id,
+                .node_id = p.node_id,
+                .core_id = p.core_id,
+                .shard_id = p.shard_id,
+                .load_permille = rep.cpuLoadPermille(),
+            };
+            router.len += 1;
+        }
+        return router;
+    }
+
+    pub fn liveCount(self: *const ClusterRouter, set_id: rt.SetId) usize {
+        var n: usize = 0;
+        for (self.targets[0..self.len]) |t| if (t.set_id == set_id) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn resolve(
+        self: *const ClusterRouter,
+        set_id: rt.SetId,
+        policy: RoutingPolicy,
+        local_node: u8,
+        routing_key: u64,
+    ) ?RouteTarget {
+        var matches: [64]RouteTarget = undefined;
+        var count: usize = 0;
+        for (self.targets[0..self.len]) |t| {
+            if (t.set_id == set_id and count < matches.len) {
+                matches[count] = t;
+                count += 1;
+            }
+        }
+        if (count == 0) return null;
+
+        switch (policy) {
+            .by_shard => {
+                const idx: usize = @intCast(routing_key % count);
+                return matches[idx];
+            },
+            .local_first => {
+                var best_local: ?RouteTarget = null;
+                for (matches[0..count]) |t| {
+                    if (t.node_id == local_node) {
+                        if (best_local == null or t.load_permille < best_local.?.load_permille) {
+                            best_local = t;
+                        }
+                    }
+                }
+                if (best_local) |hit| return hit;
+                return pickLeastLoaded(matches[0..count], routing_key);
+            },
+            .least_loaded => {
+                return pickLeastLoaded(matches[0..count], routing_key);
+            },
+        }
+    }
+
+    fn pickLeastLoaded(matches: []const RouteTarget, routing_key: u64) RouteTarget {
+        var min_load: u32 = std.math.maxInt(u32);
+        for (matches) |t| if (t.load_permille < min_load) {
+            min_load = t.load_permille;
+        };
+        // Collect all nodes within +50 permille (5%) of the coolest node and distribute via routing_key.
+        var band: [64]RouteTarget = undefined;
+        var band_len: usize = 0;
+        for (matches) |t| {
+            if (t.load_permille <= min_load + 50 and band_len < band.len) {
+                band[band_len] = t;
+                band_len += 1;
+            }
+        }
+        const pick: usize = @intCast(routing_key % band_len);
+        return band[pick];
+    }
+};
+
+test "ClusterRouter routes per_core shards deterministically, balances least_loaded, and bypasses stale nodes" {
+    const workload = @import("workload.nz");
+    var reg = workload.Registry.init();
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(50, "data.shard", monitor.Role.storage, .per_core, 0, false));
+    try reg.upsertDynamic(try workload.WorkloadSpec.init(51, "compute.svc", monitor.Role.compute, .{ .count = 2 }, 0, false));
+
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    const specs = reg.merged(&specs_buf);
+
+    var table: monitor.Table(3) = .{};
+    const t0: u64 = 10 * monitor.period_ns;
+    var r0 = std.mem.zeroes(monitor.Report);
+    r0.interval_ns = monitor.period_ns;
+    r0.vcpus = 2;
+    r0.roles = monitor.Role.storage | monitor.Role.compute;
+    r0.set_count = 1;
+    r0.sets[0] = .{ .id = 51, .routines = 1, .running = 1, .desired = 2, .messages = 1, .handler_ns = 1_600_000_000, .reserved = @splat(0) }; // 800 permille
+
+    var r1 = std.mem.zeroes(monitor.Report);
+    r1.interval_ns = monitor.period_ns;
+    r1.vcpus = 4;
+    r1.roles = monitor.Role.storage | monitor.Role.compute;
+    r1.set_count = 1;
+    r1.sets[0] = .{ .id = 51, .routines = 1, .running = 1, .desired = 2, .messages = 1, .handler_ns = 400_000_000, .reserved = @splat(0) }; // 100 permille
+
+    table.record(0, r0, t0);
+    table.record(1, r1, t0);
+
+    const plan = scheduler.reconcile(3, specs, &table, t0, null, &.{});
+    const router = ClusterRouter.build(3, &plan, &table, t0);
+
+    // 2 + 4 = 6 per_core shards; key 0..5 maps 1:1 to shards 0..5 across cores!
+    try std.testing.expectEqual(@as(usize, 6), router.liveCount(50));
+    const s0 = router.resolve(50, .by_shard, 0, 0).?;
+    const s1 = router.resolve(50, .by_shard, 0, 1).?;
+    const s2 = router.resolve(50, .by_shard, 0, 2).?;
+    try std.testing.expectEqual(@as(u8, 0), s0.node_id);
+    try std.testing.expectEqual(@as(u8, 0), s0.core_id);
+    try std.testing.expectEqual(@as(u8, 0), s1.node_id);
+    try std.testing.expectEqual(@as(u8, 1), s1.core_id);
+    try std.testing.expectEqual(@as(u8, 1), s2.node_id);
+    try std.testing.expectEqual(@as(u8, 0), s2.core_id);
+
+    // least_loaded picks cool node 1 (100 permille) over hot node 0 (800 permille).
+    const ll = router.resolve(51, .least_loaded, 0, 42).?;
+    try std.testing.expectEqual(@as(u8, 1), ll.node_id);
+
+    // local_first on node 0 still prefers local node 0 while fresh.
+    const lf = router.resolve(51, .local_first, 0, 42).?;
+    try std.testing.expectEqual(@as(u8, 0), lf.node_id);
+
+    // Once node 0 goes stale, ClusterRouter immediately drops it even before next plan publish!
+    const t1 = t0 + monitor.stale_ns;
+    table.record(1, r1, t1);
+    const router_after_crash = ClusterRouter.build(3, &plan, &table, t1);
+    try std.testing.expectEqual(@as(usize, 4), router_after_crash.liveCount(50));
+    const lf_failover = router_after_crash.resolve(51, .local_first, 0, 42).?;
+    try std.testing.expectEqual(@as(u8, 1), lf_failover.node_id);
+}
