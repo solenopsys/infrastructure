@@ -1,0 +1,479 @@
+//! Scalable cluster-wide Mosaic block directory & transparent `BlockStore` proxy.
+//!
+//! Solves two key scaling/usability limits of the 3-node VSR prototype:
+//!   1. **100+ worker node addressing**: tracks up to `max_holders_per_block` arbitrary
+//!      worker `node_id`s (`u8`, 0..254) per SHA-256 block instead of a 3-bit VSR mask,
+//!      selecting placement deterministically via Rendezvous (HRW) hashing over fresh
+//!      `Role.storage` nodes from `monitor.Table`.
+//!   2. **Transparent `storage.BlockStore` proxy (`ClusterProxy`)**: lets any local
+//!      program or Behemoth shard read/write/delete blocks across the whole cluster
+//!      through the standard `revolution-abi` `storage.BlockStore` vtable (local Buddy
+//!      hit -> fast path; miss -> directory lookup -> remote fetch -> SHA-256 verify ->
+//!      local cache; delete -> purge holders + directory GC).
+const std = @import("std");
+const storage = @import("revolution-abi").storage;
+const monitor = @import("monitor.nz");
+
+pub const Hash = [32]u8;
+pub const Page = [storage.min_block_size]u8;
+pub const max_holders_per_block: usize = 8;
+
+pub const HolderList = struct {
+    nodes: [max_holders_per_block]u8 = @splat(0),
+    len: u8 = 0,
+    desired_replicas: u8 = 1,
+    size_class: u8 = 0,
+    ref_count: u32 = 1,
+
+    pub fn slice(self: *const HolderList) []const u8 {
+        return self.nodes[0..self.len];
+    }
+
+    pub fn contains(self: *const HolderList, node_id: u8) bool {
+        for (self.slice()) |n| if (n == node_id) return true;
+        return false;
+    }
+
+    pub fn add(self: *HolderList, node_id: u8) bool {
+        if (self.contains(node_id)) return true;
+        if (self.len >= max_holders_per_block) return false;
+        self.nodes[self.len] = node_id;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn remove(self: *HolderList, node_id: u8) bool {
+        for (0..self.len) |i| {
+            if (self.nodes[i] == node_id) {
+                self.nodes[i] = self.nodes[self.len - 1];
+                self.len -= 1;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+pub fn sha256(bytes: []const u8) Hash {
+    var out: Hash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn hrwScore(hash: Hash, node_id: u8) u64 {
+    var input: [33]u8 = undefined;
+    input[0..32].* = hash;
+    input[32] = node_id;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&input, &digest, .{});
+    return std.mem.readInt(u64, digest[0..8], .little);
+}
+
+/// Deterministic Rendezvous (HRW) placement across up to `capacity` cluster nodes
+/// (100+ workers supported), filtering for fresh nodes matching `required_roles`
+/// (default `Role.storage`) and avoiding `exclude` holders during repair.
+pub fn selectHolders(
+    comptime capacity: usize,
+    hash: Hash,
+    desired: u8,
+    required_roles: u32,
+    samples: *const monitor.Table(capacity),
+    now: u64,
+    exclude: []const u8,
+    out: *[max_holders_per_block]u8,
+) []const u8 {
+    const target = @min(@as(usize, desired), max_holders_per_block);
+    var scores: [max_holders_per_block]u64 = @splat(0);
+    var count: usize = 0;
+
+    for (0..capacity) |ni| {
+        const node_id: u8 = @intCast(ni);
+        const rep = samples.freshReport(node_id, now) orelse continue;
+        if ((rep.effectiveRoles() & required_roles) != required_roles) continue;
+        var skip = false;
+        for (exclude) |ex| if (ex == node_id) {
+            skip = true;
+            break;
+        };
+        if (skip) continue;
+
+        const score = hrwScore(hash, node_id);
+        // Insert into top-`target` descending by score.
+        if (count < target) {
+            out[count] = node_id;
+            scores[count] = score;
+            count += 1;
+            var j = count - 1;
+            while (j > 0 and scores[j] > scores[j - 1]) : (j -= 1) {
+                std.mem.swap(u64, &scores[j], &scores[j - 1]);
+                std.mem.swap(u8, &out[j], &out[j - 1]);
+            }
+        } else if (target > 0 and score > scores[target - 1]) {
+            out[target - 1] = node_id;
+            scores[target - 1] = score;
+            var j = target - 1;
+            while (j > 0 and scores[j] > scores[j - 1]) : (j -= 1) {
+                std.mem.swap(u64, &scores[j], &scores[j - 1]);
+                std.mem.swap(u8, &out[j], &out[j - 1]);
+            }
+        }
+    }
+    return out[0..count];
+}
+
+/// Cluster-wide block metadata directory supporting arbitrary worker counts (`0..254`).
+pub fn Directory(comptime max_blocks: usize) type {
+    return struct {
+        const Self = @This();
+        const Entry = struct {
+            used: bool = false,
+            hash: Hash = @splat(0),
+            holders: HolderList = .{},
+        };
+
+        entries: [max_blocks]Entry = @splat(.{}),
+        count: usize = 0,
+
+        pub fn find(self: *const Self, hash: Hash) ?*const HolderList {
+            for (&self.entries) |*e| {
+                if (e.used and std.mem.eql(u8, &e.hash, &hash)) return &e.holders;
+            }
+            return null;
+        }
+
+        pub fn findMut(self: *Self, hash: Hash) ?*HolderList {
+            for (&self.entries) |*e| {
+                if (e.used and std.mem.eql(u8, &e.hash, &hash)) return &e.holders;
+            }
+            return null;
+        }
+
+        pub fn publish(self: *Self, hash: Hash, desired_replicas: u8, size_class: u8, holders: []const u8) !void {
+            if (holders.len == 0 or desired_replicas == 0 or size_class > storage.max_size_class) {
+                return error.InvalidPlacement;
+            }
+            if (self.findMut(hash)) |existing| {
+                existing.desired_replicas = desired_replicas;
+                existing.size_class = size_class;
+                existing.len = 0;
+                for (holders) |n| _ = existing.add(n);
+                return;
+            }
+            for (&self.entries) |*e| {
+                if (!e.used) {
+                    e.used = true;
+                    e.hash = hash;
+                    e.holders = .{ .desired_replicas = desired_replicas, .size_class = size_class, .ref_count = 1 };
+                    for (holders) |n| _ = e.holders.add(n);
+                    self.count += 1;
+                    return;
+                }
+            }
+            return error.DirectoryFull;
+        }
+
+        pub fn delete(self: *Self, hash: Hash) ?HolderList {
+            for (&self.entries) |*e| {
+                if (e.used and std.mem.eql(u8, &e.hash, &hash)) {
+                    const prev = e.holders;
+                    e.used = false;
+                    self.count -= 1;
+                    return prev;
+                }
+            }
+            return null;
+        }
+
+        /// Plan repair targets for an under-replicated block given live `Monitor` samples.
+        pub fn planRepair(
+            self: *const Self,
+            comptime capacity: usize,
+            hash: Hash,
+            samples: *const monitor.Table(capacity),
+            now: u64,
+            out_targets: *[max_holders_per_block]u8,
+        ) []const u8 {
+            const info = self.find(hash) orelse return &.{};
+            var alive: [max_holders_per_block]u8 = undefined;
+            var alive_len: usize = 0;
+            for (info.slice()) |n| {
+                if (samples.isFresh(n, now)) {
+                    alive[alive_len] = n;
+                    alive_len += 1;
+                }
+            }
+            if (alive_len >= info.desired_replicas) return &.{};
+            const needed: u8 = @intCast(info.desired_replicas - alive_len);
+            return selectHolders(capacity, hash, needed, monitor.Role.storage, samples, now, alive[0..alive_len], out_targets);
+        }
+    };
+}
+
+/// Transparent cluster-wide `storage.BlockStore` proxy.
+/// Any program/Behemoth shard using `proxy.blockStore()` reads/writes/deletes blocks
+/// seamlessly across the whole cluster without knowing which node holds each block.
+pub const ClusterProxy = struct {
+    pub const RemoteTransport = struct {
+        context: *anyopaque,
+        fetch: *const fn (ctx: *anyopaque, node_id: u8, hash: Hash, out: []u8) anyerror!void,
+        store: *const fn (ctx: *anyopaque, node_id: u8, hash: Hash, data: []const u8) anyerror!void,
+        remove: *const fn (ctx: *anyopaque, node_id: u8, hash: Hash) anyerror!void,
+    };
+
+    pub const PlacementFn = *const fn (ctx: *anyopaque, hash: Hash, desired: u8, out: *[max_holders_per_block]u8) []const u8;
+
+    local_node: u8,
+    local_store: storage.BlockStore,
+    transport: RemoteTransport,
+    directory: *Directory(256),
+    placement_ctx: *anyopaque,
+    select_fn: PlacementFn,
+    default_replicas: u8 = 2,
+    cache_remote_reads: bool = true,
+    remote_fetches: u64 = 0,
+    local_hits: u64 = 0,
+    cluster_deletes: u64 = 0,
+
+    pub fn blockStore(self: *ClusterProxy) storage.BlockStore {
+        return .{
+            .context = self,
+            .get = getFixed,
+            .put = putFixed,
+            .get_var = getVar,
+            .put_var = putVar,
+            .delete = deleteBlock,
+        };
+    }
+
+    fn getFixed(ctx: *anyopaque, hash: Hash, out: *Page) anyerror!void {
+        return getVar(ctx, hash, out);
+    }
+
+    fn putFixed(ctx: *anyopaque, hash: Hash, data: *const Page) anyerror!void {
+        return putVar(ctx, hash, data);
+    }
+
+    fn getVar(ctx: *anyopaque, hash: Hash, out: []u8) anyerror!void {
+        const self: *ClusterProxy = @ptrCast(@alignCast(ctx));
+        // 1. Fast path: local Buddy store
+        const local_ok = if (out.len == storage.min_block_size) blk: {
+            self.local_store.get(self.local_store.context, hash, out[0..storage.min_block_size]) catch break :blk false;
+            break :blk true;
+        } else if (self.local_store.get_var) |gv| blk: {
+            gv(self.local_store.context, hash, out) catch break :blk false;
+            break :blk true;
+        } else false;
+
+        if (local_ok) {
+            self.local_hits += 1;
+            return;
+        }
+
+        // 2. Cluster directory lookup -> remote fetch -> SHA-256 verification -> optional local cache
+        const info = self.directory.find(hash) orelse return error.NotFound;
+        for (info.slice()) |holder| {
+            if (holder == self.local_node) continue;
+            self.transport.fetch(self.transport.context, holder, hash, out) catch continue;
+            if (!std.mem.eql(u8, &sha256(out), &hash)) continue;
+            self.remote_fetches += 1;
+            if (self.cache_remote_reads) {
+                if (out.len == storage.min_block_size) {
+                    self.local_store.put(self.local_store.context, hash, out[0..storage.min_block_size]) catch {};
+                } else if (self.local_store.put_var) |pv| {
+                    pv(self.local_store.context, hash, out) catch {};
+                }
+            }
+            return;
+        }
+        return error.NotFound;
+    }
+
+    fn putVar(ctx: *anyopaque, hash: Hash, data: []const u8) anyerror!void {
+        const self: *ClusterProxy = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, &sha256(data), &hash)) return error.CorruptBlock;
+        var sc: u8 = 0;
+        var sz: usize = storage.min_block_size;
+        while (sz < data.len and sc < storage.max_size_class) : (sc += 1) sz <<= 1;
+        if (sz != data.len) return error.InvalidBlockSize;
+
+        var targets_buf: [max_holders_per_block]u8 = undefined;
+        const targets = self.select_fn(self.placement_ctx, hash, self.default_replicas, &targets_buf);
+        if (targets.len == 0) return error.NoAvailableHolders;
+
+        var acked_buf: [max_holders_per_block]u8 = undefined;
+        var acked_len: usize = 0;
+        for (targets) |node_id| {
+            if (node_id == self.local_node) {
+                if (data.len == storage.min_block_size) {
+                    self.local_store.put(self.local_store.context, hash, data[0..storage.min_block_size]) catch continue;
+                } else if (self.local_store.put_var) |pv| {
+                    pv(self.local_store.context, hash, data) catch continue;
+                } else continue;
+                acked_buf[acked_len] = node_id;
+                acked_len += 1;
+            } else {
+                self.transport.store(self.transport.context, node_id, hash, data) catch continue;
+                acked_buf[acked_len] = node_id;
+                acked_len += 1;
+            }
+        }
+        if (acked_len == 0) return error.ReplicationFailed;
+        try self.directory.publish(hash, @intCast(acked_len), sc, acked_buf[0..acked_len]);
+    }
+
+    fn deleteBlock(ctx: *anyopaque, hash: Hash) anyerror!void {
+        const self: *ClusterProxy = @ptrCast(@alignCast(ctx));
+        const prev = self.directory.delete(hash) orelse return error.NotFound;
+        for (prev.slice()) |holder| {
+            if (holder == self.local_node) {
+                if (self.local_store.delete) |del| del(self.local_store.context, hash) catch {};
+            } else {
+                self.transport.remove(self.transport.context, holder, hash) catch {};
+            }
+        }
+        // Also purge any local read-cache copy even if local_node was not a primary holder.
+        if (!prev.contains(self.local_node)) {
+            if (self.local_store.delete) |del| del(self.local_store.context, hash) catch {};
+        }
+        self.cluster_deletes += 1;
+    }
+};
+
+test "BlockDirectory selects HRW holders across 100+ storage workers and plans repair after crash" {
+    const N = 128;
+    var table: monitor.Table(N) = .{};
+    const t0: u64 = 10 * monitor.period_ns;
+    for (0..N) |i| {
+        var r = std.mem.zeroes(monitor.Report);
+        r.interval_ns = monitor.period_ns;
+        r.vcpus = 4;
+        // Nodes 0..2 are control_plane only, nodes 3..127 are storage workers.
+        r.roles = if (i < 3) monitor.Role.control_plane else monitor.Role.storage;
+        table.record(@intCast(i), r, t0);
+    }
+
+    var page: Page = @splat(0x42);
+    const h = sha256(&page);
+    var out: [max_holders_per_block]u8 = undefined;
+    const holders = selectHolders(N, h, 3, monitor.Role.storage, &table, t0, &.{}, &out);
+    try std.testing.expectEqual(@as(usize, 3), holders.len);
+    for (holders) |nid| try std.testing.expect(nid >= 3);
+
+    var dir: Directory(32) = .{};
+    try dir.publish(h, 3, 0, holders);
+
+    // Crash holder[0] by letting it go stale while all other 127 nodes refresh.
+    const t1 = t0 + monitor.stale_ns;
+    for (0..N) |i| {
+        if (i == holders[0]) continue;
+        var r = std.mem.zeroes(monitor.Report);
+        r.interval_ns = monitor.period_ns;
+        r.vcpus = 4;
+        r.roles = if (i < 3) monitor.Role.control_plane else monitor.Role.storage;
+        table.record(@intCast(i), r, t1);
+    }
+    var repair_buf: [max_holders_per_block]u8 = undefined;
+    const repair = dir.planRepair(N, h, &table, t1, &repair_buf);
+    try std.testing.expectEqual(@as(usize, 1), repair.len);
+    try std.testing.expect(repair[0] != holders[0] and repair[0] != holders[1] and repair[0] != holders[2]);
+}
+
+test "ClusterProxy transparently proxies BlockStore put, cross-node get, local cache, and cluster delete" {
+    const MemNode = struct {
+        hashes: [8]Hash = @splat(@splat(0)),
+        pages: [8]Page = @splat(@splat(0)),
+        used: [8]bool = @splat(false),
+
+        fn get(ctx: *anyopaque, h: Hash, out: *Page) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..8) |i| if (m.used[i] and std.mem.eql(u8, &m.hashes[i], &h)) {
+                out.* = m.pages[i];
+                return;
+            };
+            return error.NotFound;
+        }
+        fn put(ctx: *anyopaque, h: Hash, data: *const Page) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..8) |i| if (m.used[i] and std.mem.eql(u8, &m.hashes[i], &h)) return;
+            for (0..8) |i| if (!m.used[i]) {
+                m.used[i] = true;
+                m.hashes[i] = h;
+                m.pages[i] = data.*;
+                return;
+            };
+            return error.NoSpaceLeft;
+        }
+        fn del(ctx: *anyopaque, h: Hash) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..8) |i| if (m.used[i] and std.mem.eql(u8, &m.hashes[i], &h)) {
+                m.used[i] = false;
+                return;
+            };
+            return error.NotFound;
+        }
+        fn store(self: *@This()) storage.BlockStore {
+            return .{ .context = self, .get = get, .put = put, .delete = del };
+        }
+    };
+
+    const ClusterMesh = struct {
+        nodes: [3]MemNode = @splat(.{}),
+        fn fetch(ctx: *anyopaque, nid: u8, h: Hash, out: []u8) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            return MemNode.get(&m.nodes[nid], h, out[0..storage.min_block_size]);
+        }
+        fn store(ctx: *anyopaque, nid: u8, h: Hash, data: []const u8) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            return MemNode.put(&m.nodes[nid], h, data[0..storage.min_block_size]);
+        }
+        fn remove(ctx: *anyopaque, nid: u8, h: Hash) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            return MemNode.del(&m.nodes[nid], h);
+        }
+        fn place(_: *anyopaque, _: Hash, desired: u8, out: *[max_holders_per_block]u8) []const u8 {
+            // Always place on nodes 1 and 2 (NOT node 0) to prove transparent cross-node read from node 0!
+            out[0] = 1;
+            out[1] = 2;
+            return out[0..@min(desired, 2)];
+        }
+    };
+
+    var mesh: ClusterMesh = .{};
+    var dir: Directory(256) = .{};
+    var proxy = ClusterProxy{
+        .local_node = 0,
+        .local_store = mesh.nodes[0].store(),
+        .transport = .{ .context = &mesh, .fetch = ClusterMesh.fetch, .store = ClusterMesh.store, .remove = ClusterMesh.remove },
+        .directory = &dir,
+        .placement_ctx = &mesh,
+        .select_fn = ClusterMesh.place,
+        .default_replicas = 2,
+    };
+
+    const bs = proxy.blockStore();
+    var page: Page = @splat(0x7a);
+    page[0..12].* = "cluster-data".*;
+    const h = sha256(&page);
+
+    // Put from node 0 -> stored on nodes 1 & 2, NOT on node 0.
+    try bs.put(bs.context, h, &page);
+    var tmp: Page = undefined;
+    try std.testing.expectError(error.NotFound, mesh.nodes[0].store().get(&mesh.nodes[0], h, &tmp));
+
+    // Read from node 0 -> transparent cross-node fetch from node 1/2 + cached locally!
+    try bs.get(bs.context, h, &tmp);
+    try std.testing.expectEqualSlices(u8, &page, &tmp);
+    try std.testing.expectEqual(@as(u64, 1), proxy.remote_fetches);
+
+    // Second read from node 0 -> local cache hit!
+    try bs.get(bs.context, h, &tmp);
+    try std.testing.expectEqual(@as(u64, 1), proxy.local_hits);
+
+    // Cluster delete -> removes from directory, nodes 1 & 2, AND local cache on node 0!
+    try bs.delete.?(bs.context, h);
+    try std.testing.expectEqual(@as(u64, 1), proxy.cluster_deletes);
+    try std.testing.expect(dir.find(h) == null);
+    try std.testing.expectError(error.NotFound, bs.get(bs.context, h, &tmp));
+    try std.testing.expectError(error.NotFound, mesh.nodes[1].store().get(&mesh.nodes[1], h, &tmp));
+    try std.testing.expectError(error.NotFound, mesh.nodes[2].store().get(&mesh.nodes[2], h, &tmp));
+}

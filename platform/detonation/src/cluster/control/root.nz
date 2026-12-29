@@ -3,15 +3,21 @@
 //!   - `workload`: two-tier declarative WorkloadSpec (Tier-0 immutable bootstrap + Tier-1 dynamic)
 //!   - `ptah` (`scheduler`): cluster orchestrator running strictly on `control_plane` quorum nodes
 //!   - `host_router`: payload-agnostic cluster service & shard router
+//!   - `block_directory`: 100+ worker block placement directory & transparent `ClusterProxy` BlockStore
+//!   - `membership`: VSR `DynamicMembership` (3..7 control_plane quorum) + 255 worker registry
 pub const monitor = @import("monitor.nz");
 pub const workload = @import("workload.nz");
 pub const ptah = @import("scheduler.nz");
 pub const scheduler = ptah;
 pub const host_router = @import("host_router.nz");
+pub const block_directory = @import("block_directory.nz");
+pub const membership = @import("membership.nz");
 
 test {
     _ = monitor;
     _ = workload;
     _ = ptah;
     _ = host_router;
+    _ = block_directory;
+    _ = membership;
 }

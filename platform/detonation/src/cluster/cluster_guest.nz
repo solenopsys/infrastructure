@@ -12,6 +12,7 @@ const ptah = @import("control/ptah.nz");
 const workload = control_mod.workload;
 const scheduler = control_mod.scheduler;
 const host_router = control_mod.host_router;
+const membership_mod = control_mod.membership;
 const rt = @import("rutineset");
 const storage = @import("revolution-abi").storage;
 const SectorDevice = storage.SectorDevice;
@@ -211,6 +212,18 @@ pub fn init(options: struct {
         try device.flush(device.context);
     }
     try hw.install(mosaic.store);
+    cluster_membership = try membership_mod.ClusterMembership.init(replica_count, index);
+    var ptah_seed: [32]u8 = @splat(0);
+    std.mem.writeInt(u128, ptah_seed[0..16], identity, .little);
+    ptah_seed[16..24].* = "PTAHKEY1".*;
+    ptah_authority = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(ptah_seed) catch unreachable;
+    ptah_public_key = ptah_authority.public_key.toBytes();
+    plan_epoch = 0;
+    applied_rvs_epoch = 0;
+    pending_rvs_count = 0;
+    workload_pending = null;
+    fwd_outgoing = null;
+    fwd_incoming = null;
 
     std.log.warn("KV REPLICA READY index={} reopened={} op={}", .{ index, !fresh, state.operation() });
 }
@@ -385,6 +398,13 @@ var ptah_agent: ptah.Agent = .{};
 var workload_registry: workload.Registry = workload.Registry.init();
 var cluster_plan: scheduler.ClusterPlan = .{};
 var cluster_router: host_router.ClusterRouter = .{};
+var cluster_membership: membership_mod.ClusterMembership = undefined;
+var ptah_authority: rt.security.PrivateKey = undefined;
+var ptah_public_key: rt.security.PublicKey = @splat(0);
+var plan_epoch: u64 = 0;
+var applied_rvs_epoch: u64 = 0;
+var pending_rvs_entries: [rt.node_state.max_desired_sets]rt.node_state.DesiredEntry = undefined;
+var pending_rvs_count: usize = 0;
 var node_roles: u32 = monitor.Role.general;
 var reopened = false;
 var recovery_requested = false;
@@ -410,6 +430,8 @@ fn readAssignment(key: AssignmentKey) !bool {
 
 pub fn receiveApi(peer: u8, bytes: []const u8) void {
     if (std.mem.startsWith(u8, bytes, "JOB1")) return receiveJob(peer, bytes);
+    if (std.mem.startsWith(u8, bytes, "RVS1")) return receiveRvs1(bytes);
+    if (std.mem.startsWith(u8, bytes, "FWD1")) return receiveForward(peer, bytes);
     const decoded = ptah.decode(bytes) catch return;
     if (decoded.kind == .request) {
         if (queued_api == null and pending_api == null)
@@ -417,6 +439,51 @@ pub fn receiveApi(peer: u8, bytes: []const u8) void {
     } else if (testing_ptah) {
         testResponse(peer, decoded.request, decoded.value);
     }
+}
+
+fn receiveRvs1(bytes: []const u8) void {
+    var decoded_entries: [rt.node_state.max_desired_sets]rt.node_state.DesiredEntry = undefined;
+    const frame = rt.node_state.decodeApplyState(ptah_public_key, bytes, &decoded_entries) catch return;
+    if (frame.epoch < applied_rvs_epoch) return;
+    applied_rvs_epoch = frame.epoch;
+    pending_rvs_count = frame.entries.len;
+    @memcpy(pending_rvs_entries[0..frame.entries.len], frame.entries);
+    // If any desired RutineSet references a non-zero Buddy manifest_hash missing locally,
+    // ask Mosaic to fetch it across the cluster automatically.
+    for (frame.entries) |entry| {
+        if (!entry.desired_running) continue;
+        if (std.mem.allEqual(u8, &entry.manifest_hash, 0)) continue;
+        var probe: [storage.min_block_size]u8 = undefined;
+        mosaic.store.get(mosaic.store.context, entry.manifest_hash, &probe) catch {
+            mosaic.fetchDependency(frame.epoch, entry.manifest_hash) catch {};
+        };
+    }
+}
+
+fn dispatchRvs1ToPeers(specs: []const workload.WorkloadSpec) void {
+    if (replica_count <= 1) return;
+    if (!cluster_membership.isControlPlane(index)) return;
+    if (node.node.leader != index) return;
+    var wire_buf: [rt.node_state.header_size + rt.node_state.max_desired_sets * rt.node_state.entry_wire_size]u8 = undefined;
+    for (0..replica_count) |peer| {
+        if (peer == index) continue;
+        const frame = cluster_plan.encodeNodeStateFrame(
+            @intCast(peer),
+            plan_epoch,
+            specs,
+            ptah_authority,
+            &wire_buf,
+        ) catch continue;
+        wire_send(@intCast(peer), 2, frame);
+    }
+}
+
+fn refreshClusterPlan(dispatch_peers: bool) void {
+    var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+    const specs = workload_registry.merged(&specs_buf);
+    cluster_plan = scheduler.reconcile(max_replicas, specs, &monitor_samples, clock_ns, &cluster_plan, &.{});
+    cluster_router = host_router.ClusterRouter.build(max_replicas, &cluster_plan, &monitor_samples, clock_ns);
+    if (dispatch_peers) dispatchRvs1ToPeers(specs);
 }
 
 fn sendApi(peer: u8, kind: @import("quic-codec").envelope.Kind, request: ptah.Request, value: u8) void {
@@ -431,6 +498,26 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
             incoming_job = null;
             mosaic.pending_page = null;
             returnJob(j);
+        }
+    }
+    if (pending_rvs_count > 0) {
+        for (pending_rvs_entries[0..pending_rvs_count]) |entry| {
+            if (workload.isProtectedSetId(entry.set_id)) continue;
+            _ = ptah.MultiAgent.reconcile(context, &.{.{
+                .set_id = entry.set_id,
+                .desired_running = entry.desired_running,
+            }}) catch {};
+        }
+        pending_rvs_count = 0;
+    }
+    if (fwd_incoming) |*req| {
+        if (!req.dispatched) {
+            req.dispatched = true;
+            var out_buf: [2048]u8 = undefined;
+            var out_writer = std.Io.Writer.fixed(&out_buf);
+            const code = executeLocalForwarded(req, &out_writer);
+            sendForwardReply(req.peer, req.call_id, code, out_writer.buffered());
+            fwd_incoming = null;
         }
     }
     if (ptah_agent.observe(message)) return;
@@ -455,10 +542,10 @@ pub fn handlePtah(context: rt.Context, message: rt.Message) rt.Error!void {
         if (state.get(allocator, workloads_key) catch null) |raw_workloads| {
             defer allocator.free(raw_workloads);
             workload_registry.loadDynamicJson(allocator, raw_workloads) catch {};
+            plan_epoch += 1;
+            refreshClusterPlan(true);
             var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
             const specs = workload_registry.merged(&specs_buf);
-            cluster_plan = scheduler.reconcile(max_replicas, specs, &monitor_samples, clock_ns, &cluster_plan, &.{});
-            cluster_router = host_router.ClusterRouter.build(max_replicas, &cluster_plan, &monitor_samples, clock_ns);
             var assign_buf: [workload.max_total_workloads]scheduler.Assignment = undefined;
             const assignments = cluster_plan.assignmentsForNode(index, specs, &assign_buf);
             for (assignments) |a| {
@@ -573,6 +660,68 @@ pub fn receiveControl(peer: u8, bytes: []const u8, now: u64) void {
 
 pub fn writeSnapshot(now: u64, writer: *std.Io.Writer) !void {
     try monitor_samples.writeJson(now, replica_count, writer);
+}
+
+pub fn clusterRequest(_: u64, method: []const u8, body: []const u8, now: u64, writer: *std.Io.Writer) !?[]const u8 {
+    if (std.mem.eql(u8, method, "snapshot")) {
+        writeSnapshot(now, writer) catch return "response_too_large";
+        return "";
+    }
+    if (std.mem.eql(u8, method, "members")) {
+        cluster_membership.writeJson(writer) catch return "response_too_large";
+        return "";
+    }
+    if (std.mem.eql(u8, method, "join_worker")) {
+        const Args = struct {
+            node_id: u8,
+            roles: u32 = monitor.Role.storage | monitor.Role.compute,
+            vcpus: u8 = 2,
+            ram_mib: u32 = 512,
+            rack_id: u16 = 0,
+        };
+        const parsed = std.json.parseFromSlice(Args, allocator, body, .{ .ignore_unknown_fields = true }) catch return "invalid_arguments";
+        defer parsed.deinit();
+        const a = parsed.value;
+        cluster_membership.registerWorker(a.node_id, a.roles, a.vcpus, a.ram_mib, a.rack_id, now) catch return "invalid_arguments";
+        const candidate = cluster_membership.selectControlPlaneCandidate(now);
+        try std.json.Stringify.value(.{
+            .ok = true,
+            .node_id = a.node_id,
+            .control_plane = cluster_membership.isControlPlane(a.node_id),
+            .worker_count = cluster_membership.worker_count,
+            .epoch = cluster_membership.epoch(),
+            .recommended_cp_candidate = candidate,
+        }, .{}, writer);
+        return "";
+    }
+    if (std.mem.eql(u8, method, "promote") or std.mem.eql(u8, method, "demote")) {
+        const Args = struct { node_id: u8, votes: ?u8 = null };
+        const parsed = std.json.parseFromSlice(Args, allocator, body, .{ .ignore_unknown_fields = true }) catch return "invalid_arguments";
+        defer parsed.deinit();
+        const votes = parsed.value.votes orelse cluster_membership.quorum.active_mask;
+        if (std.mem.eql(u8, method, "promote")) {
+            cluster_membership.promoteToControlPlane(parsed.value.node_id, votes) catch |err| switch (err) {
+                error.InsufficientQuorum => return "insufficient_quorum",
+                error.MemberAlreadyPresent => return "already_member",
+                else => return "invalid_arguments",
+            };
+        } else {
+            cluster_membership.demoteFromControlPlane(parsed.value.node_id, votes) catch |err| switch (err) {
+                error.InsufficientQuorum => return "insufficient_quorum",
+                error.CannotRemoveLastMember => return "cannot_remove_last",
+                error.UnknownMember => return "unknown_member",
+                else => return "invalid_arguments",
+            };
+        }
+        try std.json.Stringify.value(.{
+            .ok = true,
+            .epoch = cluster_membership.epoch(),
+            .control_plane_count = cluster_membership.controlPlaneCount(),
+            .control_plane_mask = cluster_membership.quorum.active_mask,
+        }, .{}, writer);
+        return "";
+    }
+    return "unknown_method";
 }
 
 pub fn setNodeRoles(roles: u32) void {
@@ -787,6 +936,367 @@ pub fn jobRequest(id: u64, method: []const u8, body: []const u8, now: u64, write
     const hex = std.fmt.bytesToHex(hash, .lower);
     try std.json.Stringify.value(.{ .hash = hex[0..], .node = j.peer.? }, .{}, writer);
     return "";
+}
+
+const WorkloadPending = struct {
+    id: u64,
+    set_id: rt.SetId,
+    is_delete: bool,
+    deadline: u64,
+    submitted: bool = false,
+    commit: ?u64 = null,
+    staged: workload.Registry = workload.Registry.init(),
+};
+var workload_pending: ?WorkloadPending = null;
+var workload_cmd_buf: [3 + workloads_key.len + 6144]u8 = undefined;
+
+fn onWorkloadReply(token: u128, op: u64) void {
+    if (workload_pending) |*p| {
+        if (p.id == @as(u64, @intCast(token)) and p.submitted) p.commit = op;
+    }
+}
+
+fn parseTopology(name: []const u8, target: u16) !workload.Topology {
+    if (std.mem.eql(u8, name, "per_core")) return .per_core;
+    if (std.mem.eql(u8, name, "per_node")) return .per_node;
+    if (std.mem.eql(u8, name, "count")) return .{ .count = if (target == 0) 1 else target };
+    if (std.mem.eql(u8, name, "on_demand")) return .{ .on_demand = if (target == 0) 1 else target };
+    return error.InvalidTopology;
+}
+
+fn loadWorkloadsFromState() void {
+    if (state.get(allocator, workloads_key) catch null) |raw| {
+        defer allocator.free(raw);
+        workload_registry.loadDynamicJson(allocator, raw) catch {};
+    }
+}
+
+pub fn ptahRequest(id: u64, method: []const u8, body: []const u8, now: u64, writer: *std.Io.Writer) !?[]const u8 {
+    if (std.mem.eql(u8, method, "run")) return jobRequest(id, method, body, now, writer);
+
+    if (std.mem.eql(u8, method, "list_workloads")) {
+        loadWorkloadsFromState();
+        var specs_buf: [workload.max_total_workloads]workload.WorkloadSpec = undefined;
+        const specs = workload_registry.merged(&specs_buf);
+        try writer.print("{{\"ok\":true,\"epoch\":{d},\"workloads\":[", .{plan_epoch});
+        for (specs, 0..) |spec, i| {
+            if (i > 0) try writer.writeByte(',');
+            const hex = std.fmt.bytesToHex(spec.code_hash, .lower);
+            const topo_name: []const u8 = switch (spec.topology) {
+                .per_core => "per_core",
+                .per_node => "per_node",
+                .count => "count",
+                .on_demand => "on_demand",
+            };
+            const topo_val: u16 = switch (spec.topology) {
+                .per_core, .per_node => 0,
+                .count => |c| c,
+                .on_demand => |m| m,
+            };
+            try std.json.Stringify.value(.{
+                .set_id = spec.set_id,
+                .name = spec.name(),
+                .tier = if (spec.immutable) @as(u8, 0) else 1,
+                .immutable = spec.immutable,
+                .code_hash = hex[0..],
+                .required_roles = spec.required_roles,
+                .topology = topo_name,
+                .target = topo_val,
+                .min_ram_mib = spec.min_ram_mib,
+                .rebalance_load_permille = spec.rebalance_load_permille,
+            }, .{}, writer);
+        }
+        try writer.writeAll("]}");
+        return "";
+    }
+
+    if (std.mem.eql(u8, method, "plan")) {
+        loadWorkloadsFromState();
+        refreshClusterPlan(false);
+        try writer.print("{{\"ok\":true,\"epoch\":{d},\"degraded\":{s},\"routes\":{d},\"placements\":[", .{
+            plan_epoch,
+            if (cluster_plan.degraded) "true" else "false",
+            cluster_router.len,
+        });
+        for (cluster_plan.items(), 0..) |p, i| {
+            if (i > 0) try writer.writeByte(',');
+            try std.json.Stringify.value(.{
+                .set_id = p.set_id,
+                .node_id = p.node_id,
+                .core_id = p.core_id,
+                .shard_id = p.shard_id,
+            }, .{}, writer);
+        }
+        try writer.writeAll("]}");
+        return "";
+    }
+
+    if (std.mem.eql(u8, method, "apply_workload") or std.mem.eql(u8, method, "delete_workload")) {
+        const is_delete = std.mem.eql(u8, method, "delete_workload");
+        if (workload_pending == null or workload_pending.?.id != id) {
+            loadWorkloadsFromState();
+            var staged = workload_registry;
+            var target_set_id: rt.SetId = 0;
+
+            if (is_delete) {
+                const DelArgs = struct { set_id: u16 };
+                const parsed = std.json.parseFromSlice(DelArgs, allocator, body, .{ .ignore_unknown_fields = true }) catch blk: {
+                    const arr = std.json.parseFromSlice([1]u16, allocator, body, .{}) catch return "invalid_arguments";
+                    defer arr.deinit();
+                    target_set_id = arr.value[0];
+                    break :blk null;
+                };
+                if (parsed) |p| {
+                    defer p.deinit();
+                    target_set_id = p.value.set_id;
+                }
+                const removed = staged.removeDynamic(target_set_id) catch |err| switch (err) {
+                    error.ImmutableSystemWorkload => return "immutable_workload",
+                    else => return "invalid_arguments",
+                };
+                if (!removed) return "not_found";
+            } else {
+                const ApplyArgs = struct {
+                    set_id: u16,
+                    name: []const u8,
+                    code_hash: ?[]const u8 = null,
+                    required_roles: u32 = monitor.Role.any,
+                    topology: []const u8 = "per_node",
+                    target: u16 = 1,
+                    min_ram_mib: u32 = 0,
+                    rebalance_load_permille: u32 = 850,
+                };
+                const parsed = std.json.parseFromSlice(ApplyArgs, allocator, body, .{ .ignore_unknown_fields = true }) catch return "invalid_arguments";
+                defer parsed.deinit();
+                const a = parsed.value;
+                const topo = parseTopology(a.topology, a.target) catch return "invalid_arguments";
+                var spec = workload.WorkloadSpec.init(a.set_id, a.name, a.required_roles, topo, a.min_ram_mib, false) catch return "invalid_arguments";
+                spec.rebalance_load_permille = a.rebalance_load_permille;
+                if (a.code_hash) |hex_str| {
+                    if (hex_str.len == 64) {
+                        _ = std.fmt.hexToBytes(&spec.code_hash, hex_str) catch return "invalid_arguments";
+                    } else if (hex_str.len != 0) return "invalid_arguments";
+                }
+                staged.upsertDynamic(spec) catch |err| switch (err) {
+                    error.ImmutableSystemWorkload => return "immutable_workload",
+                    error.DuplicateWorkloadName => return "duplicate_name",
+                    error.WorkloadRegistryFull => return "capacity_exceeded",
+                    else => return "invalid_arguments",
+                };
+                target_set_id = a.set_id;
+            }
+            workload_pending = .{
+                .id = id,
+                .set_id = target_set_id,
+                .is_delete = is_delete,
+                .deadline = now + 8 * std.time.ns_per_s,
+                .staged = staged,
+            };
+        }
+
+        const p = &workload_pending.?;
+        if (now >= p.deadline) {
+            workload_pending = null;
+            return "unavailable";
+        }
+        if (!p.submitted) {
+            if (!registered or pending_callback != null) return null;
+            var json_writer = std.Io.Writer.fixed(workload_cmd_buf[3 + workloads_key.len ..]);
+            p.staged.encodeDynamicJson(&json_writer) catch {
+                workload_pending = null;
+                return "response_too_large";
+            };
+            const json_len = json_writer.buffered().len;
+            workload_cmd_buf[0] = @backingInt(kv.Command.put);
+            std.mem.writeInt(u16, workload_cmd_buf[1..3], @intCast(workloads_key.len), .little);
+            @memcpy(workload_cmd_buf[3 .. 3 + workloads_key.len], workloads_key);
+            submitCommand(onWorkloadReply, id, workload_cmd_buf[0 .. 3 + workloads_key.len + json_len]) catch return null;
+            p.submitted = true;
+            return null;
+        }
+        const op = p.commit orelse return null;
+        if (op == 0) {
+            workload_pending = null;
+            return "unavailable";
+        }
+        if (state.operation() < op) return null;
+
+        workload_registry = p.staged;
+        plan_epoch += 1;
+        refreshClusterPlan(true);
+        const set_id = p.set_id;
+        const was_delete = p.is_delete;
+        workload_pending = null;
+
+        try std.json.Stringify.value(.{
+            .ok = true,
+            .action = if (was_delete) "deleted" else "applied",
+            .set_id = set_id,
+            .revision = op,
+            .epoch = plan_epoch,
+            .placements = cluster_plan.len,
+        }, .{}, writer);
+        return "";
+    }
+
+    return "unknown_method";
+}
+
+// --- Cross-node HostRouter service forwarding (`FWD1` over existing QUIC mesh channel 2) ---
+// Request:  "FWD1" | 1 | call_id(8) | svc_len(1) | method_len(1) | body_len(2) | svc | method | body
+// Reply:    "FWD1" | 2 | call_id(8) | err_len(1) | body_len(2) | err | body
+const ForwardOutgoing = struct {
+    call_id: u64,
+    peer: u8,
+    deadline: u64,
+    done: bool = false,
+    err_buf: [64]u8 = @splat(0),
+    err_len: usize = 0,
+    reply_buf: [2048]u8 = undefined,
+    reply_len: usize = 0,
+};
+const ForwardIncoming = struct {
+    peer: u8,
+    call_id: u64,
+    svc_buf: [32]u8 = @splat(0),
+    svc_len: usize = 0,
+    method_buf: [32]u8 = @splat(0),
+    method_len: usize = 0,
+    body_buf: [1024]u8 = undefined,
+    body_len: usize = 0,
+    dispatched: bool = false,
+};
+var fwd_outgoing: ?ForwardOutgoing = null;
+var fwd_incoming: ?ForwardIncoming = null;
+
+fn sendForwardReply(peer: u8, call_id: u64, err_code: []const u8, body: []const u8) void {
+    var pkt: [16 + 64 + 2048]u8 = undefined;
+    const elen: usize = @min(err_code.len, 64);
+    const blen: usize = @min(body.len, 2048);
+    pkt[0..4].* = "FWD1".*;
+    pkt[4] = 2;
+    std.mem.writeInt(u64, pkt[5..13], call_id, .little);
+    pkt[13] = @intCast(elen);
+    std.mem.writeInt(u16, pkt[14..16], @intCast(blen), .little);
+    @memcpy(pkt[16..][0..elen], err_code[0..elen]);
+    @memcpy(pkt[16 + elen ..][0..blen], body[0..blen]);
+    wire_send(peer, 2, pkt[0 .. 16 + elen + blen]);
+}
+
+fn executeLocalForwarded(req: *const ForwardIncoming, writer: *std.Io.Writer) []const u8 {
+    const svc = req.svc_buf[0..req.svc_len];
+    const method = req.method_buf[0..req.method_len];
+    const body = req.body_buf[0..req.body_len];
+    if (std.mem.eql(u8, svc, "echo")) {
+        writer.writeAll(body) catch return "response_too_large";
+        return "";
+    }
+    if (std.mem.eql(u8, svc, "hw") and std.mem.eql(u8, method, "get")) {
+        writeHw(writer) catch return "unavailable";
+        return "";
+    }
+    // Generic routed service acknowledgement showing the executing `(node_id, service, method)`.
+    std.json.Stringify.value(.{
+        .ok = true,
+        .executed_on_node = index,
+        .service = svc,
+        .method = method,
+    }, .{}, writer) catch return "response_too_large";
+    return "";
+}
+
+fn receiveForward(peer: u8, bytes: []const u8) void {
+    if (peer >= replica_count or peer == index or bytes.len < 16) return;
+    const call_id = std.mem.readInt(u64, bytes[5..13], .little);
+    if (bytes[4] == 1) {
+        if (bytes.len < 17 or fwd_incoming != null) return;
+        const slen: usize = bytes[13];
+        const mlen: usize = bytes[14];
+        const blen: usize = std.mem.readInt(u16, bytes[15..17], .little);
+        if (slen > 32 or mlen > 32 or blen > 1024 or bytes.len != 17 + slen + mlen + blen) return;
+        var req = ForwardIncoming{ .peer = peer, .call_id = call_id, .svc_len = slen, .method_len = mlen, .body_len = blen };
+        @memcpy(req.svc_buf[0..slen], bytes[17..][0..slen]);
+        @memcpy(req.method_buf[0..mlen], bytes[17 + slen ..][0..mlen]);
+        @memcpy(req.body_buf[0..blen], bytes[17 + slen + mlen ..][0..blen]);
+        fwd_incoming = req;
+    } else if (bytes[4] == 2) {
+        const out = if (fwd_outgoing) |*o| o else return;
+        if (out.call_id != call_id or out.peer != peer or out.done) return;
+        const elen: usize = bytes[13];
+        const blen: usize = std.mem.readInt(u16, bytes[14..16], .little);
+        if (elen > 64 or blen > 2048 or bytes.len != 16 + elen + blen) return;
+        out.err_len = elen;
+        out.reply_len = blen;
+        @memcpy(out.err_buf[0..elen], bytes[16..][0..elen]);
+        @memcpy(out.reply_buf[0..blen], bytes[16 + elen ..][0..blen]);
+        out.done = true;
+    }
+}
+
+/// If `service` matches a Tier-1 workload whose `HostRouter` target is a healthy remote peer,
+/// transparently forward the call over the existing QUIC mesh and return the remote reply.
+pub fn tryForwardService(
+    id: u64,
+    service: []const u8,
+    method: []const u8,
+    body: []const u8,
+    now: u64,
+    writer: *std.Io.Writer,
+) ??[]const u8 {
+    if (replica_count <= 1) return null;
+    if (fwd_outgoing) |*o| {
+        if (o.call_id == id) {
+            if (o.done) {
+                const err_slice = o.err_buf[0..o.err_len];
+                if (err_slice.len == 0) {
+                    writer.writeAll(o.reply_buf[0..o.reply_len]) catch {
+                        fwd_outgoing = null;
+                        return "response_too_large";
+                    };
+                    fwd_outgoing = null;
+                    return "";
+                }
+                var code_buf: [64]u8 = @splat(0);
+                @memcpy(code_buf[0..err_slice.len], err_slice);
+                fwd_outgoing = null;
+                return "remote_error";
+            }
+            if (now >= o.deadline) {
+                fwd_outgoing = null;
+                return "unavailable";
+            }
+            return @as(?[]const u8, null); // Still in-flight over QUIC mesh
+        }
+    }
+    var target_set: ?rt.SetId = null;
+    for (workload_registry.dynamic[0..workload_registry.dynamic_len]) |spec| {
+        if (std.mem.eql(u8, spec.name(), service)) {
+            target_set = spec.set_id;
+            break;
+        }
+    }
+    const set_id = target_set orelse return null;
+    const route = cluster_router.resolve(set_id, .local_first, index, id) orelse return null;
+    if (route.node_id == index or route.node_id >= replica_count) return null;
+    if (service.len > 32 or method.len > 32 or body.len > 1024 or fwd_outgoing != null) return null;
+
+    var pkt: [17 + 32 + 32 + 1024]u8 = undefined;
+    pkt[0..4].* = "FWD1".*;
+    pkt[4] = 1;
+    std.mem.writeInt(u64, pkt[5..13], id, .little);
+    pkt[13] = @intCast(service.len);
+    pkt[14] = @intCast(method.len);
+    std.mem.writeInt(u16, pkt[15..17], @intCast(body.len), .little);
+    @memcpy(pkt[17..][0..service.len], service);
+    @memcpy(pkt[17 + service.len ..][0..method.len], method);
+    @memcpy(pkt[17 + service.len + method.len ..][0..body.len], body);
+    fwd_outgoing = .{
+        .call_id = id,
+        .peer = route.node_id,
+        .deadline = now + 4 * std.time.ns_per_s,
+    };
+    wire_send(route.node_id, 2, pkt[0 .. 17 + service.len + method.len + body.len]);
+    return @as(?[]const u8, null);
 }
 
 pub const script_service = @import("services/script_service.nz");

@@ -47,6 +47,7 @@ pub const Snapshot = struct {
 };
 
 pub const Membership = @import("membership.nz").Membership;
+pub const DynamicMembership = @import("membership.nz").DynamicMembership;
 pub const Journal = @import("journal.nz").Journal;
 pub const consensus = @import("consensus.nz");
 pub const Store = @import("store.nz").Store;

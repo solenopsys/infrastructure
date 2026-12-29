@@ -700,6 +700,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .entropy = &random,
             .key = key,
             .snapshot = gatewaySnapshot,
+            .cluster = gatewayCluster,
             .hw = gatewayHw,
             .mosaic = gatewayMosaic,
             .configuration = gatewayConfig,
@@ -963,6 +964,11 @@ fn gatewaySnapshot(writer: *std.Io.Writer) anyerror!void {
     if (cluster.enabled) try cluster.writeSnapshot(@intCast(wt_monotonic_ns()), writer);
 }
 
+fn gatewayCluster(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (comptime !cluster.enabled) return "unavailable";
+    return cluster.clusterRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
+}
+
 fn udpCompletion(context: rt.Context, message: rt.Message) rt.Error!void {
     if (gate_enabled and message.source == gates_endpoint) {
         if (message.flags & rt.delivery_error != 0 or message.status != 0) return error.InvalidConfiguration;
@@ -1071,7 +1077,7 @@ fn ingressRequest(id: u64, owner: http_app.OwnerTag, request: http_app.Request) 
 
 fn gatewayPtah(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
-    return cluster.jobRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
+    return cluster.ptahRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
 const NodeQuotaEntry = struct {
@@ -1215,6 +1221,11 @@ fn gateHandler(ctx: rt.Context, m: rt.Message) rt.Error!void {
 }
 fn gatewayScripts(id: u64, service: []const u8, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
+    // Consult live HostRouter (`cluster_router`) for cross-node service forwarding when a
+    // matching Tier-1 workload is hosted on a healthy remote peer.
+    if (cluster.tryForwardService(id, service, method, body, @intCast(wt_monotonic_ns()), writer)) |forwarded| {
+        return forwarded;
+    }
     return cluster.script.request(gateContext(), id, service, method, body, writer);
 }
 fn h3ReadSetting(pointer: []const u8, writer: *std.Io.Writer) anyerror!bool {

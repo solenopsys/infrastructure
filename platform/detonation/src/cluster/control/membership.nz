@@ -1,0 +1,219 @@
+//! Dynamic cluster membership separating the small VSR `control_plane` quorum (3..7 nodes)
+//! from up to 255 non-voting worker nodes (`storage`, `compute`, `edge`, `gpu`).
+//!
+//! Reuses `vsr-core.DynamicMembership` directly for quorum-approved join/leave transitions
+//! and epoch versioning while adding:
+//!   - `WorkerDirectory`: registers arbitrary worker nodes via Bootstrap/Monitor discovery
+//!     without bloating VSR consensus beyond 3..7 control-plane nodes.
+//!   - `selectControlPlaneCandidate`: chooses the best replacement/expansion worker across
+//!     distinct failure domains (`rack_id`), preferring fresh `storage`/high-RAM nodes.
+//!   - `promoteToControlPlane` / `demoteFromControlPlane`: atomic quorum transitions that
+//!     keep VSR `active_mask`, `epoch`, and worker roles strictly in sync.
+const std = @import("std");
+const vsr = @import("vsr-core");
+const monitor = @import("monitor.nz");
+
+pub const DynamicMembership = vsr.DynamicMembership;
+pub const max_control_plane: u8 = DynamicMembership.max_members; // 7
+pub const max_workers: usize = 255;
+
+pub const WorkerRecord = struct {
+    active: bool = false,
+    node_id: u8 = 0,
+    roles: u32 = monitor.Role.compute,
+    vcpus: u8 = 1,
+    ram_mib: u32 = 256,
+    rack_id: u16 = 0,
+    joined_epoch: u64 = 1,
+    last_seen_ns: u64 = 0,
+};
+
+pub const ClusterMembership = struct {
+    quorum: DynamicMembership,
+    workers: [max_workers]WorkerRecord = @splat(.{}),
+    worker_count: usize = 0,
+
+    pub fn init(initial_control_plane: u8, local_index: u8) !ClusterMembership {
+        var self = ClusterMembership{
+            .quorum = try DynamicMembership.init(initial_control_plane, local_index),
+        };
+        for (0..initial_control_plane) |i| {
+            self.workers[i] = .{
+                .active = true,
+                .node_id = @intCast(i),
+                .roles = monitor.Role.general,
+                .vcpus = 2,
+                .ram_mib = 512,
+                .rack_id = @intCast(i),
+                .joined_epoch = 1,
+                .last_seen_ns = 0,
+            };
+        }
+        self.worker_count = initial_control_plane;
+        return self;
+    }
+
+    pub fn isControlPlane(self: *const ClusterMembership, node_id: u8) bool {
+        return self.quorum.isMember(node_id);
+    }
+
+    pub fn controlPlaneCount(self: *const ClusterMembership) u8 {
+        return self.quorum.activeCount();
+    }
+
+    pub fn epoch(self: *const ClusterMembership) u64 {
+        return self.quorum.epoch;
+    }
+
+    /// Register or refresh a non-voting worker node via Bootstrap/Discovery without
+    /// expanding the VSR consensus group.
+    pub fn registerWorker(
+        self: *ClusterMembership,
+        node_id: u8,
+        roles: u32,
+        vcpus: u8,
+        ram_mib: u32,
+        rack_id: u16,
+        now_ns: u64,
+    ) !void {
+        if (node_id >= max_workers or vcpus == 0) return error.InvalidWorker;
+        // A non-voting join cannot unilaterally grant itself `Role.control_plane`.
+        const sanitized_roles = if (self.isControlPlane(node_id))
+            (roles | monitor.Role.control_plane)
+        else
+            (roles & ~monitor.Role.control_plane);
+
+        const rec = &self.workers[node_id];
+        if (!rec.active) {
+            self.worker_count += 1;
+            rec.joined_epoch = self.quorum.epoch;
+        }
+        rec.active = true;
+        rec.node_id = node_id;
+        rec.roles = if (sanitized_roles == 0) monitor.Role.compute else sanitized_roles;
+        rec.vcpus = vcpus;
+        rec.ram_mib = ram_mib;
+        rec.rack_id = rack_id;
+        rec.last_seen_ns = now_ns;
+    }
+
+    pub fn removeWorker(self: *ClusterMembership, node_id: u8) !bool {
+        if (node_id >= max_workers) return error.InvalidWorker;
+        if (self.isControlPlane(node_id)) return error.ControlPlaneMemberMustDemoteFirst;
+        if (!self.workers[node_id].active) return false;
+        self.workers[node_id].active = false;
+        self.worker_count -= 1;
+        return true;
+    }
+
+    /// Promote an eligible worker (`node_id < 7`) into the VSR `control_plane` quorum
+    /// once a quorum of the current epoch approves it.
+    pub fn promoteToControlPlane(self: *ClusterMembership, node_id: u8, approval_votes: u8) !void {
+        if (node_id >= max_control_plane or !self.workers[node_id].active) return error.InvalidClusterMembership;
+        try self.quorum.applyJoin(node_id, approval_votes);
+        self.workers[node_id].roles |= monitor.Role.control_plane;
+    }
+
+    /// Demote a `control_plane` member out of the VSR quorum once a quorum approves it.
+    pub fn demoteFromControlPlane(self: *ClusterMembership, node_id: u8, approval_votes: u8) !void {
+        try self.quorum.applyLeave(node_id, approval_votes);
+        if (node_id < max_workers and self.workers[node_id].active) {
+            self.workers[node_id].roles &= ~monitor.Role.control_plane;
+        }
+    }
+
+    /// Select the best candidate worker (`< max_control_plane`) for promotion into the
+    /// `control_plane` quorum: prefers distinct `rack_id` (failure-domain anti-affinity),
+    /// `Role.storage` capability (fast NVMe for VSR journal/Behemoth), and highest RAM.
+    pub fn selectControlPlaneCandidate(self: *const ClusterMembership, now_ns: u64) ?u8 {
+        var best: ?u8 = null;
+        var best_score: u64 = 0;
+        for (0..max_control_plane) |i| {
+            const nid: u8 = @intCast(i);
+            const w = &self.workers[nid];
+            if (!w.active or self.isControlPlane(nid)) continue;
+            if (now_ns > w.last_seen_ns and now_ns - w.last_seen_ns >= monitor.stale_ns) continue;
+
+            var rack_collision = false;
+            for (0..max_control_plane) |cp| {
+                if (self.isControlPlane(@intCast(cp)) and self.workers[cp].active and self.workers[cp].rack_id == w.rack_id) {
+                    rack_collision = true;
+                    break;
+                }
+            }
+            var score: u64 = 1;
+            if (!rack_collision) score += 10_000_000;
+            if ((w.roles & monitor.Role.storage) != 0) score += 1_000_000;
+            score += @as(u64, w.ram_mib) * 100 + @as(u64, w.vcpus) * 10;
+            if (best == null or score > best_score) {
+                best = nid;
+                best_score = score;
+            }
+        }
+        return best;
+    }
+
+    pub fn writeJson(self: *const ClusterMembership, writer: *std.Io.Writer) !void {
+        try writer.print("{{\"epoch\":{d},\"quorum_size\":{d},\"control_plane_count\":{d},\"control_plane_mask\":{d},\"worker_count\":{d},\"members\":[", .{
+            self.quorum.epoch,
+            self.quorum.quorum(),
+            self.quorum.activeCount(),
+            self.quorum.active_mask,
+            self.worker_count,
+        });
+        var first = true;
+        for (&self.workers) |w| {
+            if (!w.active) continue;
+            if (!first) try writer.writeByte(',');
+            first = false;
+            try std.json.Stringify.value(.{
+                .node_id = w.node_id,
+                .control_plane = self.isControlPlane(w.node_id),
+                .roles = w.roles,
+                .vcpus = w.vcpus,
+                .ram_mib = w.ram_mib,
+                .rack_id = w.rack_id,
+                .joined_epoch = w.joined_epoch,
+            }, .{}, writer);
+        }
+        try writer.writeAll("]}");
+    }
+};
+
+test "ClusterMembership separates 3..7 control_plane VSR quorum from 100+ workers and selects anti-affine rack candidates" {
+    var cm = try ClusterMembership.init(3, 0);
+    const t0: u64 = 10 * monitor.period_ns;
+
+    // Register 100 workers (including candidate slots 3..6 and workers 7..102).
+    // Note: worker trying to self-assign `Role.control_plane` gets stripped automatically!
+    try cm.registerWorker(3, monitor.Role.control_plane | monitor.Role.compute, 4, 1024, 0, t0); // collides with rack 0
+    try cm.registerWorker(4, monitor.Role.storage | monitor.Role.compute, 8, 4096, 4, t0); // distinct rack 4 + storage!
+    for (5..103) |i| {
+        try cm.registerWorker(@intCast(i), monitor.Role.storage | monitor.Role.compute, 4, 2048, @intCast(i % 16), t0);
+    }
+
+    try std.testing.expectEqual(@as(u8, 3), cm.controlPlaneCount());
+    try std.testing.expectEqual(@as(usize, 103), cm.worker_count);
+    try std.testing.expect(!cm.isControlPlane(3));
+    try std.testing.expectEqual(@as(u32, 0), cm.workers[3].roles & monitor.Role.control_plane);
+
+    // Best candidate for control_plane expansion is node 4 (distinct rack 4 + storage + 4 GiB RAM).
+    try std.testing.expectEqual(@as(?u8, 4), cm.selectControlPlaneCandidate(t0));
+
+    // Single vote cannot promote node 4; 2 of 3 quorum votes promote node 4 -> epoch 2!
+    try std.testing.expectError(error.InsufficientQuorum, cm.promoteToControlPlane(4, 0b0001));
+    try cm.promoteToControlPlane(4, 0b0011);
+    try std.testing.expect(cm.isControlPlane(4));
+    try std.testing.expectEqual(@as(u8, 4), cm.controlPlaneCount());
+    try std.testing.expectEqual(@as(u64, 2), cm.epoch());
+
+    // Cannot directly remove active control-plane node without demoting first.
+    try std.testing.expectError(error.ControlPlaneMemberMustDemoteFirst, cm.removeWorker(1));
+
+    // Demote node 1 with 3 votes (quorum of 4 = 3) -> back to odd quorum of 3, epoch 3!
+    try cm.demoteFromControlPlane(1, 0b10101);
+    try std.testing.expect(!cm.isControlPlane(1));
+    try std.testing.expectEqual(@as(u8, 3), cm.controlPlaneCount());
+    try std.testing.expectEqual(@as(u64, 3), cm.epoch());
+    try std.testing.expect(try cm.removeWorker(1));
+}

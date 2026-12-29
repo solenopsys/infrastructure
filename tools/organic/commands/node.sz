@@ -154,6 +154,89 @@ const getBlock = {
   formatResult: formatOutput,
 };
 
+const deleteBlock = {
+  name: "delete-block",
+  description: "Delete a Buddy block across the cluster via Mosaic and commit removal through VSR.",
+  usage: "organic node delete-block '{\"dir\":\"...\",\"hash\":\"<64-hex>\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["delete-block", "--hash", requiredString(input, "hash")];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const members = {
+  name: "members",
+  description: "Inspect VSR control_plane quorum (3..7 nodes) and registered worker nodes.",
+  usage: "organic node members '{\"dir\":\"...\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["members"];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const joinWorker = {
+  name: "join-worker",
+  description: "Register a non-voting worker node in ClusterMembership (control_plane role stripped).",
+  usage: "organic node join-worker '{\"dir\":\"...\",\"node_id\":4,\"roles\":6,\"vcpus\":4,\"ram_mib\":2048,\"rack_id\":4}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = [
+      "join-worker",
+      "--node-id",
+      String(input.node_id),
+      "--roles",
+      String(input.roles orelse 6),
+      "--vcpus",
+      String(input.vcpus orelse 2),
+      "--ram-mib",
+      String(input.ram_mib orelse 512),
+      "--rack-id",
+      String(input.rack_id orelse 0),
+    ];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const promote = {
+  name: "promote",
+  description: "Promote an eligible worker node into the VSR control_plane quorum.",
+  usage: "organic node promote '{\"dir\":\"...\",\"node_id\":4}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["promote", "--node-id", String(input.node_id)];
+    if (input.votes != undefined) {
+      args.push("--votes", String(input.votes));
+    }
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const demote = {
+  name: "demote",
+  description: "Demote a control_plane node out of the VSR quorum.",
+  usage: "organic node demote '{\"dir\":\"...\",\"node_id\":4}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["demote", "--node-id", String(input.node_id)];
+    if (input.votes != undefined) {
+      args.push("--votes", String(input.votes));
+    }
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
 const call = {
   name: "call",
   description: "Invoke any NRPC service method directly on the node over WT/QUIC.",
@@ -176,5 +259,5 @@ const call = {
 };
 
 pub fn createSection() any {
-  return createCommandProcessor("node", [status, startSet, stopSet, setQuota, putBlock, getBlock, call]);
+  return createCommandProcessor("node", [status, startSet, stopSet, setQuota, putBlock, getBlock, deleteBlock, members, joinWorker, promote, demote, call]);
 }

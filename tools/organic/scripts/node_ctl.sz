@@ -107,6 +107,61 @@ fn main() void {
       writeFileSync(resolve(ROOT, opts.out), bytes);
     }
     result = { ok: true, hash, verified_sha256: true, bytes: bytes.length, saved_to: opts.out orelse null };
+  } else if (cmd == "delete-block") {
+    const hash = String(opts.hash orelse "").toLowerCase();
+    if (hash.length != 64) {
+      throw new Error("Missing or invalid 64-hex --hash");
+    }
+    result = rpc(profile, [["mosaic", "delete", [hash]]])[0];
+  } else if (cmd == "members") {
+    result = rpc(profile, [["cluster", "members", []]])[0];
+  } else if (cmd == "join-worker") {
+    const nodeId = Number(opts["node-id"] orelse opts.node_id);
+    if (Number.isNaN(nodeId)) {
+      throw new Error("Missing --node-id <u8>");
+    }
+    const payload = {
+      node_id: nodeId,
+      roles: Number(opts.roles orelse 6),
+      vcpus: Number(opts.vcpus orelse 2),
+      ram_mib: Number(opts["ram-mib"] orelse opts.ram_mib orelse 512),
+      rack_id: Number(opts["rack-id"] orelse opts.rack_id orelse 0),
+    };
+    result = rpc(profile, [["cluster", "join_worker", payload]])[0];
+  } else if (cmd == "promote") {
+    const nodeId = Number(opts["node-id"] orelse opts.node_id);
+    const payload: any = { node_id: nodeId };
+    if (opts.votes != undefined) {
+      payload.votes = Number(opts.votes);
+    }
+    result = rpc(profile, [["cluster", "promote", payload]])[0];
+  } else if (cmd == "demote") {
+    const nodeId = Number(opts["node-id"] orelse opts.node_id);
+    const payload: any = { node_id: nodeId };
+    if (opts.votes != undefined) {
+      payload.votes = Number(opts.votes);
+    }
+    result = rpc(profile, [["cluster", "demote", payload]])[0];
+  } else if (cmd == "ptah-list") {
+    result = rpc(profile, [["ptah", "list_workloads", []]])[0];
+  } else if (cmd == "ptah-plan") {
+    result = rpc(profile, [["ptah", "plan", []]])[0];
+  } else if (cmd == "ptah-apply") {
+    const payload = JSON.parse(opts.spec orelse "{}");
+    result = rpc(profile, [["ptah", "apply_workload", payload]])[0];
+  } else if (cmd == "ptah-delete") {
+    const setId = Number(opts["set-id"] orelse opts.set_id);
+    if (not setId) {
+      throw new Error("Missing --set-id <u16>");
+    }
+    result = rpc(profile, [["ptah", "delete_workload", { set_id: setId }]])[0];
+  } else if (cmd == "ptah-run") {
+    const program = String(opts.program orelse "").toLowerCase();
+    const input = String(opts.input orelse "").toLowerCase();
+    if (program.length != 64 or input.length != 64) {
+      throw new Error("Missing or invalid 64-hex --program and --input");
+    }
+    result = rpc(profile, [["ptah", "run", [program, input]]])[0];
   } else if (cmd == "call") {
     const service = opts.service orelse "";
     const method = opts.method orelse "";

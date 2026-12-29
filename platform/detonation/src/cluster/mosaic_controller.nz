@@ -10,9 +10,9 @@ const Block = block_store.Block;
 const Encoder = std.base64.standard.Encoder;
 const Decoder = std.base64.standard.Decoder;
 const Key = [kv.mosaic_key_prefix.len + @sizeOf(Hash)]u8;
-const Method = enum { put, get, stat, repair };
-const Stage = enum { lookup, fetch, store, publish };
-const Kind = enum(u8) { store = 1, ack, fetch, data, fetch_dependency, dependency, credit_ack };
+const Method = enum { put, get, stat, repair, delete };
+const Stage = enum { lookup, fetch, store, publish, remove };
+const Kind = enum(u8) { store = 1, ack, fetch, data, fetch_dependency, dependency, credit_ack, delete };
 const retry_ns = 3000 * std.time.ns_per_ms;
 const timeout_ns = 20 * std.time.ns_per_s;
 const credit_window_slots: u32 = 4; // Matches Application.shared_count in quic_mesh.nz
@@ -385,9 +385,9 @@ pub const Controller = struct {
         const key: Key = kv.mosaic_key_prefix.* ++ active.hash;
         switch (active.stage) {
             .lookup, .publish => {
-                // Fast local read for `mosaic.stat`, `mosaic.put`, and immutable `mosaic.get`
+                // Fast local read for `mosaic.stat`, `mosaic.put`, `mosaic.delete`, and immutable `mosaic.get`
                 // (avoids a full 3-node VSR round-trip when metadata is already committed locally).
-                if (active.stage == .lookup and (active.method == .stat or active.method == .put or active.method == .get)) {
+                if (active.stage == .lookup and (active.method == .stat or active.method == .put or active.method == .get or active.method == .delete)) {
                     const value = self.metadata.get(self.allocator, &key) catch return "unavailable";
                     defer if (value) |bytes| self.allocator.free(bytes);
                     if (value) |bytes| {
@@ -402,9 +402,13 @@ pub const Controller = struct {
                             active.advance(.fetch);
                             return null;
                         }
+                        if (active.method == .delete) {
+                            active.advance(.remove);
+                            return null;
+                        }
                         return writeResult(active, reachable, writer);
                     }
-                    if (active.method == .stat) return "not_found";
+                    if (active.method == .stat or active.method == .delete) return "not_found";
                     if (active.method == .put) {
                         self.prof_parse_ns +%= now -| self.prof_stage_start;
                         self.prof_stage_start = now;
@@ -448,6 +452,7 @@ pub const Controller = struct {
                     switch (active.method) {
                         .stat, .put => return writeResult(active, reachable, writer),
                         .get, .repair => active.advance(.fetch),
+                        .delete => active.advance(.remove),
                     }
                 } else {
                     if (active.method != .put) return "not_found";
@@ -520,6 +525,23 @@ pub const Controller = struct {
                     active.advance(.publish);
                 }
             },
+            .remove => {
+                if (!active.submitted) {
+                    if (self.store.delete) |del| del(self.store.context, active.hash) catch {};
+                    for (0..self.count) |peer| {
+                        if ((active.nodes & ~bit(self.index)) & bit(@intCast(peer)) != 0) {
+                            self.sendControl(@intCast(peer), .delete, active.id, active.hash, active.size_class);
+                        }
+                    }
+                    const del_cmd = .{ @backingInt(kv.Command.mosaic_delete), key.len, 0 } ++ key;
+                    active.submitted = self.submit(active.id, &del_cmd);
+                    return null;
+                }
+                const op = active.commit orelse return null;
+                if (op == 0) return "unavailable";
+                if (self.metadata.operation() < op) return null;
+                return writeResult(active, reachable, writer);
+            },
         }
         return null;
     }
@@ -554,6 +576,15 @@ pub const Controller = struct {
         }
         const hash = std.fmt.bytesToHex(active.hash, .lower);
         const available = @popCount(active.nodes & reachable);
+        if (active.method == .delete) {
+            try std.json.Stringify.value(.{
+                .ok = true,
+                .deleted = true,
+                .hash = hash[0..],
+                .nodes = nodes[0..len],
+            }, .{}, writer);
+            return "";
+        }
         if (active.method == .get) {
             if (active.raw_reply) {
                 try writer.writeAll(active.slice());
@@ -646,6 +677,9 @@ pub const Controller = struct {
                 if (self.tx_fetch) |*tx| {
                     if (tx.id == id and tx.peer == peer) tx.window.replenish();
                 }
+            },
+            .delete => {
+                if (self.store.delete) |del| del(self.store.context, hash) catch {};
             },
             .fetch, .fetch_dependency => {
                 const len = if (sizeClassFor(total_len) != null) total_len else min_block_size;

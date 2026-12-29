@@ -235,6 +235,28 @@ pub fn encodeApplyState(out: []u8, epoch: u64, entries: []const DesiredEntry, au
     return out[0..total];
 }
 
+/// Verify Ed25519 signature and decode an `RVS1` `apply_state` wire frame.
+pub fn decodeApplyState(
+    authority: sec.PublicKey,
+    frame: []const u8,
+    out_entries: *[max_desired_sets]DesiredEntry,
+) !struct { epoch: u64, entries: []const DesiredEntry } {
+    if (frame.len < header_size or !std.mem.eql(u8, frame[0..4], wire_magic)) return error.InvalidFrame;
+    if (!verifyFrame(authority, frame)) return error.AccessDenied;
+    const op = std.enums.fromInt(Opcode, frame[4]) orelse return error.InvalidFrame;
+    if (op != .apply_state) return error.InvalidFrame;
+    const count = frame[5];
+    if (count > max_desired_sets or frame.len != header_size + @as(usize, count) * entry_wire_size) {
+        return error.InvalidFrame;
+    }
+    const epoch = std.mem.readInt(u64, frame[8..16], .big);
+    for (0..count) |i| {
+        const off = header_size + i * entry_wire_size;
+        out_entries[i] = readEntry(frame[off..][0..entry_wire_size]);
+    }
+    return .{ .epoch = epoch, .entries = out_entries[0..count] };
+}
+
 pub fn encodeStatus(out: []u8, status: *const NodeStatus) ![]const u8 {
     const total = 16 + status.len * status_entry_size;
     if (out.len < total) return error.NoSpaceLeft;

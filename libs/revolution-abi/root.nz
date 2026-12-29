@@ -126,6 +126,7 @@ pub const storage = struct {
         put: *const fn (*anyopaque, [32]u8, *const [min_block_size]u8) anyerror!void,
         get_var: ?*const fn (*anyopaque, [32]u8, []u8) anyerror!void = null,
         put_var: ?*const fn (*anyopaque, [32]u8, []const u8) anyerror!void = null,
+        delete: ?*const fn (*anyopaque, [32]u8) anyerror!void = null,
     };
 
     pub const WriteOp = struct {

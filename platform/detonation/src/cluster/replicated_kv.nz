@@ -11,7 +11,7 @@ pub const catalog_key = "\x00behemoth/catalog/v1";
 pub const mosaic_key_prefix = "mosaic/";
 
 // Retired command 6 remains reserved. Never reinterpret an old journal entry.
-pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, insert_document = 7, mosaic_group = 8, security = 9 };
+pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, insert_document = 7, mosaic_group = 8, security = 9, mosaic_delete = 10 };
 
 pub const Volume = @import("behemoth-revolution").Volume;
 
@@ -153,9 +153,9 @@ pub const State = struct {
             if (key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
                 !std.mem.startsWith(u8, key, mosaic_key_prefix) or (placement.len != 3 and placement.len != 4) or
                 size_class > 8 or
-                placement[0] == 0 or placement[1] & ~@as(u8, 0b111) != 0 or
+                placement[0] == 0 or placement[1] & ~@as(u8, 0b0111_1111) != 0 or
                 @popCount(placement[1]) != placement[0] or
-                placement[2] & ~@as(u8, 0b111) != 0 or
+                placement[2] & ~@as(u8, 0b0111_1111) != 0 or
                 (placement[2] != 0 and @popCount(placement[2]) != placement[0])) return false;
             const existing = self.kv.get(self.volume.allocator, key) catch @panic("Mosaic metadata read failed");
             defer if (existing) |value| self.volume.allocator.free(value);
@@ -173,6 +173,11 @@ pub const State = struct {
                     self.kv.put(key, &meta) catch @panic("Mosaic metadata write failed");
                 }
             }
+        }
+        if (command == .mosaic_delete) {
+            if (end != payload.len or key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
+                !std.mem.startsWith(u8, key, mosaic_key_prefix)) return false;
+            _ = self.kv.delete(key) catch @panic("Mosaic metadata delete failed");
         }
         self.volume.publish(self.kv.snapshot, op) catch @panic("Behemoth snapshot flush failed");
         return true;
