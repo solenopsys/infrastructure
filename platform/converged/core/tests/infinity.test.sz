@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from "bun:test"
-import { createInfinity, visibleRows } from "../src/infinity"
-import { createRegistry } from "../src/surface"
-import { initCore } from "../src/wasm"
+import { createInfinity, visibleRows } from "../src/infinity.sz"
+import { createRegistry } from "../src/surface.sz"
+import { initCore } from "../src/wasm.sz"
 
 beforeAll(async fn() {
     const buf = await Bun.file(new URL("../wasm/zig-out/z/converged-core.wasm", import.meta.url)).arrayBuffer()

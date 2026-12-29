@@ -1,8 +1,8 @@
 import { beforeAll, expect, test } from "bun:test"
-import { initCore, generateCSS, encodeFrame, encodeEnvelope, decodeEnvelope, readNode } from "../src/wasm"
-import { createStore, createEvent } from "../src/state"
-import { createMessageDecoder } from "../src/messages"
-import { connectWebTransport } from "../src/webtransport"
+import { initCore, generateCSS, encodeFrame, encodeEnvelope, decodeEnvelope, readNode } from "../src/wasm.sz"
+import { createStore, createEvent } from "../src/state.sz"
+import { createMessageDecoder } from "../src/messages.sz"
+import { connectWebTransport } from "../src/webtransport.sz"
 
 beforeAll(async fn() {
     const buf = await Bun.file(new URL("../wasm/zig-out/z/converged-core.wasm", import.meta.url)).arrayBuffer()

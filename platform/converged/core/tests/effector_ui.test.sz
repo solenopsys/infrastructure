@@ -1,0 +1,328 @@
+import { beforeAll, expect, test } from "bun:test"
+import {
+    batch,
+    combine,
+    createEffect,
+    createEvent,
+    createSignalChannel,
+    createStore,
+    generateCSS,
+    initCore,
+    merge,
+    registerCSS,
+    registeredCSSCount,
+    resetCSS,
+    sample,
+} from "../src/index.sz"
+import {
+    DESIGN_TOKENS_CSS,
+    clearCollectedCSS,
+    createUI,
+    cx,
+    getCollectedCSS,
+    injectTheme,
+} from "../../ui/src/index.sz"
+
+beforeAll(async fn() {
+    const buf = await Bun.file(new URL("../wasm/zig-out/z/converged-core.wasm", import.meta.url)).arrayBuffer()
+    return initCore(buf)
+})
+
+test("WASM Effector diamond combine is glitch-free inside atomic event transactions", fn() {
+    const setBase = createEvent()
+    const resetAll = createEvent()
+    const doubled = createStore(2)
+        .on(setBase, fn(_, n) => n * 2)
+        .reset(resetAll)
+    const tripled = createStore(3)
+        .on(setBase, fn(_, n) => n * 3)
+        .reset(resetAll)
+    const sum = combine([doubled, tripled], fn(a, b) => a + b)
+
+    const observed: any[] = []
+    const unsub = sum.subscribe(fn() {
+        observed.push(sum.get())
+    })
+
+    setBase.emit(10)
+    // Must see ONLY 50 (20 + 30), never an intermediate 23 (20 + 3)!
+    expect(sum.get()).toBe(50)
+    expect(observed).toEqual([50])
+
+    resetAll.emit(null)
+    expect(sum.get()).toBe(5)
+    expect(observed).toEqual([50, 5])
+
+    batch(fn() {
+        doubled.set(4)
+        tripled.set(6)
+    })
+    expect(sum.get()).toBe(10)
+    expect(observed).toEqual([50, 5, 10])
+
+    unsub()
+    sum.dispose()
+    doubled.dispose()
+    tripled.dispose()
+    setBase.dispose()
+    resetAll.dispose()
+})
+
+test("WASM Effector event map, filter, merge, and sample", fn() {
+    const incA = createEvent()
+    const incB = createEvent()
+    const anyInc = merge([incA, incB])
+    const positiveOnly = anyInc.filter(fn(n) => n > 0).map(fn(n) => n * 10)
+
+    const multiplier = createStore(2)
+    const enabled = createStore(true)
+    const output = createStore(0)
+
+    sample({
+        clock: positiveOnly,
+        source: multiplier,
+        filter: enabled,
+        fn: fn(mult, val) => mult * val,
+        target: output,
+    })
+
+    incA.emit(-5)
+    expect(output.get()).toBe(0)
+
+    incA.emit(3)
+    expect(output.get()).toBe(60)
+
+    enabled.set(false)
+    incB.emit(4)
+    expect(output.get()).toBe(60)
+
+    enabled.set(true)
+    multiplier.set(5)
+    incB.emit(2)
+    expect(output.get()).toBe(100)
+
+    output.dispose()
+    enabled.dispose()
+    multiplier.dispose()
+    anyInc.dispose()
+    incA.dispose()
+    incB.dispose()
+})
+
+test("WASM Effector createEffect tracks pending, doneData, failData, and finally", async fn() {
+    const fetchPartFx = createEffect(async fn(id) {
+        if (id == "bad") {
+            throw new Error("not found")
+        }
+        return { id: id, ok: true }
+    })
+
+    const pendingHistory: any[] = []
+    fetchPartFx.pending.watch(fn(p) => pendingHistory.push(p))
+
+    const results: any[] = []
+    const errors: any[] = []
+    const finals: any[] = []
+    fetchPartFx.doneData.watch(fn(r) => results.push(r))
+    fetchPartFx.failData.watch(fn(e) => errors.push(e))
+    fetchPartFx.finally.watch(fn(f) => finals.push(f.status))
+
+    const res = await fetchPartFx.run("STM32F4")
+    expect(res).toEqual({ id: "STM32F4", ok: true })
+    expect(results).toEqual([{ id: "STM32F4", ok: true }])
+    expect(fetchPartFx.pending.get()).toBe(false)
+
+    var threw = false
+    try {
+        await fetchPartFx.run("bad")
+    } catch |err| {
+        threw = true
+        expect(err.message).toBe("not found")
+    }
+    expect(threw).toBe(true)
+    expect(errors).toEqual(["not found"])
+    expect(finals).toEqual(["done", "fail"])
+    expect(pendingHistory).toEqual([false, true, false, true, false])
+
+    fetchPartFx.dispose()
+})
+
+test("WASM Signal Channel delivers cross-surface topic messages without direct coupling", fn() {
+    const publisher = createSignalChannel("cluster.node.selected")
+    const surfaceA = createSignalChannel("cluster.node.selected")
+    const surfaceB = createSignalChannel("cluster.node.selected")
+    const unrelated = createSignalChannel("cluster.other.topic")
+
+    const receivedA: any[] = []
+    const receivedB: any[] = []
+    const receivedOther: any[] = []
+    surfaceA.subscribe(fn(msg) => receivedA.push(msg))
+    surfaceB.subscribe(fn(msg) => receivedB.push(msg))
+    unrelated.subscribe(fn(msg) => receivedOther.push(msg))
+
+    const delivered = publisher.emit({ node: 2, status: "online" })
+    expect(delivered).toBe(3)
+    expect(receivedA).toEqual([{ node: 2, status: "online" }])
+    expect(receivedB).toEqual([{ node: 2, status: "online" }])
+    expect(receivedOther).toEqual([])
+
+    surfaceB.dispose()
+    publisher.emit({ node: 3 })
+    expect(receivedA.length).toBe(2)
+    expect(receivedB.length).toBe(1)
+
+    publisher.dispose()
+    surfaceA.dispose()
+    unrelated.dispose()
+})
+
+test("WASM Zuno generates semantic tokens, arbitrary values, variants, and deduplicates incrementally", fn() {
+    resetCSS()
+    expect(registeredCSSCount()).toBe(0)
+
+    const full = generateCSS("bg-panel text-ink border border-line w-[260px] bg-[#161b22] hover:bg-surface selected:bg-accent dark:bg-panel lg:grid-cols-2")
+    expect(full).toContain(".bg-panel { background-color: var(--cv-panel, #161b22); }")
+    expect(full).toContain(".text-ink { color: var(--cv-text, #e6edf3); }")
+    expect(full).toContain(".w-\\[260px\\] { width: 260px; }")
+    expect(full).toContain(".bg-\\[\\#161b22\\] { background-color: #161b22; }")
+    expect(full).toContain(".selected\\:bg-accent[data-selected=\"true\"] { background-color: var(--cv-accent, #38bdf8); }")
+    expect(full).toContain(".dark .dark\\:bg-panel { background-color: var(--cv-panel, #161b22); }")
+    expect(full).toContain("@media (min-width: 1024px) {.lg\\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }}")
+
+    const first = registerCSS("flex gap-2 p-4")
+    expect(first).toContain(".flex { display: flex; }")
+    expect(first).toContain(".gap-2 { gap: 0.5rem; }")
+    expect(registeredCSSCount()).toBe(3)
+
+    // Repeat identical classes -> empty delta, count unchanged
+    const dup = registerCSS("flex gap-2 p-4")
+    expect(dup).toBe("")
+    expect(registeredCSSCount()).toBe(3)
+
+    // Partial overlap -> only new class generated
+    const delta = registerCSS("flex rounded-md")
+    expect(delta).not.toContain(".flex")
+    expect(delta).toContain(".rounded-md { border-radius: var(--cv-radius-md, 6px); }")
+    expect(registeredCSSCount()).toBe(4)
+})
+
+test("Converged UI kit injects theme tokens and compiles every component class via WASM Zuno", fn() {
+    clearCollectedCSS()
+
+    // Minimal mock DOM for injectTheme verification
+    const styleMap = new Map()
+    const mockDoc = {
+        head: {
+            append: fn(el) {
+                styleMap.set(el.id, el)
+            },
+        },
+        getElementById: fn(id) => styleMap.get(id) orelse null,
+        createElement: fn(tag) => ({ tag: tag, id: "", textContent: "" }),
+    }
+    injectTheme(mockDoc)
+    expect(styleMap.get("converged-theme").textContent).toBe(DESIGN_TOKENS_CSS)
+    expect(styleMap.get("converged-theme").textContent).toContain("--cv-accent: #38bdf8;")
+    expect(styleMap.has("converged-zuno")).toBe(true)
+
+    // Mock React createElement to render the entire UI library without jsdom
+    const mockReact = {
+        createElement: fn(tag, props, child1 = null, child2 = null, child3 = null) => ({
+            tag: tag,
+            props: props orelse {},
+            children: [child1, child2, child3],
+        }),
+        useSyncExternalStore: fn(sub, get) => get(),
+        useRef: fn(v) => ({ current: v }),
+        useState: fn(v) => [v, fn() {}],
+        useEffect: fn() {},
+    }
+
+    const UI = createUI(mockReact)
+    const nodes = [
+        UI.AppShell({ children: "shell" }),
+        UI.TopBar({ eyebrow: "CONVERGED", title: "Demo", subtitle: "Sub", actions: "act" }),
+        UI.Toolbar({ onSubmit: fn() {}, children: "tools" }),
+        UI.Panel({ title: "Panel", subtitle: "meta", actions: "btn", children: "body" }),
+        UI.SplitPane({ primary: "left", secondary: "right" }),
+        UI.Stack({ children: "stack" }),
+        UI.Row({ wrap: true, children: "row" }),
+        UI.Separator({}),
+        UI.ScrollArea({ children: "scroll" }),
+        UI.Button({ variant: "primary", size: "md", children: "Go" }),
+        UI.Button({ variant: "danger", size: "sm", loading: true, children: "Del" }),
+        UI.Input({ value: "abc", placeholder: "Search" }),
+        UI.Textarea({ value: "code", rows: 5 }),
+        UI.Select({ value: "a", options: [{ value: "a", label: "A" }] }),
+        UI.Badge({ tone: "ok", dot: true, children: "Online" }),
+        UI.StatCard({ label: "Collection", value: "42", hint: "items", tone: "ok" }),
+        UI.ProgressBar({ value: 65, max: 100, tone: "accent" }),
+        UI.Breadcrumbs({ items: [{ id: "root", label: "/" }, { id: "a", label: "src" }], onNavigate: fn() {} }),
+        UI.TreeList({ entries: [{ name: "ui", kind: "dir" }, { name: "main.nz", kind: "file", meta: "12ab" }], onSelect: fn() {} }),
+        UI.DropZone({ active: true, children: "drop" }),
+        UI.TransferRow({ title: "fw.bin", status: "72%", value: 72, max: 100 }),
+        UI.Tabs({ items: [{ id: "t1", label: "One" }, { id: "t2", label: "Two" }], activeId: "t1", onChange: fn() {} }),
+        UI.DataList({
+            columns: [{ id: "c1", title: "Col", value: fn(r) => r.name }],
+            rows: [{ id: "1", name: "STM32" }],
+            getKey: fn(r) => r.id,
+            selectedKey: "1",
+            onSelect: fn() {},
+        }),
+        UI.CodeViewer({
+            filename: "main.nz",
+            language: "Z",
+            lines: [{ num: 1, tokens: [{ cls: "tok-keyword", text: "const" }, { cls: "", text: " x = 1;" }] }],
+        }),
+        UI.MediaGrid({ children: UI.MediaCard({ indexLabel: "01", kindLabel: "VIDEO", title: "Clip", meta: "10 MB" }) }),
+        UI.DetailBar({ title: "part.pdf", subtitle: "2.4 MB", hash: "abc123" }),
+        UI.JsonInspector({ data: { ok: true, nodes: 3 } }),
+        UI.StatusBanner({ tone: "danger", title: "Error", message: "boom" }),
+        UI.EmptyState({ title: "Nothing", description: "Try again", action: "Retry" }),
+        UI.Modal({ open: true, title: "Confirm", onClose: fn() {}, footer: "OK", children: "Are you sure?" }),
+        UI.CodeBlock({ code: "const x = 1;" }),
+    ]
+
+    expect(nodes.length).toBe(31)
+    const css = getCollectedCSS()
+    expect(css).toContain(".bg-canvas { background-color: var(--cv-bg, #0e1116); }")
+    expect(css).toContain(".bg-panel { background-color: var(--cv-panel, #161b22); }")
+    expect(css).toContain(".bg-accent { background-color: var(--cv-accent, #38bdf8); }")
+    expect(css).toContain(".max-w-\\[1440px\\] { max-width: 1440px; }")
+    expect(css).toContain(".fixed { position: fixed; }")
+    expect(css).toContain(".font-mono { font-family: var(--cv-font-mono, ui-monospace, SFMono-Regular, monospace); }")
+    expect(registeredCSSCount()).toBeGreaterThan(50)
+
+    // Converged UI Profile check: zero forbidden legacy layout rules in theme + generated Zuno CSS!
+    const fullCss = `${DESIGN_TOKENS_CSS}\n${css}`
+    expect(fullCss).not.toContain("display: grid")
+    expect(fullCss).not.toContain("display: table")
+    expect(fullCss).not.toContain("float:")
+
+    // Also verify zero forbidden HTML tags (`<table>`, `<iframe>`) anywhere in the rendered component VNode tree!
+    const tags: string[] = []
+    const walk = fn(node: any) {
+        if (not node or typeof node != "object") {
+            return
+        }
+        if (Array.isArray(node)) {
+            for (item in node) {
+                walk(item)
+            }
+            return
+        }
+        if (typeof node.tag == "string") {
+            tags.push(node.tag)
+        }
+        if (node.children) {
+            walk(node.children)
+        }
+    }
+    walk(nodes)
+    expect(tags).not.toContain("table")
+    expect(tags).not.toContain("iframe")
+
+    // Verify cx flattens arrays & conditional maps cleanly
+    const composed = cx("flex", ["gap-2", null], { "bg-ok": true, "bg-danger": false })
+    expect(composed).toBe("flex gap-2 bg-ok")
+})

@@ -1,9 +1,17 @@
-import { visibleRows } from "./infinity"
+import { visibleRows } from "./infinity.sz"
+
+/// Bind a React instance to a WASM Effector store (Effector `useUnit` hook).
+pub fn createUseUnit(React: any) any {
+    return fn(store: any) {
+        return React.useSyncExternalStore(store.subscribe, store.get, store.get)
+    }
+}
 
 /// Bind a React instance to the renderer-independent Infinity projection.
+/// Uses 100% Flex layout (Converged UI Profile: zero `<table>` / `display: table`).
 pub fn createInfinityView(React: any) any {
     return fn(props: any) {
-        const { controller, onSelect, selectedKey } = props
+        const { controller, onSelect, selectedKey, className } = props
         const state = React.useSyncExternalStore(controller.state.subscribe, controller.state.get, controller.state.get)
         const ref = React.useRef(null)
         const [height, setHeight] = React.useState(420)
@@ -18,10 +26,12 @@ pub fn createInfinityView(React: any) any {
                 setHeight(element.clientHeight orelse 420)
             }
             measure()
-            const observer = new ResizeObserver(measure)
-            observer.observe(element)
-            return fn() {
-                observer.disconnect()
+            if (typeof ResizeObserver == "function") {
+                const observer = new ResizeObserver(measure)
+                observer.observe(element)
+                return fn() {
+                    observer.disconnect()
+                }
             }
         }, [controller])
 
@@ -36,28 +46,46 @@ pub fn createInfinityView(React: any) any {
             if (pixels <= 0) {
                 return null
             }
-            return React.createElement("tr", { key: key, "aria-hidden": true },
-                React.createElement("td", { colSpan: controller.definition.columns.length, style: { height: pixels, padding: 0, border: 0 } })
-            )
+            return React.createElement("div", {
+                key: key,
+                "aria-hidden": true,
+                style: { height: pixels, flexShrink: 0 },
+            })
         }
 
-        const headerCells = controller.definition.columns.map(fn(c) => React.createElement("th", { key: c.id }, c.title))
+        const headerCells = controller.definition.columns.map(fn(c) => React.createElement("div", {
+            key: c.id,
+            role: "columnheader",
+            className: "infinity-cell infinity-th",
+        }, c.title))
+
         const bodyRows = state.items.slice(visible.start, visible.end).map(fn(row) {
             const key = controller.definition.key(row)
-            const cls = `${if (onSelect) "clickable" else ""} ${if (selectedKey == key) "selected" else ""}`
+            const isSelected = selectedKey == key
+            const cls = `infinity-row ${if (onSelect) "clickable" else ""} ${if (isSelected) "selected" else ""}`
             const onClick = if (onSelect) fn() => onSelect(row) else undefined
-            const cells = controller.definition.columns.map(fn(c) => React.createElement("td", { key: c.id }, c.value(row)))
-            return React.createElement("tr", { key: key, className: cls, onClick: onClick }, ...cells)
+            const cells = controller.definition.columns.map(fn(c) => React.createElement("div", {
+                key: c.id,
+                role: "cell",
+                className: "infinity-cell",
+            }, c.value(row)))
+            return React.createElement("div", {
+                key: key,
+                role: "row",
+                className: cls,
+                "data-selected": if (isSelected) "true" else "false",
+                onClick: onClick,
+            }, ...cells)
         })
+
         const emptyRow = if (not state.loading and state.items.length == 0)
-            React.createElement("tr", { key: "empty" },
-                React.createElement("td", { colSpan: controller.definition.columns.length }, state.error orelse "No results")
-            )
+            React.createElement("div", { key: "empty", className: "infinity-empty" }, state.error orelse "No results")
         else
             null
 
         return React.createElement("div", {
-            className: "table-wrap infinity-view",
+            role: "table",
+            className: className orelse "infinity-view",
             ref: ref,
             onScroll: fn(event: any) {
                 const el = event.currentTarget
@@ -67,15 +95,24 @@ pub fn createInfinityView(React: any) any {
                 }
             },
         },
-            React.createElement("table", null,
-                React.createElement("thead", null, React.createElement("tr", null, ...headerCells)),
-                React.createElement("tbody", null, spacer("before", visible.before), ...bodyRows, spacer("after", visible.after), emptyRow)
+            React.createElement("div", { role: "row", className: "infinity-head" }, ...headerCells),
+            React.createElement("div", { role: "rowgroup", className: "infinity-body" },
+                spacer("before", visible.before),
+                ...bodyRows,
+                spacer("after", visible.after),
+                emptyRow,
             ),
-            if (state.error and state.items.length > 0) React.createElement("p", { role: "alert" }, state.error) else null,
+            if (state.error and state.items.length > 0)
+                React.createElement("p", { role: "alert", className: "infinity-error" }, state.error)
+            else
+                null,
             if (state.hasMore and state.initialized)
-                React.createElement("button", { type: "button", disabled: state.loading, onClick: fn() => controller.loadMore() },
-                    if (state.loading) "Loading…" else "Load more"
-                )
+                React.createElement("button", {
+                    type: "button",
+                    className: "infinity-more",
+                    disabled: state.loading,
+                    onClick: fn() => controller.loadMore(),
+                }, if (state.loading) "Loading…" else "Load more")
             else
                 null
         )

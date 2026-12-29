@@ -1,0 +1,259 @@
+import { isCoreReady, registerCSS, resetCSS } from "../../core/src/wasm.sz"
+
+/// Converged Design System tokens & base rules (100% Converged UI Profile: Flex-only, zero table/grid/float).
+pub const DESIGN_TOKENS_CSS = `
+:root {
+  --cv-bg: #0e1116;
+  --cv-panel: #161b22;
+  --cv-surface: #1c222b;
+  --cv-border: #2b3240;
+  --cv-text: #e6edf3;
+  --cv-muted: #8b949e;
+  --cv-accent: #38bdf8;
+  --cv-accent-fg: #082f49;
+  --cv-ok: #22c55e;
+  --cv-warn: #f59e0b;
+  --cv-danger: #ef4444;
+  --cv-radius-sm: 4px;
+  --cv-radius-md: 6px;
+  --cv-radius-lg: 10px;
+  --cv-font-sans: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --cv-font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--cv-bg);
+  color: var(--cv-text);
+  font-family: var(--cv-font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--cv-accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+.infinity-view {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--cv-panel);
+  border: 1px solid var(--cv-border);
+  border-radius: var(--cv-radius-md);
+  overflow: auto;
+  max-height: calc(100vh - 210px);
+}
+
+.infinity-head {
+  display: flex;
+  flex-direction: row;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: var(--cv-surface);
+  border-bottom: 1px solid var(--cv-border);
+}
+
+.infinity-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.infinity-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  border-bottom: 1px solid var(--cv-border);
+  min-height: 40px;
+}
+
+.infinity-row.clickable {
+  cursor: pointer;
+}
+
+.infinity-row.clickable:hover {
+  background-color: var(--cv-surface);
+}
+
+.infinity-row.selected,
+.infinity-row[data-selected="true"] {
+  background-color: rgba(56, 189, 248, 0.16);
+}
+
+.infinity-cell {
+  flex: 1 1 0%;
+  min-width: 0;
+  padding: 9px 12px;
+  font-size: 13px;
+  color: var(--cv-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.infinity-th {
+  color: var(--cv-muted);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.infinity-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--cv-muted);
+  font-size: 13px;
+}
+
+.infinity-error {
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--cv-danger);
+  font-size: 12px;
+}
+
+.infinity-more {
+  margin: 8px auto;
+  padding: 6px 14px;
+  background-color: var(--cv-surface);
+  color: var(--cv-text);
+  border: 1px solid var(--cv-border);
+  border-radius: var(--cv-radius-sm);
+  cursor: pointer;
+}
+
+.tok-keyword, .hl-keyword { color: #ff7b72; }
+.tok-string, .hl-string { color: #a5d6ff; }
+.tok-number, .hl-number { color: #79c0ff; }
+.tok-comment, .hl-comment { color: #8b949e; }
+.tok-type, .hl-type { color: #ffa657; }
+.tok-fn, .hl-function { color: #d2a8ff; }
+.tok-op, .hl-operator { color: #79c0ff; }
+`
+
+var collectedCSS = ""
+
+fn resolveDoc(doc: any = undefined) any {
+    if (doc != undefined) {
+        return doc
+    }
+    if (typeof document != "undefined") {
+        return document
+    }
+    return null
+}
+
+fn ensureStyleTag(doc: any, id: string, initialText: string = "") any {
+    if (not doc or not doc.head) {
+        return null
+    }
+    var el = doc.getElementById(id)
+    if (not el) {
+        el = doc.createElement("style")
+        el.id = id
+        if (initialText) {
+            el.textContent = initialText
+        }
+        doc.head.append(el)
+    }
+    return el
+}
+
+/// Inject Converged Design System CSS variables and base reset once into `<head>`.
+pub fn injectTheme(doc: any = undefined) any {
+    const target = resolveDoc(doc)
+    const themeEl = ensureStyleTag(target, "converged-theme", DESIGN_TOKENS_CSS)
+    const zunoEl = ensureStyleTag(target, "converged-zuno", collectedCSS)
+    return { themeEl: themeEl, zunoEl: zunoEl }
+}
+
+fn flattenPart(part: any, out: string[]) {
+    if (not part) {
+        return
+    }
+    if (typeof part == "string") {
+        const trimmed = part.trim()
+        if (trimmed) {
+            out.push(trimmed)
+        }
+        return
+    }
+    if (Array.isArray(part)) {
+        for (item in part) {
+            flattenPart(item, out)
+        }
+        return
+    }
+    if (typeof part == "object") {
+        for (key in Object.keys(part)) {
+            if (part[key]) {
+                out.push(key)
+            }
+        }
+    }
+}
+
+/// Compose utility class names and incrementally generate missing CSS inside WASM `zuno`.
+pub fn cx(
+    a: any = null,
+    b: any = null,
+    c: any = null,
+    d: any = null,
+    e: any = null,
+    f: any = null,
+    g: any = null,
+    h: any = null,
+) string {
+    const parts = [a, b, c, d, e, f, g, h]
+    const tokens: string[] = []
+    for (part in parts) {
+        flattenPart(part, tokens)
+    }
+    const classStr = tokens.join(" ")
+    if (not classStr) {
+        return ""
+    }
+    if (isCoreReady()) {
+        const delta = registerCSS(classStr)
+        if (delta) {
+            collectedCSS = `${collectedCSS}${delta}`
+            const target = resolveDoc()
+            const zunoEl = ensureStyleTag(target, "converged-zuno")
+            if (zunoEl) {
+                zunoEl.textContent = `${zunoEl.textContent orelse ""}${delta}`
+            }
+        }
+    }
+    return classStr
+}
+
+pub fn getCollectedCSS() string {
+    return collectedCSS
+}
+
+pub fn clearCollectedCSS() {
+    collectedCSS = ""
+    if (isCoreReady()) {
+        resetCSS()
+    }
+    const target = resolveDoc()
+    if (target) {
+        const zunoEl = target.getElementById("converged-zuno")
+        if (zunoEl) {
+            zunoEl.textContent = ""
+        }
+    }
+}

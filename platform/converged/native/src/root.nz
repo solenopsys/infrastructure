@@ -13,6 +13,28 @@ pub const svg = @import("render/svg.nz");
 pub const native_rpc = @import("runtime/native_rpc.nz");
 pub const gpu_plugin = @import("gpu/gpu_plugin.nz");
 pub const validator = @import("runtime/validator.nz");
+pub const zuno = @import("zuno");
+
+pub const default_design_tokens_css =
+    \\:root {
+    \\  --cv-bg: #0e1116;
+    \\  --cv-panel: #161b22;
+    \\  --cv-surface: #1c222b;
+    \\  --cv-border: #2b3240;
+    \\  --cv-text: #e6edf3;
+    \\  --cv-muted: #8b949e;
+    \\  --cv-accent: #38bdf8;
+    \\  --cv-accent-fg: #082f49;
+    \\  --cv-ok: #22c55e;
+    \\  --cv-warn: #f59e0b;
+    \\  --cv-danger: #ef4444;
+    \\  --cv-radius-sm: 4px;
+    \\  --cv-radius-md: 6px;
+    \\  --cv-radius-lg: 10px;
+    \\}
+    \\body { background-color: var(--cv-bg); color: var(--cv-text); display: flex; flex-direction: column; }
+    \\
+;
 
 /// High-level Converged Native UI engine combining DOM, CSS, Flex Layout, DisplayList,
 /// Software 2D Rasterizer, Canvas 2D, and `zRun` JS execution.
@@ -55,6 +77,31 @@ pub const UiEngine = struct {
         self.tree.markDirty();
     }
 
+    /// Collect every utility class present on the DOM tree, compile them via the shared
+    /// `zuno` UnoCSS engine, validate against the Converged UI Profile, and load the stylesheet.
+    pub fn compileZunoStyles(self: *UiEngine, extra_css: []const u8) ![]u8 {
+        var classes_buf: std.ArrayList(u8) = .empty;
+        defer classes_buf.deinit(self.allocator);
+        for (self.tree.nodes.items) |*n| {
+            if (n.class_attr.len > 0) {
+                try classes_buf.appendSlice(self.allocator, n.class_attr);
+                try classes_buf.append(self.allocator, ' ');
+            }
+        }
+        const zuno_css = try zuno.generateCssDedup(self.allocator, classes_buf.items);
+        defer self.allocator.free(zuno_css);
+
+        const combined = try std.mem.concat(self.allocator, u8, &.{ default_design_tokens_css, extra_css, "\n", zuno_css });
+        errdefer self.allocator.free(combined);
+
+        var violations = try validator.validateCssProfile(self.allocator, combined);
+        defer violations.deinit(self.allocator);
+        if (violations.items.len > 0) return error.ConvergedUiProfileViolation;
+
+        try self.setCss(combined);
+        return combined;
+    }
+
     pub fn runJs(self: *UiEngine, js_source: []const u8) !void {
         var host = script.ScriptHost{
             .allocator = self.allocator,
@@ -68,7 +115,11 @@ pub const UiEngine = struct {
     pub fn renderFrame(self: *UiEngine) !void {
         if (self.tree.style_dirty) {
             if (self.styles.len > 0) self.allocator.free(self.styles);
-            self.styles = try self.stylesheet.computeAll(self.allocator, &self.tree);
+            self.styles = try self.stylesheet.computeAllForViewport(
+                self.allocator,
+                &self.tree,
+                @intCast(self.framebuffer.width),
+            );
             self.tree.style_dirty = false;
         }
         if (self.tree.layout_dirty) {
@@ -229,4 +280,62 @@ test "Dynamic React-like UI built in zRun + click hit-test + Canvas 2D waveform 
     const ppm = try engine.framebuffer.encodePpmAlloc(gpa);
     defer gpa.free(ppm);
     try std.testing.expect(std.mem.startsWith(u8, ppm, "P6\n480 300\n255\n"));
+}
+
+test "Converged UI Profile: Zuno UnoCSS auto-compilation, Flex layout, and interactive click without VM" {
+    const gpa = std.testing.allocator;
+    var engine = try UiEngine.init(gpa, 960, 540);
+    defer engine.deinit();
+
+    try engine.runJs(
+        \\__render(__h("div", { className: "bg-canvas text-ink flex flex-col gap-4 p-4 w-full" }, [
+        \\  __h("header", { id: "hdr", className: "flex flex-row items-center justify-between pb-3 border-b border-line" }, [
+        \\    __h("h1", { className: "text-xl text-ink" }, ["Datasheets Native"]),
+        \\    __h("span", { id: "badge", className: "px-2.5 py-1 rounded-full bg-surface text-ok text-xs" }, ["3/3 online"])
+        \\  ]),
+        \\  __h("div", { className: "flex flex-row gap-4 w-full" }, [
+        \\    __h("section", { id: "list", className: "flex-1 bg-panel border border-line rounded-md p-3 flex flex-col gap-2" }, [
+        \\      __h("div", { id: "r1", onClick: 10, "data-selected": "true", className: "flex flex-row p-2 rounded-sm selected:bg-accent" }, [
+        \\        __h("span", { className: "flex-1 text-xs text-accent-fg" }, ["STM32F407VG"]),
+        \\        __h("span", { className: "flex-1 text-xs text-accent-fg" }, ["STMicroelectronics"])
+        \\      ]),
+        \\      __h("div", { id: "r2", onClick: 11, className: "flex flex-row p-2 rounded-sm bg-surface" }, [
+        \\        __h("span", { className: "flex-1 text-xs text-ink" }, ["LM358DR"]),
+        \\        __h("span", { className: "flex-1 text-xs text-muted" }, ["Texas Instruments"])
+        \\      ])
+        \\    ]),
+        \\    __h("section", { id: "detail", className: "w-[320px] bg-panel border border-line rounded-md p-3 flex flex-col gap-2" }, [
+        \\      __h("strong", { className: "text-sm text-ink" }, ["STM32F407VG"]),
+        \\      __h("button", { id: "open_btn", onClick: 42, className: "px-3 py-2 rounded-md bg-accent text-accent-fg text-xs" }, ["Inspect Block"])
+        \\    ])
+        \\  ])
+        \\]));
+    );
+
+    const css_out = try engine.compileZunoStyles("");
+    defer gpa.free(css_out);
+    try std.testing.expect(std.mem.indexOf(u8, css_out, ".bg-panel") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css_out, ".w-\\[320px\\]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css_out, ".selected\\:bg-accent") != null);
+
+    try engine.renderFrame();
+
+    const detail_id = engine.tree.getElementById("detail").?;
+    const list_id = engine.tree.getElementById("list").?;
+    const r1_id = engine.tree.getElementById("r1").?;
+    const btn_id = engine.tree.getElementById("open_btn").?;
+
+    // Verify Flex split geometry: `detail` is 320px wide and sits to the right of `list`.
+    try std.testing.expectEqual(@as(i32, 320), engine.boxes[detail_id.idx()].w);
+    try std.testing.expect(engine.boxes[list_id.idx()].w > 500);
+    try std.testing.expect(engine.boxes[detail_id.idx()].x > engine.boxes[list_id.idx()].x);
+
+    // Verify `selected:bg-accent` applied to r1 (`#38bdf8`).
+    try std.testing.expectEqual(css.Color.rgba(0x38, 0xbd, 0xf8, 255), engine.styles[r1_id.idx()].background);
+
+    // Verify interactive click hit-testing on the button inside the right pane.
+    const btn_box = engine.boxes[btn_id.idx()];
+    try std.testing.expect(btn_box.w > 40 and btn_box.h >= 16);
+    const hit = engine.clickAt(btn_box.x + 8, btn_box.y + 8).?;
+    try std.testing.expectEqual(@as(u32, 42), hit.handler_id);
 }

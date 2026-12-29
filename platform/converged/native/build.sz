@@ -5,6 +5,7 @@ pub const package = {
     dependencies: {
         zrun: { path: "../../../lang/zRun" },
         revolution: { path: "../../revolution" },
+        converged_core: { path: "../core/wasm" },
     },
     paths: ["build.sz", "src", "README.md"],
 }
@@ -15,8 +16,10 @@ pub fn build(b) {
 
     const zrun = b.dependency("zrun")
     const revolution = b.dependency("revolution")
+    const converged_core = b.dependency("converged_core")
     const zrun_mod = zrun.module("zrun")
     const rutineset = revolution.module("rutineset")
+    const zuno_mod = converged_core.module("zuno")
 
     const native_mod = b.module("converged-native", {
         root: "src/root.nz",
@@ -25,6 +28,7 @@ pub fn build(b) {
         imports: {
             rutineset: rutineset,
             zrun: zrun_mod,
+            zuno: zuno_mod,
         },
     })
 
@@ -36,10 +40,24 @@ pub fn build(b) {
         imports: {
             rutineset: rutineset,
             zrun: zrun_mod,
+            zuno: zuno_mod,
         },
     })
     const lib = b.sharedLib("converged_ui", { root_module: lib_mod })
     b.step("install", "Build Converged native shared library").dependOn(lib)
+
+    const preview_mod = b.createModule({
+        name: "converged-ui-preview",
+        root: "src/ui_preview_cli.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            converged_native: native_mod,
+            zuno: zuno_mod,
+        },
+    })
+    const preview_exe = b.exe("converged-ui-preview", { root_module: preview_mod })
+    b.step("preview", "Build host-native Converged UI preview runner (no VM required)").dependOn(preview_exe)
 
     const tests = b.test("converged-native-tests", { root_module: native_mod })
     b.step("test", "Run Converged native UI engine, zRun bridge, and Revolution RutineSet tests").dependOn(tests)

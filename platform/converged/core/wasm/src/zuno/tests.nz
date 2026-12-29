@@ -1,0 +1,6 @@
+test {
+    _ = @import("parser.nz");
+    _ = @import("class_registry.nz");
+    _ = @import("variant_registry.nz");
+    _ = @import("utils.nz");
+}

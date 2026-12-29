@@ -1,4 +1,4 @@
-import { encodeFrame, frameSize } from "./wasm"
+import { encodeFrame, frameSize } from "./wasm.sz"
 
 pub type Message {
     envelope: any

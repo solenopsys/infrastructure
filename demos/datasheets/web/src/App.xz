@@ -1,31 +1,35 @@
 import React from "react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { createInfinity } from "../../../../platform/converged/core/src/infinity";
-import { createInfinityView } from "../../../../platform/converged/core/src/react";
-import { createRegistry, defineSurface } from "../../../../platform/converged/core/src/surface";
+import { useEffect, useMemo } from "react";
+import {
+  createEffect,
+  createEvent,
+  createInfinity,
+  createRegistry,
+  createSignalChannel,
+  createStore,
+  createUI,
+  cx,
+  defineSurface,
+  sample,
+} from "../../../../platform/converged/ui/src/index.sz";
 
-const InfinityView = createInfinityView(React);
-
-type PartRecord {
-  mpn: string
-  manufacturer: string
-  category: string
-  description: string
-  pdf_sha256: string
-  pdf_size: f64
-}
-
-type SearchItem {
-  key: string
-  value: PartRecord
-}
-
-type ClusterInfo {
-  node: f64
-  nodes_online: f64
-  total_parts: f64
-  mosaic_blocks_by_node: f64[]?
-}
+const {
+  AppShell,
+  TopBar,
+  Toolbar,
+  Panel,
+  SplitPane,
+  DetailBar,
+  Row,
+  Stack,
+  Button,
+  Input,
+  Select,
+  Badge,
+  StatusBanner,
+  InfinityView,
+  useUnit,
+} = createUI(React);
 
 fn formatBytes(n: f64) string {
   if (not n) {
@@ -40,10 +44,30 @@ fn formatBytes(n: f64) string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-pub fn App() {
-  const [query, setQuery] = useState("");
-  const [mode, setMode] = useState("prefix");
-  const table = useMemo(fn() => createInfinity({
+fn createDatasheetsModel() any {
+  const queryChanged = createEvent();
+  const modeChanged = createEvent();
+  const searchSubmitted = createEvent();
+  const partSelected = createEvent();
+  const previewClosed = createEvent();
+  const partChannel = createSignalChannel("datasheets.part.selected");
+
+  const queryStore = createStore("").on(queryChanged, fn(_, value) => value);
+  const modeStore = createStore("prefix").on(modeChanged, fn(_, value) => value);
+  const selectedStore = createStore(null)
+    .on(partSelected, fn(_, part) => part)
+    .reset(previewClosed);
+
+  const loadClusterFx = createEffect(async fn() {
+    const res = await fetch("/api/cluster");
+    if (not res.ok) {
+      return null;
+    }
+    return await res.json();
+  });
+  const clusterStore = createStore(null).on(loadClusterFx.doneData, fn(prev, data) => data orelse prev);
+
+  const table = createInfinity({
     id: "datasheets.parts",
     key: fn(row) => row.key,
     pageSize: 30,
@@ -69,110 +93,180 @@ pub fn App() {
       const data = await res.json();
       return { items: data.items or [], total: data.total or 0 };
     },
-  }), []);
-  const surface = useMemo(fn() {
-    const definition = defineSurface({
-      id: "datasheets",
-      title: "Datasheets",
-      components: { InfinityView },
-      projections: { parts: table },
-    });
-    const registry = createRegistry();
-    registry.register(definition);
-    return registry.get(definition.id);
-  }, [table]);
-  const { items, total, loading, error: err } = useSyncExternalStore(table.state.subscribe, table.state.get, table.state.get);
-  const [selected, setSelected] = useState(null);
-  const [cluster, setCluster] = useState(null);
+  });
+
+  const applyFiltersFx = createEffect(async fn(filters) {
+    return await table.setFilters(filters);
+  });
+
+  sample({
+    clock: searchSubmitted,
+    source: { q: queryStore, mode: modeStore },
+    target: applyFiltersFx,
+  });
+
+  sample({
+    clock: partSelected,
+    fn: fn(part) => ({ mpn: part.mpn, sha256: part.pdf_sha256 }),
+    target: partChannel,
+  });
+
+  const definition = defineSurface({
+    id: "datasheets",
+    title: "Datasheets",
+    components: { InfinityView },
+    projections: { parts: table },
+  });
+  const registry = createRegistry();
+  registry.register(definition);
+
+  return {
+    surface: registry.get(definition.id),
+    table: table,
+    queryStore: queryStore,
+    modeStore: modeStore,
+    selectedStore: selectedStore,
+    clusterStore: clusterStore,
+    queryChanged: queryChanged,
+    modeChanged: modeChanged,
+    searchSubmitted: searchSubmitted,
+    partSelected: partSelected,
+    previewClosed: previewClosed,
+    loadClusterFx: loadClusterFx,
+    dispose: fn() {
+      table.dispose();
+      applyFiltersFx.dispose();
+      loadClusterFx.dispose();
+      partChannel.dispose();
+      queryStore.dispose();
+      modeStore.dispose();
+      selectedStore.dispose();
+      clusterStore.dispose();
+      queryChanged.dispose();
+      modeChanged.dispose();
+      searchSubmitted.dispose();
+      partSelected.dispose();
+      previewClosed.dispose();
+    },
+  };
+}
+
+const MODE_OPTIONS = [
+  { value: "prefix", label: "MPN Prefix (Behemoth Index)" },
+  { value: "description", label: "Description" },
+  { value: "manufacturer", label: "Manufacturer" },
+];
+
+pub fn App() {
+  const model = useMemo(fn() => createDatasheetsModel(), []);
+  const query = useUnit(model.queryStore);
+  const mode = useUnit(model.modeStore);
+  const selected = useUnit(model.selectedStore);
+  const cluster = useUnit(model.clusterStore);
+  const { items, total, loading, error: err } = useUnit(model.table.state);
 
   useEffect(fn() {
-    fetch("/api/cluster")
-      .then(fn(r) => if (r.ok) r.json() else null)
-      .then(fn(d) => d and setCluster(d))
-      .catch(fn() {});
-    table.refresh();
-    return fn() => table.dispose();
-  }, []);
+    model.loadClusterFx.run().catch(fn() {});
+    model.table.refresh();
+    return fn() => model.dispose();
+  }, [model]);
 
   const onSubmit = fn(e) {
     e.preventDefault();
-    table.setFilters({ q: query, mode });
+    model.searchSubmitted.emit(null);
   };
 
   const pdfUrl = if (selected?.pdf_sha256) `/api/datasheet/${selected.pdf_sha256}.pdf` else null;
+  const selectedRow = items.find(fn(row) => row.value == selected);
 
   return (
-    <div className="app">
-      <div className="header">
-        <div className="title">
-          <h1>Solenopsys Datasheets</h1>
-          <p>Detonation 3-Node Cluster · BuddyBlocks (LZ4) · Behemoth Index · zRun Service</p>
-        </div>
-        {cluster and (
-          <div className="cluster-badge">
-            <span className="dot" />
+    <AppShell>
+      <TopBar
+        eyebrow="CONVERGED / DATASHEETS"
+        title="Solenopsys Datasheets"
+        subtitle="Detonation 3-Node Cluster · BuddyBlocks (LZ4) · Behemoth Index · WASM Effector + Zuno"
+        actions={cluster and (
+          <Badge tone="ok" dot={true}>
             <span>
               Node <strong>#{cluster.node}</strong> · {cluster.nodes_online}/3 online
               {if (cluster.mosaic_blocks_by_node) ` · Mosaic [${cluster.mosaic_blocks_by_node.join(" / ")}]` else ""}
             </span>
-          </div>
+          </Badge>
         )}
-      </div>
+      />
 
-      <form className="search-bar rounded" onSubmit={onSubmit}>
-        <input
-          type="text"
+      <Toolbar onSubmit={onSubmit}>
+        <Input
+          className="flex-1 min-w-[240px]"
           value={query}
-          onChange={fn(e) => setQuery(e.target.value)}
+          onChange={fn(e) => model.queryChanged.emit(e.target.value)}
           placeholder="Search MPN prefix (e.g. STM32, LM358, 25SVPF) or keyword..."
-          autoFocus
+          autoFocus={true}
         />
-        <select value={mode} onChange={fn(e) => setMode(e.target.value)}>
-          <option value="prefix">MPN Prefix (Behemoth Index)</option>
-          <option value="description">Description</option>
-          <option value="manufacturer">Manufacturer</option>
-        </select>
-        <button className="primary" type="submit" disabled={loading}>
-          {if (loading) "Searching..." else "Search"}
-        </button>
-      </form>
-
-      <div className="meta-row">
-        <span>
-          Showing {items.length} of {total} matches
-        </span>
-        {err and <span style={{ color: "#f87171" }}>{err}</span>}
-      </div>
-
-      <div className={`grid ${if (selected) "with-preview" else ""}`}>
-        <surface.components.InfinityView
-          controller={surface.projections.parts}
-          selectedKey={items.find(fn(row) => row.value == selected)?.key}
-          onSelect={fn(row) => setSelected(row.value)}
+        <Select
+          value={mode}
+          options={MODE_OPTIONS}
+          onChange={fn(e) => model.modeChanged.emit(e.target.value)}
         />
+        <Button variant="primary" type="submit" loading={loading}>
+          Search
+        </Button>
+      </Toolbar>
 
-        {selected and pdfUrl and (
-          <div className="preview">
-            <div className="preview-head">
-              <div>
-                <strong className="mpn">{selected.mpn}</strong>{" "}
-                <span style={{ color: "#8b9bb4", fontSize: 12 }}>
-                  ({formatBytes(selected.pdf_size)}, LZ4 → BuddyBlocks)
-                </span>
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <a href={pdfUrl} target="_blank" rel="noreferrer">
-                  Open PDF
-                </a>
-                <button type="button" onClick={fn() => setSelected(null)}>
+      <Row justify="justify-between" className="text-xs text-muted">
+        <span>Showing {items.length} of {total} matches</span>
+        {err and <StatusBanner tone="danger" message={err} />}
+      </Row>
+
+      <SplitPane
+        primary={
+          <model.surface.components.InfinityView
+            controller={model.surface.projections.parts}
+            selectedKey={selectedRow?.key}
+            onSelect={fn(row) => model.partSelected.emit(row.value)}
+          />
+        }
+        secondary={selected and (
+          <Panel
+            title={selected.mpn}
+            subtitle={selected.manufacturer}
+            actions={
+              <Row gap="gap-1.5">
+                {pdfUrl and (
+                  <a
+                    href={pdfUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={cx("px-2.5 py-1 text-xs rounded-sm bg-accent text-accent-fg font-medium")}
+                  >
+                    Open PDF
+                  </a>
+                )}
+                <Button variant="ghost" size="sm" onClick={fn() => model.previewClosed.emit(null)}>
                   Close
-                </button>
-              </div>
-            </div>
-            <iframe title={selected.mpn} src={pdfUrl} />
-          </div>
+                </Button>
+              </Row>
+            }
+          >
+            <Stack gap="gap-3">
+              <Row wrap={true} gap="gap-2">
+                <Badge tone="accent">{selected.category or "Component"}</Badge>
+                <Badge tone="neutral">{formatBytes(selected.pdf_size)} · LZ4 BuddyBlocks</Badge>
+              </Row>
+              <p className={cx("m-0 text-sm text-ink leading-relaxed")}>
+                {selected.description or "No description available."}
+              </p>
+              {selected.pdf_sha256 and (
+                <DetailBar
+                  title="Datasheet PDF Block (SHA-256)"
+                  subtitle="Stored in Detonation BuddyBlocks; opens externally in PDF viewer"
+                  hash={selected.pdf_sha256}
+                />
+              )}
+            </Stack>
+          </Panel>
         )}
-      </div>
-    </div>
+      />
+    </AppShell>
   );
 }

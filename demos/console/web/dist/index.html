@@ -4,36 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Solenopsys Converged Console</title>
-  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <main class="shell">
-    <header class="topbar">
-      <h1>Solenopsys Converged Console</h1>
-      <span id="auth-badge" class="badge">Locked</span>
-    </header>
-    <section class="card">
-      <h2>Cluster Access Token</h2>
-      <div class="row">
-        <input id="token-input" type="password" placeholder="Enter cluster token (min 8 chars)" />
-        <button id="auth-btn">Verify Token</button>
-      </div>
-      <pre id="auth-out" class="out">Not verified</pre>
-    </section>
-    <section class="card">
-      <h2>Cluster &amp; Node State</h2>
-      <button id="refresh-btn">Refresh Cluster State</button>
-      <pre id="cluster-out" class="out">Click Refresh</pre>
-    </section>
-    <section class="card">
-      <h2>BuddyBlocks SHA-256 Inspector</h2>
-      <div class="row">
-        <input id="hash-input" type="text" placeholder="64-hex SHA-256 block hash" />
-        <button id="block-btn">Inspect Block</button>
-      </div>
-      <pre id="block-out" class="out">Enter a block hash</pre>
-    </section>
-  </main>
-  <script src="main.js"></script>
+  <div id="root"></div>
+  <script type="module" src="/main.js"></script>
 </body>
 </html>

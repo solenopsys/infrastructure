@@ -1,10 +1,35 @@
 import React from "react";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { createInfinity } from "../../../../platform/converged/core/src/infinity";
-import { createRegistry, defineSurface } from "../../../../platform/converged/core/src/surface";
-import { initCore, generateCSS } from "../../../../platform/converged/core/src/wasm";
+import {
+  createInfinity,
+  createRegistry,
+  createUI,
+  cx,
+  defineSurface,
+  initCore,
+  injectTheme,
+} from "../../../../platform/converged/ui/src/index.sz";
 import { makeThumbnail } from "./thumbnail.sz";
+
+const {
+  AppShell,
+  TopBar,
+  Panel,
+  StatCard,
+  MediaGrid,
+  MediaCard,
+  ProgressBar,
+  Modal,
+  Row,
+  Stack,
+  Button,
+  Input,
+  Badge,
+  StatusBanner,
+  EmptyState,
+  useUnit,
+} = createUI(React);
 
 type Post {
   id: string
@@ -84,11 +109,7 @@ fn App() {
     registry.register(definition);
     return registry.get(definition.id);
   }, [table]);
-  const feed = useSyncExternalStore(
-    surface.projections.feed.state.subscribe,
-    surface.projections.feed.state.get,
-    surface.projections.feed.state.get,
-  );
+  const feed = useUnit(surface.projections.feed.state);
   useEffect(fn() {
     table.refresh();
     return fn() {
@@ -199,174 +220,132 @@ fn App() {
     setUpload({ phase: "cancelled", uploaded: 0, total: file?.size or 0 });
   };
   return (
-    <div className="shell">
-      <header className="topbar">
-        <a className="brand" href="/" aria-label="Tube home">
-          <span className="brand-mark">▶</span>
-          <span>tube<span className="brand-dot">.</span></span>
-        </a>
-        <span className="top-note">A little space for things worth seeing.</span>
-        <span className="network"><i /> CONVERGED</span>
-      </header>
-      <main>
-        <section className="intro">
-          <div>
-            <span className="eyebrow">YOUR MEDIA, TOGETHER</span>
-            <h1>A place to <em>share</em><br />what you see.</h1>
-            <p>A simple home for your videos and photographs.</p>
-          </div>
-          <div className="intro-index">
-            <span>01 / COLLECTION</span>
-            <strong>{String(feed.total).padStart(2, "0")}</strong>
-            <span>moments saved</span>
-          </div>
-        </section>
-        <section className="upload-panel">
-          <div className="upload-heading">
-            <div className="upload-symbol">↑</div>
-            <div>
-              <h2>Share something</h2>
-              <p>Choose a video or image and give it a name.</p>
-            </div>
-          </div>
-          <div className="upload-form">
-            <label className="file-pick">
-              <span>{if (file) "CHANGE FILE" else "CHOOSE FILE"}</span>
-              <strong>{if (file) file.name else "Select from your device"}</strong>
-              <input
-                ref={input}
-                type="file"
-                accept="video/mp4,video/webm,image/jpeg,image/png,image/webp,image/gif"
-                disabled={busy}
-                onChange={fn(e) {
-                  setFile(if (e.target.files and e.target.files[0]) e.target.files[0] else null);
-                  setUpload({ phase: "idle", uploaded: 0, total: 0 });
-                }}
-              />
-            </label>
-            <label className="title-field">
-              <span>TITLE</span>
-              <input
-                value={title}
-                disabled={busy}
-                placeholder="Give it a title"
-                maxLength={120}
-                onChange={fn(e) => setTitle(e.target.value)}
-              />
-            </label>
-            <button className="publish" disabled={not file or busy} onClick={fn() { startUpload(); }}>
-              {if (busy) "Uploading…" else "Upload"} <b>↗</b>
-            </button>
-          </div>
-          {upload.phase != "idle" and (
-            <div
-              className={`upload-status ${if (upload.phase == "error") "is-error" else ""}`}
-              role={if (upload.phase == "error") "alert" else "status"}
-            >
-              <span>
-                {if (upload.phase == "preparing") "Creating thumbnail…"
-                  else if (upload.phase == "uploading") `Uploading ${bytes(upload.uploaded)} / ${bytes(upload.total)}`
-                  else if (upload.phase == "publishing") "Publishing…"
-                  else if (upload.phase == "done") "Published successfully"
-                  else if (upload.phase == "cancelled") "Upload cancelled"
-                  else upload.error}
-              </span>
-              {upload.phase == "uploading" and <button className="cancel" onClick={cancel}>Cancel</button>}
-              {busy and <progress max={Math.max(upload.total, 1)} value={upload.uploaded} aria-label="Upload progress" />}
-            </div>
-          )}
-        </section>
-        <section className="feed">
-          <div className="section-title">
-            <div>
-              <span className="eyebrow">THE COLLECTION</span>
-              <h2>All uploads <span>({feed.total})</span></h2>
-            </div>
-            <button className="refresh" onClick={fn() { table.refresh(); }}>Refresh ↻</button>
-          </div>
-          {feed.error and <div className="empty" role="alert">Could not load the feed: {feed.error}</div>}
-          {not feed.error and feed.initialized and feed.items.length == 0 and (
-            <div className="empty">
-              <strong>Nothing here yet.</strong>
-              <span>Be the first to share a moment.</span>
-            </div>
-          )}
-          <div className="grid">
-            {feed.items.map(fn(post, i) => (
-              <button className="card" key={post.id} onClick={fn() => setActive(post)}>
-                <div className="cover">
-                  <img src={`/api/thumb/${post.id}`} alt="" loading="lazy" />
-                  {post.kind == "video" and <span className="play" aria-hidden="true">▶</span>}
-                  <span className="type-badge">{if (post.kind == "video") "VIDEO" else "PHOTO"}</span>
-                </div>
-                <div className="card-meta">
-                  <div>
-                    <strong>{post.title}</strong>
-                    <span>
-                      {if (post.created) new Date(post.created).toLocaleDateString() else ""} · {bytes(Number(post.size))}
-                    </span>
-                  </div>
-                  <span className="card-arrow">↗</span>
-                </div>
-                <span className="card-index">{String(i + 1).padStart(2, "0")}</span>
-              </button>
-            ))}
-          </div>
-          {feed.loading and <p className="loading">Loading…</p>}
-          {feed.hasMore and feed.initialized and (
-            <button className="more" disabled={feed.loading} onClick={fn() { table.loadMore(); }}>Load more</button>
-          )}
-        </section>
-      </main>
-      {active and (
-        <div className="overlay" onClick={fn() => setActive(null)}>
-          <div
-            className="viewer"
-            role="dialog"
-            aria-modal="true"
-            aria-label={active.title}
-            onClick={fn(e) => e.stopPropagation()}
-          >
-            <div className="viewer-top">
-              <span>{if (active.kind == "video") "VIDEO" else "PHOTO"} / {active.title}</span>
-              <button onClick={fn() => setActive(null)} aria-label="Close">×</button>
-            </div>
-            <div className="media">
-              {if (active.kind == "video") (
-                <video
-                  key={active.id}
-                  controls
-                  autoPlay
-                  playsInline
-                  preload="metadata"
-                  poster={`/api/thumb/${active.id}`}
-                  src={`/api/media/${active.id}`}
-                />
-              ) else (
-                <img src={`/api/media/${active.id}`} alt={active.title} />
-              )}
-            </div>
-            <div className="viewer-bottom">
-              <div>
-                <h2>{active.title}</h2>
-                <p>
-                  {if (active.created) new Date(active.created).toLocaleString() else ""} · {bytes(Number(active.size))}
-                </p>
-              </div>
-              <span>CONVERGED / TUBE</span>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+    <AppShell>
+      <TopBar
+        eyebrow="CONVERGED / TUBE"
+        title="Tube Media Collection"
+        subtitle="Videos & photos stored on BuddyBlocks · 100% Flex Converged UI"
+        actions={
+          <Row>
+            <StatCard label="Collection" value={String(feed.total).padStart(2, "0")} hint="moments saved" />
+            <Badge tone="ok" dot={true}>CONVERGED</Badge>
+          </Row>
+        }
+      />
+
+      <Panel title="Share something" subtitle="Choose a video or image and give it a name">
+        <Row wrap={true} gap="gap-3">
+          <label className={cx("inline-flex items-center gap-2 px-3 py-2 bg-surface border border-line rounded-sm cursor-pointer text-xs text-ink")}>
+            <span>{if (file) file.name else "Select media file…"}</span>
+            <input
+              ref={input}
+              hidden
+              type="file"
+              accept="video/mp4,video/webm,image/jpeg,image/png,image/webp,image/gif"
+              disabled={busy}
+              onChange={fn(e) {
+                setFile(if (e.target.files and e.target.files[0]) e.target.files[0] else null);
+                setUpload({ phase: "idle", uploaded: 0, total: 0 });
+              }}
+            />
+          </label>
+          <Input
+            className="flex-1 min-w-[200px]"
+            value={title}
+            disabled={busy}
+            placeholder="Give it a title"
+            maxLength={120}
+            onChange={fn(e) => setTitle(e.target.value)}
+          />
+          <Button variant="primary" disabled={not file or busy} loading={busy} onClick={fn() { startUpload(); }}>
+            Upload
+          </Button>
+          {upload.phase == "uploading" and <Button variant="ghost" size="sm" onClick={cancel}>Cancel</Button>}
+        </Row>
+
+        {upload.phase != "idle" and (
+          <Stack gap="gap-2">
+            <StatusBanner
+              tone={if (upload.phase == "error") "danger" else if (upload.phase == "done") "ok" else "info"}
+              message={
+                if (upload.phase == "preparing") "Creating thumbnail…"
+                else if (upload.phase == "uploading") `Uploading ${bytes(upload.uploaded)} / ${bytes(upload.total)}`
+                else if (upload.phase == "publishing") "Publishing…"
+                else if (upload.phase == "done") "Published successfully"
+                else if (upload.phase == "cancelled") "Upload cancelled"
+                else (upload.error or "Error")
+              }
+            />
+            {busy and <ProgressBar value={upload.uploaded} max={Math.max(upload.total, 1)} />}
+          </Stack>
+        )}
+      </Panel>
+
+      <Panel
+        title="All uploads"
+        subtitle={`${feed.total} items`}
+        actions={<Button size="sm" onClick={fn() { table.refresh(); }}>Refresh</Button>}
+      >
+        {feed.error and <StatusBanner tone="danger" message={`Could not load the feed: ${feed.error}`} />}
+        {not feed.error and feed.initialized and feed.items.length == 0 and (
+          <EmptyState title="Nothing here yet." description="Be the first to share a video or photograph." />
+        )}
+        <MediaGrid>
+          {feed.items.map(fn(post, i) => (
+            <MediaCard
+              key={post.id}
+              indexLabel={String(i + 1).padStart(2, "0")}
+              kindLabel={if (post.kind == "video") "VIDEO" else "PHOTO"}
+              title={post.title}
+              meta={`${if (post.created) new Date(post.created).toLocaleDateString() else ""} · ${bytes(Number(post.size))}`}
+              thumbSrc={`/api/thumb/${post.id}`}
+              onClick={fn() => setActive(post)}
+            />
+          ))}
+        </MediaGrid>
+        {feed.hasMore and feed.initialized and (
+          <Row justify="justify-center">
+            <Button disabled={feed.loading} loading={feed.loading} onClick={fn() { table.loadMore(); }}>
+              Load more
+            </Button>
+          </Row>
+        )}
+      </Panel>
+
+      <Modal
+        open={Boolean(active)}
+        title={if (active) `${if (active.kind == "video") "VIDEO" else "PHOTO"} / ${active.title}` else ""}
+        onClose={fn() => setActive(null)}
+        footer={active and (
+          <span className={cx("text-xs text-muted")}>
+            {if (active.created) new Date(active.created).toLocaleString() else ""} · {bytes(Number(active.size))}
+          </span>
+        )}
+      >
+        {active and (
+          if (active.kind == "video") (
+            <video
+              key={active.id}
+              controls
+              autoPlay
+              playsInline
+              preload="metadata"
+              poster={`/api/thumb/${active.id}`}
+              src={`/api/media/${active.id}`}
+              className={cx("w-full rounded-sm bg-canvas")}
+            />
+          ) else (
+            <img src={`/api/media/${active.id}`} alt={active.title} className={cx("w-full rounded-sm bg-canvas")} />
+          )
+        )}
+      </Modal>
+    </AppShell>
   );
 }
 
 async fn start() {
   await initCore();
-  const style = document.createElement("style");
-  style.textContent = generateCSS("rounded");
-  document.head.append(style);
+  injectTheme();
   createRoot(document.getElementById("root")).render(<App />);
 }
 

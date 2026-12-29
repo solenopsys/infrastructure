@@ -1,13 +1,31 @@
 import React from "react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { createInfinity } from "../../../../platform/converged/core/src/infinity";
-import { createInfinityView } from "../../../../platform/converged/core/src/react";
-import { initCore, generateCSS } from "../../../../platform/converged/core/src/wasm";
-import { createRegistry, defineSurface } from "../../../../platform/converged/core/src/surface";
-import { detectDialect, highlightCode, plainLines } from "./highlight";
+import {
+  createInfinity,
+  createRegistry,
+  createUI,
+  defineSurface,
+  initCore,
+  injectTheme,
+} from "../../../../platform/converged/ui/src/index.sz";
+import { detectDialect, highlightCode, plainLines } from "./highlight.sz";
 
-const Infinity = createInfinityView(React);
+const {
+  AppShell,
+  TopBar,
+  Toolbar,
+  Panel,
+  Breadcrumbs,
+  TreeList,
+  CodeViewer,
+  Button,
+  Input,
+  Badge,
+  StatusBanner,
+  InfinityView,
+  useUnit,
+} = createUI(React);
 
 type Commit {
   id: string
@@ -39,7 +57,7 @@ async fn api(path: string) {
   return data;
 }
 
-fn CodeView(props) {
+fn HighlightedCode(props) {
   const name = props.name;
   const content = props.content;
   const dialect = detectDialect(name);
@@ -68,35 +86,12 @@ fn CodeView(props) {
   }, [name, content, dialect]);
 
   return (
-    <div className="code-frame">
-      <div className="code-header">
-        <strong>{name}</strong>
-        <span className="code-meta">
-          {rendered.lines.length} lines
-          {if (dialect) (
-            <span className={`lang-badge ${if (rendered.highlighted) "ready" else ""}`}>
-              tree-sitter · {rendered.lang.toUpperCase()}
-            </span>
-          ) else null}
-        </span>
-      </div>
-      <div className="code-scroll">
-        <table className="code-table">
-          <tbody>
-            {rendered.lines.map(fn(line) => (
-              <tr key={line.num}>
-                <td className="line-num">{line.num}</td>
-                <td className="line-code">
-                  {if (line.tokens.length == 0) "\n" else line.tokens.map(fn(tok, idx) => (
-                    if (tok.cls) <span key={idx} className={tok.cls}>{tok.text}</span> else <span key={idx}>{tok.text}</span>
-                  ))}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
+    <CodeViewer
+      filename={name}
+      language={rendered.lang.toUpperCase()}
+      badge={if (dialect) `tree-sitter · ${rendered.lang.toUpperCase()}` else null}
+      lines={rendered.lines}
+    />
   );
 }
 
@@ -123,12 +118,12 @@ fn App() {
     },
   }), []);
   const surface = useMemo(fn() {
-    const definition = defineSurface({ id: "code", title: "Code", components: { Infinity }, projections: { commits: table } });
+    const definition = defineSurface({ id: "code", title: "Code", components: { InfinityView }, projections: { commits: table } });
     const registry = createRegistry();
     registry.register(definition);
     return registry.get(definition.id);
   }, [table]);
-  const state = useSyncExternalStore(table.state.subscribe, table.state.get, table.state.get);
+  const state = useUnit(table.state);
   useEffect(fn() {
     table.setFilters({ repo: repository });
     setCommit(null);
@@ -164,58 +159,55 @@ fn App() {
     }
   };
   return (
-    <main>
-      <header>
-        <div>
-          <small>CONVERGED / CODE</small>
-          <h1>Repository browser</h1>
-        </div>
-        <form onSubmit={fn(e) { e.preventDefault(); setRepository(input); }}>
-          <input aria-label="Repository" value={input} onChange={fn(e) => setInput(e.target.value)} />
-          <button>Open</button>
-        </form>
-      </header>
-      <section className="rounded">
-        <h2>{repository} <span>Commit history</span></h2>
-        <p>{state.total} commits</p>
-        <surface.components.Infinity controller={surface.projections.commits} selectedKey={commit?.id} onSelect={select} />
-      </section>
+    <AppShell>
+      <TopBar
+        eyebrow="CONVERGED / CODE"
+        title="Repository browser"
+        subtitle="Content-addressed trees & commits · WASM Zuno + Tree-sitter"
+        actions={
+          <Toolbar onSubmit={fn(e) { e.preventDefault(); setRepository(input); }} className="p-1.5">
+            <Input value={input} onChange={fn(e) => setInput(e.target.value)} placeholder="Repository" />
+            <Button variant="primary" size="sm" type="submit">Open</Button>
+          </Toolbar>
+        }
+      />
+
+      <Panel
+        title={repository}
+        subtitle="Commit history"
+        actions={<Badge tone="neutral">{state.total} commits</Badge>}
+      >
+        <surface.components.InfinityView
+          controller={surface.projections.commits}
+          selectedKey={commit?.id}
+          onSelect={select}
+        />
+      </Panel>
+
       {commit and (
-        <section>
-          <h2>{commit.message}</h2>
-          <p>{commit.id}</p>
-          <nav>
-            {path.map(fn(p, i) => (
-              <button key={p.hash} onClick={fn() { openTree(p.name, p.hash, path.slice(0, i)); }}>
-                {p.name}
-              </button>
-            ))}
-          </nav>
-          {err and <p role="alert">{err}</p>}
+        <Panel title={commit.message} subtitle={commit.id}>
+          <Breadcrumbs
+            items={path.map(fn(p) => ({ id: p.hash, label: p.name, hash: p.hash }))}
+            onNavigate={fn(item, idx) => openTree(item.label, item.hash, path.slice(0, idx))}
+          />
+          {err and <StatusBanner tone="danger" message={err} />}
           {if (file) (
-            <CodeView name={file.name} content={file.content} />
+            <HighlightedCode name={file.name} content={file.content} />
           ) else (
-            <ul>
-              {entries.map(fn(e) => (
-                <li key={e.name}>
-                  <button onClick={fn() { openEntry(e); }}>
-                    {if (e.kind == "dir") "▸" else "·"} {e.name}
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <TreeList
+              entries={entries.map(fn(e) => ({ ...e, key: e.name, meta: e.hash.slice(0, 12) }))}
+              onSelect={openEntry}
+            />
           )}
-        </section>
+        </Panel>
       )}
-    </main>
+    </AppShell>
   );
 }
 
 async fn start() {
   await initCore();
-  const style = document.createElement("style");
-  style.textContent = generateCSS("rounded");
-  document.head.append(style);
+  injectTheme();
   createRoot(document.getElementById("root")).render(<App />);
 }
 

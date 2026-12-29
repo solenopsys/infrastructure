@@ -1,4 +1,4 @@
-import { createStore } from "./state"
+import { createStore } from "./state.sz"
 
 pub type Page {
     items: any[]

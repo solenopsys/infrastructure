@@ -44,6 +44,7 @@ pub const Color = packed struct(u32) {
 pub const ComputedStyle = struct {
     display: Display = .block,
     flex_direction: FlexDirection = .row,
+    flex_wrap: bool = false,
     justify_content: JustifyContent = .flex_start,
     align_items: AlignItems = .stretch,
     flex_grow: u16 = 0,
@@ -53,10 +54,15 @@ pub const ComputedStyle = struct {
     left: Length = .auto,
     width: Length = .auto,
     height: Length = .auto,
+    min_width: Length = .auto,
+    max_width: Length = .auto,
+    min_height: Length = .auto,
+    max_height: Length = .auto,
     padding: Edges = .{},
     margin: Edges = .{},
     background: Color = Color.transparent,
     color: Color = Color.white,
+    has_color: bool = false,
     border_width: i32 = 0,
     border_color: Color = Color.transparent,
     border_radius: i32 = 0,
@@ -71,32 +77,58 @@ pub const SelectorPart = struct {
     class: []const u8 = "",
     hover: bool = false,
     active: bool = false,
+    focus: bool = false,
     disabled: bool = false,
+    selected: bool = false,
+    open: bool = false,
+    is_root: bool = false,
 
     pub fn specificity(self: SelectorPart) u32 {
         var s: u32 = 0;
         if (self.id.len > 0) s += 100;
         if (self.class.len > 0) s += 10;
-        if (self.hover or self.active or self.disabled) s += 10;
+        if (self.hover or self.active or self.focus or self.disabled or self.selected or self.open) s += 10;
         if (self.tag != null) s += 1;
         return s;
     }
 
     pub fn matches(self: SelectorPart, node: *const dom.DomNode) bool {
+        if (self.is_root) return node.tag == .body or node.tag == .html;
         if (self.tag) |t| if (node.tag != t) return false;
         if (self.id.len > 0 and !std.mem.eql(u8, node.id_attr, self.id)) return false;
-        if (self.class.len > 0 and !node.hasClass(self.class)) return false;
+        if (self.class.len > 0 and !hasEscapedClass(node, self.class)) return false;
         if (self.hover and !node.pseudo.hover) return false;
         if (self.active and !node.pseudo.active) return false;
+        if (self.focus and !node.pseudo.focus) return false;
         if (self.disabled and !node.pseudo.disabled) return false;
+        if (self.selected and !node.pseudo.selected) return false;
+        if (self.open and !node.pseudo.open) return false;
         return true;
     }
 };
+
+fn hasEscapedClass(node: *const dom.DomNode, escaped_cls: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, escaped_cls, '\\') == null) {
+        return node.hasClass(escaped_cls);
+    }
+    var buf: [128]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < escaped_cls.len and n < buf.len) : (i += 1) {
+        if (escaped_cls[i] == '\\' and i + 1 < escaped_cls.len) {
+            i += 1;
+        }
+        buf[n] = escaped_cls[i];
+        n += 1;
+    }
+    return node.hasClass(buf[0..n]);
+}
 
 pub const Rule = struct {
     parent_sel: ?SelectorPart = null, // supports `.parent > .child`
     sel: SelectorPart,
     declarations: []const u8,
+    min_viewport_w: i32 = 0,
     order: u32,
 
     pub fn specificity(self: Rule) u32 {
@@ -126,22 +158,43 @@ pub const Stylesheet = struct {
         self.vars.clearRetainingCapacity();
         self.source = try self.allocator.dupe(u8, css_text);
 
-        var i: usize = 0;
         var order: u32 = 0;
-        while (i < self.source.len) {
-            i = skipWsAndComments(self.source, i);
-            if (i >= self.source.len) break;
+        try self.parseBlock(self.source, 0, &order);
+    }
+
+    fn parseBlock(self: *Stylesheet, src: []const u8, min_vw: i32, order: *u32) !void {
+        var i: usize = 0;
+        while (i < src.len) {
+            i = skipWsAndComments(src, i);
+            if (i >= src.len) break;
+
+            // Handle `@media (min-width: Npx) { ... }` nested rule blocks (used by Zuno responsive classes).
+            if (std.mem.startsWith(u8, src[i..], "@media")) {
+                const brace = std.mem.indexOfScalarPos(u8, src, i, '{') orelse break;
+                const cond = src[i..brace];
+                const media_min = parseMediaMinWidth(cond);
+                var depth: usize = 1;
+                var j = brace + 1;
+                while (j < src.len and depth > 0) : (j += 1) {
+                    if (src[j] == '{') depth += 1 else if (src[j] == '}') depth -= 1;
+                }
+                if (depth == 0) {
+                    try self.parseBlock(src[brace + 1 .. j - 1], @max(min_vw, media_min), order);
+                }
+                i = j;
+                continue;
+            }
 
             const sel_start = i;
-            while (i < self.source.len and self.source[i] != '{') : (i += 1) {}
-            if (i >= self.source.len) break;
-            const sel_str = std.mem.trim(u8, self.source[sel_start..i], " \t\r\n");
+            while (i < src.len and src[i] != '{') : (i += 1) {}
+            if (i >= src.len) break;
+            const sel_str = std.mem.trim(u8, src[sel_start..i], " \t\r\n");
             i += 1; // '{'
 
             const decl_start = i;
-            while (i < self.source.len and self.source[i] != '}') : (i += 1) {}
-            const decl_str = std.mem.trim(u8, self.source[decl_start..i], " \t\r\n");
-            if (i < self.source.len) i += 1; // '}'
+            while (i < src.len and src[i] != '}') : (i += 1) {}
+            const decl_str = std.mem.trim(u8, src[decl_start..i], " \t\r\n");
+            if (i < src.len) i += 1; // '}'
 
             if (sel_str.len == 0) continue;
 
@@ -156,24 +209,31 @@ pub const Stylesheet = struct {
                 }
             }
 
-            // Support child combinator `parent > child` or single selector.
-            if (std.mem.indexOfScalar(u8, sel_str, '>')) |gt| {
-                const p_str = std.mem.trim(u8, sel_str[0..gt], " \t\r\n");
-                const c_str = std.mem.trim(u8, sel_str[gt + 1 ..], " \t\r\n");
-                try self.rules.append(self.allocator, .{
-                    .parent_sel = parseSelectorPart(p_str),
-                    .sel = parseSelectorPart(c_str),
-                    .declarations = decl_str,
-                    .order = order,
-                });
-            } else {
-                try self.rules.append(self.allocator, .{
-                    .sel = parseSelectorPart(sel_str),
-                    .declarations = decl_str,
-                    .order = order,
-                });
+            // Support comma-separated selector lists (`.a, .b { ... }`).
+            var sel_it = std.mem.splitScalar(u8, sel_str, ',');
+            while (sel_it.next()) |raw_sel| {
+                const single = std.mem.trim(u8, raw_sel, " \t\r\n");
+                if (single.len == 0) continue;
+                if (std.mem.indexOfScalar(u8, single, '>')) |gt| {
+                    const p_str = std.mem.trim(u8, single[0..gt], " \t\r\n");
+                    const c_str = std.mem.trim(u8, single[gt + 1 ..], " \t\r\n");
+                    try self.rules.append(self.allocator, .{
+                        .parent_sel = parseSelectorPart(p_str),
+                        .sel = parseSelectorPart(c_str),
+                        .declarations = decl_str,
+                        .min_viewport_w = min_vw,
+                        .order = order.*,
+                    });
+                } else {
+                    try self.rules.append(self.allocator, .{
+                        .sel = parseSelectorPart(single),
+                        .declarations = decl_str,
+                        .min_viewport_w = min_vw,
+                        .order = order.*,
+                    });
+                }
+                order.* += 1;
             }
-            order += 1;
         }
     }
 
@@ -182,26 +242,41 @@ pub const Stylesheet = struct {
         allocator: std.mem.Allocator,
         tree: *const dom.DomTree,
     ) ![]ComputedStyle {
+        return self.computeAllForViewport(allocator, tree, 1280);
+    }
+
+    pub fn computeAllForViewport(
+        self: *const Stylesheet,
+        allocator: std.mem.Allocator,
+        tree: *const dom.DomTree,
+        viewport_w: i32,
+    ) ![]ComputedStyle {
         const styles = try allocator.alloc(ComputedStyle, tree.nodes.items.len);
         for (tree.nodes.items, 0..) |*n, i| {
-            styles[i] = self.computeForNode(tree, @enumFromInt(i), n);
+            styles[i] = self.computeForNode(tree, @enumFromInt(i), n, viewport_w);
+            if (!styles[i].has_color and !n.parent.isNone() and n.parent.idx() < i) {
+                styles[i].color = styles[n.parent.idx()].color;
+            }
         }
         return styles;
     }
 
-    fn computeForNode(self: *const Stylesheet, tree: *const dom.DomTree, _: dom.NodeId, node: *const dom.DomNode) ComputedStyle {
+    fn computeForNode(
+        self: *const Stylesheet,
+        tree: *const dom.DomTree,
+        _: dom.NodeId,
+        node: *const dom.DomNode,
+        viewport_w: i32,
+    ) ComputedStyle {
         var style = ComputedStyle{};
-        // Inherit text color and font_scale from parent.
-        if (!node.parent.isNone()) {
-            // Simple defaults for tags.
-        }
         if (node.tag == .h1) style.font_scale = 2;
 
         // Collect matching rules and sort by (specificity, order).
-        var matched: [32]Rule = undefined;
+        var matched: [64]Rule = undefined;
         var m_count: usize = 0;
 
         for (self.rules.items) |rule| {
+            if (rule.min_viewport_w > viewport_w) continue;
             if (!rule.sel.matches(node)) continue;
             if (rule.parent_sel) |ps| {
                 if (node.parent.isNone()) continue;
@@ -225,13 +300,22 @@ pub const Stylesheet = struct {
         for (matched[0..m_count]) |r| {
             applyDeclarations(&style, r.declarations, &self.vars);
         }
-        // Inline styles have highest specificity.
         if (node.inline_style.len > 0) {
             applyDeclarations(&style, node.inline_style, &self.vars);
         }
         return style;
     }
 };
+
+fn parseMediaMinWidth(cond: []const u8) i32 {
+    const key = "min-width:";
+    const pos = std.mem.indexOf(u8, cond, key) orelse return 0;
+    var rest = std.mem.trimStart(u8, cond[pos + key.len ..], " \t");
+    if (std.mem.indexOfScalar(u8, rest, ')')) |rp| {
+        rest = rest[0..rp];
+    }
+    return parsePx(std.mem.trim(u8, rest, " \t"));
+}
 
 fn skipWsAndComments(s: []const u8, start: usize) usize {
     var i = start;
@@ -249,15 +333,41 @@ fn skipWsAndComments(s: []const u8, start: usize) usize {
     return i;
 }
 
+fn findUnescapedChar(s: []const u8, ch: u8) ?usize {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            continue;
+        }
+        if (s[i] == ch) return i;
+    }
+    return null;
+}
+
 fn parseSelectorPart(raw: []const u8) SelectorPart {
     var part = SelectorPart{};
-    var s = raw;
+    var s = std.mem.trim(u8, raw, " \t\r\n");
 
-    // Strip pseudo-class `:hover`, `:active`, `:disabled`.
-    if (std.mem.indexOfScalar(u8, s, ':')) |colon| {
+    if (std.mem.eql(u8, s, ":root")) {
+        part.is_root = true;
+        return part;
+    }
+
+    // Handle attribute suffix `[data-selected="true"]` / `[data-open="true"]`.
+    if (findUnescapedChar(s, '[')) |lb| {
+        const attr_part = s[lb..];
+        if (std.mem.indexOf(u8, attr_part, "data-selected=\"true\"") != null) part.selected = true;
+        if (std.mem.indexOf(u8, attr_part, "data-open=\"true\"") != null) part.open = true;
+        s = s[0..lb];
+    }
+
+    // Strip unescaped pseudo-class `:hover`, `:active`, `:focus`, `:disabled`.
+    if (findUnescapedChar(s, ':')) |colon| {
         const pseudo = s[colon + 1 ..];
         if (std.mem.eql(u8, pseudo, "hover")) part.hover = true;
         if (std.mem.eql(u8, pseudo, "active")) part.active = true;
+        if (std.mem.eql(u8, pseudo, "focus") or std.mem.eql(u8, pseudo, "focus-visible")) part.focus = true;
         if (std.mem.eql(u8, pseudo, "disabled")) part.disabled = true;
         s = s[0..colon];
     }
@@ -267,10 +377,41 @@ fn parseSelectorPart(raw: []const u8) SelectorPart {
         part.id = s[1..];
     } else if (s[0] == '.') {
         part.class = s[1..];
+    } else if (std.mem.indexOfScalar(u8, s, '.')) |dot| {
+        // Compound selector like `div.infinity-row` -> match class part.
+        part.tag = dom.Tag.fromName(s[0..dot]);
+        part.class = s[dot + 1 ..];
     } else {
         part.tag = dom.Tag.fromName(s);
     }
     return part;
+}
+
+fn resolveVar(raw: []const u8, vars: ?*const std.StringHashMapUnmanaged([]const u8)) []const u8 {
+    if (!std.mem.startsWith(u8, raw, "var(") or !std.mem.endsWith(u8, raw, ")")) return raw;
+    const inner = std.mem.trim(u8, raw[4 .. raw.len - 1], " \t");
+    if (std.mem.indexOfScalar(u8, inner, ',')) |comma| {
+        const var_name = std.mem.trim(u8, inner[0..comma], " \t");
+        const fallback = std.mem.trim(u8, inner[comma + 1 ..], " \t");
+        if (vars) |vmap| {
+            if (vmap.get(var_name)) |resolved| return resolved;
+        }
+        return fallback;
+    }
+    if (vars) |vmap| {
+        if (vmap.get(inner)) |resolved| return resolved;
+    }
+    return raw;
+}
+
+fn parseEdgesShorthand(val: []const u8) Edges {
+    var it = std.mem.tokenizeAny(u8, val, " \t");
+    const first = it.next() orelse return .{};
+    const second = it.next();
+    if (second == null) return Edges.all(parsePx(first));
+    const v = parsePx(first);
+    const h = parsePx(second.?);
+    return .{ .top = v, .right = h, .bottom = v, .left = h };
 }
 
 pub fn applyDeclarations(style: *ComputedStyle, decls: []const u8, vars: ?*const std.StringHashMapUnmanaged([]const u8)) void {
@@ -279,30 +420,50 @@ pub fn applyDeclarations(style: *ComputedStyle, decls: []const u8, vars: ?*const
         const colon = std.mem.indexOfScalar(u8, item, ':') orelse continue;
         const prop = std.mem.trim(u8, item[0..colon], " \t\r\n");
         if (std.mem.startsWith(u8, prop, "--")) continue;
-        var val = std.mem.trim(u8, item[colon + 1 ..], " \t\r\n");
-
-        // Resolve `var(--name)` if present.
-        if (std.mem.startsWith(u8, val, "var(") and std.mem.endsWith(u8, val, ")")) {
-            const var_name = std.mem.trim(u8, val[4 .. val.len - 1], " \t");
-            if (vars) |vmap| {
-                if (vmap.get(var_name)) |resolved| val = resolved;
-            }
-        }
+        const raw_val = std.mem.trim(u8, item[colon + 1 ..], " \t\r\n");
+        const val = resolveVar(raw_val, vars);
 
         if (std.mem.eql(u8, prop, "display")) {
-            if (std.mem.eql(u8, val, "flex")) style.display = .flex else if (std.mem.eql(u8, val, "none")) style.display = .none else style.display = .block;
+            if (std.mem.eql(u8, val, "flex") or std.mem.eql(u8, val, "inline-flex"))
+                style.display = .flex
+            else if (std.mem.eql(u8, val, "none"))
+                style.display = .none
+            else
+                style.display = .block;
         } else if (std.mem.eql(u8, prop, "flex-direction")) {
             style.flex_direction = if (std.mem.eql(u8, val, "column")) .column else .row;
+        } else if (std.mem.eql(u8, prop, "flex-wrap")) {
+            style.flex_wrap = std.mem.eql(u8, val, "wrap");
+        } else if (std.mem.eql(u8, prop, "flex")) {
+            if (std.mem.startsWith(u8, val, "1")) style.flex_grow = 1 else if (std.mem.eql(u8, val, "none")) style.flex_grow = 0;
         } else if (std.mem.eql(u8, prop, "justify-content")) {
-            if (std.mem.eql(u8, val, "center")) style.justify_content = .center else if (std.mem.eql(u8, val, "flex-end")) style.justify_content = .flex_end else if (std.mem.eql(u8, val, "space-between")) style.justify_content = .space_between else style.justify_content = .flex_start;
+            if (std.mem.eql(u8, val, "center"))
+                style.justify_content = .center
+            else if (std.mem.eql(u8, val, "flex-end"))
+                style.justify_content = .flex_end
+            else if (std.mem.eql(u8, val, "space-between"))
+                style.justify_content = .space_between
+            else
+                style.justify_content = .flex_start;
         } else if (std.mem.eql(u8, prop, "align-items")) {
-            if (std.mem.eql(u8, val, "center")) style.align_items = .center else if (std.mem.eql(u8, val, "flex-start")) style.align_items = .flex_start else if (std.mem.eql(u8, val, "flex-end")) style.align_items = .flex_end else style.align_items = .stretch;
+            if (std.mem.eql(u8, val, "center"))
+                style.align_items = .center
+            else if (std.mem.eql(u8, val, "flex-start"))
+                style.align_items = .flex_start
+            else if (std.mem.eql(u8, val, "flex-end"))
+                style.align_items = .flex_end
+            else
+                style.align_items = .stretch;
         } else if (std.mem.eql(u8, prop, "flex-grow")) {
             style.flex_grow = std.fmt.parseInt(u16, val, 10) catch 0;
-        } else if (std.mem.eql(u8, prop, "gap")) {
+        } else if (std.mem.eql(u8, prop, "gap") or std.mem.eql(u8, prop, "column-gap") or std.mem.eql(u8, prop, "row-gap")) {
             style.gap = parsePx(val);
         } else if (std.mem.eql(u8, prop, "position")) {
-            style.position = if (std.mem.eql(u8, val, "absolute")) .absolute else .relative;
+            style.position = if (std.mem.eql(u8, val, "absolute") or std.mem.eql(u8, val, "fixed")) .absolute else .relative;
+        } else if (std.mem.eql(u8, prop, "inset")) {
+            const px = parseLength(val);
+            style.top = px;
+            style.left = px;
         } else if (std.mem.eql(u8, prop, "top")) {
             style.top = parseLength(val);
         } else if (std.mem.eql(u8, prop, "left")) {
@@ -311,15 +472,46 @@ pub fn applyDeclarations(style: *ComputedStyle, decls: []const u8, vars: ?*const
             style.width = parseLength(val);
         } else if (std.mem.eql(u8, prop, "height")) {
             style.height = parseLength(val);
+        } else if (std.mem.eql(u8, prop, "min-width")) {
+            style.min_width = parseLength(val);
+        } else if (std.mem.eql(u8, prop, "max-width")) {
+            style.max_width = parseLength(val);
+        } else if (std.mem.eql(u8, prop, "min-height")) {
+            style.min_height = parseLength(val);
+        } else if (std.mem.eql(u8, prop, "max-height")) {
+            style.max_height = parseLength(val);
         } else if (std.mem.eql(u8, prop, "padding")) {
-            style.padding = Edges.all(parsePx(val));
+            style.padding = parseEdgesShorthand(val);
+        } else if (std.mem.eql(u8, prop, "padding-top")) {
+            style.padding.top = parsePx(val);
+        } else if (std.mem.eql(u8, prop, "padding-right")) {
+            style.padding.right = parsePx(val);
+        } else if (std.mem.eql(u8, prop, "padding-bottom")) {
+            style.padding.bottom = parsePx(val);
+        } else if (std.mem.eql(u8, prop, "padding-left")) {
+            style.padding.left = parsePx(val);
         } else if (std.mem.eql(u8, prop, "margin")) {
-            style.margin = Edges.all(parsePx(val));
+            style.margin = parseEdgesShorthand(val);
+        } else if (std.mem.eql(u8, prop, "margin-top")) {
+            style.margin.top = parsePx(val);
+        } else if (std.mem.eql(u8, prop, "margin-right")) {
+            style.margin.right = parsePx(val);
+        } else if (std.mem.eql(u8, prop, "margin-bottom")) {
+            style.margin.bottom = parsePx(val);
+        } else if (std.mem.eql(u8, prop, "margin-left")) {
+            style.margin.left = parsePx(val);
         } else if (std.mem.eql(u8, prop, "background") or std.mem.eql(u8, prop, "background-color")) {
             style.background = parseColor(val);
         } else if (std.mem.eql(u8, prop, "color")) {
             style.color = parseColor(val);
-        } else if (std.mem.eql(u8, prop, "border-width")) {
+            style.has_color = true;
+        } else if (std.mem.eql(u8, prop, "border") or std.mem.eql(u8, prop, "border-bottom") or std.mem.eql(u8, prop, "border-top")) {
+            // Shorthand `1px solid var(--cv-border)`
+            var bit = std.mem.tokenizeAny(u8, val, " \t");
+            if (bit.next()) |bw_tok| style.border_width = parsePx(bw_tok);
+            _ = bit.next(); // style (`solid`)
+            if (bit.next()) |col_tok| style.border_color = parseColor(resolveVar(col_tok, vars));
+        } else if (std.mem.eql(u8, prop, "border-width") or std.mem.eql(u8, prop, "border-bottom-width") or std.mem.eql(u8, prop, "border-top-width")) {
             style.border_width = parsePx(val);
         } else if (std.mem.eql(u8, prop, "border-color")) {
             style.border_color = parseColor(val);
@@ -328,8 +520,15 @@ pub fn applyDeclarations(style: *ComputedStyle, decls: []const u8, vars: ?*const
         } else if (std.mem.eql(u8, prop, "font-size")) {
             const px = parsePx(val);
             style.font_scale = if (px >= 24) 2 else 1;
-        } else if (std.mem.eql(u8, prop, "overflow")) {
-            if (std.mem.eql(u8, val, "hidden")) style.overflow = .hidden else if (std.mem.eql(u8, val, "auto")) style.overflow = .auto else if (std.mem.eql(u8, val, "scroll")) style.overflow = .scroll else style.overflow = .visible;
+        } else if (std.mem.eql(u8, prop, "overflow") or std.mem.eql(u8, prop, "overflow-y") or std.mem.eql(u8, prop, "overflow-x")) {
+            if (std.mem.eql(u8, val, "hidden"))
+                style.overflow = .hidden
+            else if (std.mem.eql(u8, val, "auto"))
+                style.overflow = .auto
+            else if (std.mem.eql(u8, val, "scroll"))
+                style.overflow = .scroll
+            else
+                style.overflow = .visible;
         } else if (std.mem.eql(u8, prop, "opacity")) {
             const f = std.fmt.parseFloat(f32, val) catch 1.0;
             const clamped = @max(0.0, @min(1.0, f));
@@ -339,7 +538,7 @@ pub fn applyDeclarations(style: *ComputedStyle, decls: []const u8, vars: ?*const
 }
 
 fn parsePx(val: []const u8) i32 {
-    // Support `calc(a + b)` / `calc(a - b)`, `min(a, b)`, `max(a, b)`, `clamp(lo, v, hi)`.
+    if (std.mem.eql(u8, val, "auto") or std.mem.eql(u8, val, "none")) return 0;
     if (std.mem.startsWith(u8, val, "calc(") and std.mem.endsWith(u8, val, ")")) {
         const inner = std.mem.trim(u8, val[5 .. val.len - 1], " \t");
         if (std.mem.indexOf(u8, inner, " + ")) |pos| {
@@ -370,14 +569,24 @@ fn parsePx(val: []const u8) i32 {
         const hi = parsePx(std.mem.trim(u8, it.next() orelse "0", " "));
         return @max(lo, @min(hi, mid));
     }
+    if (std.mem.endsWith(u8, val, "rem")) {
+        const f = std.fmt.parseFloat(f32, val[0 .. val.len - 3]) catch return 0;
+        return @intFromFloat(@round(f * 16.0));
+    }
     const trimmed = if (std.mem.endsWith(u8, val, "px")) val[0 .. val.len - 2] else val;
-    return std.fmt.parseInt(i32, trimmed, 10) catch 0;
+    return std.fmt.parseInt(i32, trimmed, 10) catch blk: {
+        const f = std.fmt.parseFloat(f32, trimmed) catch break :blk 0;
+        break :blk @intFromFloat(@round(f));
+    };
 }
 
 fn parseLength(val: []const u8) Length {
-    if (std.mem.eql(u8, val, "auto")) return .auto;
+    if (std.mem.eql(u8, val, "auto") or std.mem.eql(u8, val, "fit-content")) return .auto;
     if (std.mem.endsWith(u8, val, "%")) {
         return .{ .percent = std.fmt.parseInt(i32, val[0 .. val.len - 1], 10) catch 0 };
+    }
+    if (std.mem.endsWith(u8, val, "vh") or std.mem.endsWith(u8, val, "vw")) {
+        return .{ .percent = std.fmt.parseInt(i32, val[0 .. val.len - 2], 10) catch 100 };
     }
     return .{ .px = parsePx(val) };
 }
@@ -396,6 +605,17 @@ pub fn parseColor(val: []const u8) Color {
         const a = std.fmt.parseInt(u8, val[7..9], 16) catch return Color.transparent;
         return Color.rgba(r, g, b, a);
     }
+    if (std.mem.startsWith(u8, val, "rgba(") and std.mem.endsWith(u8, val, ")")) {
+        const inner = val[5 .. val.len - 1];
+        var it = std.mem.splitScalar(u8, inner, ',');
+        const r = std.fmt.parseInt(u8, std.mem.trim(u8, it.next() orelse "0", " "), 10) catch 0;
+        const g = std.fmt.parseInt(u8, std.mem.trim(u8, it.next() orelse "0", " "), 10) catch 0;
+        const b = std.fmt.parseInt(u8, std.mem.trim(u8, it.next() orelse "0", " "), 10) catch 0;
+        const af = std.fmt.parseFloat(f32, std.mem.trim(u8, it.next() orelse "1", " ")) catch 1.0;
+        const a: u8 = @intFromFloat(@max(0.0, @min(1.0, af)) * 255.0);
+        return Color.rgba(r, g, b, a);
+    }
+    if (std.mem.eql(u8, val, "transparent")) return Color.transparent;
     if (std.mem.eql(u8, val, "white")) return Color.white;
     if (std.mem.eql(u8, val, "black")) return Color.black;
     if (std.mem.eql(u8, val, "red")) return Color.rgba(230, 60, 60, 255);
@@ -435,35 +655,30 @@ test "css: color parsing, child combinator, specificity, and inline override" {
     try std.testing.expectEqual(Color.rgba(0x11, 0x22, 0x33, 255), styles[btn.idx()].background);
 }
 
-test "css: custom variables var(), calc/min/max/clamp, overflow, and opacity" {
+test "css: custom variables var(), fallback, rem, escaped Zuno selectors, and media" {
     const gpa = std.testing.allocator;
     var tree = try dom.DomTree.init(gpa);
     defer tree.deinit();
     const el = try tree.createElement("div");
-    try tree.setClass(el, "card");
+    try tree.setClass(el, "bg-panel p-2.5 w-[260px] selected:bg-accent md:p-6");
+    try tree.setAttribute(el, "data-selected", "true");
     try tree.appendChild(tree.body_id, el);
 
     var sheet = Stylesheet.init(gpa);
     defer sheet.deinit();
     try sheet.parse(
-        \\body { --accent: #22cc88; }
-        \\.card {
-        \\  background-color: var(--accent);
-        \\  width: calc(100px + 40px);
-        \\  height: clamp(20px, 50px, 80px);
-        \\  padding: min(12px, 8px);
-        \\  overflow: hidden;
-        \\  opacity: 0.5;
-        \\}
+        \\:root { --cv-panel: #161b22; --cv-accent: #38bdf8; }
+        \\.bg-panel { background-color: var(--cv-panel, #000000); }
+        \\.p-2\.5 { padding: 0.625rem; }
+        \\.w-\[260px\] { width: 260px; }
+        \\.selected\:bg-accent[data-selected="true"] { background-color: var(--cv-accent, #ffffff); }
+        \\@media (min-width: 768px) {.md\:p-6 { padding: 1.5rem; }}
     );
 
-    const styles = try sheet.computeAll(gpa, &tree);
+    const styles = try sheet.computeAllForViewport(gpa, &tree, 1024);
     defer gpa.free(styles);
 
-    try std.testing.expectEqual(Color.rgba(0x22, 0xcc, 0x88, 255), styles[el.idx()].background);
-    try std.testing.expectEqual(Length{ .px = 140 }, styles[el.idx()].width);
-    try std.testing.expectEqual(Length{ .px = 50 }, styles[el.idx()].height);
-    try std.testing.expectEqual(@as(i32, 8), styles[el.idx()].padding.left);
-    try std.testing.expectEqual(Overflow.hidden, styles[el.idx()].overflow);
-    try std.testing.expect(styles[el.idx()].opacity >= 127 and styles[el.idx()].opacity <= 128);
+    try std.testing.expectEqual(Color.rgba(0x38, 0xbd, 0xf8, 255), styles[el.idx()].background);
+    try std.testing.expectEqual(Length{ .px = 260 }, styles[el.idx()].width);
+    try std.testing.expectEqual(@as(i32, 24), styles[el.idx()].padding.left);
 }

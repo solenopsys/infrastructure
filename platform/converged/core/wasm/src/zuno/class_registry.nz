@@ -1,19 +1,237 @@
+//! Converged Zuno — UnoCSS-compatible utility CSS generator compiled into `converged-core.wasm`.
+//!
+//! Aligned with `platform/converged/design-system/guidelines.json`, `uno.sf.config.ts`
+//! semantic CSS variables, and the `platform/converged/native` UI Profile.
 const std = @import("std");
 
-const ColorEntry = struct {
+const StaticRule = struct {
     name: []const u8,
+    decl: []const u8,
+};
+
+const static_rules = [_]StaticRule{
+    // Display & Layout
+    .{ .name = "block", .decl = "display: block;" },
+    .{ .name = "inline", .decl = "display: inline;" },
+    .{ .name = "inline-block", .decl = "display: inline-block;" },
+    .{ .name = "flex", .decl = "display: flex;" },
+    .{ .name = "inline-flex", .decl = "display: inline-flex;" },
+    .{ .name = "grid", .decl = "display: grid;" },
+    .{ .name = "hidden", .decl = "display: none;" },
+    .{ .name = "flex-row", .decl = "flex-direction: row;" },
+    .{ .name = "flex-col", .decl = "flex-direction: column;" },
+    .{ .name = "flex-wrap", .decl = "flex-wrap: wrap;" },
+    .{ .name = "flex-nowrap", .decl = "flex-wrap: nowrap;" },
+    .{ .name = "flex-1", .decl = "flex: 1 1 0%;" },
+    .{ .name = "flex-auto", .decl = "flex: 1 1 auto;" },
+    .{ .name = "flex-none", .decl = "flex: none;" },
+    .{ .name = "grow", .decl = "flex-grow: 1;" },
+    .{ .name = "grow-0", .decl = "flex-grow: 0;" },
+    .{ .name = "shrink", .decl = "flex-shrink: 1;" },
+    .{ .name = "shrink-0", .decl = "flex-shrink: 0;" },
+    // Alignment
+    .{ .name = "items-start", .decl = "align-items: flex-start;" },
+    .{ .name = "items-center", .decl = "align-items: center;" },
+    .{ .name = "items-end", .decl = "align-items: flex-end;" },
+    .{ .name = "items-stretch", .decl = "align-items: stretch;" },
+    .{ .name = "items-baseline", .decl = "align-items: baseline;" },
+    .{ .name = "justify-start", .decl = "justify-content: flex-start;" },
+    .{ .name = "justify-center", .decl = "justify-content: center;" },
+    .{ .name = "justify-end", .decl = "justify-content: flex-end;" },
+    .{ .name = "justify-between", .decl = "justify-content: space-between;" },
+    .{ .name = "justify-around", .decl = "justify-content: space-around;" },
+    .{ .name = "justify-evenly", .decl = "justify-content: space-evenly;" },
+    .{ .name = "self-start", .decl = "align-self: flex-start;" },
+    .{ .name = "self-center", .decl = "align-self: center;" },
+    .{ .name = "self-end", .decl = "align-self: flex-end;" },
+    .{ .name = "self-stretch", .decl = "align-self: stretch;" },
+    // Positioning
+    .{ .name = "relative", .decl = "position: relative;" },
+    .{ .name = "absolute", .decl = "position: absolute;" },
+    .{ .name = "fixed", .decl = "position: fixed;" },
+    .{ .name = "sticky", .decl = "position: sticky;" },
+    .{ .name = "inset-0", .decl = "inset: 0;" },
+    // Sizing keywords
+    .{ .name = "w-full", .decl = "width: 100%;" },
+    .{ .name = "w-screen", .decl = "width: 100vw;" },
+    .{ .name = "w-auto", .decl = "width: auto;" },
+    .{ .name = "w-fit", .decl = "width: fit-content;" },
+    .{ .name = "h-full", .decl = "height: 100%;" },
+    .{ .name = "h-screen", .decl = "height: 100vh;" },
+    .{ .name = "h-auto", .decl = "height: auto;" },
+    .{ .name = "h-fit", .decl = "height: fit-content;" },
+    .{ .name = "min-w-0", .decl = "min-width: 0px;" },
+    .{ .name = "min-h-screen", .decl = "min-height: 100vh;" },
+    .{ .name = "min-h-full", .decl = "min-height: 100%;" },
+    .{ .name = "max-w-full", .decl = "max-width: 100%;" },
+    .{ .name = "max-w-sm", .decl = "max-width: 24rem;" },
+    .{ .name = "max-w-md", .decl = "max-width: 28rem;" },
+    .{ .name = "max-w-lg", .decl = "max-width: 32rem;" },
+    .{ .name = "max-w-xl", .decl = "max-width: 36rem;" },
+    .{ .name = "max-w-2xl", .decl = "max-width: 42rem;" },
+    .{ .name = "max-w-4xl", .decl = "max-width: 56rem;" },
+    .{ .name = "max-w-6xl", .decl = "max-width: 72rem;" },
+    .{ .name = "mx-auto", .decl = "margin-left: auto; margin-right: auto;" },
+    // Typography
+    .{ .name = "font-sans", .decl = "font-family: var(--cv-font-sans, system-ui, -apple-system, sans-serif);" },
+    .{ .name = "font-mono", .decl = "font-family: var(--cv-font-mono, ui-monospace, SFMono-Regular, monospace);" },
+    .{ .name = "text-xs", .decl = "font-size: 0.75rem; line-height: 1rem;" },
+    .{ .name = "text-sm", .decl = "font-size: 0.875rem; line-height: 1.25rem;" },
+    .{ .name = "text-base", .decl = "font-size: 1rem; line-height: 1.5rem;" },
+    .{ .name = "text-md", .decl = "font-size: 1rem; line-height: 1.5rem;" },
+    .{ .name = "text-lg", .decl = "font-size: 1.25rem; line-height: 1.75rem;" },
+    .{ .name = "text-xl", .decl = "font-size: 1.5rem; line-height: 2rem;" },
+    .{ .name = "text-2xl", .decl = "font-size: 1.875rem; line-height: 2.25rem;" },
+    .{ .name = "font-normal", .decl = "font-weight: 400;" },
+    .{ .name = "font-medium", .decl = "font-weight: 500;" },
+    .{ .name = "font-semibold", .decl = "font-weight: 600;" },
+    .{ .name = "font-bold", .decl = "font-weight: 700;" },
+    .{ .name = "leading-tight", .decl = "line-height: 1.25;" },
+    .{ .name = "leading-normal", .decl = "line-height: 1.5;" },
+    .{ .name = "leading-relaxed", .decl = "line-height: 1.625;" },
+    .{ .name = "tracking-tight", .decl = "letter-spacing: -0.025em;" },
+    .{ .name = "tracking-wide", .decl = "letter-spacing: 0.025em;" },
+    .{ .name = "tracking-wider", .decl = "letter-spacing: 0.05em;" },
+    .{ .name = "uppercase", .decl = "text-transform: uppercase;" },
+    .{ .name = "lowercase", .decl = "text-transform: lowercase;" },
+    .{ .name = "capitalize", .decl = "text-transform: capitalize;" },
+    .{ .name = "text-left", .decl = "text-align: left;" },
+    .{ .name = "text-center", .decl = "text-align: center;" },
+    .{ .name = "text-right", .decl = "text-align: right;" },
+    .{ .name = "truncate", .decl = "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" },
+    .{ .name = "whitespace-nowrap", .decl = "white-space: nowrap;" },
+    .{ .name = "whitespace-pre", .decl = "white-space: pre;" },
+    .{ .name = "whitespace-pre-wrap", .decl = "white-space: pre-wrap;" },
+    .{ .name = "break-all", .decl = "word-break: break-all;" },
+    .{ .name = "break-words", .decl = "overflow-wrap: break-word;" },
+    // Borders & Radii
+    .{ .name = "border", .decl = "border-width: 1px; border-style: solid;" },
+    .{ .name = "border-0", .decl = "border-width: 0px;" },
+    .{ .name = "border-2", .decl = "border-width: 2px; border-style: solid;" },
+    .{ .name = "border-t", .decl = "border-top-width: 1px; border-top-style: solid;" },
+    .{ .name = "border-r", .decl = "border-right-width: 1px; border-right-style: solid;" },
+    .{ .name = "border-b", .decl = "border-bottom-width: 1px; border-bottom-style: solid;" },
+    .{ .name = "border-l", .decl = "border-left-width: 1px; border-left-style: solid;" },
+    .{ .name = "border-collapse", .decl = "border-collapse: collapse;" },
+    .{ .name = "rounded-none", .decl = "border-radius: 0px;" },
+    .{ .name = "rounded-sm", .decl = "border-radius: var(--cv-radius-sm, 4px);" },
+    .{ .name = "rounded", .decl = "border-radius: 0.25rem;" },
+    .{ .name = "rounded-md", .decl = "border-radius: var(--cv-radius-md, 6px);" },
+    .{ .name = "rounded-lg", .decl = "border-radius: var(--cv-radius-lg, 10px);" },
+    .{ .name = "rounded-xl", .decl = "border-radius: 14px;" },
+    .{ .name = "rounded-full", .decl = "border-radius: 9999px;" },
+    // Overflow, Interactivity & Effects
+    .{ .name = "overflow-hidden", .decl = "overflow: hidden;" },
+    .{ .name = "overflow-auto", .decl = "overflow: auto;" },
+    .{ .name = "overflow-scroll", .decl = "overflow: scroll;" },
+    .{ .name = "overflow-visible", .decl = "overflow: visible;" },
+    .{ .name = "overflow-x-auto", .decl = "overflow-x: auto;" },
+    .{ .name = "overflow-y-auto", .decl = "overflow-y: auto;" },
+    .{ .name = "cursor-pointer", .decl = "cursor: pointer;" },
+    .{ .name = "cursor-default", .decl = "cursor: default;" },
+    .{ .name = "cursor-not-allowed", .decl = "cursor: not-allowed;" },
+    .{ .name = "select-none", .decl = "user-select: none;" },
+    .{ .name = "select-text", .decl = "user-select: text;" },
+    .{ .name = "pointer-events-none", .decl = "pointer-events: none;" },
+    .{ .name = "transition", .decl = "transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;" },
+    .{ .name = "outline-none", .decl = "outline: 2px solid transparent; outline-offset: 2px;" },
+    .{ .name = "ring-1", .decl = "box-shadow: 0 0 0 1px var(--cv-accent, #38bdf8);" },
+    .{ .name = "ring-2", .decl = "box-shadow: 0 0 0 2px var(--cv-accent, #38bdf8);" },
+    .{ .name = "shadow-none", .decl = "box-shadow: none;" },
+    .{ .name = "shadow-sm", .decl = "box-shadow: 0 1px 2px 0 rgba(0,0,0,0.25);" },
+    .{ .name = "shadow-md", .decl = "box-shadow: 0 4px 12px 0 rgba(0,0,0,0.35);" },
+    .{ .name = "shadow-lg", .decl = "box-shadow: 0 12px 28px 0 rgba(0,0,0,0.5);" },
+    .{ .name = "box-border", .decl = "box-sizing: border-box;" },
+};
+
+const ColorEntry = struct {
+    token: []const u8,
     value: []const u8,
 };
 
-const colors = [_]ColorEntry{
-    .{ .name = "bg-blue-600", .value = "#2563eb" },
-    .{ .name = "bg-red", .value = "#ef4444" },
-    .{ .name = "text-black", .value = "#000000" },
-    .{ .name = "text-blue", .value = "#2563eb" },
+// Unified semantic design-system tokens (`guidelines.json` + `uno.sf.config.ts`) + standard palette.
+const color_tokens = [_]ColorEntry{
+    // Semantic theme tokens
+    .{ .token = "canvas", .value = "var(--cv-bg, #0e1116)" },
+    .{ .token = "bg", .value = "var(--cv-bg, #0e1116)" },
+    .{ .token = "panel", .value = "var(--cv-panel, #161b22)" },
+    .{ .token = "surface", .value = "var(--cv-surface, #1c222b)" },
+    .{ .token = "line", .value = "var(--cv-border, #2b3240)" },
+    .{ .token = "border", .value = "var(--cv-border, #2b3240)" },
+    .{ .token = "ink", .value = "var(--cv-text, #e6edf3)" },
+    .{ .token = "fg", .value = "var(--cv-text, #e6edf3)" },
+    .{ .token = "muted", .value = "var(--cv-muted, #8b949e)" },
+    .{ .token = "accent", .value = "var(--cv-accent, #38bdf8)" },
+    .{ .token = "accent-fg", .value = "var(--cv-accent-fg, #082f49)" },
+    .{ .token = "ok", .value = "var(--cv-ok, #22c55e)" },
+    .{ .token = "success", .value = "var(--cv-ok, #22c55e)" },
+    .{ .token = "warn", .value = "var(--cv-warn, #f59e0b)" },
+    .{ .token = "warning", .value = "var(--cv-warn, #f59e0b)" },
+    .{ .token = "danger", .value = "var(--cv-danger, #ef4444)" },
+    .{ .token = "destructive", .value = "var(--cv-danger, #ef4444)" },
+    .{ .token = "backdrop", .value = "rgba(8, 11, 16, 0.72)" },
+    .{ .token = "transparent", .value = "transparent" },
+    .{ .token = "current", .value = "currentColor" },
+    // Standard palette
+    .{ .token = "white", .value = "#ffffff" },
+    .{ .token = "black", .value = "#000000" },
+    .{ .token = "slate-950", .value = "#020617" },
+    .{ .token = "slate-900", .value = "#0f172a" },
+    .{ .token = "slate-800", .value = "#1e293b" },
+    .{ .token = "slate-700", .value = "#334155" },
+    .{ .token = "slate-600", .value = "#475569" },
+    .{ .token = "slate-500", .value = "#64748b" },
+    .{ .token = "slate-400", .value = "#94a3b8" },
+    .{ .token = "slate-300", .value = "#cbd5e1" },
+    .{ .token = "slate-200", .value = "#e2e8f0" },
+    .{ .token = "slate-100", .value = "#f1f5f9" },
+    .{ .token = "blue", .value = "#2563eb" },
+    .{ .token = "blue-400", .value = "#60a5fa" },
+    .{ .token = "blue-500", .value = "#3b82f6" },
+    .{ .token = "blue-600", .value = "#2563eb" },
+    .{ .token = "blue-700", .value = "#1d4ed8" },
+    .{ .token = "sky-400", .value = "#38bdf8" },
+    .{ .token = "sky-500", .value = "#0ea5e9" },
+    .{ .token = "green-400", .value = "#4ade80" },
+    .{ .token = "green-500", .value = "#22c55e" },
+    .{ .token = "green-600", .value = "#16a34a" },
+    .{ .token = "amber-400", .value = "#fbbf24" },
+    .{ .token = "amber-500", .value = "#f59e0b" },
+    .{ .token = "red", .value = "#ef4444" },
+    .{ .token = "red-400", .value = "#f87171" },
+    .{ .token = "red-500", .value = "#ef4444" },
+    .{ .token = "red-600", .value = "#dc2626" },
+    .{ .token = "red-700", .value = "#b91c1c" },
 };
 
+fn isSafeArbitrary(val: []const u8) bool {
+    if (val.len == 0 or val.len > 48) return false;
+    for (val) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '#' or ch == '.' or ch == '%' or
+            ch == '-' or ch == '_' or ch == ',' or ch == '(' or ch == ')' or ch == '/';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn unwrapArbitrary(raw: []const u8) ?[]const u8 {
+    if (raw.len >= 3 and raw[0] == '[' and raw[raw.len - 1] == ']') {
+        const inner = raw[1 .. raw.len - 1];
+        if (isSafeArbitrary(inner)) return inner;
+    }
+    return null;
+}
+
 fn spacingValue(buf: []u8, raw: []const u8) ?[]const u8 {
+    if (unwrapArbitrary(raw)) |arb| return arb;
+    if (std.mem.eql(u8, raw, "px")) return "1px";
+    if (std.mem.eql(u8, raw, "0.5")) return "0.125rem";
+    if (std.mem.eql(u8, raw, "1.5")) return "0.375rem";
+    if (std.mem.eql(u8, raw, "2.5")) return "0.625rem";
+    if (std.mem.eql(u8, raw, "3.5")) return "0.875rem";
     const value = std.fmt.parseUnsigned(u32, raw, 10) catch return null;
+    if (value == 0) return "0px";
+    if (value > 512) return null;
     const whole = value / 4;
     const rem = value % 4;
     const rem_suffix = switch (rem) {
@@ -23,47 +241,162 @@ fn spacingValue(buf: []u8, raw: []const u8) ?[]const u8 {
         3 => ".75",
         else => "",
     };
-    const written = std.fmt.bufPrint(buf, "{d}{s}rem", .{ whole, rem_suffix }) catch return null;
-    return written;
+    return std.fmt.bufPrint(buf, "{d}{s}rem", .{ whole, rem_suffix }) catch null;
 }
 
-fn spacingRule(
-    allocator: std.mem.Allocator,
-    class_name: []const u8,
-    prefix: []const u8,
-    prop_a: []const u8,
-    prop_b: []const u8,
-) !?[]u8 {
-    if (!std.mem.startsWith(u8, class_name, prefix)) return null;
-    const raw_value = class_name[prefix.len..];
-    var rem_buf: [16]u8 = undefined;
-    const rem = spacingValue(rem_buf[0..], raw_value) orelse return null;
-    return try std.fmt.allocPrint(
-        allocator,
-        ".{s} {{ {s}: {s}; {s}: {s}; }}",
-        .{ class_name, prop_a, rem, prop_b, rem },
-    );
+fn singlePropRule(allocator: std.mem.Allocator, class_name: []const u8, prop: []const u8, val: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, ".{s} {{ {s}: {s}; }}", .{ class_name, prop, val });
 }
 
-fn roundedRule(allocator: std.mem.Allocator, class_name: []const u8) !?[]u8 {
-    if (!std.mem.eql(u8, class_name, "rounded")) return null;
-    return try std.fmt.allocPrint(allocator, ".{s} {{ border-radius: 0.25rem; }}", .{class_name});
+fn pairPropRule(allocator: std.mem.Allocator, class_name: []const u8, prop_a: []const u8, prop_b: []const u8, val: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, ".{s} {{ {s}: {s}; {s}: {s}; }}", .{ class_name, prop_a, val, prop_b, val });
 }
 
-fn colorRule(allocator: std.mem.Allocator, class_name: []const u8) !?[]u8 {
-    for (colors) |entry| {
-        if (std.mem.eql(u8, entry.name, class_name)) {
-            const property = if (std.mem.startsWith(u8, class_name, "bg-")) "background-color" else "color";
-            return try std.fmt.allocPrint(allocator, ".{s} {{ {s}: {s}; }}", .{ class_name, property, entry.value });
+fn lookupColor(raw: []const u8) ?[]const u8 {
+    if (unwrapArbitrary(raw)) |arb| return arb;
+    for (color_tokens) |entry| {
+        if (std.mem.eql(u8, entry.token, raw)) return entry.value;
+    }
+    return null;
+}
+
+fn spacingMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
+    var buf: [32]u8 = undefined;
+    const pair_specs = [_]struct { prefix: []const u8, a: []const u8, b: []const u8 }{
+        .{ .prefix = "px-", .a = "padding-left", .b = "padding-right" },
+        .{ .prefix = "py-", .a = "padding-top", .b = "padding-bottom" },
+        .{ .prefix = "mx-", .a = "margin-left", .b = "margin-right" },
+        .{ .prefix = "my-", .a = "margin-top", .b = "margin-bottom" },
+        .{ .prefix = "size-", .a = "width", .b = "height" },
+    };
+    for (pair_specs) |s| {
+        if (std.mem.startsWith(u8, name, s.prefix)) {
+            const val = spacingValue(&buf, name[s.prefix.len..]) orelse return null;
+            return try pairPropRule(allocator, name, s.a, s.b, val);
+        }
+    }
+
+    const single_specs = [_]struct { prefix: []const u8, prop: []const u8 }{
+        .{ .prefix = "p-", .prop = "padding" },
+        .{ .prefix = "pt-", .prop = "padding-top" },
+        .{ .prefix = "pr-", .prop = "padding-right" },
+        .{ .prefix = "pb-", .prop = "padding-bottom" },
+        .{ .prefix = "pl-", .prop = "padding-left" },
+        .{ .prefix = "m-", .prop = "margin" },
+        .{ .prefix = "mt-", .prop = "margin-top" },
+        .{ .prefix = "mr-", .prop = "margin-right" },
+        .{ .prefix = "mb-", .prop = "margin-bottom" },
+        .{ .prefix = "ml-", .prop = "margin-left" },
+        .{ .prefix = "gap-x-", .prop = "column-gap" },
+        .{ .prefix = "gap-y-", .prop = "row-gap" },
+        .{ .prefix = "gap-", .prop = "gap" },
+        .{ .prefix = "min-w-", .prop = "min-width" },
+        .{ .prefix = "max-w-", .prop = "max-width" },
+        .{ .prefix = "min-h-", .prop = "min-height" },
+        .{ .prefix = "max-h-", .prop = "max-height" },
+        .{ .prefix = "w-", .prop = "width" },
+        .{ .prefix = "h-", .prop = "height" },
+        .{ .prefix = "top-", .prop = "top" },
+        .{ .prefix = "right-", .prop = "right" },
+        .{ .prefix = "bottom-", .prop = "bottom" },
+        .{ .prefix = "left-", .prop = "left" },
+    };
+    for (single_specs) |s| {
+        if (std.mem.startsWith(u8, name, s.prefix)) {
+            const val = spacingValue(&buf, name[s.prefix.len..]) orelse return null;
+            return try singlePropRule(allocator, name, s.prop, val);
         }
     }
     return null;
 }
 
-pub fn generate(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
-    if (try spacingRule(allocator, name, "px-", "padding-left", "padding-right")) |css| return css;
-    if (try spacingRule(allocator, name, "py-", "padding-top", "padding-bottom")) |css| return css;
-    if (try colorRule(allocator, name)) |css| return css;
-    if (try roundedRule(allocator, name)) |css| return css;
+fn colorMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
+    if (std.mem.startsWith(u8, name, "bg-")) {
+        const val = lookupColor(name[3..]) orelse return null;
+        return try singlePropRule(allocator, name, "background-color", val);
+    }
+    if (std.mem.startsWith(u8, name, "text-")) {
+        const rest = name[5..];
+        if (unwrapArbitrary(rest)) |arb| {
+            // `text-[#...]` -> color, `text-[13px]` -> font-size
+            if (arb[0] == '#' or std.mem.startsWith(u8, arb, "rgb") or std.mem.startsWith(u8, arb, "var(")) {
+                return try singlePropRule(allocator, name, "color", arb);
+            }
+            return try singlePropRule(allocator, name, "font-size", arb);
+        }
+        const val = lookupColor(rest) orelse return null;
+        return try singlePropRule(allocator, name, "color", val);
+    }
+    if (std.mem.startsWith(u8, name, "border-")) {
+        const val = lookupColor(name[7..]) orelse return null;
+        return try singlePropRule(allocator, name, "border-color", val);
+    }
     return null;
+}
+
+fn numericMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
+    if (std.mem.startsWith(u8, name, "grid-cols-")) {
+        const n = std.fmt.parseUnsigned(u32, name[10..], 10) catch return null;
+        if (n == 0 or n > 12) return null;
+        return try std.fmt.allocPrint(allocator, ".{s} {{ grid-template-columns: repeat({d}, minmax(0, 1fr)); }}", .{ name, n });
+    }
+    if (std.mem.startsWith(u8, name, "col-span-")) {
+        const n = std.fmt.parseUnsigned(u32, name[9..], 10) catch return null;
+        if (n == 0 or n > 12) return null;
+        return try std.fmt.allocPrint(allocator, ".{s} {{ grid-column: span {d} / span {d}; }}", .{ name, n, n });
+    }
+    if (std.mem.startsWith(u8, name, "opacity-")) {
+        const n = std.fmt.parseUnsigned(u32, name[8..], 10) catch return null;
+        if (n > 100) return null;
+        if (n == 100) return try singlePropRule(allocator, name, "opacity", "1");
+        if (n == 0) return try singlePropRule(allocator, name, "opacity", "0");
+        var buf: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "0.{d:0>2}", .{n}) catch return null;
+        return try singlePropRule(allocator, name, "opacity", s);
+    }
+    if (std.mem.startsWith(u8, name, "z-")) {
+        const n = std.fmt.parseUnsigned(u32, name[2..], 10) catch return null;
+        if (n > 9999) return null;
+        var buf: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return null;
+        return try singlePropRule(allocator, name, "z-index", s);
+    }
+    return null;
+}
+
+pub fn generate(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
+    for (static_rules) |rule| {
+        if (std.mem.eql(u8, rule.name, name)) {
+            return try std.fmt.allocPrint(allocator, ".{s} {{ {s} }}", .{ name, rule.decl });
+        }
+    }
+    if (try colorMatch(allocator, name)) |css| return css;
+    if (try spacingMatch(allocator, name)) |css| return css;
+    if (try numericMatch(allocator, name)) |css| return css;
+    return null;
+}
+
+const testing = std.testing;
+
+test "zuno generates semantic tokens, flex/grid, spacing, opacity, and arbitrary values" {
+    const alloc = testing.allocator;
+    const cases = [_]struct { in: []const u8, expect: []const u8 }{
+        .{ .in = "flex", .expect = ".flex { display: flex; }" },
+        .{ .in = "bg-panel", .expect = ".bg-panel { background-color: var(--cv-panel, #161b22); }" },
+        .{ .in = "text-ink", .expect = ".text-ink { color: var(--cv-text, #e6edf3); }" },
+        .{ .in = "border-line", .expect = ".border-line { border-color: var(--cv-border, #2b3240); }" },
+        .{ .in = "px-4", .expect = ".px-4 { padding-left: 1rem; padding-right: 1rem; }" },
+        .{ .in = "gap-3", .expect = ".gap-3 { gap: 0.75rem; }" },
+        .{ .in = "grid-cols-3", .expect = ".grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }" },
+        .{ .in = "opacity-60", .expect = ".opacity-60 { opacity: 0.60; }" },
+        .{ .in = "w-[260px]", .expect = ".w-[260px] { width: 260px; }" },
+        .{ .in = "bg-[#161b22]", .expect = ".bg-[#161b22] { background-color: #161b22; }" },
+        .{ .in = "text-[13px]", .expect = ".text-[13px] { font-size: 13px; }" },
+    };
+    for (cases) |c| {
+        const out = (try generate(alloc, c.in)).?;
+        defer alloc.free(out);
+        try testing.expectEqualStrings(c.expect, out);
+    }
+    try testing.expect((try generate(alloc, "unknown-xyz")) == null);
 }

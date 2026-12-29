@@ -9,98 +9,352 @@ const variants = @import("zuno/variant_registry.nz");
 const utils = @import("zuno/utils.nz");
 const envelope = @import("nrpc_envelope");
 const a = std.heap.wasm_allocator;
+
 extern "host" fn notify(id: u32, ptr: [*]const u8, len: usize) void;
-const Node = struct { live: bool = false, value: []u8 = &.{}, is_store: bool = false };
+
+// ============================================================================
+// 1. Effector-style reactive signal/message graph + transaction batching + topics
+// ============================================================================
+
+const Node = struct {
+    live: bool = false,
+    value: []u8 = &.{},
+    is_store: bool = false,
+};
+const Edge = struct {
+    source: u32,
+    target: u32,
+    live: bool = true,
+};
+const PendingNotif = struct {
+    id: u32,
+    payload: []u8,
+};
+const TopicSub = struct {
+    topic: []u8,
+    node_id: u32,
+    live: bool = true,
+};
+
 var nodes: std.ArrayList(Node) = .empty;
-var output: std.ArrayList(u8) = .empty;
-const Edge = struct { source: u32, target: u32, live: bool = true };
 var edges: std.ArrayList(Edge) = .empty;
+var pending_notifs: std.ArrayList(PendingNotif) = .empty;
+var topic_subs: std.ArrayList(TopicSub) = .empty;
+var output: std.ArrayList(u8) = .empty;
+var registered_css: std.StringHashMapUnmanaged(void) = .empty;
+
 var propagation_depth: usize = 0;
-export fn alloc(len: usize) usize { return @intFromPtr((a.alloc(u8, len) catch return 0).ptr); }
-export fn dealloc(ptr: [*]u8, len: usize) void { a.free(ptr[0..len]); }
+var batch_depth: usize = 0;
+
+export fn alloc(len: usize) usize {
+    return @intFromPtr((a.alloc(u8, len) catch return 0).ptr);
+}
+export fn dealloc(ptr: [*]u8, len: usize) void {
+    a.free(ptr[0..len]);
+}
+
 export fn node_create(is_store: u32, ptr: [*]const u8, len: usize) u32 {
     const value = a.dupe(u8, ptr[0..len]) catch return 0;
     for (nodes.items, 0..) |*n, i| {
-        if (!n.live) { n.* = .{ .live = true, .value = value, .is_store = is_store != 0 }; return @intCast(i + 1); }
+        if (!n.live) {
+            n.* = .{ .live = true, .value = value, .is_store = is_store != 0 };
+            return @intCast(i + 1);
+        }
     }
-    nodes.append(a, .{ .live = true, .value = value, .is_store = is_store != 0 }) catch { a.free(value); return 0; };
+    nodes.append(a, .{ .live = true, .value = value, .is_store = is_store != 0 }) catch {
+        a.free(value);
+        return 0;
+    };
     return @intCast(nodes.items.len);
 }
-fn node(id: u32) ?*Node { if (id == 0 or id > nodes.items.len or !nodes.items[id-1].live) return null; return &nodes.items[id-1]; }
-export fn node_delete(id: u32) void {
-    const n = node(id) orelse return; a.free(n.value); n.* = .{};
-    for (edges.items) |*edge| if (edge.source == id or edge.target == id) { edge.live = false; };
+
+fn getNode(id: u32) ?*Node {
+    if (id == 0 or id > nodes.items.len or !nodes.items[id - 1].live) return null;
+    return &nodes.items[id - 1];
 }
-export fn node_link(source: u32, target: u32) u32 {
-    if (node(source) == null or node(target) == null) return 0;
+
+export fn node_delete(id: u32) void {
+    const n = getNode(id) orelse return;
+    a.free(n.value);
+    n.* = .{};
     for (edges.items) |*edge| {
-        if (!edge.live) { edge.* = .{ .source = source, .target = target }; return 1; }
+        if (edge.source == id or edge.target == id) edge.live = false;
     }
-    edges.append(a, .{ .source = source, .target = target }) catch return 0;
+    for (topic_subs.items) |*sub| {
+        if (sub.live and sub.node_id == id) {
+            a.free(sub.topic);
+            sub.topic = &.{};
+            sub.live = false;
+        }
+    }
+}
+
+export fn node_link(source: u32, target: u32) u32 {
+    if (getNode(source) == null or getNode(target) == null) return 0;
+    for (edges.items) |*edge| {
+        if (!edge.live) {
+            edge.* = .{ .source = source, .target = target, .live = true };
+            return 1;
+        }
+    }
+    edges.append(a, .{ .source = source, .target = target, .live = true }) catch return 0;
     return 1;
 }
+
+export fn node_unlink(source: u32, target: u32) void {
+    for (edges.items) |*edge| {
+        if (edge.live and edge.source == source and edge.target == target) {
+            edge.live = false;
+        }
+    }
+}
+
+fn queuePendingStore(id: u32, payload: []const u8) bool {
+    // Deduplicate store notifications inside a batch: keep only the latest snapshot per store!
+    for (pending_notifs.items) |*item| {
+        if (item.id == id) {
+            const copy = a.dupe(u8, payload) catch return false;
+            a.free(item.payload);
+            item.payload = copy;
+            return true;
+        }
+    }
+    const copy = a.dupe(u8, payload) catch return false;
+    pending_notifs.append(a, .{ .id = id, .payload = copy }) catch {
+        a.free(copy);
+        return false;
+    };
+    return true;
+}
+
+fn flushPending() void {
+    while (pending_notifs.items.len > 0) {
+        // Drain a snapshot slice so reentrant writes inside callbacks queue cleanly.
+        const count = pending_notifs.items.len;
+        const batch = a.alloc(PendingNotif, count) catch return;
+        defer a.free(batch);
+        @memcpy(batch, pending_notifs.items[0..count]);
+        pending_notifs.clearRetainingCapacity();
+
+        for (batch) |item| {
+            defer a.free(item.payload);
+            if (getNode(item.id) != null) {
+                notify(item.id, item.payload.ptr, item.payload.len);
+            }
+        }
+    }
+}
+
+export fn batch_begin() u32 {
+    batch_depth += 1;
+    return @intCast(batch_depth);
+}
+
+export fn batch_end() u32 {
+    if (batch_depth == 0) return 0;
+    batch_depth -= 1;
+    if (batch_depth == 0) {
+        flushPending();
+    }
+    return @intCast(batch_depth);
+}
+
 export fn node_write(id: u32, ptr: [*]const u8, len: usize) u32 {
     if (propagation_depth >= 256) return 0;
-    const n = node(id) orelse return 0;
+    const n = getNode(id) orelse return 0;
+    const is_store = n.is_store;
     const v = a.dupe(u8, ptr[0..len]) catch return 0;
-    a.free(n.value); n.value = v;
+    a.free(n.value);
+    n.value = v;
     const payload = a.dupe(u8, v) catch return 0;
     defer a.free(payload);
+
     propagation_depth += 1;
     defer propagation_depth -= 1;
+
     const end = edges.items.len;
-    notify(id, payload.ptr, payload.len);
+    if (batch_depth > 0 and is_store) {
+        // Defer subscriber notification of stores until batch_end(), deduplicating diamond updates.
+        if (!queuePendingStore(id, payload)) return 0;
+    } else {
+        notify(id, payload.ptr, payload.len);
+    }
+
+    // Propagate along outgoing graph edges immediately so reducers/derived stores compute the latest state.
     var i: usize = 0;
     while (i < end and i < edges.items.len) : (i += 1) {
         const edge = edges.items[i];
-        if (edge.live and edge.source == id and node(edge.target) != null) notify(edge.target, payload.ptr, payload.len);
+        if (edge.live and edge.source == id) {
+            if (getNode(edge.target)) |target_node| {
+                if (batch_depth > 0 and target_node.is_store) {
+                    if (!queuePendingStore(edge.target, payload)) return 0;
+                } else {
+                    notify(edge.target, payload.ptr, payload.len);
+                }
+            }
+        }
     }
     return 1;
 }
-export fn node_ptr(id: u32) usize { const n = node(id) orelse return 0; return @intFromPtr(n.value.ptr); }
-export fn node_len(id: u32) usize { const n = node(id) orelse return 0; return n.value.len; }
-export fn result_ptr() usize { return @intFromPtr(output.items.ptr); }
-export fn result_len() usize { return output.items.len; }
+
+export fn signal_subscribe(topic_ptr: [*]const u8, topic_len: usize, node_id: u32) u32 {
+    if (topic_len == 0 or topic_len > 128 or getNode(node_id) == null) return 0;
+    const topic = topic_ptr[0..topic_len];
+    for (topic_subs.items) |sub| {
+        if (sub.live and sub.node_id == node_id and std.mem.eql(u8, sub.topic, topic)) return 1;
+    }
+    const copy = a.dupe(u8, topic) catch return 0;
+    for (topic_subs.items) |*sub| {
+        if (!sub.live) {
+            sub.* = .{ .topic = copy, .node_id = node_id, .live = true };
+            return 1;
+        }
+    }
+    topic_subs.append(a, .{ .topic = copy, .node_id = node_id, .live = true }) catch {
+        a.free(copy);
+        return 0;
+    };
+    return 1;
+}
+
+export fn signal_unsubscribe(topic_ptr: [*]const u8, topic_len: usize, node_id: u32) void {
+    const topic = topic_ptr[0..topic_len];
+    for (topic_subs.items) |*sub| {
+        if (sub.live and sub.node_id == node_id and std.mem.eql(u8, sub.topic, topic)) {
+            a.free(sub.topic);
+            sub.topic = &.{};
+            sub.live = false;
+        }
+    }
+}
+
+export fn signal_emit(topic_ptr: [*]const u8, topic_len: usize, payload_ptr: [*]const u8, payload_len: usize) u32 {
+    const topic = topic_ptr[0..topic_len];
+    var delivered: u32 = 0;
+    const end = topic_subs.items.len;
+    var i: usize = 0;
+    while (i < end and i < topic_subs.items.len) : (i += 1) {
+        const sub = topic_subs.items[i];
+        if (sub.live and std.mem.eql(u8, sub.topic, topic)) {
+            if (node_write(sub.node_id, payload_ptr, payload_len) == 0) return 0;
+            delivered += 1;
+        }
+    }
+    return delivered + 1;
+}
+
+export fn node_ptr(id: u32) usize {
+    const n = getNode(id) orelse return 0;
+    return @intFromPtr(n.value.ptr);
+}
+export fn node_len(id: u32) usize {
+    const n = getNode(id) orelse return 0;
+    return n.value.len;
+}
+export fn result_ptr() usize {
+    return @intFromPtr(output.items.ptr);
+}
+export fn result_len() usize {
+    return output.items.len;
+}
+
+// ============================================================================
+// 2. Zuno UnoCSS generator (stateless + incremental deduplicating registry)
+// ============================================================================
+
+fn emitClassCss(raw: []const u8, g: std.mem.Allocator) bool {
+    if (raw.len > 128) return false;
+    const parsed = parser.parse(g, raw) catch return false;
+    const rule = classes.generate(g, parsed.base_class) catch return false;
+    if (rule == null) return true;
+    const brace = std.mem.indexOfScalar(u8, rule.?, '{') orelse return false;
+    const escaped = utils.escapeClass(g, raw) catch return false;
+
+    var pre: std.ArrayList(u8) = .empty;
+    var pseudo: std.ArrayList(u8) = .empty;
+    var media: std.ArrayList([]const u8) = .empty;
+    for (parsed.variants) |v| {
+        const def = variants.lookup(v) orelse return false;
+        switch (def.type) {
+            .pseudo => pseudo.appendSlice(g, def.value) catch return false,
+            .data => {
+                pre.appendSlice(g, def.value) catch return false;
+                pre.append(g, ' ') catch return false;
+            },
+            .media => media.append(g, def.value) catch return false,
+        }
+    }
+    for (media.items) |m| {
+        const t = std.fmt.allocPrint(g, "@media {s} {{", .{m}) catch return false;
+        output.appendSlice(a, t) catch return false;
+    }
+    const text = std.fmt.allocPrint(g, "{s}.{s}{s} {s}", .{ pre.items, escaped, pseudo.items, rule.?[brace..] }) catch return false;
+    output.appendSlice(a, text) catch return false;
+    for (media.items) |_| output.append(a, '}') catch return false;
+    output.append(a, '\n') catch return false;
+    return true;
+}
+
 export fn css_generate(ptr: [*]const u8, len: usize) u32 {
     output.clearRetainingCapacity();
-    var arena = std.heap.ArenaAllocator.init(a); defer arena.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
     const g = arena.allocator();
     var it = std.mem.tokenizeAny(u8, ptr[0..len], " \n\r\t");
     while (it.next()) |raw| {
-        if (raw.len > 128) return 0;
-        const parsed = parser.parse(g, raw) catch return 0;
-        const rule = classes.generate(g, parsed.base_class) catch return 0;
-        if (rule == null) continue;
-        const brace = std.mem.indexOfScalar(u8, rule.?, '{') orelse return 0;
-        const escaped = utils.escapeClass(g, raw) catch return 0;
-        var pre: std.ArrayList(u8) = .empty; var pseudo: std.ArrayList(u8) = .empty; var media: std.ArrayList([]const u8) = .empty;
-        for (parsed.variants) |v| {
-            const def = variants.lookup(v) orelse return 0;
-            switch (def.type) {
-                .pseudo => pseudo.appendSlice(g, def.value) catch return 0,
-                .data => { pre.appendSlice(g, def.value) catch return 0; pre.append(g, ' ') catch return 0; },
-                .media => media.append(g, def.value) catch return 0,
-            }
-        }
-        for (media.items) |m| { const t = std.fmt.allocPrint(g, "@media {s} {{", .{m}) catch return 0; output.appendSlice(a, t) catch return 0; }
-        const text = std.fmt.allocPrint(g, "{s}.{s}{s} {s}", .{pre.items, escaped, pseudo.items, rule.?[brace..]}) catch return 0;
-        output.appendSlice(a, text) catch return 0;
-        for (media.items) |_| output.append(a, '}') catch return 0;
-        output.append(a, '\n') catch return 0;
+        if (!emitClassCss(raw, g)) return 0;
     }
     return 1;
 }
-// Detonation's cluster frame: u32 envelope length, u32 payload length, body.
+
+/// Incremental UnoCSS generator: deduplicates across calls inside WASM and returns
+/// ONLY newly generated rules so the host appends zero duplicate CSS to `<style>`.
+export fn css_register(ptr: [*]const u8, len: usize) u32 {
+    output.clearRetainingCapacity();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const g = arena.allocator();
+    var it = std.mem.tokenizeAny(u8, ptr[0..len], " \n\r\t");
+    while (it.next()) |raw| {
+        if (registered_css.contains(raw)) continue;
+        const before_len = output.items.len;
+        if (!emitClassCss(raw, g)) return 0;
+        if (output.items.len > before_len) {
+            const key = a.dupe(u8, raw) catch return 0;
+            registered_css.put(a, key, {}) catch {
+                a.free(key);
+                return 0;
+            };
+        }
+    }
+    return 1;
+}
+
+export fn css_reset() void {
+    var it = registered_css.keyIterator();
+    while (it.next()) |k| a.free(k.*);
+    registered_css.clearRetainingCapacity();
+}
+
+export fn css_registered_count() u32 {
+    return @intCast(registered_css.count());
+}
+
+// ============================================================================
+// 3. Detonation NRPC Frame & Cap'n Proto Envelope codec
+// ============================================================================
+
 export fn frame_encode(env_ptr: [*]const u8, env_len: usize, ptr: [*]const u8, len: usize) u32 {
     if (env_len > 65536 or len > 2 * 1024 * 1024) return 0;
-    output.clearRetainingCapacity(); output.resize(a, env_len + len + 8) catch return 0;
+    output.clearRetainingCapacity();
+    output.resize(a, env_len + len + 8) catch return 0;
     std.mem.writeInt(u32, output.items[0..4], @intCast(env_len), .big);
     std.mem.writeInt(u32, output.items[4..8], @intCast(len), .big);
     @memcpy(output.items[8..][0..env_len], env_ptr[0..env_len]);
     @memcpy(output.items[8 + env_len ..], ptr[0..len]);
     return 1;
 }
-// 0=incomplete, -1=invalid/oversize; otherwise bytes in one frame.
+
 export fn frame_size(ptr: [*]const u8, len: usize) i32 {
     if (len < 8) return 0;
     const env_len = std.mem.readInt(u32, ptr[0..4], .big);
@@ -110,16 +364,23 @@ export fn frame_size(ptr: [*]const u8, len: usize) i32 {
     if (len < size) return 0;
     return @intCast(size);
 }
+
 export fn envelope_encode(ptr: [*]const u8, len: usize) u32 {
-    var arena = std.heap.ArenaAllocator.init(a); defer arena.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
     const g = arena.allocator();
     const env = std.json.parseFromSliceLeaky(envelope.Envelope, g, ptr[0..len], .{}) catch return 0;
     const bytes = envelope.encodeAlloc(g, &env) catch return 0;
-    output.clearRetainingCapacity(); output.appendSlice(a, bytes) catch return 0; return 1;
+    output.clearRetainingCapacity();
+    output.appendSlice(a, bytes) catch return 0;
+    return 1;
 }
+
 export fn envelope_decode(ptr: [*]const u8, len: usize) u32 {
     const env = envelope.decode(ptr[0..len]) catch return 0;
     const text = std.json.Stringify.valueAlloc(a, env, .{}) catch return 0;
     defer a.free(text);
-    output.clearRetainingCapacity(); output.appendSlice(a, text) catch return 0; return 1;
+    output.clearRetainingCapacity();
+    output.appendSlice(a, text) catch return 0;
+    return 1;
 }

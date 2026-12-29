@@ -1,7 +1,118 @@
-import { assertSerializable, createNode, deleteNode, linkNodes, writeNode } from "./wasm"
+import {
+    assertSerializable,
+    batchBegin,
+    batchEnd,
+    createNode,
+    deleteNode,
+    linkNodes,
+    signalEmit,
+    signalSubscribe,
+    signalUnsubscribe,
+    writeNode,
+} from "./wasm.sz"
 
-/// State is stored in WASM; script holds a stable snapshot and executes callbacks.
+/// Execute multiple store/event updates inside one atomic WASM transaction.
+/// Store subscribers are deduplicated and notified once at transaction exit.
+pub fn batch(f: any) any {
+    batchBegin()
+    try {
+        return f()
+    } finally {
+        batchEnd()
+    }
+}
+
+/// Effector-style reactive event backed by a WASM graph node.
+pub fn createEvent() any {
+    const listeners = new Set()
+    const children: any[] = []
+    var disposed = false
+
+    const check = fn() {
+        if (disposed) {
+            throw new Error("Converged event has been disposed")
+        }
+    }
+
+    const node = createNode(null, false, fn(value: any) {
+        const snapshot = Array.from(listeners)
+        for (listener in snapshot) {
+            listener(value)
+        }
+    })
+
+    const api: any = {
+        kind: "event",
+        node: node,
+        emit: fn(value: any = null) {
+            check()
+            batch(fn() => writeNode(node, value))
+        },
+        subscribe: fn(listener: any) {
+            check()
+            listeners.add(listener)
+            return fn() {
+                listeners.delete(listener)
+            }
+        },
+        watch: fn(listener: any) {
+            return api.subscribe(listener)
+        },
+        map: fn(mapper: any) {
+            check()
+            const derived = createEvent()
+            const relay = createNode(null, false, fn(payload: any) {
+                derived.emit(mapper(payload))
+            })
+            try {
+                linkNodes(node, relay)
+            } catch |err| {
+                deleteNode(relay)
+                derived.dispose()
+                throw err
+            }
+            children.push({ relay: relay, target: derived })
+            return derived
+        },
+        filter: fn(predicate: any) {
+            check()
+            const derived = createEvent()
+            const relay = createNode(null, false, fn(payload: any) {
+                if (predicate(payload)) {
+                    derived.emit(payload)
+                }
+            })
+            try {
+                linkNodes(node, relay)
+            } catch |err| {
+                deleteNode(relay)
+                derived.dispose()
+                throw err
+            }
+            children.push({ relay: relay, target: derived })
+            return derived
+        },
+        dispose: fn() {
+            if (disposed) {
+                return
+            }
+            disposed = true
+            for (child in children) {
+                deleteNode(child.relay)
+                child.target.dispose()
+            }
+            children.length = 0
+            listeners.clear()
+            deleteNode(node)
+        },
+    }
+    return api
+}
+
+/// Effector-style reactive store backed by a WASM graph node.
+/// State is serialized in WASM; JS holds a stable snapshot and executes callbacks.
 pub fn createStore(initial: any) any {
+    assertSerializable(initial)
     var value = initial
     const listeners = new Set()
     const reducers: any[] = []
@@ -20,20 +131,29 @@ pub fn createStore(initial: any) any {
         }
     })
 
+    const update = fn(next: any) {
+        if (Object.is(value, next)) {
+            return
+        }
+        assertSerializable(next)
+        value = next
+        writeNode(node, next)
+    }
+
     const api: any = {
+        kind: "store",
         node: node,
         get: fn() {
             check()
             return value
         },
+        getState: fn() {
+            check()
+            return value
+        },
         set: fn(next: any) {
             check()
-            if (Object.is(value, next)) {
-                return
-            }
-            assertSerializable(next)
-            value = next
-            writeNode(node, next)
+            batch(fn() => update(next))
         },
         subscribe: fn(listener: any) {
             check()
@@ -42,15 +162,22 @@ pub fn createStore(initial: any) any {
                 listeners.delete(listener)
             }
         },
+        watch: fn(listener: any) {
+            check()
+            listener(value)
+            const wrapped = fn() {
+                listener(value)
+            }
+            listeners.add(wrapped)
+            return fn() {
+                listeners.delete(wrapped)
+            }
+        },
         on: fn(event: any, reducer: any) {
             check()
             const receiver = createNode(null, false, fn(payload: any) {
                 const next = reducer(value, payload)
-                if (not Object.is(value, next)) {
-                    assertSerializable(next)
-                    value = next
-                    writeNode(node, next)
-                }
+                update(next)
             })
             try {
                 linkNodes(event.node, receiver)
@@ -61,6 +188,28 @@ pub fn createStore(initial: any) any {
             reducers.push(receiver)
             return api
         },
+        reset: fn(event: any) {
+            return api.on(event, fn() => initial)
+        },
+        map: fn(selector: any) {
+            check()
+            const derived = createStore(selector(value))
+            const relay = createNode(null, false, fn() {
+                const next = selector(value)
+                if (not Object.is(derived.get(), next)) {
+                    derived.set(next)
+                }
+            })
+            try {
+                linkNodes(node, relay)
+            } catch |err| {
+                deleteNode(relay)
+                derived.dispose()
+                throw err
+            }
+            reducers.push(relay)
+            return derived
+        },
         dispose: fn() {
             if (disposed) {
                 return
@@ -69,6 +218,7 @@ pub fn createStore(initial: any) any {
             for (receiver in reducers) {
                 deleteNode(receiver)
             }
+            reducers.length = 0
             listeners.clear()
             deleteNode(node)
         },
@@ -76,40 +226,218 @@ pub fn createStore(initial: any) any {
     return api
 }
 
-pub fn createEvent() any {
-    const listeners = new Set()
-    var disposed = false
-    const check = fn() {
-        if (disposed) {
-            throw new Error("Converged event has been disposed")
+fn readSources(source: any) any {
+    if (source == undefined) {
+        return undefined
+    }
+    if (Array.isArray(source)) {
+        return source.map(fn(s) => s.get())
+    }
+    if (source.kind == "store" or typeof source.get == "function") {
+        return source.get()
+    }
+    const result: any = {}
+    for (key in Object.keys(source)) {
+        result[key] = source[key].get()
+    }
+    return result
+}
+
+/// Glitch-free derived store combining an array or shape of stores inside the WASM graph.
+pub fn combine(stores: any, mapper: any = undefined) any {
+    const isList = Array.isArray(stores)
+    const entries = if (isList) stores else Object.keys(stores).map(fn(k) => stores[k])
+    const compute = fn() {
+        const snapshot = readSources(stores)
+        if (mapper == undefined) {
+            return snapshot
+        }
+        return if (isList) mapper(...snapshot) else mapper(snapshot)
+    }
+    const derived = createStore(compute())
+    const relays: any[] = []
+    for (st in entries) {
+        const relay = createNode(null, false, fn() {
+            const next = compute()
+            if (not Object.is(derived.get(), next)) {
+                derived.set(next)
+            }
+        })
+        linkNodes(st.node, relay)
+        relays.push(relay)
+    }
+    const baseDispose = derived.dispose
+    derived.dispose = fn() {
+        for (r in relays) {
+            deleteNode(r)
+        }
+        relays.length = 0
+        baseDispose()
+    }
+    return derived
+}
+
+/// Merge multiple events into a single WASM event.
+pub fn merge(events: any[]) any {
+    const merged = createEvent()
+    const relays: any[] = []
+    for (ev in events) {
+        const relay = createNode(null, false, fn(payload: any) {
+            merged.emit(payload)
+        })
+        linkNodes(ev.node, relay)
+        relays.push(relay)
+    }
+    const baseDispose = merged.dispose
+    merged.dispose = fn() {
+        for (r in relays) {
+            deleteNode(r)
+        }
+        relays.length = 0
+        baseDispose()
+    }
+    return merged
+}
+
+fn deliverTarget(target: any, payload: any) {
+    if (Array.isArray(target)) {
+        for (t in target) {
+            deliverTarget(t, payload)
+        }
+        return
+    }
+    if (target.kind == "effect" or typeof target.run == "function") {
+        target.run(payload)
+        return
+    }
+    if (target.kind == "store" or typeof target.set == "function") {
+        target.set(payload)
+        return
+    }
+    target.emit(payload)
+}
+
+/// Effector `sample({ clock, source?, filter?, fn?, target? })` wired on WASM nodes.
+pub fn sample(config: any) any {
+    const clocks = if (Array.isArray(config.clock)) config.clock else [config.clock]
+    const hasTarget = config.target != undefined
+    const output = if (hasTarget) config.target else createEvent()
+    const relays: any[] = []
+
+    for (clk in clocks) {
+        const relay = createNode(null, false, fn(clockPayload: any) {
+            const hasSource = config.source != undefined
+            const srcVal = if (hasSource) readSources(config.source) else clockPayload
+            if (config.filter != undefined) {
+                const ok = if (typeof config.filter == "function")
+                    (if (hasSource) config.filter(srcVal, clockPayload) else config.filter(clockPayload))
+                else
+                    Boolean(config.filter.get())
+                if (not ok) {
+                    return
+                }
+            }
+            const next = if (config.fn != undefined)
+                (if (hasSource) config.fn(srcVal, clockPayload) else config.fn(clockPayload))
+            else
+                srcVal
+            deliverTarget(output, next)
+        })
+        linkNodes(clk.node, relay)
+        relays.push(relay)
+    }
+
+    if (not hasTarget) {
+        const baseDispose = output.dispose
+        output.dispose = fn() {
+            for (r in relays) {
+                deleteNode(r)
+            }
+            relays.length = 0
+            baseDispose()
         }
     }
-    const node = createNode(null, false, fn(value: any) {
-        const snapshot = Array.from(listeners)
-        for (listener in snapshot) {
-            listener(value)
+    return output
+}
+
+/// Effector async effect backed by WASM pending/inFlight stores and done/fail/finally events.
+pub fn createEffect(handler: any) any {
+    const inFlight = createStore(0)
+    const pending = inFlight.map(fn(n) => n > 0)
+    const done = createEvent()
+    const doneData = createEvent()
+    const fail = createEvent()
+    const failData = createEvent()
+    const finallyEvent = createEvent()
+
+    const run = async fn(params: any = undefined) {
+        inFlight.set(inFlight.get() + 1)
+        try {
+            const result = await handler(params)
+            batch(fn() {
+                inFlight.set(Math.max(0, inFlight.get() - 1))
+                done.emit({ params: params, result: result })
+                doneData.emit(result)
+                finallyEvent.emit({ status: "done", params: params, result: result })
+            })
+            return result
+        } catch |err| {
+            const message = if (err and err.message) err.message else String(err)
+            batch(fn() {
+                inFlight.set(Math.max(0, inFlight.get() - 1))
+                fail.emit({ params: params, error: message })
+                failData.emit(message)
+                finallyEvent.emit({ status: "fail", params: params, error: message })
+            })
+            throw err
         }
-    })
+    }
+
     return {
-        node: node,
-        emit: fn(value: any) {
-            check()
-            writeNode(node, value)
+        kind: "effect",
+        run: run,
+        inFlight: inFlight,
+        pending: pending,
+        done: done,
+        doneData: doneData,
+        fail: fail,
+        failData: failData,
+        finally: finallyEvent,
+        dispose: fn() {
+            pending.dispose()
+            inFlight.dispose()
+            done.dispose()
+            doneData.dispose()
+            fail.dispose()
+            failData.dispose()
+            finallyEvent.dispose()
+        },
+    }
+}
+
+/// Cross-Surface decoupled message channel routed through the shared WASM topic bus.
+pub fn createSignalChannel(topic: string) any {
+    const event = createEvent()
+    signalSubscribe(topic, event.node)
+    var disposed = false
+
+    return {
+        kind: "signal-channel",
+        topic: topic,
+        event: event,
+        emit: fn(value: any = null) {
+            return batch(fn() => signalEmit(topic, value))
         },
         subscribe: fn(listener: any) {
-            check()
-            listeners.add(listener)
-            return fn() {
-                listeners.delete(listener)
-            }
+            return event.subscribe(listener)
         },
         dispose: fn() {
             if (disposed) {
                 return
             }
             disposed = true
-            listeners.clear()
-            deleteNode(node)
+            signalUnsubscribe(topic, event.node)
+            event.dispose()
         },
     }
 }

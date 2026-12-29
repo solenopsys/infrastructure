@@ -13,8 +13,9 @@ The Surface registry and Infinity projection are host-independent TypeScript; Re
 From the repository root:
 
 ```sh
-tools/Z/z build platform/converged/core/wasm
-bun test platform/converged/core/tests
+lang/Z/z build platform/converged/core/wasm
+lang/Z/z build platform/converged/core/wasm test
+bun test --preload ./lang/transplit/bun-z-plugin.mjs platform/converged/core/tests
 ```
 
 Each demo's `bun run build` also builds the same module and copies `converged-core.wasm` into its static assets. Call `await initCore()` before creating events, stores or projections. Default loading uses `/converged-core.wasm`; alternate hosts can supply WASM bytes or a `Response` to `initCore`.

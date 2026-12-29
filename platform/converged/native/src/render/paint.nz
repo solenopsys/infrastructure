@@ -82,6 +82,10 @@ pub const DisplayList = struct {
         }
 
         if (node.text.len > 0) {
+            const prev_clip = style.overflow != .visible;
+            if (!prev_clip and box.w > 0 and box.h > 0) {
+                try self.commands.append(allocator, .{ .clip_push = .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h } });
+            }
             try self.commands.append(allocator, .{ .draw_text = .{
                 .x = box.x + style.padding.left,
                 .y = box.y + style.padding.top,
@@ -89,6 +93,9 @@ pub const DisplayList = struct {
                 .color = style.color,
                 .scale = style.font_scale,
             } });
+            if (!prev_clip and box.w > 0 and box.h > 0) {
+                try self.commands.append(allocator, .clip_pop);
+            }
         }
 
         const needs_clip = style.overflow != .visible;

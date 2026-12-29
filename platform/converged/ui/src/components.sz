@@ -1,0 +1,664 @@
+import { createInfinityView, createUseUnit } from "../../core/src/react.sz"
+import { cx } from "./theme.sz"
+
+const BUTTON_VARIANTS: any = {
+    primary: "bg-accent text-accent-fg border border-transparent hover:opacity-90",
+    secondary: "bg-surface text-ink border border-line hover:bg-panel",
+    ghost: "bg-transparent text-muted border border-transparent hover:bg-surface hover:text-ink",
+    danger: "bg-danger text-white border border-transparent hover:opacity-90",
+}
+
+const BUTTON_SIZES: any = {
+    sm: "px-2.5 py-1 text-xs rounded-sm",
+    md: "px-3.5 py-2 text-sm rounded-md",
+}
+
+const BADGE_TONES: any = {
+    neutral: "bg-surface text-muted border border-line",
+    accent: "bg-accent text-accent-fg border border-transparent",
+    ok: "bg-surface text-ok border border-line",
+    warn: "bg-surface text-warn border border-line",
+    danger: "bg-surface text-danger border border-line",
+}
+
+const DOT_TONES: any = {
+    neutral: "bg-muted",
+    accent: "bg-accent",
+    ok: "bg-ok",
+    warn: "bg-warn",
+    danger: "bg-danger",
+}
+
+const BANNER_TONES: any = {
+    info: "bg-surface text-ink border border-line",
+    ok: "bg-surface text-ok border border-ok",
+    warn: "bg-surface text-warn border border-warn",
+    danger: "bg-surface text-danger border border-danger",
+}
+
+/// Bind the Converged UI core library (100% Flex Converged UI Profile, WASM/Native zuno)
+/// to either React or the native zRun VNode runtime (`{ createElement }`).
+pub fn createUI(runtime: any) any {
+    const h = runtime.createElement
+    const hasHooks = typeof runtime.useSyncExternalStore == "function"
+    const InfinityView = if (hasHooks) createInfinityView(runtime) else null
+    const useUnit = if (hasHooks) createUseUnit(runtime) else null
+
+    const AppShell = fn(props: any) {
+        const { className, children, maxWidth } = props
+        return h("div", {
+            className: cx(
+                "min-h-screen bg-canvas text-ink font-sans flex flex-col gap-4 p-4 md:p-6 mx-auto w-full",
+                maxWidth orelse "max-w-[1440px]",
+                className,
+            ),
+        }, children)
+    }
+
+    const TopBar = fn(props: any) {
+        const { eyebrow, title, subtitle, actions, className } = props
+        return h("header", {
+            className: cx(
+                "flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-line",
+                className,
+            ),
+        },
+            h("div", { className: cx("flex flex-col gap-0.5 min-w-0") },
+                if (eyebrow) h("span", { className: cx("text-xs uppercase tracking-wider text-muted font-semibold") }, eyebrow) else null,
+                h("h1", { className: cx("m-0 text-xl font-bold tracking-tight text-ink") }, title),
+                if (subtitle) h("p", { className: cx("m-0 text-xs text-muted") }, subtitle) else null,
+            ),
+            if (actions) h("div", { className: cx("flex items-center gap-2 shrink-0") }, actions) else null,
+        )
+    }
+
+    const Panel = fn(props: any) {
+        const { title, subtitle, actions, className, bodyClassName, children } = props
+        return h("section", {
+            className: cx(
+                "bg-panel border border-line rounded-md overflow-hidden flex flex-col",
+                className,
+            ),
+        },
+            if (title or actions)
+                h("div", {
+                    className: cx("flex items-center justify-between gap-2 px-3 py-2.5 bg-surface border-b border-line"),
+                },
+                    h("div", { className: cx("flex items-center gap-2 min-w-0") },
+                        if (title) h("strong", { className: cx("text-sm font-semibold text-ink truncate") }, title) else null,
+                        if (subtitle) h("span", { className: cx("text-xs text-muted truncate") }, subtitle) else null,
+                    ),
+                    if (actions) h("div", { className: cx("flex items-center gap-1.5 shrink-0") }, actions) else null,
+                )
+            else
+                null,
+            h("div", { className: cx("p-3 flex-1 min-h-0 flex flex-col gap-2", bodyClassName) }, children),
+        )
+    }
+
+    /// 100% Flex split container (replaces CSS grid layouts across Datasheets/Code/Files).
+    const SplitPane = fn(props: any) {
+        const { primary, secondary, secondaryWidth, gap, className } = props
+        return h("div", {
+            className: cx("flex flex-row flex-wrap items-start w-full", gap orelse "gap-4", className),
+        },
+            h("div", { className: cx("flex-1 min-w-[320px] flex flex-col gap-3") }, primary),
+            if (secondary)
+                h("div", { className: cx("flex flex-col gap-3 shrink-0", secondaryWidth orelse "w-full lg:w-[460px]") }, secondary)
+            else
+                null,
+        )
+    }
+
+    const Toolbar = fn(props: any) {
+        const { tagName, className, children, onSubmit } = props
+        const tag = tagName orelse (if (onSubmit) "form" else "div")
+        return h(tag, {
+            onSubmit: onSubmit,
+            className: cx(
+                "flex flex-wrap items-center gap-2 p-2.5 bg-panel border border-line rounded-md",
+                className,
+            ),
+        }, children)
+    }
+
+    const Stack = fn(props: any) {
+        const { gap, className, children } = props
+        return h("div", { className: cx("flex flex-col", gap orelse "gap-3", className) }, children)
+    }
+
+    const Row = fn(props: any) {
+        const { gap, align, justify, wrap, className, children } = props
+        return h("div", {
+            className: cx(
+                "flex flex-row",
+                if (wrap) "flex-wrap" else null,
+                gap orelse "gap-2",
+                align orelse "items-center",
+                justify,
+                className,
+            ),
+        }, children)
+    }
+
+    const Separator = fn(props: any) {
+        const { vertical, className } = props orelse {}
+        return h("div", {
+            role: "separator",
+            className: cx(
+                if (vertical) "w-px h-full bg-line shrink-0" else "h-px w-full bg-line shrink-0",
+                className,
+            ),
+        })
+    }
+
+    const ScrollArea = fn(props: any) {
+        const { maxHeight, className, children } = props
+        return h("div", {
+            className: cx("overflow-auto flex flex-col", maxHeight orelse "max-h-[520px]", className),
+        }, children)
+    }
+
+    const Button = fn(props: any) {
+        const { variant, size, loading, disabled, id, className, onClick, children } = props
+        const vCls = BUTTON_VARIANTS[variant orelse "secondary"] orelse BUTTON_VARIANTS.secondary
+        const sCls = BUTTON_SIZES[size orelse "md"] orelse BUTTON_SIZES.md
+        return h("button", {
+            id: id,
+            "type": props.type orelse "button",
+            disabled: Boolean(disabled or loading),
+            onClick: onClick,
+            className: cx(
+                "inline-flex items-center justify-center gap-1.5 font-medium cursor-pointer transition select-none disabled:opacity-50 disabled:cursor-not-allowed",
+                vCls,
+                sCls,
+                className,
+            ),
+        }, if (loading) "Loading…" else children)
+    }
+
+    const Input = fn(props: any) {
+        const { id, value, onChange, placeholder, autoFocus, disabled, maxLength, className } = props
+        return h("input", {
+            id: id,
+            "type": props.type orelse "text",
+            value: value,
+            onChange: onChange,
+            placeholder: placeholder,
+            autoFocus: autoFocus,
+            disabled: disabled,
+            maxLength: maxLength,
+            className: cx(
+                "bg-canvas text-ink border border-line rounded-sm px-3 py-2 text-sm outline-none focus:border-accent transition min-w-0",
+                className,
+            ),
+        })
+    }
+
+    const Textarea = fn(props: any) {
+        const { id, value, onChange, placeholder, rows, disabled, className } = props
+        return h("textarea", {
+            id: id,
+            value: value,
+            onChange: onChange,
+            placeholder: placeholder,
+            rows: rows orelse 4,
+            disabled: disabled,
+            className: cx(
+                "bg-canvas text-ink border border-line rounded-sm px-3 py-2 text-sm font-mono outline-none focus:border-accent transition w-full",
+                className,
+            ),
+        })
+    }
+
+    const Select = fn(props: any) {
+        const { id, value, onChange, options, disabled, className, children } = props
+        const renderedOptions = if (options)
+            options.map(fn(opt) => h("option", { key: opt.value, value: opt.value }, opt.label))
+        else
+            children
+        return h("select", {
+            id: id,
+            value: value,
+            onChange: onChange,
+            disabled: disabled,
+            className: cx(
+                "bg-canvas text-ink border border-line rounded-sm px-3 py-2 text-sm outline-none focus:border-accent transition cursor-pointer",
+                className,
+            ),
+        }, renderedOptions)
+    }
+
+    const Badge = fn(props: any) {
+        const { id, tone, dot, className, children } = props
+        const t = tone orelse "neutral"
+        return h("span", {
+            id: id,
+            className: cx(
+                "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium shrink-0",
+                BADGE_TONES[t] orelse BADGE_TONES.neutral,
+                className,
+            ),
+        },
+            if (dot) h("span", { className: cx("w-2 h-2 rounded-full inline-block", DOT_TONES[t] orelse DOT_TONES.neutral) }) else null,
+            children,
+        )
+    }
+
+    /// Metric / counter card (extracted from Tube & front-core StatisticCard).
+    const StatCard = fn(props: any) {
+        const { label, value, hint, tone, className } = props
+        return h("div", {
+            className: cx(
+                "flex flex-col gap-1 px-4 py-3 bg-panel border border-line rounded-md min-w-[140px]",
+                className,
+            ),
+        },
+            h("span", { className: cx("text-xs uppercase tracking-wider text-muted font-semibold") }, label),
+            h("strong", {
+                className: cx(
+                    "text-2xl font-bold tracking-tight",
+                    if (tone == "ok") "text-ok" else if (tone == "warn") "text-warn" else if (tone == "danger") "text-danger" else "text-ink",
+                ),
+            }, String(value)),
+            if (hint) h("span", { className: cx("text-xs text-muted") }, hint) else null,
+        )
+    }
+
+    /// Flex progress bar (extracted from Files & Tube uploads/downloads).
+    const ProgressBar = fn(props: any) {
+        const { value, max, tone, className } = props
+        const safeMax = Math.max(max orelse 100, 1)
+        const pct = Math.max(0, Math.min(100, Math.round(((value orelse 0) / safeMax) * 100)))
+        const fillTone = if (tone == "ok") "bg-ok" else if (tone == "danger") "bg-danger" else if (tone == "warn") "bg-warn" else "bg-accent"
+        return h("div", {
+            role: "progressbar",
+            "aria-valuenow": pct,
+            "aria-valuemin": 0,
+            "aria-valuemax": 100,
+            className: cx("w-full h-2 bg-canvas border border-line rounded-full overflow-hidden flex", className),
+        },
+            h("div", {
+                className: cx("h-full transition", fillTone),
+                style: { width: `${pct}%` },
+            }),
+        )
+    }
+
+    /// Path breadcrumbs navigation (extracted from Code & Files).
+    const Breadcrumbs = fn(props: any) {
+        const { items, onNavigate, className } = props
+        const nodes: any[] = []
+        items.forEach(fn(item, idx) {
+            if (idx > 0) {
+                nodes.push(h("span", { key: `sep-${idx}`, className: cx("text-xs text-muted select-none") }, "/"))
+            }
+            const isLast = idx == items.length - 1
+            nodes.push(h("button", {
+                key: item.id orelse `${item.label}-${idx}`,
+                "type": "button",
+                onClick: fn() => onNavigate(item, idx),
+                className: cx(
+                    "px-2 py-1 text-xs rounded-sm border-0 cursor-pointer transition",
+                    if (isLast) "bg-surface text-ink font-semibold" else "bg-transparent text-muted hover:text-ink hover:bg-surface",
+                ),
+            }, item.label))
+        })
+        return h("nav", {
+            "aria-label": "Breadcrumb",
+            className: cx("flex flex-row flex-wrap items-center gap-1 px-2.5 py-1.5 bg-panel border border-line rounded-md", className),
+        }, ...nodes)
+    }
+
+    /// Directory/file tree entry list (extracted from Code & Files).
+    const TreeList = fn(props: any) {
+        const { entries, selectedKey, onSelect, emptyText, className } = props
+        return h("div", {
+            role: "list",
+            className: cx("flex flex-col bg-panel border border-line rounded-md overflow-hidden", className),
+        },
+            if (entries.length == 0)
+                h("div", { className: cx("px-3 py-6 text-center text-xs text-muted") }, emptyText orelse "Empty directory")
+            else
+                entries.map(fn(entry, idx) {
+                    const key = entry.key orelse entry.id orelse entry.name orelse String(idx)
+                    const isDir = entry.kind == "dir" or entry.kind == "folder"
+                    const isSelected = selectedKey != undefined and selectedKey == key
+                    return h("button", {
+                        key: key,
+                        "type": "button",
+                        "data-selected": if (isSelected) "true" else "false",
+                        onClick: fn() => onSelect(entry),
+                        className: cx(
+                            "flex flex-row items-center justify-between gap-2 px-3 py-2 text-left text-sm border-0 border-b border-line cursor-pointer transition",
+                            if (isSelected) "bg-surface text-ink" else "bg-transparent text-ink hover:bg-surface",
+                        ),
+                    },
+                        h("span", { className: cx("flex items-center gap-2 min-w-0 truncate") },
+                            h("span", { className: cx("text-xs font-mono", if (isDir) "text-accent" else "text-muted") }, if (isDir) "▸" else "·"),
+                            h("span", { className: cx("truncate", if (isDir) "font-semibold" else "font-normal") }, entry.name),
+                        ),
+                        if (entry.meta) h("span", { className: cx("text-xs text-muted font-mono shrink-0") }, entry.meta) else null,
+                    )
+                })
+        )
+    }
+
+    /// Drag-and-drop upload zone (extracted from Files & front-core EntityDropBox).
+    const DropZone = fn(props: any) {
+        const { active, hint, onDragOver, onDragLeave, onDrop, className, children } = props
+        return h("div", {
+            onDragOver: onDragOver,
+            onDragLeave: onDragLeave,
+            onDrop: onDrop,
+            className: cx(
+                "flex flex-col gap-3 p-3 rounded-md border transition",
+                if (active) "bg-surface border-accent" else "bg-panel border-line",
+                className,
+            ),
+        },
+            if (active)
+                h("div", { className: cx("px-3 py-2 rounded-sm bg-canvas border border-accent text-xs font-semibold text-accent text-center") },
+                    hint orelse "Drop files to upload",
+                )
+            else
+                null,
+            children,
+        )
+    }
+
+    /// Upload/download progress row (extracted from Files & Tube).
+    const TransferRow = fn(props: any) {
+        const { title, status, value, max, tone, actions, className } = props
+        return h("div", {
+            className: cx("flex flex-col gap-1.5 p-2.5 bg-canvas border border-line rounded-sm", className),
+        },
+            h("div", { className: cx("flex flex-row items-center justify-between gap-2") },
+                h("div", { className: cx("flex flex-col min-w-0") },
+                    h("strong", { className: cx("text-xs font-semibold text-ink truncate") }, title),
+                    h("span", { className: cx("text-xs text-muted truncate") }, status),
+                ),
+                if (actions) h("div", { className: cx("flex items-center gap-1.5 shrink-0") }, actions) else null,
+            ),
+            ProgressBar({ value: value, max: max, tone: tone }),
+        )
+    }
+
+    /// 100% Flex DataList (replaces HTML `<table>`, Converged UI Profile compliant).
+    const DataList = fn(props: any) {
+        const { columns, rows, getKey, selectedKey, onSelect, emptyText, className } = props
+        return h("div", {
+            role: "table",
+            className: cx("flex flex-col bg-panel border border-line rounded-md overflow-hidden", className),
+        },
+            h("div", {
+                role: "row",
+                className: cx("flex flex-row bg-surface border-b border-line"),
+            }, ...columns.map(fn(col) => h("div", {
+                key: col.id,
+                role: "columnheader",
+                className: cx("flex-1 min-w-0 px-3 py-2 text-left text-muted text-xs font-semibold uppercase tracking-wide truncate"),
+            }, col.title))),
+            h("div", { role: "rowgroup", className: cx("flex flex-col") },
+                if (rows.length == 0)
+                    h("div", { key: "empty", className: cx("px-3 py-6 text-center text-muted text-sm") }, emptyText orelse "No items")
+                else
+                    rows.map(fn(row, idx) {
+                        const key = if (getKey) getKey(row, idx) else String(idx)
+                        const isSelected = selectedKey != undefined and selectedKey == key
+                        return h("div", {
+                            key: key,
+                            role: "row",
+                            "data-selected": if (isSelected) "true" else "false",
+                            onClick: if (onSelect) fn() => onSelect(row) else undefined,
+                            className: cx(
+                                "flex flex-row items-center border-b border-line transition",
+                                if (onSelect) "cursor-pointer hover:bg-surface" else null,
+                                if (isSelected) "bg-surface" else null,
+                            ),
+                        }, ...columns.map(fn(col) => h("div", {
+                            key: col.id,
+                            role: "cell",
+                            className: cx("flex-1 min-w-0 px-3 py-2 text-sm text-ink truncate"),
+                        }, col.value(row))))
+                    })
+            ),
+        )
+    }
+
+    const Tabs = fn(props: any) {
+        const { items, activeId, onChange, className } = props
+        return h("div", {
+            role: "tablist",
+            className: cx("inline-flex items-center gap-1 p-1 bg-surface border border-line rounded-md", className),
+        }, ...items.map(fn(item) {
+            const active = item.id == activeId
+            return h("button", {
+                key: item.id,
+                id: item.domId,
+                "type": "button",
+                role: "tab",
+                "aria-selected": active,
+                "data-selected": if (active) "true" else "false",
+                onClick: fn() => onChange(item.id),
+                className: cx(
+                    "px-3 py-1.5 text-xs font-medium rounded-sm cursor-pointer border-0 transition",
+                    if (active) "bg-accent text-accent-fg" else "bg-transparent text-muted hover:text-ink",
+                ),
+            }, item.label)
+        }))
+    }
+
+    /// 100% Flex CodeViewer with line numbers & syntax tokens (extracted from Code, zero `<table>`).
+    const CodeViewer = fn(props: any) {
+        const { filename, language, lines, badge, className } = props
+        return h("section", {
+            className: cx("flex flex-col bg-panel border border-line rounded-md overflow-hidden", className),
+        },
+            h("div", { className: cx("flex flex-row items-center justify-between gap-2 px-3 py-2 bg-surface border-b border-line") },
+                h("strong", { className: cx("text-xs font-mono font-semibold text-ink truncate") }, filename orelse "source"),
+                h("div", { className: cx("flex items-center gap-2 shrink-0") },
+                    h("span", { className: cx("text-xs text-muted") }, `${lines.length} lines`),
+                    if (badge or language) Badge({ tone: "accent", children: badge orelse language }) else null,
+                ),
+            ),
+            h("div", { className: cx("flex flex-col bg-canvas font-mono text-xs overflow-auto max-h-[560px] py-2") },
+                ...lines.map(fn(line) {
+                    const tokens = line.tokens orelse []
+                    return h("div", {
+                        key: line.num,
+                        className: cx("flex flex-row items-start px-3 py-0.5 hover:bg-surface"),
+                    },
+                        h("span", { className: cx("w-10 shrink-0 text-right pr-3 text-muted select-none") }, String(line.num)),
+                        h("span", { className: cx("flex-1 whitespace-pre text-ink") },
+                            if (tokens.length == 0)
+                                (line.text orelse " ")
+                            else
+                                tokens.map(fn(tok, idx) => h("span", { key: idx, className: tok.cls orelse "" }, tok.text))
+                        ),
+                    )
+                })
+            ),
+        )
+    }
+
+    /// Flex-wrap media gallery (extracted from Tube, zero CSS `display: grid`).
+    const MediaGrid = fn(props: any) {
+        const { className, children } = props
+        return h("div", {
+            className: cx("flex flex-row flex-wrap gap-4 items-stretch", className),
+        }, children)
+    }
+
+    /// Media card for video/photo/asset feeds (extracted from Tube).
+    const MediaCard = fn(props: any) {
+        const { indexLabel, kindLabel, title, meta, thumbSrc, onClick, className } = props
+        return h("button", {
+            "type": "button",
+            onClick: onClick,
+            className: cx(
+                "flex flex-col w-[260px] text-left bg-panel border border-line rounded-md overflow-hidden cursor-pointer hover:border-accent transition p-0",
+                className,
+            ),
+        },
+            h("div", { className: cx("relative w-full h-[150px] bg-canvas flex items-center justify-center overflow-hidden border-b border-line") },
+                if (thumbSrc)
+                    h("img", { src: thumbSrc, alt: title orelse "", className: cx("w-full h-full") })
+                else
+                    h("span", { className: cx("text-xs font-mono text-muted") }, kindLabel orelse "MEDIA"),
+                if (kindLabel)
+                    h("span", { className: cx("absolute top-2 left-2 px-2 py-0.5 rounded-sm bg-backdrop text-ink text-xs font-semibold") }, kindLabel)
+                else
+                    null,
+            ),
+            h("div", { className: cx("flex flex-row items-center justify-between gap-2 p-3 w-full") },
+                h("div", { className: cx("flex flex-col gap-0.5 min-w-0") },
+                    h("strong", { className: cx("text-sm font-semibold text-ink truncate") }, title),
+                    if (meta) h("span", { className: cx("text-xs text-muted truncate") }, meta) else null,
+                ),
+                if (indexLabel) h("span", { className: cx("text-xs font-mono text-muted shrink-0") }, indexLabel) else null,
+            ),
+        )
+    }
+
+    /// Compact key-value metadata / inspector strip (extracted from Files & Datasheets).
+    const DetailBar = fn(props: any) {
+        const { title, subtitle, hash, actions, className } = props
+        return h("div", {
+            className: cx("flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-surface border border-line rounded-md", className),
+        },
+            h("div", { className: cx("flex flex-col gap-0.5 min-w-0") },
+                h("strong", { className: cx("text-sm font-semibold text-ink truncate") }, title),
+                if (subtitle) h("span", { className: cx("text-xs text-muted") }, subtitle) else null,
+                if (hash) h("code", { className: cx("text-xs font-mono text-accent break-all") }, hash) else null,
+            ),
+            if (actions) h("div", { className: cx("flex items-center gap-2 shrink-0") }, actions) else null,
+        )
+    }
+
+    /// Structured JSON / key-value inspector (inspired by front-core json-renderer & Console).
+    const JsonInspector = fn(props: any) {
+        const { data, emptyText, className } = props
+        const text = if (data == undefined or data == null)
+            (emptyText orelse "—")
+        else if (typeof data == "string")
+            data
+        else
+            JSON.stringify(data, null, 2)
+        return h("pre", {
+            className: cx(
+                "m-0 p-3 bg-canvas border border-line rounded-md font-mono text-xs text-ink overflow-auto leading-relaxed whitespace-pre-wrap break-words",
+                className,
+            ),
+        }, h("code", null, text))
+    }
+
+    const StatusBanner = fn(props: any) {
+        const { tone, title, message, className } = props
+        const t = tone orelse "info"
+        return h("div", {
+            role: if (t == "danger") "alert" else "status",
+            className: cx(
+                "flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs",
+                BANNER_TONES[t] orelse BANNER_TONES.info,
+                className,
+            ),
+        },
+            h("div", { className: cx("flex items-center gap-2") },
+                if (title) h("strong", { className: cx("font-semibold") }, title) else null,
+                h("span", null, message),
+            ),
+        )
+    }
+
+    const EmptyState = fn(props: any) {
+        const { title, description, action, className } = props
+        return h("div", {
+            className: cx(
+                "flex flex-col items-center justify-center text-center gap-2 p-8 bg-panel border border-line rounded-md",
+                className,
+            ),
+        },
+            h("strong", { className: cx("text-sm font-semibold text-ink") }, title),
+            if (description) h("p", { className: cx("m-0 text-xs text-muted max-w-[420px]") }, description) else null,
+            if (action) h("div", { className: cx("mt-2") }, action) else null,
+        )
+    }
+
+    const Modal = fn(props: any) {
+        const { open, title, onClose, footer, className, children } = props
+        if (not open) {
+            return null
+        }
+        return h("div", {
+            role: "dialog",
+            "aria-modal": true,
+            className: cx("fixed inset-0 z-50 bg-backdrop flex items-center justify-center p-4"),
+            onClick: fn(e) {
+                if (e.target == e.currentTarget and onClose) {
+                    onClose()
+                }
+            },
+        },
+            h("div", {
+                className: cx("bg-panel border border-line rounded-lg shadow-lg w-full max-w-[640px] overflow-hidden flex flex-col", className),
+            },
+                h("div", { className: cx("flex items-center justify-between px-4 py-3 bg-surface border-b border-line") },
+                    h("strong", { className: cx("text-sm font-semibold text-ink truncate") }, title),
+                    if (onClose) Button({ variant: "ghost", size: "sm", onClick: onClose, children: "Close" }) else null,
+                ),
+                h("div", { className: cx("p-4 flex flex-col gap-3") }, children),
+                if (footer) h("div", { className: cx("flex items-center justify-end gap-2 px-4 py-3 bg-surface border-t border-line") }, footer) else null,
+            )
+        )
+    }
+
+    const CodeBlock = fn(props: any) {
+        const { id, code, className } = props
+        return h("pre", {
+            id: id,
+            className: cx(
+                "m-0 p-3 bg-canvas border border-line rounded-md font-mono text-xs text-ink overflow-auto leading-relaxed",
+                className,
+            ),
+        }, h("code", null, code))
+    }
+
+    return {
+        cx: cx,
+        useUnit: useUnit,
+        InfinityView: InfinityView,
+        AppShell: AppShell,
+        TopBar: TopBar,
+        Panel: Panel,
+        SplitPane: SplitPane,
+        Toolbar: Toolbar,
+        Stack: Stack,
+        Row: Row,
+        Separator: Separator,
+        ScrollArea: ScrollArea,
+        Button: Button,
+        Input: Input,
+        Textarea: Textarea,
+        Select: Select,
+        Badge: Badge,
+        StatCard: StatCard,
+        ProgressBar: ProgressBar,
+        Breadcrumbs: Breadcrumbs,
+        TreeList: TreeList,
+        DropZone: DropZone,
+        TransferRow: TransferRow,
+        DataList: DataList,
+        Table: DataList,
+        Tabs: Tabs,
+        CodeViewer: CodeViewer,
+        MediaGrid: MediaGrid,
+        MediaCard: MediaCard,
+        DetailBar: DetailBar,
+        JsonInspector: JsonInspector,
+        StatusBanner: StatusBanner,
+        EmptyState: EmptyState,
+        Modal: Modal,
+        CodeBlock: CodeBlock,
+    }
+}

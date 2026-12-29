@@ -1,4 +1,4 @@
-/// One WASM instance shared by state, CSS, and ordered-stream framing.
+/// One WASM instance shared by Effector signals, Zuno UnoCSS, and NRPC framing.
 const encoder = new TextEncoder()
 const decoder = new TextDecoder("utf-8", { fatal: true })
 var core: any = undefined
@@ -6,6 +6,10 @@ var initializing: any = undefined
 const callbacks = new Map()
 var callbackError: any = undefined
 var writes = 0
+
+pub fn isCoreReady() bool {
+    return Boolean(core)
+}
 
 pub async fn initCore(source: any = undefined) {
     if (core) {
@@ -81,6 +85,14 @@ fn encodeJson(value: any) any {
     return encoder.encode(text)
 }
 
+fn flushCallbackError() {
+    if (writes == 0 and callbackError != undefined) {
+        const err = callbackError
+        callbackError = undefined
+        throw err
+    }
+}
+
 pub fn assertSerializable(value: any) {
     encodeJson(value)
 }
@@ -115,6 +127,26 @@ pub fn linkNodes(source: u32, target: u32) {
     }
 }
 
+pub fn unlinkNodes(source: u32, target: u32) {
+    getExports().node_unlink(source, target)
+}
+
+pub fn batchBegin() u32 {
+    return getExports().batch_begin()
+}
+
+pub fn batchEnd() u32 {
+    writes += 1
+    var depth: u32 = 0
+    try {
+        depth = getExports().batch_end()
+    } finally {
+        writes -= 1
+    }
+    flushCallbackError()
+    return depth
+}
+
 pub fn writeNode(id: u32, value: any) {
     writes += 1
     try {
@@ -126,11 +158,37 @@ pub fn writeNode(id: u32, value: any) {
     } finally {
         writes -= 1
     }
-    if (writes == 0 and callbackError != undefined) {
-        const err = callbackError
-        callbackError = undefined
-        throw err
+    flushCallbackError()
+}
+
+pub fn signalSubscribe(topic: string, nodeId: u32) {
+    withBytes(encoder.encode(topic), fn(p, n) {
+        if (not getExports().signal_subscribe(p, n, nodeId)) {
+            throw new Error(`Cannot subscribe node to signal topic: ${topic}`)
+        }
+    })
+}
+
+pub fn signalUnsubscribe(topic: string, nodeId: u32) {
+    withBytes(encoder.encode(topic), fn(p, n) {
+        getExports().signal_unsubscribe(p, n, nodeId)
+    })
+}
+
+pub fn signalEmit(topic: string, value: any) u32 {
+    writes += 1
+    var delivered: u32 = 0
+    try {
+        const res = withBytes(encoder.encode(topic), fn(tp, tn) => withBytes(encodeJson(value), fn(pp, pn) => getExports().signal_emit(tp, tn, pp, pn)))
+        if (not res) {
+            throw new Error(`Signal emit failed on topic: ${topic}`)
+        }
+        delivered = res - 1
+    } finally {
+        writes -= 1
     }
+    flushCallbackError()
+    return delivered
 }
 
 pub fn generateCSS(classes: string) string {
@@ -141,6 +199,24 @@ pub fn generateCSS(classes: string) string {
         }
         return decoder.decode(new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len()))
     })
+}
+
+pub fn registerCSS(classes: string) string {
+    return withBytes(encoder.encode(classes), fn(p, n) {
+        const c = getExports()
+        if (not c.css_register(p, n)) {
+            throw new Error("Invalid Converged CSS class or variant")
+        }
+        return decoder.decode(new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len()))
+    })
+}
+
+pub fn resetCSS() {
+    getExports().css_reset()
+}
+
+pub fn registeredCSSCount() u32 {
+    return getExports().css_registered_count()
 }
 
 pub fn encodeFrame(envelope: any, payload: any) any {

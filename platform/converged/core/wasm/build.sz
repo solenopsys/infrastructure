@@ -33,4 +33,23 @@ pub fn build(b) {
     })
     const wasm = b.wasm("converged-core", { root_module: core })
     b.step("install", "Build Converged Core WASM module").dependOn(wasm)
+
+    // Export shared Zuno module for native Converged renderer (zero code duplication)
+    const host_target = b.target()
+    const host_opt = b.optimize()
+    const zuno_pub = b.module("zuno", {
+        root: "src/zuno/root.nz",
+        target: host_target,
+        optimize: host_opt,
+    })
+
+    // Host unit tests for Zuno CSS generator (parser, class_registry, variant_registry, utils)
+    const zuno_test_mod = b.createModule({
+        name: "zuno-tests",
+        root: "src/zuno/tests.nz",
+        target: host_target,
+        optimize: host_opt,
+    })
+    const zuno_tests = b.test("zuno-tests", { root_module: zuno_test_mod })
+    b.step("test", "Run Zuno UnoCSS engine native unit tests").dependOn(zuno_tests)
 }

@@ -1,42 +1,119 @@
-import { createStore, createEvent } from "./state"
-import { createInfinity, visibleRows } from "./infinity"
-import { defineSurface, createRegistry } from "./surface"
 import {
-    initCore,
-    assertSerializable,
-    createNode,
-    deleteNode,
-    readNode,
-    linkNodes,
-    writeNode,
-    generateCSS,
-    encodeFrame,
-    frameSize,
-    encodeEnvelope,
-    decodeEnvelope,
-} from "./wasm"
-import { createMessageDecoder } from "./messages"
-import { connectWebTransport } from "./webtransport"
+    batch as _batch,
+    combine as _combine,
+    createEffect as _createEffect,
+    createEvent as _createEvent,
+    createSignalChannel as _createSignalChannel,
+    createStore as _createStore,
+    merge as _merge,
+    sample as _sample,
+} from "./state.sz"
+import { createInfinity as _createInfinity, visibleRows as _visibleRows } from "./infinity.sz"
+import { createInfinityView as _createInfinityView, createUseUnit as _createUseUnit } from "./react.sz"
+import { defineSurface as _defineSurface, createRegistry as _createRegistry } from "./surface.sz"
+import {
+    initCore as _initCore,
+    isCoreReady as _isCoreReady,
+    assertSerializable as _assertSerializable,
+    createNode as _createNode,
+    deleteNode as _deleteNode,
+    readNode as _readNode,
+    linkNodes as _linkNodes,
+    unlinkNodes as _unlinkNodes,
+    batchBegin as _batchBegin,
+    batchEnd as _batchEnd,
+    writeNode as _writeNode,
+    signalSubscribe as _signalSubscribe,
+    signalUnsubscribe as _signalUnsubscribe,
+    signalEmit as _signalEmit,
+    generateCSS as _generateCSS,
+    registerCSS as _registerCSS,
+    resetCSS as _resetCSS,
+    registeredCSSCount as _registeredCSSCount,
+    encodeFrame as _encodeFrame,
+    frameSize as _frameSize,
+    encodeEnvelope as _encodeEnvelope,
+    decodeEnvelope as _decodeEnvelope,
+} from "./wasm.sz"
+import { createMessageDecoder as _createMessageDecoder } from "./messages.sz"
+import { connectWebTransport as _connectWebTransport } from "./webtransport.sz"
+
+pub const batch = _batch
+pub const combine = _combine
+pub const createEffect = _createEffect
+pub const createEvent = _createEvent
+pub const createSignalChannel = _createSignalChannel
+pub const createStore = _createStore
+pub const merge = _merge
+pub const sample = _sample
+pub const createInfinity = _createInfinity
+pub const visibleRows = _visibleRows
+pub const createInfinityView = _createInfinityView
+pub const createUseUnit = _createUseUnit
+pub const defineSurface = _defineSurface
+pub const createRegistry = _createRegistry
+pub const initCore = _initCore
+pub const isCoreReady = _isCoreReady
+pub const assertSerializable = _assertSerializable
+pub const createNode = _createNode
+pub const deleteNode = _deleteNode
+pub const readNode = _readNode
+pub const linkNodes = _linkNodes
+pub const unlinkNodes = _unlinkNodes
+pub const batchBegin = _batchBegin
+pub const batchEnd = _batchEnd
+pub const writeNode = _writeNode
+pub const signalSubscribe = _signalSubscribe
+pub const signalUnsubscribe = _signalUnsubscribe
+pub const signalEmit = _signalEmit
+pub const generateCSS = _generateCSS
+pub const registerCSS = _registerCSS
+pub const resetCSS = _resetCSS
+pub const registeredCSSCount = _registeredCSSCount
+pub const encodeFrame = _encodeFrame
+pub const frameSize = _frameSize
+pub const encodeEnvelope = _encodeEnvelope
+pub const decodeEnvelope = _decodeEnvelope
+pub const createMessageDecoder = _createMessageDecoder
+pub const connectWebTransport = _connectWebTransport
 
 pub const core = {
-    createStore: createStore,
-    createEvent: createEvent,
-    createInfinity: createInfinity,
-    visibleRows: visibleRows,
-    defineSurface: defineSurface,
-    createRegistry: createRegistry,
-    initCore: initCore,
-    assertSerializable: assertSerializable,
-    createNode: createNode,
-    deleteNode: deleteNode,
-    readNode: readNode,
-    linkNodes: linkNodes,
-    writeNode: writeNode,
-    generateCSS: generateCSS,
-    encodeFrame: encodeFrame,
-    frameSize: frameSize,
-    encodeEnvelope: encodeEnvelope,
-    decodeEnvelope: decodeEnvelope,
-    createMessageDecoder: createMessageDecoder,
-    connectWebTransport: connectWebTransport,
+    batch: _batch,
+    combine: _combine,
+    createEffect: _createEffect,
+    createEvent: _createEvent,
+    createSignalChannel: _createSignalChannel,
+    createStore: _createStore,
+    merge: _merge,
+    sample: _sample,
+    createInfinity: _createInfinity,
+    visibleRows: _visibleRows,
+    createInfinityView: _createInfinityView,
+    createUseUnit: _createUseUnit,
+    defineSurface: _defineSurface,
+    createRegistry: _createRegistry,
+    initCore: _initCore,
+    isCoreReady: _isCoreReady,
+    assertSerializable: _assertSerializable,
+    createNode: _createNode,
+    deleteNode: _deleteNode,
+    readNode: _readNode,
+    linkNodes: _linkNodes,
+    unlinkNodes: _unlinkNodes,
+    batchBegin: _batchBegin,
+    batchEnd: _batchEnd,
+    writeNode: _writeNode,
+    signalSubscribe: _signalSubscribe,
+    signalUnsubscribe: _signalUnsubscribe,
+    signalEmit: _signalEmit,
+    generateCSS: _generateCSS,
+    registerCSS: _registerCSS,
+    resetCSS: _resetCSS,
+    registeredCSSCount: _registeredCSSCount,
+    encodeFrame: _encodeFrame,
+    frameSize: _frameSize,
+    encodeEnvelope: _encodeEnvelope,
+    decodeEnvelope: _decodeEnvelope,
+    createMessageDecoder: _createMessageDecoder,
+    connectWebTransport: _connectWebTransport,
 }

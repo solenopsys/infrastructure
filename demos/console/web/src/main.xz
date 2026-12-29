@@ -1,0 +1,186 @@
+import React from "react";
+import { useMemo } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  createEffect,
+  createEvent,
+  createStore,
+  createUI,
+  initCore,
+  injectTheme,
+  sample,
+} from "../../../../platform/converged/ui/src/index.sz";
+
+const {
+  AppShell,
+  TopBar,
+  Panel,
+  Row,
+  Button,
+  Input,
+  Badge,
+  JsonInspector,
+  useUnit,
+} = createUI(React);
+
+fn createConsoleModel() any {
+  const tokenChanged = createEvent();
+  const hashChanged = createEvent();
+  const verifyClicked = createEvent();
+  const refreshClicked = createEvent();
+  const inspectClicked = createEvent();
+
+  const tokenStore = createStore("").on(tokenChanged, fn(_, v) => v);
+  const hashStore = createStore("").on(hashChanged, fn(_, v) => v);
+  const authStateStore = createStore({ authorized: false, label: "Locked", output: "Not verified" });
+  const clusterOutStore = createStore("Click Refresh");
+  const blockOutStore = createStore("Enter a block hash");
+
+  const verifyFx = createEffect(async fn(token: string) {
+    const trimmed = token.trim();
+    const res = await fetch(`api/ping?token=${encodeURIComponent(trimmed)}`);
+    const data = await res.json();
+    return { token: trimmed, data: data };
+  });
+
+  const refreshClusterFx = createEffect(async fn(activeToken: string) {
+    const res = await fetch("api/cluster");
+    const data = await res.json();
+    return { token_active: Boolean(activeToken), cluster: data };
+  });
+
+  const inspectBlockFx = createEffect(async fn(rawHash: string) {
+    const hash = rawHash.trim().toLowerCase();
+    const hexRe = new RegExp("^[0-9a-f]{64}$");
+    if (not hexRe.test(hash)) {
+      return "Invalid 64-hex SHA-256 hash";
+    }
+    const res = await fetch(`/blocks/${hash}`);
+    if (not res.ok) {
+      return `Block fetch failed: HTTP ${res.status}`;
+    }
+    const buf = await res.arrayBuffer();
+    const digestBuf = await crypto.subtle.digest("SHA-256", buf);
+    const actual = Array.from(new Uint8Array(digestBuf))
+      .map(fn(b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const preview = new TextDecoder().decode(new Uint8Array(buf).slice(0, 512)).replace(new RegExp("\\0+$", "g"), "");
+    return {
+      requested: hash,
+      verified_sha256: actual == hash,
+      bytes: buf.byteLength,
+      cache: res.headers.get("X-Gate-Cache"),
+      source_cluster: res.headers.get("X-Source-Cluster"),
+      preview: preview,
+    };
+  });
+
+  authStateStore.on(verifyFx.doneData, fn(_, res) {
+    const ok = Boolean(res.data and res.data.ok and res.data.authorized);
+    return {
+      authorized: ok,
+      token: if (ok) res.token else "",
+      label: if (ok) "Authorized" else "Denied",
+      output: res.data,
+    };
+  });
+  clusterOutStore.on(refreshClusterFx.doneData, fn(_, data) => data);
+  blockOutStore.on(inspectBlockFx.doneData, fn(_, data) => data);
+
+  sample({ clock: verifyClicked, source: tokenStore, target: verifyFx });
+  sample({ clock: refreshClicked, source: authStateStore, fn: fn(a) => a.token or "", target: refreshClusterFx });
+  sample({ clock: inspectClicked, source: hashStore, target: inspectBlockFx });
+
+  return {
+    tokenStore,
+    hashStore,
+    authStateStore,
+    clusterOutStore,
+    blockOutStore,
+    tokenChanged,
+    hashChanged,
+    verifyClicked,
+    refreshClicked,
+    inspectClicked,
+    verifyFx,
+    refreshClusterFx,
+    inspectBlockFx,
+  };
+}
+
+fn App() {
+  const model = useMemo(fn() => createConsoleModel(), []);
+  const token = useUnit(model.tokenStore);
+  const hash = useUnit(model.hashStore);
+  const auth = useUnit(model.authStateStore);
+  const clusterOut = useUnit(model.clusterOutStore);
+  const blockOut = useUnit(model.blockOutStore);
+  const verifying = useUnit(model.verifyFx.pending);
+  const refreshing = useUnit(model.refreshClusterFx.pending);
+  const inspecting = useUnit(model.inspectBlockFx.pending);
+
+  return (
+    <AppShell maxWidth="max-w-[960px]">
+      <TopBar
+        eyebrow="CONVERGED / CONSOLE"
+        title="Solenopsys Converged Console"
+        subtitle="Cluster access, node state & BuddyBlocks SHA-256 inspector"
+        actions={<Badge id="auth-badge" tone={if (auth.authorized) "ok" else "warn"} dot={true}>{auth.label}</Badge>}
+      />
+
+      <Panel title="Cluster Access Token" subtitle="Token-gated health & auth">
+        <Row>
+          <Input
+            id="token-input"
+            type="password"
+            className="flex-1"
+            value={token}
+            onChange={fn(e) => model.tokenChanged.emit(e.target.value)}
+            placeholder="Enter cluster token (min 8 chars)"
+          />
+          <Button id="auth-btn" variant="primary" loading={verifying} onClick={fn() => model.verifyClicked.emit(null)}>
+            Verify Token
+          </Button>
+        </Row>
+        <JsonInspector data={auth.output} />
+      </Panel>
+
+      <Panel
+        title="Cluster & Node State"
+        actions={
+          <Button id="refresh-btn" size="sm" loading={refreshing} onClick={fn() => model.refreshClicked.emit(null)}>
+            Refresh Cluster State
+          </Button>
+        }
+      >
+        <JsonInspector data={clusterOut} />
+      </Panel>
+
+      <Panel title="BuddyBlocks SHA-256 Inspector" subtitle="Client-side SHA-256 verification">
+        <Row>
+          <Input
+            id="hash-input"
+            className="flex-1 font-mono"
+            value={hash}
+            onChange={fn(e) => model.hashChanged.emit(e.target.value)}
+            placeholder="64-hex SHA-256 block hash"
+          />
+          <Button id="block-btn" variant="primary" loading={inspecting} onClick={fn() => model.inspectClicked.emit(null)}>
+            Inspect Block
+          </Button>
+        </Row>
+        <JsonInspector data={blockOut} />
+      </Panel>
+    </AppShell>
+  );
+}
+
+async fn start() {
+  await initCore();
+  injectTheme();
+  createRoot(document.getElementById("root")).render(<App />);
+}
+
+start().catch(fn(err) {
+  document.getElementById("root").textContent = `Cannot start Converged: ${err.message}`;
+});

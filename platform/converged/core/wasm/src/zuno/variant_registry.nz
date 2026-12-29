@@ -17,21 +17,27 @@ pub fn lookup(name: []const u8) ?VariantDef {
     if (std.mem.eql(u8, name, "focus")) return .{ .type = .pseudo, .value = ":focus" };
     if (std.mem.eql(u8, name, "focus-visible")) return .{ .type = .pseudo, .value = ":focus-visible" };
     if (std.mem.eql(u8, name, "disabled")) return .{ .type = .pseudo, .value = ":disabled" };
+    if (std.mem.eql(u8, name, "first")) return .{ .type = .pseudo, .value = ":first-child" };
+    if (std.mem.eql(u8, name, "last")) return .{ .type = .pseudo, .value = ":last-child" };
     if (std.mem.eql(u8, name, "sm")) return .{ .type = .media, .value = "(min-width: 640px)" };
     if (std.mem.eql(u8, name, "md")) return .{ .type = .media, .value = "(min-width: 768px)" };
     if (std.mem.eql(u8, name, "lg")) return .{ .type = .media, .value = "(min-width: 1024px)" };
     if (std.mem.eql(u8, name, "xl")) return .{ .type = .media, .value = "(min-width: 1280px)" };
     if (std.mem.eql(u8, name, "2xl")) return .{ .type = .media, .value = "(min-width: 1536px)" };
     if (std.mem.eql(u8, name, "print")) return .{ .type = .media, .value = "print" };
+    if (std.mem.eql(u8, name, "dark")) return .{ .type = .data, .value = ".dark" };
     if (std.mem.eql(u8, name, "actor-open")) return .{ .type = .data, .value = "[data-actor-open=\"true\"]" };
     if (std.mem.eql(u8, name, "actor-disabled")) return .{ .type = .data, .value = "[data-actor-disabled=\"true\"]" };
+    if (std.mem.eql(u8, name, "selected")) return .{ .type = .pseudo, .value = "[data-selected=\"true\"]" };
+    if (std.mem.eql(u8, name, "open")) return .{ .type = .pseudo, .value = "[data-open=\"true\"]" };
     return null;
 }
 
 const testing = std.testing;
 
-test "lookup returns pseudo" {
-    const def = lookup("hover").?;
-    try testing.expectEqual(VariantType.pseudo, def.type);
-    try testing.expectEqualStrings(":hover", def.value);
+test "lookup returns pseudo, media, and data variants" {
+    try testing.expectEqual(VariantType.pseudo, lookup("hover").?.type);
+    try testing.expectEqual(VariantType.media, lookup("md").?.type);
+    try testing.expectEqual(VariantType.data, lookup("dark").?.type);
+    try testing.expectEqual(VariantType.pseudo, lookup("selected").?.type);
 }

@@ -1,14 +1,33 @@
 import React from "react";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { createInfinity } from "../../../../platform/converged/core/src/infinity";
-import { createInfinityView } from "../../../../platform/converged/core/src/react";
-import { createRegistry, defineSurface } from "../../../../platform/converged/core/src/surface";
-import { initCore, generateCSS } from "../../../../platform/converged/core/src/wasm";
+import {
+  createInfinity,
+  createRegistry,
+  createUI,
+  defineSurface,
+  initCore,
+  injectTheme,
+} from "../../../../platform/converged/ui/src/index.sz";
 import { putObject } from "./transfer.sz";
 import { downloadFile } from "./download.sz";
 
-const InfinityView = createInfinityView(React);
+const {
+  AppShell,
+  TopBar,
+  Panel,
+  Breadcrumbs,
+  DropZone,
+  DetailBar,
+  TransferRow,
+  Row,
+  Stack,
+  Button,
+  Badge,
+  StatusBanner,
+  InfinityView,
+  useUnit,
+} = createUI(React);
 
 type Entry {
   id: string
@@ -134,7 +153,7 @@ fn App() {
     r.register(s);
     return r.get(s.id);
   }, [table]);
-  const listing = useSyncExternalStore(table.state.subscribe, table.state.get, table.state.get);
+  const listing = useUnit(table.state);
   useEffect(fn() {
     table.setFilters({ parent });
     setSelected(null);
@@ -332,24 +351,22 @@ fn App() {
     update(t.id, { status: "queued", read: 0, error: undefined });
     pump();
   };
+
   return (
-    <main
-      onDragOver={fn(e) { e.preventDefault(); setDrag(true); }}
-      onDragLeave={fn(e) { if (not e.currentTarget.contains(e.relatedTarget)) { setDrag(false); } }}
-      onDrop={fn(e) { e.preventDefault(); setDrag(false); enqueue(Array.from(e.dataTransfer.files)); }}
-    >
-      <header>
-        <div>
-          <small>CONVERGED</small>
-          <h1>Files</h1>
-          <p>Your files, in one place.</p>
-        </div>
-        <div className="header-actions">
-          <button onClick={fn() { makeFolder(); }} disabled={busy}>New folder</button>
-          <button onClick={fn() { if (folderPicker.current) { folderPicker.current.click(); } }} disabled={busy}>Upload folder</button>
-          <button className="primary" onClick={fn() { if (picker.current) { picker.current.click(); } }} disabled={busy}>Upload files</button>
-        </div>
-      </header>
+    <AppShell>
+      <TopBar
+        eyebrow="CONVERGED / FILES"
+        title="Files"
+        subtitle="Content-addressed distributed storage · BuddyBlocks + WASM Zuno"
+        actions={
+          <Row>
+            <Button size="sm" onClick={fn() { makeFolder(); }} disabled={busy}>New folder</Button>
+            <Button size="sm" onClick={fn() { if (folderPicker.current) { folderPicker.current.click(); } }} disabled={busy}>Upload folder</Button>
+            <Button variant="primary" size="sm" onClick={fn() { if (picker.current) { picker.current.click(); } }} disabled={busy}>Upload files</Button>
+          </Row>
+        }
+      />
+
       <input
         ref={picker}
         hidden
@@ -365,110 +382,113 @@ fn App() {
         {...({ webkitdirectory: "" })}
         onChange={fn(e) { enqueue(Array.from(e.target.files or [])); e.target.value = ""; }}
       />
-      <nav className="breadcrumbs">
-        {path.map(fn(part, i) => (
-          <React.Fragment key={part.id}>
-            {i > 0 and <span>/</span>}
-            <button onClick={fn() => setPath(path.slice(0, i + 1))}>{part.name}</button>
-          </React.Fragment>
-        ))}
-      </nav>
-      {err and <p className="error" role="alert">{err}</p>}
-      <section className={`workspace ${if (drag) "dragging" else ""}`}>
-        {drag and <div className="drop-hint">Drop files to upload</div>}
-        <div className="section-head">
-          <div>
-            <h2>{path[path.length - 1].name}</h2>
-            <p>{listing.total} items</p>
-          </div>
-          <div className="actions">
-            <button onClick={fn() { table.refresh(); }}>Refresh</button>
-            {selected and selected.kind == "file" and <button onClick={fn() { saveSelected(); }}>Download</button>}
-            {selected and <button onClick={fn() { deleteSelected(); }}>Delete</button>}
-          </div>
-        </div>
-        <surface.components.InfinityView controller={surface.projections.entries} selectedKey={selected?.id} onSelect={select} />
-        {selected and selected.kind == "file" and (
-          <div className="details">
-            <strong>{selected.name}</strong>
-            <span>{selected.mime} · {formatSize(Number(selected.size))}</span>
-            <code>{selected.meta}</code>
-          </div>
-        )}
-      </section>
+
+      <Breadcrumbs
+        items={path.map(fn(part) => ({ id: part.id, label: part.name }))}
+        onNavigate={fn(_, i) => setPath(path.slice(0, i + 1))}
+      />
+
+      {err and <StatusBanner tone="danger" message={err} />}
+
+      <DropZone
+        active={drag}
+        hint="Drop files to upload"
+        onDragOver={fn(e) { e.preventDefault(); setDrag(true); }}
+        onDragLeave={fn(e) { if (not e.currentTarget.contains(e.relatedTarget)) { setDrag(false); } }}
+        onDrop={fn(e) { e.preventDefault(); setDrag(false); enqueue(Array.from(e.dataTransfer.files)); }}
+      >
+        <Panel
+          title={path[path.length - 1].name}
+          subtitle={`${listing.total} items`}
+          actions={
+            <Row gap="gap-1.5">
+              <Button size="sm" onClick={fn() { table.refresh(); }}>Refresh</Button>
+              {selected and selected.kind == "file" and <Button size="sm" variant="primary" onClick={fn() { saveSelected(); }}>Download</Button>}
+              {selected and <Button size="sm" variant="danger" onClick={fn() { deleteSelected(); }}>Delete</Button>}
+            </Row>
+          }
+        >
+          <surface.components.InfinityView controller={surface.projections.entries} selectedKey={selected?.id} onSelect={select} />
+          {selected and selected.kind == "file" and (
+            <DetailBar
+              title={selected.name}
+              subtitle={`${selected.mime or "application/octet-stream"} · ${formatSize(Number(selected.size))}`}
+              hash={selected.meta}
+            />
+          )}
+        </Panel>
+      </DropZone>
+
       {(transfers.length > 0 or downloads.length > 0) and (
-        <aside aria-label="Transfers">
-          <div className="section-head">
-            <div>
-              <h2>Transfers</h2>
-              {transfers.length > 0 and (
-                <p>{transfers.filter(fn(t) => t.status == "done").length} of {transfers.length} uploads complete</p>
-              )}
-            </div>
-          </div>
-          {transfers.map(fn(t) => (
-            <div className="transfer" key={t.id}>
-              <div>
-                <strong>{t.name}</strong>
-                <span>
-                  {if (t.status == "uploading") `${formatSize(t.read)} / ${formatSize(t.total)} read` else t.status}
-                  {t.error and ` · ${t.error}`}
-                </span>
-              </div>
-              <div className="transfer-actions">
-                {["queued", "uploading"].includes(t.status) and <button onClick={fn() => cancel(t)}>Cancel</button>}
-                {["error", "cancelled"].includes(t.status) and <button onClick={fn() => retry(t)}>Retry</button>}
-              </div>
-              <progress max={Math.max(t.total, 1)} value={if (t.status == "done") Math.max(t.total, 1) else t.read} />
-            </div>
-          ))}
-          {downloads.map(fn(item) => (
-            <div className="transfer" key={item.id}>
-              <div>
-                <strong>Download · {item.name}</strong>
-                <span role={if (item.status == "error") "alert" else undefined}>
-                  {if (item.status == "choosing") "Choose where to save"
-                    else if (item.status == "metadata") "Reading file information"
-                    else if (item.status == "downloading" and item.progress) `Downloading ${formatSize(item.progress.bytes)} / ${formatSize(item.progress.totalBytes)} · ${item.progress.blocks} / ${item.progress.totalBlocks} blocks`
-                    else if (item.status == "saving") "Saving file…"
-                    else if (item.status == "saved") "Saved to the chosen location"
-                    else if (item.status == "started") "Download started · check your browser downloads"
-                    else if (item.status == "error") `Download failed · ${item.error}`
-                    else "Cancelled"}
-                </span>
-                {item.url and <a href={item.url} download={item.name}>Download again</a>}
-              </div>
-              <div className="transfer-actions">
-                {["metadata", "downloading"].includes(item.status) and (
-                  <button onClick={fn() {
-                    const ctrl = downloadControllers.current.get(item.id);
-                    if (ctrl) {
-                      ctrl.abort();
-                    }
-                  }}>Cancel</button>
-                )}
-                {["saved", "started", "error", "cancelled"].includes(item.status) and (
-                  <button onClick={fn() => dismissDownload(item)}>Dismiss</button>
-                )}
-              </div>
-              <progress
-                aria-label={`Download ${item.name}`}
-                max={Math.max(item.progress?.totalBytes or 0, 1)}
-                value={if (item.status == "saved" or item.status == "started") Math.max(item.progress?.totalBytes or 0, 1) else (item.progress?.bytes or 0)}
+        <Panel
+          title="Transfers"
+          actions={transfers.length > 0 and (
+            <Badge tone="accent">
+              {transfers.filter(fn(t) => t.status == "done").length} / {transfers.length} done
+            </Badge>
+          )}
+        >
+          <Stack gap="gap-2">
+            {transfers.map(fn(t) => (
+              <TransferRow
+                key={t.id}
+                title={t.name}
+                status={`${if (t.status == "uploading") `${formatSize(t.read)} / ${formatSize(t.total)} read` else t.status}${if (t.error) ` · ${t.error}` else ""}`}
+                value={if (t.status == "done") Math.max(t.total, 1) else t.read}
+                max={Math.max(t.total, 1)}
+                tone={if (t.status == "done") "ok" else if (t.status == "error") "danger" else "accent"}
+                actions={
+                  <Row gap="gap-1">
+                    {["queued", "uploading"].includes(t.status) and <Button size="sm" variant="ghost" onClick={fn() => cancel(t)}>Cancel</Button>}
+                    {["error", "cancelled"].includes(t.status) and <Button size="sm" onClick={fn() => retry(t)}>Retry</Button>}
+                  </Row>
+                }
               />
-            </div>
-          ))}
-        </aside>
+            ))}
+            {downloads.map(fn(item) => (
+              <TransferRow
+                key={item.id}
+                title={`Download · ${item.name}`}
+                status={
+                  if (item.status == "choosing") "Choose where to save"
+                  else if (item.status == "metadata") "Reading file information"
+                  else if (item.status == "downloading" and item.progress) `Downloading ${formatSize(item.progress.bytes)} / ${formatSize(item.progress.totalBytes)} · ${item.progress.blocks} / ${item.progress.totalBlocks} blocks`
+                  else if (item.status == "saving") "Saving file…"
+                  else if (item.status == "saved") "Saved to the chosen location"
+                  else if (item.status == "started") "Download started"
+                  else if (item.status == "error") `Download failed · ${item.error}`
+                  else "Cancelled"
+                }
+                value={if (item.status == "saved" or item.status == "started") Math.max(item.progress?.totalBytes or 0, 1) else (item.progress?.bytes or 0)}
+                max={Math.max(item.progress?.totalBytes or 0, 1)}
+                tone={if (item.status == "saved" or item.status == "started") "ok" else if (item.status == "error") "danger" else "accent"}
+                actions={
+                  <Row gap="gap-1">
+                    {["metadata", "downloading"].includes(item.status) and (
+                      <Button size="sm" variant="ghost" onClick={fn() {
+                        const ctrl = downloadControllers.current.get(item.id);
+                        if (ctrl) {
+                          ctrl.abort();
+                        }
+                      }}>Cancel</Button>
+                    )}
+                    {["saved", "started", "error", "cancelled"].includes(item.status) and (
+                      <Button size="sm" variant="ghost" onClick={fn() => dismissDownload(item)}>Dismiss</Button>
+                    )}
+                  </Row>
+                }
+              />
+            ))}
+          </Stack>
+        </Panel>
       )}
-    </main>
+    </AppShell>
   );
 }
 
 async fn start() {
   await initCore();
-  const style = document.createElement("style");
-  style.textContent = generateCSS("rounded");
-  document.head.append(style);
+  injectTheme();
   createRoot(document.getElementById("root")).render(<App />);
 }
 

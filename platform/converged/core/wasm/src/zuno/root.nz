@@ -1,0 +1,64 @@
+//! Shared Zuno UnoCSS engine used by both `converged-core.wasm` (Web) and `platform/converged/native` (Native UI).
+const std = @import("std");
+pub const parser = @import("parser.nz");
+pub const classes = @import("class_registry.nz");
+pub const variants = @import("variant_registry.nz");
+pub const utils = @import("utils.nz");
+
+/// Emit CSS for a single utility token (including variants) into `out`.
+/// Returns `false` only on malformed syntax or unknown variant; unknown base classes are skipped cleanly.
+pub fn emitClassCss(allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) !bool {
+    if (raw.len == 0 or raw.len > 128) return false;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const g = arena.allocator();
+
+    const parsed = parser.parse(g, raw) catch return false;
+    const rule = classes.generate(g, parsed.base_class) catch return false;
+    if (rule == null) return true;
+    const brace = std.mem.indexOfScalar(u8, rule.?, '{') orelse return false;
+    const escaped = utils.escapeClass(g, raw) catch return false;
+
+    var pre: std.ArrayList(u8) = .empty;
+    var pseudo: std.ArrayList(u8) = .empty;
+    var media: std.ArrayList([]const u8) = .empty;
+    for (parsed.variants) |v| {
+        const def = variants.lookup(v) orelse return false;
+        switch (def.type) {
+            .pseudo => try pseudo.appendSlice(g, def.value),
+            .data => {
+                try pre.appendSlice(g, def.value);
+                try pre.append(g, ' ');
+            },
+            .media => try media.append(g, def.value),
+        }
+    }
+    for (media.items) |m| {
+        const t = try std.fmt.allocPrint(g, "@media {s} {{", .{m});
+        try out.appendSlice(allocator, t);
+    }
+    const text = try std.fmt.allocPrint(g, "{s}.{s}{s} {s}", .{ pre.items, escaped, pseudo.items, rule.?[brace..] });
+    try out.appendSlice(allocator, text);
+    for (media.items) |_| try out.append(allocator, '}');
+    try out.append(allocator, '\n');
+    return true;
+}
+
+/// Generate deduplicated CSS rules for a whitespace-separated list of utility classes.
+/// Skips unknown classes gracefully (safe for semantic/custom class names alongside Zuno utilities).
+pub fn generateCssDedup(allocator: std.mem.Allocator, class_list: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+
+    var it = std.mem.tokenizeAny(u8, class_list, " \n\r\t");
+    while (it.next()) |raw| {
+        if (seen.contains(raw)) continue;
+        const ok = try emitClassCss(allocator, &out, raw);
+        if (ok) {
+            try seen.put(allocator, raw, {});
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}

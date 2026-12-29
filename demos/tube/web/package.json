@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "../../../lang/Z/z build ../../../platform/converged/core/wasm && bun ../../../lang/transplit/bun-z-build.mjs ./src/main.xz ./src/transfer.worker.sz --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ./src/styles.css ./dist/styles.css && cp ../../../platform/converged/core/wasm/zig-out/z/converged-core.wasm ./dist/converged-core.wasm"
+    "build": "../../../lang/Z/z build ../../../platform/converged/core/wasm && bun ../../../lang/transplit/bun-z-build.mjs ./src/main.xz ./src/transfer.worker.sz --outdir ./dist --target browser --minify && cp ./index.html ./dist/index.html && cp ../../../platform/converged/core/wasm/zig-out/z/converged-core.wasm ./dist/converged-core.wasm"
   },
   "dependencies": {
     "react": "^19.0.0",

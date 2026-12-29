@@ -16,6 +16,7 @@ pub const js_prelude =
     \\    id: id,
     \\    appendChild: function(child) { __ui({ m: "append", p: id, c: child.id }); return child; },
     \\    removeChild: function(child) { __ui({ m: "remove", p: id, c: child.id }); return child; },
+    \\    clearChildren: function() { __ui({ m: "clear", p: id }); },
     \\    setAttribute: function(k, v) { __ui({ m: "attr", n: id, k: k, v: v }); },
     \\    setText: function(t) { __ui({ m: "text", n: id, v: t }); },
     \\    setStyle: function(s) { __ui({ m: "style", n: id, v: s }); },
@@ -75,7 +76,14 @@ pub const js_prelude =
     \\      var val = props[name];
     \\      if (val === null || val === undefined || val === false || name === "key") continue;
     \\      if (name === "class" || name === "className") el.setClass(String(val));
-    \\      else if (name === "style") el.setStyle(String(val));
+    \\      else if (name === "style") {
+    \\        if (typeof val === "object") {
+    \\          var s = "";
+    \\          var sk = Object.keys(val);
+    \\          for (var si = 0; si < sk.length; si = si + 1) s = s + sk[si] + ":" + val[sk[si]] + ";";
+    \\          el.setStyle(s);
+    \\        } else el.setStyle(String(val));
+    \\      }
     \\      else if (name === "onClick") el.onClick(typeof val === "function" ? __registerHandler(val) : val);
     \\      else el.setAttribute(name, val === true ? "true" : String(val));
     \\    }
@@ -148,6 +156,10 @@ pub const ScriptHost = struct {
             const p: dom.NodeId = @enumFromInt(@as(u32, @intCast(obj.get("p").?.integer)));
             const c: dom.NodeId = @enumFromInt(@as(u32, @intCast(obj.get("c").?.integer)));
             self.tree.removeChild(p, c);
+            return try allocator.dupe(u8, "{\"ok\":true}");
+        } else if (std.mem.eql(u8, m, "clear")) {
+            const p: dom.NodeId = @enumFromInt(@as(u32, @intCast(obj.get("p").?.integer)));
+            self.tree.clearChildren(p);
             return try allocator.dupe(u8, "{\"ok\":true}");
         } else if (std.mem.eql(u8, m, "attr")) {
             const n: dom.NodeId = @enumFromInt(@as(u32, @intCast(obj.get("n").?.integer)));

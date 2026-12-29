@@ -15,7 +15,7 @@ pub const LayoutBox = struct {
     }
 };
 
-/// Compute flat `[]LayoutBox` for the entire DOM tree (Flex Row, Flex Column, Absolute, Inline Text).
+/// Compute flat `[]LayoutBox` for the entire DOM tree (Flex Row/Wrap, Flex Column, Auto-Height, Absolute, Inline Text).
 pub fn computeLayout(
     allocator: std.mem.Allocator,
     tree: *const dom.DomTree,
@@ -27,7 +27,7 @@ pub fn computeLayout(
     @memset(boxes, .{});
 
     if (!tree.body_id.isNone()) {
-        layoutNode(tree, styles, boxes, tree.body_id, 0, 0, viewport_w, viewport_h);
+        layoutNode(tree, styles, boxes, tree.body_id, 0, 0, viewport_w, viewport_h, true);
     }
     return boxes;
 }
@@ -40,12 +40,131 @@ fn resolveLen(len: css.Length, avail: i32, fallback: i32) i32 {
     };
 }
 
+fn clampDim(val: i32, min_l: css.Length, max_l: css.Length, avail: i32) i32 {
+    var out = val;
+    if (min_l != .auto) out = @max(out, resolveLen(min_l, avail, 0));
+    if (max_l != .auto) out = @min(out, resolveLen(max_l, avail, out));
+    return @max(0, out);
+}
+
 fn intrinsicTextWidth(node: *const dom.DomNode, style: css.ComputedStyle) i32 {
-    return @as(i32, @intCast(node.text.len)) * font.glyph_width * @as(i32, style.font_scale);
+    // Count UTF-8 codepoints (approximated safely via byte scan of non-continuation bytes).
+    var chars: i32 = 0;
+    for (node.text) |b| {
+        if ((b & 0xC0) != 0x80) chars += 1;
+    }
+    return chars * font.glyph_width * @as(i32, style.font_scale);
 }
 
 fn intrinsicTextHeight(style: css.ComputedStyle) i32 {
     return font.glyph_height * @as(i32, style.font_scale);
+}
+
+/// Estimate natural intrinsic height of a node with `height: auto` so Flex Column containers
+/// wrap their children cleanly instead of collapsing to a fixed fallback.
+fn measureAutoHeight(tree: *const dom.DomTree, styles: []const css.ComputedStyle, id: dom.NodeId, avail_w: i32) i32 {
+    const node = tree.nodeConst(id);
+    const style = styles[id.idx()];
+    if (style.display == .none) return 0;
+
+    if (style.height != .auto) {
+        return clampDim(resolveLen(style.height, 600, 0), style.min_height, style.max_height, 600);
+    }
+
+    const pad_h = style.padding.left + style.padding.right;
+    const pad_v = style.padding.top + style.padding.bottom;
+    const own_w = clampDim(resolveLen(style.width, avail_w, avail_w), style.min_width, style.max_width, avail_w);
+    const inner_w = @max(0, own_w - pad_h);
+
+    if (node.children.items.len == 0) {
+        const text_h = if (node.text.len > 0) intrinsicTextHeight(style) else 0;
+        return clampDim(text_h + pad_v, style.min_height, style.max_height, 600);
+    }
+
+    const is_row = style.display == .flex and style.flex_direction == .row;
+    if (is_row) {
+        if (style.flex_wrap) {
+            var line_w: i32 = 0;
+            var line_h: i32 = 0;
+            var total_h: i32 = 0;
+            var line_items: usize = 0;
+            for (node.children.items) |cid| {
+                const cs = styles[cid.idx()];
+                if (cs.display == .none or cs.position == .absolute) continue;
+                const cn = tree.nodeConst(cid);
+                const cw = measureAutoWidth(tree, styles, cid, inner_w);
+                const ch = measureAutoHeight(tree, styles, cid, cw);
+                const need_w = cw + cs.margin.left + cs.margin.right + (if (line_items > 0) style.gap else 0);
+                if (line_items > 0 and line_w + need_w > inner_w) {
+                    total_h += line_h + style.gap;
+                    line_w = cw + cs.margin.left + cs.margin.right;
+                    line_h = ch + cs.margin.top + cs.margin.bottom;
+                    line_items = 1;
+                } else {
+                    line_w += need_w;
+                    line_h = @max(line_h, ch + cs.margin.top + cs.margin.bottom);
+                    line_items += 1;
+                }
+                _ = cn;
+            }
+            total_h += line_h;
+            return clampDim(total_h + pad_v, style.min_height, style.max_height, 600);
+        }
+        var max_h: i32 = 0;
+        for (node.children.items) |cid| {
+            const cs = styles[cid.idx()];
+            if (cs.display == .none or cs.position == .absolute) continue;
+            const ch = measureAutoHeight(tree, styles, cid, inner_w) + cs.margin.top + cs.margin.bottom;
+            max_h = @max(max_h, ch);
+        }
+        return clampDim(max_h + pad_v, style.min_height, style.max_height, 600);
+    } else {
+        var total_h: i32 = 0;
+        var flow_count: usize = 0;
+        for (node.children.items) |cid| {
+            const cs = styles[cid.idx()];
+            if (cs.display == .none or cs.position == .absolute) continue;
+            total_h += measureAutoHeight(tree, styles, cid, inner_w) + cs.margin.top + cs.margin.bottom;
+            flow_count += 1;
+        }
+        if (flow_count > 1) total_h += style.gap * @as(i32, @intCast(flow_count - 1));
+        if (node.text.len > 0) total_h += intrinsicTextHeight(style);
+        return clampDim(total_h + pad_v, style.min_height, style.max_height, 600);
+    }
+}
+
+fn measureAutoWidth(tree: *const dom.DomTree, styles: []const css.ComputedStyle, id: dom.NodeId, avail_w: i32) i32 {
+    const node = tree.nodeConst(id);
+    const style = styles[id.idx()];
+    if (style.width != .auto) {
+        return clampDim(resolveLen(style.width, avail_w, avail_w), style.min_width, style.max_width, avail_w);
+    }
+    const pad_h = style.padding.left + style.padding.right;
+    if (node.text.len > 0) {
+        return clampDim(intrinsicTextWidth(node, style) + pad_h, style.min_width, style.max_width, avail_w);
+    }
+    if (node.children.items.len > 0) {
+        if (style.display == .flex and style.flex_direction == .row) {
+            var sum: i32 = 0;
+            var count: usize = 0;
+            for (node.children.items) |cid| {
+                const cs = styles[cid.idx()];
+                if (cs.display == .none or cs.position == .absolute) continue;
+                sum += measureAutoWidth(tree, styles, cid, avail_w) + cs.margin.left + cs.margin.right;
+                count += 1;
+            }
+            if (count > 1) sum += style.gap * @as(i32, @intCast(count - 1));
+            return clampDim(@min(avail_w, sum + pad_h), style.min_width, style.max_width, avail_w);
+        }
+        var max_w: i32 = if (node.text.len > 0) intrinsicTextWidth(node, style) else 0;
+        for (node.children.items) |cid| {
+            const cs = styles[cid.idx()];
+            if (cs.display == .none or cs.position == .absolute) continue;
+            max_w = @max(max_w, measureAutoWidth(tree, styles, cid, avail_w) + cs.margin.left + cs.margin.right);
+        }
+        return clampDim(@min(avail_w, max_w + pad_h), style.min_width, style.max_width, avail_w);
+    }
+    return clampDim(avail_w, style.min_width, style.max_width, avail_w);
 }
 
 fn layoutNode(
@@ -57,6 +176,7 @@ fn layoutNode(
     y: i32,
     avail_w: i32,
     avail_h: i32,
+    is_root: bool,
 ) void {
     const node = tree.nodeConst(id);
     const style = styles[id.idx()];
@@ -65,11 +185,21 @@ fn layoutNode(
     const pad_h = style.padding.left + style.padding.right;
     const pad_v = style.padding.top + style.padding.bottom;
 
-    const fallback_w: i32 = if (node.text.len > 0) intrinsicTextWidth(node, style) + pad_h else avail_w;
-    const fallback_h: i32 = if (node.text.len > 0) intrinsicTextHeight(style) + pad_v else avail_h;
+    const fallback_w: i32 = if (is_root or style.flex_grow > 0) avail_w else if (node.text.len > 0 and node.children.items.len == 0)
+        @min(avail_w, intrinsicTextWidth(node, style) + pad_h)
+    else
+        avail_w;
+    const fallback_h: i32 = if (is_root)
+        avail_h
+    else if (node.children.items.len > 0)
+        measureAutoHeight(tree, styles, id, avail_w)
+    else if (node.text.len > 0)
+        intrinsicTextHeight(style) + pad_v
+    else
+        avail_h;
 
-    const box_w = @max(0, resolveLen(style.width, avail_w, fallback_w));
-    const box_h = @max(0, resolveLen(style.height, avail_h, fallback_h));
+    const box_w = clampDim(resolveLen(style.width, avail_w, fallback_w), style.min_width, style.max_width, avail_w);
+    const box_h = clampDim(resolveLen(style.height, avail_h, fallback_h), style.min_height, style.max_height, avail_h);
 
     boxes[id.idx()] = .{
         .x = x + style.margin.left,
@@ -86,12 +216,12 @@ fn layoutNode(
 
     if (node.children.items.len == 0) return;
 
-    // Separate flow children from `position: absolute` children.
+    const is_row = style.display == .flex and style.flex_direction == .row;
+
+    // Position absolute children first.
     var flow_count: usize = 0;
     var total_grow: u32 = 0;
     var fixed_main: i32 = 0;
-
-    const is_row = style.display == .flex and style.flex_direction == .row;
 
     for (node.children.items) |cid| {
         const cs = styles[cid.idx()];
@@ -99,19 +229,44 @@ fn layoutNode(
         if (cs.position == .absolute) {
             const ax = inner_x + resolveLen(cs.left, inner_w, 0);
             const ay = inner_y + resolveLen(cs.top, inner_h, 0);
-            layoutNode(tree, styles, boxes, cid, ax, ay, inner_w, inner_h);
+            layoutNode(tree, styles, boxes, cid, ax, ay, inner_w, inner_h, false);
             continue;
         }
         flow_count += 1;
         total_grow += cs.flex_grow;
         if (is_row) {
-            fixed_main += resolveLen(cs.width, inner_w, 0) + cs.margin.left + cs.margin.right;
+            const base_w = if (cs.width == .auto and cs.flex_grow > 0) 0 else measureAutoWidth(tree, styles, cid, inner_w);
+            fixed_main += base_w + cs.margin.left + cs.margin.right;
         } else {
-            fixed_main += resolveLen(cs.height, inner_h, 0) + cs.margin.top + cs.margin.bottom;
+            const base_h = if (cs.height == .auto and cs.flex_grow > 0) 0 else measureAutoHeight(tree, styles, cid, inner_w);
+            fixed_main += base_h + cs.margin.top + cs.margin.bottom;
         }
     }
 
     if (flow_count == 0) return;
+
+    // Flex-wrap row layout for MediaGrid, Breadcrumbs, wrapped Toolbars, SplitPane.
+    if (is_row and style.flex_wrap and total_grow == 0) {
+        var cur_x: i32 = 0;
+        var cur_y: i32 = 0;
+        var line_h: i32 = 0;
+        for (node.children.items) |cid| {
+            const cs = styles[cid.idx()];
+            if (cs.display == .none or cs.position == .absolute) continue;
+            const cw = measureAutoWidth(tree, styles, cid, inner_w);
+            const ch = measureAutoHeight(tree, styles, cid, cw);
+            if (cur_x > 0 and cur_x + cw + cs.margin.left + cs.margin.right > inner_w) {
+                cur_x = 0;
+                cur_y += line_h + style.gap;
+                line_h = 0;
+            }
+            layoutNode(tree, styles, boxes, cid, inner_x + cur_x, inner_y + cur_y, cw, ch, false);
+            cur_x += boxes[cid.idx()].w + cs.margin.left + cs.margin.right + style.gap;
+            line_h = @max(line_h, boxes[cid.idx()].h + cs.margin.top + cs.margin.bottom);
+        }
+        return;
+    }
+
     const total_gap = style.gap * @as(i32, @intCast(flow_count - 1));
     const main_avail = (if (is_row) inner_w else inner_h) - total_gap;
     const remaining = @max(0, main_avail - fixed_main);
@@ -134,31 +289,37 @@ fn layoutNode(
         const cs = styles[cid.idx()];
         if (cs.display == .none or cs.position == .absolute) continue;
 
-        const child_node = tree.nodeConst(cid);
         const grow_share: i32 = if (total_grow > 0 and cs.flex_grow > 0)
             @divTrunc(remaining * @as(i32, cs.flex_grow), @as(i32, @intCast(total_grow)))
         else
             0;
 
         if (is_row) {
-            const default_w = if (child_node.text.len > 0)
-                intrinsicTextWidth(child_node, cs) + cs.padding.left + cs.padding.right
+            const cw = if (cs.width == .auto and grow_share > 0)
+                clampDim(grow_share, cs.min_width, cs.max_width, inner_w)
             else
-                @divTrunc(main_avail, @as(i32, @intCast(flow_count)));
-            const cw = if (cs.width == .auto and grow_share > 0) grow_share else resolveLen(cs.width, inner_w, default_w) + grow_share;
-            const ch = resolveLen(cs.height, inner_h, inner_h);
+                measureAutoWidth(tree, styles, cid, inner_w) + grow_share;
+            const auto_ch = measureAutoHeight(tree, styles, cid, cw);
+            const ch = if (cs.height != .auto)
+                clampDim(resolveLen(cs.height, inner_h, inner_h), cs.min_height, cs.max_height, inner_h)
+            else if (style.align_items == .stretch and auto_ch == 0)
+                inner_h
+            else
+                @min(inner_h, @max(auto_ch, 16));
             const cy = inner_y + alignOffset(style.align_items, inner_h, ch);
-            layoutNode(tree, styles, boxes, cid, inner_x + cursor, cy, cw, ch);
+            layoutNode(tree, styles, boxes, cid, inner_x + cursor, cy, cw, ch, false);
             cursor += boxes[cid.idx()].w + cs.margin.left + cs.margin.right;
         } else {
-            const default_h = if (child_node.text.len > 0)
-                intrinsicTextHeight(cs) + cs.padding.top + cs.padding.bottom
+            const ch = if (cs.height == .auto and grow_share > 0)
+                clampDim(grow_share, cs.min_height, cs.max_height, inner_h)
             else
-                36;
-            const ch = if (cs.height == .auto and grow_share > 0) grow_share else resolveLen(cs.height, inner_h, default_h) + grow_share;
-            const cw = resolveLen(cs.width, inner_w, inner_w);
+                measureAutoHeight(tree, styles, cid, inner_w) + grow_share;
+            const cw = if (cs.width != .auto)
+                clampDim(resolveLen(cs.width, inner_w, inner_w), cs.min_width, cs.max_width, inner_w)
+            else
+                inner_w;
             const cx = inner_x + alignOffset(style.align_items, inner_w, cw);
-            layoutNode(tree, styles, boxes, cid, cx, inner_y + cursor, cw, ch);
+            layoutNode(tree, styles, boxes, cid, cx, inner_y + cursor, cw, ch, false);
             cursor += boxes[cid.idx()].h + cs.margin.top + cs.margin.bottom;
         }
 
@@ -186,7 +347,6 @@ pub fn hitTest(tree: *const dom.DomTree, boxes: []const LayoutBox, px: i32, py: 
 fn hitTestRec(tree: *const dom.DomTree, boxes: []const LayoutBox, id: dom.NodeId, px: i32, py: i32) ?dom.NodeId {
     if (!boxes[id.idx()].contains(px, py)) return null;
     const node = tree.nodeConst(id);
-    // Reverse order so later (topmost) children win.
     var i = node.children.items.len;
     while (i > 0) {
         i -= 1;
@@ -220,11 +380,9 @@ test "layout: flex row grow/gap, absolute positioning, and hitTest" {
     const boxes = try computeLayout(gpa, &tree, styles, 300, 100);
     defer gpa.free(boxes);
 
-    // inner_w = 280, gap = 10, left = 100 -> right gets 170
     try std.testing.expectEqual(@as(i32, 10), boxes[left.idx()].x);
     try std.testing.expectEqual(@as(i32, 120), boxes[right.idx()].x);
     try std.testing.expectEqual(@as(i32, 170), boxes[right.idx()].w);
-    // badge is absolute at (10+20, 10+15) = (30, 25) and sits on top of `left`
     try std.testing.expectEqual(badge, hitTest(&tree, boxes, 35, 30).?);
     try std.testing.expectEqual(right, hitTest(&tree, boxes, 150, 20).?);
 }

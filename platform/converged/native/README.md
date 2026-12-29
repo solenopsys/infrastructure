@@ -14,8 +14,13 @@ Designed strictly for the **Converged UI Profile** (React-like dynamic UI, Flexb
 - `src/runtime/script.nz`: `zRun` JS integration (`document.createElement`, `getElementById`, `appendChild`, `textContent`, `style`, `addEventListener`, `canvas.getContext("2d")`) via `__host` plugin bridge.
 - `src/runtime/rutines.nz`: Revolution `rt.RutineSet` services (`ui_dom`, `ui_paint`, `display_driver`, `input_driver`) communicating via IPC command rings and memory block descriptors.
 
-## Running Tests
+## Running Tests & Host-Native UI Preview (no VM required)
 
 ```bash
-../../../tools/Z/z build . test
+# Run unit + integration tests (DOM, CSS/Zuno, Flex layout, zRun, validator, RutineSet)
+../../../lang/Z/z build . test
+
+# Render all 5 demo interfaces directly on the host without VM (outputs .ppm frames + hit-test checks)
+../../../lang/Z/z build . preview
+./zig-out/z/converged-ui-preview /tmp/converged-ui-preview
 ```
