@@ -8,7 +8,7 @@
       "required_roles": 4,
       "topology": "per_node",
       "target": 0,
-      "min_ram_mib": 128,
+      "min_ram_mib": 16,
       "rebalance_load_permille": 850
     },
     {
@@ -17,7 +17,7 @@
       "required_roles": 4,
       "topology": "count",
       "target": 4,
-      "min_ram_mib": 256,
+      "min_ram_mib": 16,
       "rebalance_load_permille": 850
     },
     {
@@ -26,7 +26,7 @@
       "required_roles": 4,
       "topology": "per_core",
       "target": 0,
-      "min_ram_mib": 256,
+      "min_ram_mib": 16,
       "rebalance_load_permille": 850
     },
     {
@@ -35,7 +35,7 @@
       "required_roles": 2,
       "topology": "per_node",
       "target": 0,
-      "min_ram_mib": 128,
+      "min_ram_mib": 16,
       "rebalance_load_permille": 850
     }
   ]

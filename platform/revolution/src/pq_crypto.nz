@@ -55,7 +55,7 @@ pub fn verify(alg: SigAlgorithm, public_key: []const u8, msg: []const u8, signat
     if (public_key.len != alg.publicKeyLen() or signature.len != alg.signatureLen()) return false;
     return switch (alg) {
         .ed25519_v1 => blk: {
-            if (comptime builtin.cpu.arch == .x86_64) {
+            if (comptime builtin.cpu.arch == .x86_64 and builtin.cpu.hasAll(.x86, &.{ .bmi2, .adx })) {
                 const caps = hal_crypto.capabilities();
                 if (caps.bmi2 and caps.adx) {
                     break :blk ed25519_accel.verifySingle(public_key[0..32], msg, signature[0..64]);
@@ -94,7 +94,7 @@ pub fn verify(alg: SigAlgorithm, public_key: []const u8, msg: []const u8, signat
 /// Hardware-accelerated Ed25519 batch verification (BMI2/ADX Pippenger on x86-64,
 /// transparent software fallback on architectures without BMI2/ADX).
 pub fn verifyBatchEd25519(items: []const Ed25519BatchItem) bool {
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime builtin.cpu.arch == .x86_64 and builtin.cpu.hasAll(.x86, &.{ .bmi2, .adx })) {
         const caps = hal_crypto.capabilities();
         if (caps.bmi2 and caps.adx) {
             return ed25519_accel.verifyBatch(items);

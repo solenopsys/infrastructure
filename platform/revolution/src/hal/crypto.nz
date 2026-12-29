@@ -103,7 +103,7 @@ extern fn rev_aes_open([*]u8, usize, *const [16]u8, [*]const u8, usize, *const [
 
 pub fn hash(bytes: []const u8) [32]u8 {
     const caps = capabilities();
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .sha)) {
         if (caps.sha256) return sha_accel.hashShaNi(bytes);
     }
     var out: [32]u8 = undefined;

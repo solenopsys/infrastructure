@@ -47,15 +47,15 @@ pub fn feMul(a: Fe, b: Fe) Fe {
         // Phase 1: full 4x4 -> 8-limb schoolbook product using BMI2 mulx + ADX adcx/adox
         // rdi = &ap, rsi = &bp, rcx = &t (and final result written to t[0..4])
         \\movq 0(%%rdi), %%rdx
-        \\mulx 0(%%rsi), %%r8, %%r9
+        \\mulxq 0(%%rsi), %%r8, %%r9
         \\movq %%r8, 0(%%rcx)
-        \\mulx 8(%%rsi), %%r10, %%r11
+        \\mulxq 8(%%rsi), %%r10, %%r11
         \\addq %%r10, %%r9
         \\movq %%r9, 8(%%rcx)
-        \\mulx 16(%%rsi), %%r12, %%r13
+        \\mulxq 16(%%rsi), %%r12, %%r13
         \\adcq %%r12, %%r11
         \\movq %%r11, 16(%%rcx)
-        \\mulx 24(%%rsi), %%r14, %%r15
+        \\mulxq 24(%%rsi), %%r14, %%r15
         \\adcq %%r14, %%r13
         \\movq %%r13, 24(%%rcx)
         \\adcq $0, %%r15
@@ -64,18 +64,18 @@ pub fn feMul(a: Fe, b: Fe) Fe {
         // Row 1: t[1..5] += a[1] * b[0..3]
         \\movq 8(%%rdi), %%rdx
         \\xorq %%rax, %%rax
-        \\mulx 0(%%rsi), %%r8, %%r9
+        \\mulxq 0(%%rsi), %%r8, %%r9
         \\adcxq 8(%%rcx), %%r8
         \\movq %%r8, 8(%%rcx)
-        \\mulx 8(%%rsi), %%r10, %%r11
+        \\mulxq 8(%%rsi), %%r10, %%r11
         \\adoxq %%r9, %%r10
         \\adcxq 16(%%rcx), %%r10
         \\movq %%r10, 16(%%rcx)
-        \\mulx 16(%%rsi), %%r12, %%r13
+        \\mulxq 16(%%rsi), %%r12, %%r13
         \\adoxq %%r11, %%r12
         \\adcxq 24(%%rcx), %%r12
         \\movq %%r12, 24(%%rcx)
-        \\mulx 24(%%rsi), %%r14, %%r15
+        \\mulxq 24(%%rsi), %%r14, %%r15
         \\adoxq %%r13, %%r14
         \\adcxq 32(%%rcx), %%r14
         \\movq %%r14, 32(%%rcx)
@@ -86,18 +86,18 @@ pub fn feMul(a: Fe, b: Fe) Fe {
         // Row 2: t[2..6] += a[2] * b[0..3]
         \\movq 16(%%rdi), %%rdx
         \\xorq %%rax, %%rax
-        \\mulx 0(%%rsi), %%r8, %%r9
+        \\mulxq 0(%%rsi), %%r8, %%r9
         \\adcxq 16(%%rcx), %%r8
         \\movq %%r8, 16(%%rcx)
-        \\mulx 8(%%rsi), %%r10, %%r11
+        \\mulxq 8(%%rsi), %%r10, %%r11
         \\adoxq %%r9, %%r10
         \\adcxq 24(%%rcx), %%r10
         \\movq %%r10, 24(%%rcx)
-        \\mulx 16(%%rsi), %%r12, %%r13
+        \\mulxq 16(%%rsi), %%r12, %%r13
         \\adoxq %%r11, %%r12
         \\adcxq 32(%%rcx), %%r12
         \\movq %%r12, 32(%%rcx)
-        \\mulx 24(%%rsi), %%r14, %%r15
+        \\mulxq 24(%%rsi), %%r14, %%r15
         \\adoxq %%r13, %%r14
         \\adcxq 40(%%rcx), %%r14
         \\movq %%r14, 40(%%rcx)
@@ -108,18 +108,18 @@ pub fn feMul(a: Fe, b: Fe) Fe {
         // Row 3: t[3..7] += a[3] * b[0..3]
         \\movq 24(%%rdi), %%rdx
         \\xorq %%rax, %%rax
-        \\mulx 0(%%rsi), %%r8, %%r9
+        \\mulxq 0(%%rsi), %%r8, %%r9
         \\adcxq 24(%%rcx), %%r8
         \\movq %%r8, 24(%%rcx)
-        \\mulx 8(%%rsi), %%r10, %%r11
+        \\mulxq 8(%%rsi), %%r10, %%r11
         \\adoxq %%r9, %%r10
         \\adcxq 32(%%rcx), %%r10
         \\movq %%r10, 32(%%rcx)
-        \\mulx 16(%%rsi), %%r12, %%r13
+        \\mulxq 16(%%rsi), %%r12, %%r13
         \\adoxq %%r11, %%r12
         \\adcxq 40(%%rcx), %%r12
         \\movq %%r12, 40(%%rcx)
-        \\mulx 24(%%rsi), %%r14, %%r15
+        \\mulxq 24(%%rsi), %%r14, %%r15
         \\adoxq %%r13, %%r14
         \\adcxq 48(%%rcx), %%r14
         \\movq %%r14, 48(%%rcx)
@@ -130,15 +130,15 @@ pub fn feMul(a: Fe, b: Fe) Fe {
         // Phase 2: fold upper 256 bits (t[4..7]) * 38 into t[0..3] since 2^256 == 38 (mod 2^255-19)
         \\movl $38, %%edx
         \\xorq %%rax, %%rax
-        \\mulx 32(%%rcx), %%r8, %%r9
+        \\mulxq 32(%%rcx), %%r8, %%r9
         \\adcxq 0(%%rcx), %%r8
-        \\mulx 40(%%rcx), %%r10, %%r11
+        \\mulxq 40(%%rcx), %%r10, %%r11
         \\adoxq %%r9, %%r10
         \\adcxq 8(%%rcx), %%r10
-        \\mulx 48(%%rcx), %%r12, %%r13
+        \\mulxq 48(%%rcx), %%r12, %%r13
         \\adoxq %%r11, %%r12
         \\adcxq 16(%%rcx), %%r12
-        \\mulx 56(%%rcx), %%r14, %%r15
+        \\mulxq 56(%%rcx), %%r14, %%r15
         \\adoxq %%r13, %%r14
         \\adcxq 24(%%rcx), %%r14
         \\adoxq %%rax, %%r15
