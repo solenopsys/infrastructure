@@ -1,0 +1,90 @@
+// Organic `app` section: declaratively deploy & verify applications on local infrastructure.
+import {
+  createCommandProcessor,
+  optionalString,
+  ORGANIC_PLUGINS,
+  plugin,
+} from "../base.sz";
+
+fn runApp(args: string[], root: string) any {
+  const fullArgs = [
+    "--preload",
+    `${root}/lang/transplit/bun-z-plugin.mjs`,
+    `${root}/tools/organic/infra/app_deploy.sz`,
+  ].concat(args);
+  return plugin(ORGANIC_PLUGINS.execute).command("run", {
+    command: "bun",
+    args: fullArgs,
+    cwd: root,
+  });
+}
+
+fn formatOutput(result: any) any {
+  const out = (result.stdout or "").trim();
+  const err = (result.stderr or "").trim();
+  if (out) {
+    try {
+      return { view: "json", value: JSON.parse(out) };
+    } catch {}
+  }
+  const text = [out, err, result.error].filter(Boolean).join("\n");
+  return {
+    view: "text",
+    text: if (result.exitCode == undefined) text else `${text}\nexit code: ${result.exitCode}`,
+  };
+}
+
+const deploy = {
+  name: "deploy",
+  description: "Deploy an application from its manifest.json onto a Detonation cluster and register in Expansion.",
+  usage: "organic app deploy '{\"demo\":\"demos/datasheets\",\"cluster\":1}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const demo = optionalString(input, "demo") orelse optionalString(input, "_args") orelse "";
+    const cluster = input.cluster orelse 1;
+    const args: string[] = ["deploy", "--demo", demo, "--cluster", String(cluster)];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    return runApp(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const list = {
+  name: "list",
+  description: "List all applications registered in Expansion.",
+  usage: "organic app list",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["list"];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    return runApp(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const verify = {
+  name: "verify",
+  description: "Verify deployed app SPA, API, and global SHA-256 block routing through Gate + Expansion.",
+  usage: "organic app verify '{\"app\":\"datasheets\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const app = optionalString(input, "app") orelse optionalString(input, "_args") orelse "";
+    const args: string[] = ["verify", "--app", app];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    return runApp(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+pub fn createSection() any {
+  return createCommandProcessor("app", [deploy, list, verify]);
+}

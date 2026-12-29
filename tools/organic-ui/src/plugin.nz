@@ -1,7 +1,7 @@
 const std = @import("std");
-const List = @import("components/list.zig");
-const ProgressBar = @import("components/progress_bar.zig");
-const Table = @import("components/table.zig");
+const List = @import("components/list.nz");
+const ProgressBar = @import("components/progress_bar.nz");
+const Table = @import("components/table.nz");
 
 extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
 extern "c" fn isatty(fd: c_int) c_int;

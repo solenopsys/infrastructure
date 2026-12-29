@@ -2,10 +2,12 @@ const std = @import("std");
 pub const types = @import("types.nz");
 pub const storage = @import("storage.nz");
 pub const orchestrator = @import("orchestrator.nz");
+pub const consensus = @import("consensus.nz");
 pub const rutines = @import("rutines.nz");
 
 test {
     _ = rutines;
+    _ = consensus;
 }
 
 test "Expansion: cascade replication (1 -> 2 -> 4), reputation, failure repair, and locality scheduling" {

@@ -1,0 +1,38 @@
+pub const package = {
+    name: "metagraph",
+    version: "0.1.0",
+    paths: ["build.sz", "src", "README.md"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const mg = b.module("metagraph", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+    })
+
+    const block_ipc = b.createModule({
+        name: "block_ipc",
+        root: "../../libs/ptah-block-ipc/block_ipc.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+    })
+
+    b.exe("metagraph-schema", {
+        root: "src/cli.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            metagraph: mg,
+            block_ipc: block_ipc,
+        },
+    })
+
+    const tests = b.test("metagraph-tests", { root_module: mg })
+    b.step("test", "Run metagraph tests").dependOn(tests)
+}

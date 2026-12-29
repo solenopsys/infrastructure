@@ -1,0 +1,37 @@
+{
+  "stateDir": ".zig-cache/local-infra",
+  "expansion": {
+    "host": "127.0.0.1",
+    "port": 14500
+  },
+  "gate": {
+    "host": "127.0.0.1",
+    "port": 14600
+  },
+  "clusters": [
+    {
+      "id": 1,
+      "name": "cluster-1",
+      "region": 1,
+      "port": 14431,
+      "ramMib": 256,
+      "diskMib": 512
+    },
+    {
+      "id": 2,
+      "name": "cluster-2",
+      "region": 2,
+      "port": 14432,
+      "ramMib": 256,
+      "diskMib": 512
+    },
+    {
+      "id": 3,
+      "name": "cluster-3",
+      "region": 3,
+      "port": 14433,
+      "ramMib": 256,
+      "diskMib": 512
+    }
+  ]
+}

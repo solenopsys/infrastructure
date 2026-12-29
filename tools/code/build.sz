@@ -1,0 +1,61 @@
+pub const package = {
+    name: "code",
+    version: "0.1.0",
+    dependencies: {
+        plugin_abi: { path: "../../libs/plugin-abi" },
+    },
+    paths: ["build.sz", "src", "README.md"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const plugin_abi = b.dependency("plugin_abi")
+
+    const block_ipc = b.createModule({
+        name: "block_ipc",
+        root: "../../libs/ptah-block-ipc/block_ipc.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+    })
+
+    const code_mod = b.module("code", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            block_ipc: block_ipc,
+        },
+    })
+
+    b.staticLib("code", { root_module: code_mod })
+
+    const plugin_mod = b.createModule({
+        name: "code-plugin",
+        root: "src/plugin.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            code: code_mod,
+            plugin_abi: plugin_abi.module("plugin-abi"),
+        },
+    })
+    b.sharedLib("code", { root_module: plugin_mod })
+
+    b.exe("code", {
+        root: "src/main.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            code: code_mod,
+        },
+    })
+
+    const tests = b.test("code-tests", { root_module: code_mod })
+    b.step("test", "Run CODE core and service tests").dependOn(tests)
+}

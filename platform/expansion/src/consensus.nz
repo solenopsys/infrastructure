@@ -1,0 +1,767 @@
+//! Inter-cluster WAN DAG BFT consensus (Mysticeti-like direct wave commit).
+//!
+//! Designed as a shared, domain-agnostic consensus primitive owned by `Expansion`
+//! and reused by `Evolution` (each committee member is a `Detonation` cluster).
+//!
+//! Encapsulation contract:
+//! - Callers interact ONLY with the public data types (`CommitteeConfig`, `SignedVertex`,
+//!   `SubmitResult`, `CommittedBatch`, `Checkpoint`, `EquivocationProof`) and `Engine` methods.
+//! - Internal DAG storage, parent indexes, vote bitmasks, and commit ordering state are
+//!   kept private behind `Engine.inner`.
+const std = @import("std");
+const sec = @import("rutineset").security;
+
+pub const Hash32 = [32]u8;
+pub const VertexHash = Hash32;
+pub const BatchHash = Hash32;
+pub const MemberId = u16;
+pub const Round = u64;
+pub const Epoch = u64;
+pub const Signature = [64]u8;
+pub const PublicKey = [32]u8;
+pub const KeyPair = std.crypto.sign.Ed25519.KeyPair;
+
+pub const max_members: usize = 64;
+
+pub const Member = struct {
+    id: MemberId,
+    cluster_id: u64,
+    public_key: PublicKey,
+};
+
+pub const CommitteeConfig = struct {
+    /// Domain separation tag (e.g. "expansion/registry/v1" or "evolution/chain/v1").
+    domain: []const u8,
+    epoch: Epoch = 1,
+    members: []const Member,
+};
+
+pub const Proposal = struct {
+    round: Round,
+    author: MemberId,
+    parents: []const VertexHash,
+    batch_hash: BatchHash,
+    detached_proofs_digest: Hash32 = @splat(0),
+};
+
+pub const SignedVertex = struct {
+    epoch: Epoch,
+    round: Round,
+    author: MemberId,
+    parents: []const VertexHash,
+    batch_hash: BatchHash,
+    detached_proofs_digest: Hash32 = @splat(0),
+    signature: Signature,
+
+    pub fn digest(self: *const SignedVertex, domain: []const u8) VertexHash {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Expansion/dag-vertex/v1");
+        h.update(&sec.be(@as(u64, domain.len)));
+        h.update(domain);
+        h.update(&sec.be(self.epoch));
+        h.update(&sec.be(self.round));
+        h.update(&sec.be(self.author));
+        h.update(&sec.be(@as(u64, self.parents.len)));
+        for (self.parents) |p| h.update(&p);
+        h.update(&self.batch_hash);
+        h.update(&self.detached_proofs_digest);
+        var out: VertexHash = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn sign(domain: []const u8, epoch: Epoch, prop: Proposal, kp: KeyPair) !SignedVertex {
+        var v = SignedVertex{
+            .epoch = epoch,
+            .round = prop.round,
+            .author = prop.author,
+            .parents = prop.parents,
+            .batch_hash = prop.batch_hash,
+            .detached_proofs_digest = prop.detached_proofs_digest,
+            .signature = @splat(0),
+        };
+        const d = v.digest(domain);
+        const sig = try kp.sign(&d, null);
+        v.signature = sig.toBytes();
+        return v;
+    }
+
+    pub fn verify(self: *const SignedVertex, domain: []const u8, pk_bytes: PublicKey) bool {
+        const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(pk_bytes) catch return false;
+        const sig = std.crypto.sign.Ed25519.Signature.fromBytes(self.signature);
+        const d = self.digest(domain);
+        sig.verify(&d, pk) catch return false;
+        return true;
+    }
+};
+
+pub const EquivocationProof = struct {
+    epoch: Epoch,
+    round: Round,
+    author: MemberId,
+    first_hash: VertexHash,
+    first_signature: Signature,
+    second_hash: VertexHash,
+    second_signature: Signature,
+};
+
+pub const CommittedBatch = struct {
+    vertex_hash: VertexHash,
+    epoch: Epoch,
+    round: Round,
+    author: MemberId,
+    batch_hash: BatchHash,
+    detached_proofs_digest: Hash32,
+};
+
+pub const Checkpoint = struct {
+    epoch: Epoch,
+    commit_round: Round,
+    state_root: Hash32,
+    signer_mask: u64,
+    signer_count: u16,
+
+    pub fn digest(domain: []const u8, epoch: Epoch, commit_round: Round, state_root: Hash32) Hash32 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Expansion/checkpoint/v1");
+        h.update(&sec.be(@as(u64, domain.len)));
+        h.update(domain);
+        h.update(&sec.be(epoch));
+        h.update(&sec.be(commit_round));
+        h.update(&state_root);
+        var out: Hash32 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn sign(domain: []const u8, epoch: Epoch, commit_round: Round, state_root: Hash32, kp: KeyPair) !Signature {
+        const d = digest(domain, epoch, commit_round, state_root);
+        const sig = try kp.sign(&d, null);
+        return sig.toBytes();
+    }
+
+    pub fn verifySignature(domain: []const u8, epoch: Epoch, commit_round: Round, state_root: Hash32, pk_bytes: PublicKey, sig_bytes: Signature) bool {
+        const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(pk_bytes) catch return false;
+        const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sig_bytes);
+        const d = digest(domain, epoch, commit_round, state_root);
+        sig.verify(&d, pk) catch return false;
+        return true;
+    }
+};
+
+pub const SubmitResult = union(enum) {
+    accepted: VertexHash,
+    duplicate: VertexHash,
+    missing_parents: []VertexHash,
+    equivocation: EquivocationProof,
+
+    pub fn deinit(self: SubmitResult, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .missing_parents => |slice| allocator.free(slice),
+            else => {},
+        }
+    }
+};
+
+pub const Error = error{
+    InvalidCommittee,
+    WrongEpoch,
+    UnknownMember,
+    InvalidSignature,
+    InsufficientParents,
+    DuplicateParent,
+    InvalidParentRound,
+    DuplicateParentAuthor,
+    OutOfMemory,
+};
+
+/// Encapsulated sans-IO inter-cluster DAG BFT consensus engine.
+pub const Engine = struct {
+    inner: *Inner,
+
+    pub fn init(allocator: std.mem.Allocator, config: CommitteeConfig) Error!Engine {
+        if (config.domain.len == 0 or config.members.len < 4 or config.members.len > max_members) {
+            return error.InvalidCommittee;
+        }
+        const inner = try allocator.create(Inner);
+        errdefer allocator.destroy(inner);
+
+        const domain_copy = try allocator.dupe(u8, config.domain);
+        errdefer allocator.free(domain_copy);
+
+        const members_copy = try allocator.alloc(Member, config.members.len);
+        errdefer allocator.free(members_copy);
+
+        // Validate dense member IDs 0..n-1 and store indexed by MemberId.
+        var seen: u64 = 0;
+        for (config.members) |m| {
+            if (m.id >= config.members.len) return error.InvalidCommittee;
+            const bit: u64 = @as(u64, 1) << @intCast(m.id);
+            if ((seen & bit) != 0) return error.InvalidCommittee;
+            seen |= bit;
+            members_copy[m.id] = m;
+        }
+
+        const n: u16 = @intCast(config.members.len);
+        const f: u16 = (n - 1) / 3;
+        inner.* = .{
+            .allocator = allocator,
+            .domain = domain_copy,
+            .epoch = config.epoch,
+            .members = members_copy,
+            .quorum = 2 * f + 1,
+        };
+        return .{ .inner = inner };
+    }
+
+    pub fn deinit(self: *Engine) void {
+        self.inner.deinit();
+        const allocator = self.inner.allocator;
+        allocator.destroy(self.inner);
+        self.inner = undefined;
+    }
+
+    pub fn epoch(self: *const Engine) Epoch {
+        return self.inner.epoch;
+    }
+
+    pub fn domain(self: *const Engine) []const u8 {
+        return self.inner.domain;
+    }
+
+    pub fn memberCount(self: *const Engine) u16 {
+        return @intCast(self.inner.members.len);
+    }
+
+    pub fn quorumThreshold(self: *const Engine) u16 {
+        return self.inner.quorum;
+    }
+
+    pub fn committedRound(self: *const Engine) Round {
+        return self.inner.last_committed_round;
+    }
+
+    pub fn leaderForRound(self: *const Engine, round: Round) MemberId {
+        return @intCast((self.inner.epoch +% round) % self.inner.members.len);
+    }
+
+    pub fn isCommitted(self: *const Engine, vh: VertexHash) bool {
+        return self.inner.committed_set.contains(vh);
+    }
+
+    pub fn hasVertex(self: *const Engine, vh: VertexHash) bool {
+        return self.inner.vertices.contains(vh);
+    }
+
+    /// Return all known vertex hashes from `target_round - 1` sorted by author.
+    /// Caller owns the returned slice.
+    pub fn parentsForRound(self: *const Engine, allocator: std.mem.Allocator, target_round: Round) ![]VertexHash {
+        if (target_round == 0) return try allocator.alloc(VertexHash, 0);
+        const prev_round = target_round - 1;
+        var out: std.ArrayList(VertexHash) = .empty;
+        errdefer out.deinit(allocator);
+        for (0..self.inner.members.len) |author_idx| {
+            const key = SlotKey{ .round = prev_round, .author = @intCast(author_idx) };
+            if (self.inner.slot_index.get(key)) |vh| {
+                try out.append(allocator, vh);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Validate and insert a signed DAG vertex, running deterministic wave commit.
+    pub fn submitVertex(self: *Engine, vertex: SignedVertex) Error!SubmitResult {
+        return self.inner.submitVertex(vertex);
+    }
+
+    /// Drain newly committed batches in canonical deterministic order.
+    /// Caller owns the returned slice.
+    pub fn drainCommitted(self: *Engine, allocator: std.mem.Allocator) ![]CommittedBatch {
+        const count = self.inner.commit_queue.items.len;
+        const out = try allocator.alloc(CommittedBatch, count);
+        @memcpy(out, self.inner.commit_queue.items);
+        self.inner.commit_queue.clearRetainingCapacity();
+        return out;
+    }
+
+    /// Record a validator's Ed25519 signature over a state checkpoint.
+    /// Returns a finalized `Checkpoint` once >= 2f+1 distinct valid signatures are collected.
+    pub fn recordCheckpointVote(
+        self: *Engine,
+        commit_round: Round,
+        state_root: Hash32,
+        author: MemberId,
+        signature: Signature,
+    ) Error!?Checkpoint {
+        return self.inner.recordCheckpointVote(commit_round, state_root, author, signature);
+    }
+
+    /// Prune hot DAG vertex storage strictly older than `keep_from_round`
+    /// (after cold blocks have been offloaded to lower-layer storage).
+    pub fn pruneBefore(self: *Engine, keep_from_round: Round) usize {
+        return self.inner.pruneBefore(keep_from_round);
+    }
+};
+
+// ============================================================================
+// Private implementation (not exposed outside `consensus.nz`)
+// ============================================================================
+
+const SlotKey = struct {
+    round: Round,
+    author: MemberId,
+};
+
+const StoredVertex = struct {
+    hash: VertexHash,
+    epoch: Epoch,
+    round: Round,
+    author: MemberId,
+    parents: []VertexHash,
+    batch_hash: BatchHash,
+    detached_proofs_digest: Hash32,
+    signature: Signature,
+};
+
+const CheckpointKey = struct {
+    commit_round: Round,
+    state_root: Hash32,
+};
+
+const Inner = struct {
+    allocator: std.mem.Allocator,
+    domain: []u8,
+    epoch: Epoch,
+    members: []Member,
+    quorum: u16,
+
+    vertices: std.AutoHashMapUnmanaged(VertexHash, StoredVertex) = .empty,
+    slot_index: std.AutoHashMapUnmanaged(SlotKey, VertexHash) = .empty,
+    /// Maps a leader vertex hash -> bitmask of distinct authors in `leader.round + 1` referencing it.
+    support_votes: std.AutoHashMapUnmanaged(VertexHash, u64) = .empty,
+    committed_set: std.AutoHashMapUnmanaged(VertexHash, void) = .empty,
+    commit_queue: std.ArrayList(CommittedBatch) = .empty,
+    last_committed_round: Round = 0,
+    has_committed_any: bool = false,
+
+    checkpoint_votes: std.AutoHashMapUnmanaged(CheckpointKey, u64) = .empty,
+    checkpoints: std.AutoHashMapUnmanaged(CheckpointKey, Checkpoint) = .empty,
+
+    fn deinit(self: *Inner) void {
+        var vit = self.vertices.valueIterator();
+        while (vit.next()) |sv| self.allocator.free(sv.parents);
+        self.vertices.deinit(self.allocator);
+        self.slot_index.deinit(self.allocator);
+        self.support_votes.deinit(self.allocator);
+        self.committed_set.deinit(self.allocator);
+        self.commit_queue.deinit(self.allocator);
+        self.checkpoint_votes.deinit(self.allocator);
+        self.checkpoints.deinit(self.allocator);
+        self.allocator.free(self.members);
+        self.allocator.free(self.domain);
+    }
+
+    fn leaderForRound(self: *const Inner, round: Round) MemberId {
+        return @intCast((self.epoch +% round) % self.members.len);
+    }
+
+    fn submitVertex(self: *Inner, vertex: SignedVertex) Error!SubmitResult {
+        if (vertex.epoch != self.epoch) return error.WrongEpoch;
+        if (vertex.author >= self.members.len) return error.UnknownMember;
+        if (!vertex.verify(self.domain, self.members[vertex.author].public_key)) {
+            return error.InvalidSignature;
+        }
+
+        const vh = vertex.digest(self.domain);
+        if (self.vertices.contains(vh)) {
+            return .{ .duplicate = vh };
+        }
+
+        // Anti-equivocation check: at most one vertex per (round, author).
+        const slot = SlotKey{ .round = vertex.round, .author = vertex.author };
+        if (self.slot_index.get(slot)) |existing_hash| {
+            const existing = self.vertices.get(existing_hash).?;
+            return .{ .equivocation = .{
+                .epoch = self.epoch,
+                .round = vertex.round,
+                .author = vertex.author,
+                .first_hash = existing.hash,
+                .first_signature = existing.signature,
+                .second_hash = vh,
+                .second_signature = vertex.signature,
+            } };
+        }
+
+        // Validate parents for rounds > 0.
+        if (vertex.round > 0) {
+            if (vertex.parents.len < self.quorum) return error.InsufficientParents;
+
+            // Check for missing parents first so caller can pull them over Detonation transport.
+            var missing: std.ArrayList(VertexHash) = .empty;
+            errdefer missing.deinit(self.allocator);
+            for (vertex.parents) |ph| {
+                if (!self.vertices.contains(ph)) {
+                    try missing.append(self.allocator, ph);
+                }
+            }
+            if (missing.items.len > 0) {
+                return .{ .missing_parents = try missing.toOwnedSlice(self.allocator) };
+            }
+
+            // All parents exist: verify distinct hashes, valid rounds, and distinct authors per round.
+            var prev_round_authors: u64 = 0;
+            for (vertex.parents, 0..) |ph, i| {
+                for (vertex.parents[0..i]) |prev_ph| {
+                    if (std.mem.eql(u8, &ph, &prev_ph)) return error.DuplicateParent;
+                }
+                const parent = self.vertices.get(ph).?;
+                if (parent.round >= vertex.round) return error.InvalidParentRound;
+                if (parent.round + 1 == vertex.round) {
+                    const bit: u64 = @as(u64, 1) << @intCast(parent.author);
+                    if ((prev_round_authors & bit) != 0) return error.DuplicateParentAuthor;
+                    prev_round_authors |= bit;
+                }
+            }
+            if (@popCount(prev_round_authors) < self.quorum) return error.InsufficientParents;
+        } else if (vertex.parents.len != 0) {
+            return error.InvalidParentRound;
+        }
+
+        // Store vertex with owned copy of parents.
+        const parents_copy = try self.allocator.dupe(VertexHash, vertex.parents);
+        errdefer self.allocator.free(parents_copy);
+        try self.vertices.put(self.allocator, vh, .{
+            .hash = vh,
+            .epoch = vertex.epoch,
+            .round = vertex.round,
+            .author = vertex.author,
+            .parents = parents_copy,
+            .batch_hash = vertex.batch_hash,
+            .detached_proofs_digest = vertex.detached_proofs_digest,
+            .signature = vertex.signature,
+        });
+        try self.slot_index.put(self.allocator, slot, vh);
+
+        // Mysticeti-like direct decision rule:
+        // Count references from round `r + 1` vertices to the round `r` leader.
+        if (vertex.round > 0) {
+            const target_round = vertex.round - 1;
+            const leader_author = self.leaderForRound(target_round);
+            const author_bit: u64 = @as(u64, 1) << @intCast(vertex.author);
+            for (parents_copy) |ph| {
+                const parent = self.vertices.get(ph).?;
+                if (parent.round == target_round and parent.author == leader_author) {
+                    const gop = try self.support_votes.getOrPut(self.allocator, ph);
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
+                    gop.value_ptr.* |= author_bit;
+                    if (@popCount(gop.value_ptr.*) >= self.quorum) {
+                        try self.commitLeader(ph);
+                    }
+                    break;
+                }
+            }
+        }
+
+        return .{ .accepted = vh };
+    }
+
+    /// Deterministically commit `leader_hash` and its entire uncommitted causal history.
+    fn commitLeader(self: *Inner, leader_hash: VertexHash) Error!void {
+        if (self.committed_set.contains(leader_hash)) return;
+
+        // Collect all uncommitted ancestors via DFS.
+        var stack: std.ArrayList(VertexHash) = .empty;
+        defer stack.deinit(self.allocator);
+        var visited: std.AutoHashMapUnmanaged(VertexHash, void) = .empty;
+        defer visited.deinit(self.allocator);
+        var subdag: std.ArrayList(StoredVertex) = .empty;
+        defer subdag.deinit(self.allocator);
+
+        try stack.append(self.allocator, leader_hash);
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            if (self.committed_set.contains(cur) or visited.contains(cur)) continue;
+            try visited.put(self.allocator, cur, {});
+            const sv = self.vertices.get(cur) orelse continue;
+            try subdag.append(self.allocator, sv);
+            for (sv.parents) |ph| {
+                if (!self.committed_set.contains(ph) and !visited.contains(ph)) {
+                    try stack.append(self.allocator, ph);
+                }
+            }
+        }
+
+        // Canonical deterministic ordering: (round asc, author asc, hash asc).
+        std.mem.sort(StoredVertex, subdag.items, {}, struct {
+            fn lessThan(_: void, a: StoredVertex, b: StoredVertex) bool {
+                if (a.round != b.round) return a.round < b.round;
+                if (a.author != b.author) return a.author < b.author;
+                return std.mem.order(u8, &a.hash, &b.hash) == .lt;
+            }
+        }.lessThan);
+
+        for (subdag.items) |sv| {
+            try self.committed_set.put(self.allocator, sv.hash, {});
+            try self.commit_queue.append(self.allocator, .{
+                .vertex_hash = sv.hash,
+                .epoch = sv.epoch,
+                .round = sv.round,
+                .author = sv.author,
+                .batch_hash = sv.batch_hash,
+                .detached_proofs_digest = sv.detached_proofs_digest,
+            });
+            if (!self.has_committed_any or sv.round > self.last_committed_round) {
+                self.last_committed_round = sv.round;
+                self.has_committed_any = true;
+            }
+        }
+    }
+
+    fn recordCheckpointVote(
+        self: *Inner,
+        commit_round: Round,
+        state_root: Hash32,
+        author: MemberId,
+        signature: Signature,
+    ) Error!?Checkpoint {
+        if (author >= self.members.len) return error.UnknownMember;
+        if (!Checkpoint.verifySignature(self.domain, self.epoch, commit_round, state_root, self.members[author].public_key, signature)) {
+            return error.InvalidSignature;
+        }
+        const key = CheckpointKey{ .commit_round = commit_round, .state_root = state_root };
+        if (self.checkpoints.get(key)) |existing| return existing;
+
+        const gop = try self.checkpoint_votes.getOrPut(self.allocator, key);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* |= (@as(u64, 1) << @intCast(author));
+
+        const count: u16 = @popCount(gop.value_ptr.*);
+        if (count >= self.quorum) {
+            const cp = Checkpoint{
+                .epoch = self.epoch,
+                .commit_round = commit_round,
+                .state_root = state_root,
+                .signer_mask = gop.value_ptr.*,
+                .signer_count = count,
+            };
+            try self.checkpoints.put(self.allocator, key, cp);
+            return cp;
+        }
+        return null;
+    }
+
+    fn pruneBefore(self: *Inner, keep_from_round: Round) usize {
+        var to_remove: std.ArrayList(VertexHash) = .empty;
+        defer to_remove.deinit(self.allocator);
+
+        var it = self.vertices.valueIterator();
+        while (it.next()) |sv| {
+            if (sv.round < keep_from_round and self.committed_set.contains(sv.hash)) {
+                to_remove.append(self.allocator, sv.hash) catch break;
+            }
+        }
+
+        for (to_remove.items) |vh| {
+            if (self.vertices.fetchRemove(vh)) |kv| {
+                _ = self.slot_index.remove(.{ .round = kv.value.round, .author = kv.value.author });
+                _ = self.support_votes.remove(vh);
+                self.allocator.free(kv.value.parents);
+            }
+        }
+        return to_remove.items.len;
+    }
+};
+
+// ============================================================================
+// Tests: WAN simulator (delivery order independence), Byzantine equivocation,
+// Checkpoint quorum, and Hot/Cold pruning
+// ============================================================================
+
+test "inter-cluster DAG BFT: 4 geo-clusters commit identical order under different WAN delivery orders" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var kps: [4]KeyPair = undefined;
+    var members: [4]Member = undefined;
+    for (0..4) |i| {
+        kps[i] = KeyPair.generate(io);
+        members[i] = .{
+            .id = @intCast(i),
+            .cluster_id = 100 + i,
+            .public_key = kps[i].public_key.toBytes(),
+        };
+    }
+
+    const cfg = CommitteeConfig{
+        .domain = "expansion/wan-sim/v1",
+        .epoch = 1,
+        .members = &members,
+    };
+
+    var engines: [4]Engine = undefined;
+    for (0..4) |i| engines[i] = try Engine.init(gpa, cfg);
+    defer for (&engines) |*e| e.deinit();
+
+    // Round 0: all 4 clusters propose concurrently.
+    var r0_vertices: [4]SignedVertex = undefined;
+    var r0_hashes: [4]VertexHash = undefined;
+    for (0..4) |i| {
+        var batch: BatchHash = @splat(0);
+        batch[0] = @intCast(i + 1);
+        r0_vertices[i] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+            .round = 0,
+            .author = @intCast(i),
+            .parents = &.{},
+            .batch_hash = batch,
+        }, kps[i]);
+        r0_hashes[i] = r0_vertices[i].digest(cfg.domain);
+    }
+
+    // Deliver round 0 in different permutations to each cluster (simulating WAN jitter).
+    const perms = [4][4]usize{
+        .{ 0, 1, 2, 3 },
+        .{ 3, 2, 1, 0 },
+        .{ 2, 0, 3, 1 },
+        .{ 1, 3, 0, 2 },
+    };
+    for (0..4) |node| {
+        for (perms[node]) |idx| {
+            const res = try engines[node].submitVertex(r0_vertices[idx]);
+            defer res.deinit(gpa);
+            try std.testing.expect(res == .accepted);
+        }
+    }
+
+    // Round 1: 3 of 4 clusters (simulating 1 offline cluster) propose referencing all round-0 vertices.
+    var r1_vertices: [3]SignedVertex = undefined;
+    for (0..3) |i| {
+        var batch: BatchHash = @splat(0);
+        batch[0] = @intCast(10 + i);
+        r1_vertices[i] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+            .round = 1,
+            .author = @intCast(i),
+            .parents = &r0_hashes,
+            .batch_hash = batch,
+        }, kps[i]);
+    }
+
+    // Deliver round 1 in different orders across all 4 engines.
+    const r1_perms = [4][3]usize{
+        .{ 0, 1, 2 },
+        .{ 2, 1, 0 },
+        .{ 1, 0, 2 },
+        .{ 2, 0, 1 },
+    };
+    for (0..4) |node| {
+        for (r1_perms[node]) |idx| {
+            const res = try engines[node].submitVertex(r1_vertices[idx]);
+            defer res.deinit(gpa);
+            try std.testing.expect(res == .accepted);
+        }
+    }
+
+    // Round 0 leader (author 1 for epoch=1, round=0) received 3/4 votes in round 1 -> committed!
+    var commits: [4][]CommittedBatch = undefined;
+    for (0..4) |node| commits[node] = try engines[node].drainCommitted(gpa);
+    defer for (commits) |c| gpa.free(c);
+
+    try std.testing.expectEqual(@as(usize, 1), commits[0].len);
+    for (1..4) |node| {
+        try std.testing.expectEqual(commits[0].len, commits[node].len);
+        for (commits[0], commits[node]) |a, b| {
+            try std.testing.expectEqualSlices(u8, &a.vertex_hash, &b.vertex_hash);
+            try std.testing.expectEqualSlices(u8, &a.batch_hash, &b.batch_hash);
+        }
+    }
+
+    // Round 2: 3 clusters propose referencing round-1 vertices -> commits round-1 leader and all remaining round-0 ancestors.
+    var r1_hashes: [3]VertexHash = undefined;
+    for (0..3) |i| r1_hashes[i] = r1_vertices[i].digest(cfg.domain);
+
+    var r2_vertices: [3]SignedVertex = undefined;
+    for (0..3) |i| {
+        var batch: BatchHash = @splat(0);
+        batch[0] = @intCast(20 + i);
+        r2_vertices[i] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+            .round = 2,
+            .author = @intCast(i),
+            .parents = &r1_hashes,
+            .batch_hash = batch,
+        }, kps[i]);
+    }
+    for (0..4) |node| {
+        for (r1_perms[node]) |idx| {
+            const res = try engines[node].submitVertex(r2_vertices[idx]);
+            defer res.deinit(gpa);
+            try std.testing.expect(res == .accepted);
+        }
+    }
+
+    var commits2: [4][]CommittedBatch = undefined;
+    for (0..4) |node| commits2[node] = try engines[node].drainCommitted(gpa);
+    defer for (commits2) |c| gpa.free(c);
+
+    // Remaining 3 round-0 vertices + round-1 leader = 4 newly committed vertices, identical across all nodes.
+    try std.testing.expectEqual(@as(usize, 4), commits2[0].len);
+    for (1..4) |node| {
+        try std.testing.expectEqual(commits2[0].len, commits2[node].len);
+        for (commits2[0], commits2[node]) |a, b| {
+            try std.testing.expectEqualSlices(u8, &a.vertex_hash, &b.vertex_hash);
+        }
+    }
+
+    // Hot/Cold pruning after checkpoint: prune round 0 vertices.
+    const state_root: Hash32 = @splat(0x42);
+    for (0..2) |i| {
+        const sig = try Checkpoint.sign(cfg.domain, cfg.epoch, 1, state_root, kps[i]);
+        try std.testing.expect((try engines[0].recordCheckpointVote(1, state_root, @intCast(i), sig)) == null);
+    }
+    const sig2 = try Checkpoint.sign(cfg.domain, cfg.epoch, 1, state_root, kps[2]);
+    const cp = (try engines[0].recordCheckpointVote(1, state_root, 2, sig2)).?;
+    try std.testing.expectEqual(@as(u16, 3), cp.signer_count);
+
+    const pruned = engines[0].pruneBefore(1);
+    try std.testing.expectEqual(@as(usize, 4), pruned);
+    try std.testing.expect(!engines[0].hasVertex(r0_hashes[0]));
+    try std.testing.expect(engines[0].isCommitted(r0_hashes[0]));
+}
+
+test "inter-cluster DAG BFT: detects Byzantine equivocation and missing parents" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var kps: [4]KeyPair = undefined;
+    var members: [4]Member = undefined;
+    for (0..4) |i| {
+        kps[i] = KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 10 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+    const cfg = CommitteeConfig{ .domain = "evolution/chain/v1", .epoch = 1, .members = &members };
+    var engine = try Engine.init(gpa, cfg);
+    defer engine.deinit();
+
+    // 1. Byzantine author 0 signs two conflicting vertices for round 0.
+    const v0a = try SignedVertex.sign(cfg.domain, cfg.epoch, .{ .round = 0, .author = 0, .parents = &.{}, .batch_hash = @splat(0xaa) }, kps[0]);
+    const v0b = try SignedVertex.sign(cfg.domain, cfg.epoch, .{ .round = 0, .author = 0, .parents = &.{}, .batch_hash = @splat(0xbb) }, kps[0]);
+
+    const r1 = try engine.submitVertex(v0a);
+    defer r1.deinit(gpa);
+    try std.testing.expect(r1 == .accepted);
+
+    const r2 = try engine.submitVertex(v0b);
+    defer r2.deinit(gpa);
+    try std.testing.expect(r2 == .equivocation);
+    try std.testing.expectEqual(@as(MemberId, 0), r2.equivocation.author);
+
+    // 2. Round-1 vertex referencing unknown parents returns `.missing_parents` for transport pull.
+    const fake_parents = [_]VertexHash{ @splat(0x11), @splat(0x22), @splat(0x33) };
+    const v1 = try SignedVertex.sign(cfg.domain, cfg.epoch, .{ .round = 1, .author = 1, .parents = &fake_parents, .batch_hash = @splat(0xcc) }, kps[1]);
+    const r3 = try engine.submitVertex(v1);
+    defer r3.deinit(gpa);
+    try std.testing.expect(r3 == .missing_parents);
+    try std.testing.expectEqual(@as(usize, 3), r3.missing_parents.len);
+
+    // 3. Cross-domain replay is rejected (vertex signed for expansion/registry/v1 fails in evolution/chain/v1).
+    const wrong_domain = try SignedVertex.sign("expansion/registry/v1", cfg.epoch, .{ .round = 0, .author = 2, .parents = &.{}, .batch_hash = @splat(0xdd) }, kps[2]);
+    try std.testing.expectError(error.InvalidSignature, engine.submitVertex(wrong_domain));
+}

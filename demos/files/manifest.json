@@ -1,1 +1,34 @@
-{"name":"files","version":"0.1.0","description":"Streaming compressed file storage with a Behemoth index","services":[{"name":"files","runtime":"zrun","source":"service/files.sz"}],"static_spa":{"dir":"web/dist","index":"index.html","storage":"buddyblocks","compression":"lz4"}}
+{
+  "name": "files",
+  "version": "0.1.0",
+  "description": "Streaming compressed file storage with a Behemoth index",
+  "services": [
+    {
+      "name": "files",
+      "runtime": "zrun",
+      "source": "service/files.sz",
+      "migrate": "migrate"
+    }
+  ],
+  "static_spa": {
+    "dir": "web/dist",
+    "index": "index.html",
+    "storage": "buddyblocks",
+    "compression": "lz4"
+  },
+  "routes": [
+    { "method": "GET", "path": "/api/cluster", "kind": "cluster_info" },
+    {
+      "method": "GET",
+      "path": "/api/entries",
+      "kind": "script",
+      "service": "files",
+      "script_method": "list",
+      "args": [
+        { "query": "parent", "default": "root" },
+        { "query": "limit", "type": "int", "default": 30 },
+        { "query": "offset", "type": "int", "default": 0 }
+      ]
+    }
+  ]
+}

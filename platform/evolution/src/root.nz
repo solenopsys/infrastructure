@@ -17,14 +17,14 @@ pub const EvolutionNode = struct {
     allocator: std.mem.Allocator,
     chain_id: u64 = 1,
     state_store: state.StateStore,
-    consensus: dag_consensus.DagConsensus,
+    consensus: dag_consensus.ChainConsensus,
     contracts: executor.ContractRegistry,
 
-    pub fn init(allocator: std.mem.Allocator, validator_count: u16) !EvolutionNode {
+    pub fn init(allocator: std.mem.Allocator, epoch: dag_consensus.Epoch, members: []const dag_consensus.Member) !EvolutionNode {
         return .{
             .allocator = allocator,
             .state_store = state.StateStore.init(allocator),
-            .consensus = try dag_consensus.DagConsensus.init(allocator, validator_count),
+            .consensus = try dag_consensus.ChainConsensus.init(allocator, epoch, members),
             .contracts = executor.ContractRegistry.init(allocator),
         };
     }
@@ -47,20 +47,20 @@ pub const EvolutionNode = struct {
         return identity.verifyProof(&acc.auth, tx.body.digest(), &tx.proof);
     }
 
-    /// Execute all transactions in a finalized DAG vertex and advance account nonces.
-    pub fn applyFinalizedVertex(
+    /// Execute all transactions in a committed inter-cluster batch and advance account nonces.
+    pub fn applyCommittedBatch(
         self: *EvolutionNode,
-        vh: dag_consensus.VertexHash,
+        committed: dag_consensus.CommittedBatch,
         proofs: []const identity.AuthProof,
     ) !std.ArrayList(executor.ExecutionResult) {
-        if (!self.consensus.certificates.contains(vh)) return error.VertexNotFinalized;
-        const vertex = self.consensus.vertices.get(vh) orelse return error.UnknownVertex;
+        if (!self.consensus.isCommitted(committed.vertex_hash)) return error.VertexNotFinalized;
+        const txs = self.consensus.getHotBatch(committed.batch_hash) orelse return error.UnknownBatch;
 
         // Validate the entire batch before execution, while detached proofs are available.
-        if (!std.mem.eql(u8, &vh, &vertex.hash()) or vertex.txs.len != proofs.len or !std.mem.eql(u8, &vertex.detached_proofs_digest, &proofDigest(proofs))) return error.InvalidProof;
+        if (txs.len != proofs.len or !std.mem.eql(u8, &committed.detached_proofs_digest, &proofDigest(proofs))) return error.InvalidProof;
         var next: std.AutoHashMapUnmanaged(identity.AccountId, u64) = .empty;
         defer next.deinit(self.allocator);
-        for (vertex.txs, proofs) |body, proof| {
+        for (txs, proofs) |body, proof| {
             const acc = self.state_store.getAccount(body.sender) orelse return error.UnknownAccount;
             const nonce = next.get(body.sender) orelse acc.nonce;
             if (!self.validateAt(&.{ .body = body, .proof = proof }, acc, nonce)) return error.InvalidProof;
@@ -72,8 +72,8 @@ pub const EvolutionNode = struct {
             results.deinit(self.allocator);
         }
 
-        try results.ensureTotalCapacity(self.allocator, vertex.txs.len);
-        for (vertex.txs) |tx| {
+        try results.ensureTotalCapacity(self.allocator, txs.len);
+        for (txs) |tx| {
             const acc = self.state_store.getAccountPtr(tx.sender) orelse return error.UnknownAccount;
 
             const exec_res = try self.contracts.executeX86_64(
@@ -133,14 +133,21 @@ test "Evolution: optimistic parallel wave partitioning detects write conflicts" 
     try std.testing.expectEqual(@as(usize, 1), waves.items[1].items.len);
 }
 
-test "Evolution end-to-end: 4-validator DAG BFT + detached auth + live Fujin 04_quote.fjc MCB1 execution" {
+test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live Fujin 04_quote.fjc MCB1 execution" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var node = try EvolutionNode.init(gpa, 4); // n=4, f=1, quorum=3
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    for (0..4) |i| {
+        kps[i] = dag_consensus.KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+
+    var node = try EvolutionNode.init(gpa, 1, &members); // n=4, f=1, quorum=3
     defer node.deinit();
 
-    // 1. Compile real Fujin `04_quote.fjc` contract into Revolution MCB1 and deploy as ContractId 10.
+    // 1. Compile real Fujin `04_quote.cz` contract into Revolution MCB1 and deploy as ContractId 10.
     const mcb = try compiler.compileFileToMcb(
         gpa,
         io,
@@ -189,25 +196,52 @@ test "Evolution end-to-end: 4-validator DAG BFT + detached auth + live Fujin 04_
     // Pre-consensus verification of detached user signature.
     try std.testing.expect(node.validateSignedTx(&signed_tx));
 
-    // 4. Validator 0 proposes a round-0 DAG vertex with signature-stripped operational TxBody.
+    // 4. Round-0 leader (author 1 for epoch=1, round=0) proposes the signature-stripped operational batch.
+    const leader0 = node.consensus.leaderForRound(0);
     const tx_slice = [_]state.TxBody{signed_tx.body};
-    const vh = try node.consensus.addVertex(.{
-        .round = 0,
-        .author = 0,
-        .parents = &.{},
-        .txs = &tx_slice,
-        .detached_proofs_digest = proofDigest(&.{signed_tx.proof}),
-    });
+    const batch_hash = try node.consensus.registerHotBatch(&tx_slice);
+    const empty_batch = try node.consensus.registerHotBatch(&.{});
 
-    // 5. Collect BFT votes (quorum = 3 of 4).
-    try std.testing.expect((try node.consensus.recordVote(vh, 0)) == null);
-    try std.testing.expect((try node.consensus.recordVote(vh, 1)) == null);
-    const qc = (try node.consensus.recordVote(vh, 2)).?;
-    try std.testing.expectEqual(@as(u16, 3), qc.signer_count);
+    var r0_hashes: [3]dag_consensus.VertexHash = undefined;
+    var r0_idx: usize = 0;
+    for (0..3) |i| {
+        const author: dag_consensus.MemberId = @intCast(i);
+        const v0 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
+            .round = 0,
+            .author = author,
+            .parents = &.{},
+            .batch_hash = if (author == leader0) batch_hash else empty_batch,
+            .detached_proofs_digest = if (author == leader0) proofDigest(&.{signed_tx.proof}) else proofDigest(&.{}),
+        }, kps[i]);
+        const res = try node.consensus.submitVertex(v0);
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .accepted);
+        r0_hashes[r0_idx] = res.accepted;
+        r0_idx += 1;
+    }
 
-    // 6. Execute finalized vertex against real compiled Fujin MCB1 routine.
-    try std.testing.expectError(error.InvalidProof, node.applyFinalizedVertex(vh, &.{}));
-    var exec_results = try node.applyFinalizedVertex(vh, &.{signed_tx.proof});
+    // 5. Round 1: 3 of 4 clusters reference round-0 vertices -> Mysticeti-like direct wave commit of leader0!
+    for (0..3) |i| {
+        const v1 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
+            .round = 1,
+            .author = @intCast(i),
+            .parents = &r0_hashes,
+            .batch_hash = empty_batch,
+            .detached_proofs_digest = proofDigest(&.{}),
+        }, kps[i]);
+        const res = try node.consensus.submitVertex(v1);
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .accepted);
+    }
+
+    const committed = try node.consensus.drainCommitted(gpa);
+    defer gpa.free(committed);
+    try std.testing.expectEqual(@as(usize, 1), committed.len);
+    try std.testing.expectEqual(leader0, committed[0].author);
+
+    // 6. Execute committed batch against real compiled Fujin MCB1 routine.
+    try std.testing.expectError(error.InvalidProof, node.applyCommittedBatch(committed[0], &.{}));
+    var exec_results = try node.applyCommittedBatch(committed[0], &.{signed_tx.proof});
     defer {
         for (exec_results.items) |*r| r.deinit(gpa);
         exec_results.deinit(gpa);
@@ -230,6 +264,19 @@ test "Evolution end-to-end: 4-validator DAG BFT + detached auth + live Fujin 04_
     try std.testing.expectEqual(@as(u64, 1), node.state_store.getAccount(77).?.nonce);
     const root_after = try node.state_store.stateRoot();
     try std.testing.expect(!std.mem.eql(u8, &root_before, &root_after));
+
+    // 7. Sign & finalize Checkpoint (3/4 quorum), then offload cold round-0 batch from hot validator storage.
+    for (0..2) |i| {
+        const cp_sig = try dag_consensus.Checkpoint.sign(dag_consensus.default_domain, 1, 0, root_after, kps[i]);
+        try std.testing.expect((try node.consensus.recordCheckpointVote(0, root_after, @intCast(i), cp_sig)) == null);
+    }
+    const cp_sig2 = try dag_consensus.Checkpoint.sign(dag_consensus.default_domain, 1, 0, root_after, kps[2]);
+    const cp = (try node.consensus.recordCheckpointVote(0, root_after, 2, cp_sig2)).?;
+    try std.testing.expectEqual(@as(u16, 3), cp.signer_count);
+
+    const pruned = node.consensus.offloadColdBefore(1, &.{batch_hash});
+    try std.testing.expectEqual(@as(usize, 1), pruned);
+    try std.testing.expect(node.consensus.getHotBatch(batch_hash) == null);
 }
 
 pub fn proofDigest(proofs: []const identity.AuthProof) state.Hash32 {
@@ -286,7 +333,12 @@ test "owner releases resource key only under active Access" {
 
 test "transaction signature commits chain, permissions, epoch and write accounts" {
     const t = std.testing;
-    var node = try EvolutionNode.init(t.allocator, 4);
+    var members: [4]dag_consensus.Member = undefined;
+    for (0..4) |i| {
+        const mkp = dag_consensus.KeyPair.generate(t.io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = i + 1, .public_key = mkp.public_key.toBytes() };
+    }
+    var node = try EvolutionNode.init(t.allocator, 1, &members);
     defer node.deinit();
     const key = network.PrivateKey.generate(t.io);
     const id = identity.accountId("identity");

@@ -1,0 +1,264 @@
+// Shared WT/QUIC NRPC and LZ4 BuddyBlock helpers for local infrastructure scripts.
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { createHash } from "node:crypto";
+import { join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "../../..");
+const GATEWAY_SO = join(ROOT, "rutines/quic-transport/zig-out/lib/libdetonation_gateway.so");
+
+pub const LIMIT = 1 << 20;
+pub const CHUNK = 960 * 1024;
+const CALL_STRUCT_SIZE = 64;
+
+const gateway = dlopen(GATEWAY_SO, {
+  detonation_nrpc_batch: {
+    args: [FFIType.ptr, FFIType.u16, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u16],
+    returns: FFIType.i64,
+  },
+});
+
+const lz4 = dlopen("liblz4.so.1", {
+  LZ4_compressBound: { args: [FFIType.i32], returns: FFIType.i32 },
+  LZ4_compress_default: { args: [FFIType.ptr, FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+});
+
+fn cstr(s: string) Uint8Array {
+  return new TextEncoder().encode(s + "\0");
+}
+
+pub fn sha256Hex(data: Uint8Array) string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+pub fn hexToBytes(hex: string) Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  var i = 0;
+  while (i < out.length) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    i += 1;
+  }
+  return out;
+}
+
+pub fn padBuddy(data: Uint8Array) Uint8Array {
+  if (data.length <= 0 or data.length > LIMIT) {
+    throw new Error(`Invalid Buddy block length: ${data.length}`);
+  }
+  var target = 4096;
+  while (target < data.length) {
+    target *= 2;
+  }
+  const out = new Uint8Array(target);
+  out.set(data, 0);
+  return out;
+}
+
+pub fn compressChunk(raw: Uint8Array) any {
+  const bound = lz4.symbols.LZ4_compressBound(raw.length);
+  const compBuf = new Uint8Array(bound);
+  const n = lz4.symbols.LZ4_compress_default(ptr(raw), ptr(compBuf), raw.length, bound);
+  if (n <= 0) {
+    throw new Error("LZ4 compression failed");
+  }
+  const framed = new Uint8Array(8 + n);
+  const dv = new DataView(framed.buffer);
+  dv.setUint32(0, n, true);
+  dv.setUint32(4, raw.length, true);
+  framed.set(compBuf.subarray(0, n), 8);
+  return { block: padBuddy(framed), compressedLen: n };
+}
+
+pub fn prepareBlob(raw: Uint8Array) any {
+  if (raw.length == 0) {
+    throw new Error("Empty blob");
+  }
+  const items: any[] = [];
+  const hashes: string[] = [];
+  var compressedSize = 0;
+  var off = 0;
+  while (off < raw.length) {
+    const slice = raw.subarray(off, Math.min(off + CHUNK, raw.length));
+    const res = compressChunk(slice);
+    const h = sha256Hex(res.block);
+    items.push([h, res.block]);
+    hashes.push(h);
+    compressedSize += res.compressedLen;
+    off += CHUNK;
+  }
+  return {
+    items,
+    meta: {
+      codec: "lz4",
+      raw_size: raw.length,
+      sha256: sha256Hex(raw),
+      compressed_size: compressedSize,
+      blocks: hashes,
+    },
+  };
+}
+
+pub fn rpc(profile: any, requests: any[]) any[] {
+  const count = requests.length;
+  if (count < 1 or count > 32) {
+    throw new Error(`Invalid batch size: ${count}`);
+  }
+  const addrBytes = cstr(profile.address);
+  const caBytes = cstr(profile.ca_file);
+  const authBytes = cstr(profile.auth);
+  const packetSize = profile.packet_size orelse 1200;
+
+  const callsBuf = new Uint8Array(count * CALL_STRUCT_SIZE);
+  const callsView = new DataView(callsBuf.buffer);
+  const keepAlive: Uint8Array[] = [addrBytes, caBytes, authBytes];
+  const outputs: Uint8Array[] = [];
+
+  var i = 0;
+  while (i < count) {
+    const req = requests[i];
+    const svc = req[0];
+    const method = req[1];
+    const args = req[2];
+    const isBinary = ArrayBuffer.isView(args);
+    const svcB = cstr(svc);
+    const methB = cstr(method);
+    const bodyB = if (isBinary) args else new TextEncoder().encode(JSON.stringify(args));
+    const outCap = if (method == "put_raw" or method == "put_batch") 4096 else 2 * LIMIT;
+    const outB = new Uint8Array(outCap);
+    keepAlive.push(svcB, methB, bodyB, outB);
+    outputs.push(outB);
+
+    const base = i * CALL_STRUCT_SIZE;
+    callsView.setBigUint64(base + 0, BigInt(ptr(svcB)), true);
+    callsView.setBigUint64(base + 8, BigInt(ptr(methB)), true);
+    callsView.setBigUint64(base + 16, BigInt(if (bodyB.length > 0) ptr(bodyB) else 0), true);
+    callsView.setBigUint64(base + 24, BigInt(bodyB.length), true);
+    callsView.setUint8(base + 32, if (isBinary) 1 else 0);
+    callsView.setBigUint64(base + 40, BigInt(ptr(outB)), true);
+    callsView.setBigUint64(base + 48, BigInt(outCap), true);
+    callsView.setBigUint64(base + 56, BigInt(0), true);
+    i += 1;
+  }
+
+  const status = Number(
+    gateway.symbols.detonation_nrpc_batch(
+      ptr(addrBytes),
+      profile.port,
+      ptr(caBytes),
+      ptr(authBytes),
+      ptr(callsBuf),
+      BigInt(count),
+      packetSize,
+    ),
+  );
+  if (status < 0) {
+    throw new Error(`QUIC batch failed (${status}) against ${profile.address}:${profile.port}`);
+  }
+  if (status > 0) {
+    const idx = status - 1;
+    const written = Number(callsView.getBigUint64(idx * CALL_STRUCT_SIZE + 56, true));
+    const errText = new TextDecoder().decode(outputs[idx].subarray(0, written));
+    throw new Error(`${requests[idx][0]}.${requests[idx][1]} failed: ${errText}`);
+  }
+
+  const results: any[] = [];
+  i = 0;
+  while (i < count) {
+    const written = Number(callsView.getBigUint64(i * CALL_STRUCT_SIZE + 56, true));
+    const slice = outputs[i].subarray(0, written);
+    if (requests[i][1] == "get_raw") {
+      results.push(new Uint8Array(slice));
+    } else {
+      results.push(JSON.parse(new TextDecoder().decode(slice)));
+    }
+    i += 1;
+  }
+  return results;
+}
+
+pub fn publishBlocks(profile: any, items: any[], replicas: f64) string[] {
+  const uniqueMap = new Map();
+  for (item in items) {
+    uniqueMap.set(item[0], item[1]);
+  }
+  const unique = Array.from(uniqueMap.entries());
+  const local = (profile.nodes?.length orelse 1) == 1;
+  const groups: any[][] = [];
+
+  for (entry in unique) {
+    const h = entry[0];
+    const block = entry[1];
+    if (block.length < 4096 or block.length > LIMIT or (block.length & (block.length - 1)) != 0) {
+      throw new Error(`Invalid Buddy block class: ${block.length}`);
+    }
+    const last = if (groups.length > 0) groups[groups.length - 1] else null;
+    var lastBytes = 0;
+    if (last) {
+      for (x in last) {
+        lastBytes += x[1].length;
+      }
+    }
+    if (not local or not last or last.length >= 8 or lastBytes + block.length > LIMIT + 256 * 1024) {
+      groups.push([[h, block]]);
+    } else {
+      last.push([h, block]);
+    }
+  }
+
+  var idx = 0;
+  while (idx < groups.length) {
+    const batch = groups.slice(idx, idx + 8);
+    const calls: any[] = [];
+    for (g in batch) {
+      if (g.length == 1) {
+        const payload = new Uint8Array(1 + g[0][1].length);
+        payload[0] = replicas;
+        payload.set(g[0][1], 1);
+        calls.push(["mosaic", "put_raw", payload]);
+      } else {
+        var total = 0;
+        for (x in g) {
+          total += x[1].length;
+        }
+        const payload = new Uint8Array(1 + g.length + total);
+        payload[0] = g.length;
+        var k = 0;
+        var pos = 1 + g.length;
+        while (k < g.length) {
+          const blk = g[k][1];
+          payload[1 + k] = Math.round(Math.log2(blk.length)) - 12;
+          payload.set(blk, pos);
+          pos += blk.length;
+          k += 1;
+        }
+        calls.push(["mosaic", "put_batch", payload]);
+      }
+    }
+    const replies = rpc(profile, calls);
+    var r = 0;
+    while (r < batch.length) {
+      const g = batch[r];
+      const rep = replies[r];
+      if (g.length > 1) {
+        if (not rep.hashes or rep.hashes.length != g.length) {
+          throw new Error(`Unexpected put_batch reply: ${JSON.stringify(rep)}`);
+        }
+      } else if (rep.hash != g[0][0]) {
+        throw new Error(`Unexpected put_raw hash: expected ${g[0][0]}, got ${rep.hash}`);
+      }
+      r += 1;
+    }
+    idx += 8;
+  }
+
+  return Array.from(uniqueMap.keys());
+}
+
+pub fn fetchBlockRaw(profile: any, hashHex: string) Uint8Array {
+  const replies = rpc(profile, [["mosaic", "get_raw", hexToBytes(hashHex)]]);
+  const block: Uint8Array = replies[0];
+  const actual = sha256Hex(block);
+  if (actual != hashHex) {
+    throw new Error(`Block SHA-256 mismatch: expected ${hashHex}, got ${actual}`);
+  }
+  return block;
+}

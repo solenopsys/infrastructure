@@ -5,6 +5,7 @@ pub const package = {
     dependencies: {
         fujin: { path: "../../lang/fujin" },
         revolution: { path: "../revolution" },
+        expansion: { path: "../expansion" },
     },
     paths: ["build.sz", "src", "README.md"],
 }
@@ -15,6 +16,7 @@ pub fn build(b) {
 
     const fujin = b.dependency("fujin")
     const revolution = b.dependency("revolution")
+    const expansion = b.dependency("expansion")
 
     const evolution = b.module("evolution", {
         root: "src/root.nz",
@@ -24,6 +26,7 @@ pub fn build(b) {
             compiler: fujin.module("compiler"),
             "revolution-abi": revolution.module("revolution-abi"),
             rutineset: revolution.module("rutineset"),
+            expansion: expansion.module("expansion"),
         },
     })
 

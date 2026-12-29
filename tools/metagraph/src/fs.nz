@@ -1,8 +1,8 @@
 //! SCB filesystem schema: directory trees and file metadata stored as blocks.
 
 const std = @import("std");
-const format = @import("format.zig");
-const block = @import("block.zig");
+const format = @import("format.nz");
+const block = @import("block.nz");
 
 pub const fs_relation_directory: u16 = 1;
 pub const fs_relation_file: u16 = 2;

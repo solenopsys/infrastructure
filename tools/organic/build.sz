@@ -1,0 +1,48 @@
+pub const package = {
+    name: "organic",
+    version: "0.1.0",
+    fingerprint: "0x2c3d72a547784092",
+    dependencies: {
+        zrun: { path: "../../lang/zRun" },
+        buddy: { path: "../../platform/buddy" },
+        plugin_abi: { path: "../../libs/plugin-abi" },
+        organic_ui: { path: "../organic-ui" },
+    },
+    paths: ["build.sz", "src", "commands", "scripts", "infra", "base.sz", "organic.json", "README.md", "LICENSE"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const zrun = b.dependency("zrun")
+    const buddy = b.dependency("buddy")
+    const plugin_abi = b.dependency("plugin_abi")
+    const organic_ui = b.dependency("organic_ui")
+
+    const organic = b.exe("organic", {
+        root: "src/main.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            zrun: zrun.module("zrun"),
+            buddy: buddy.module("buddy"),
+            plugin_abi: plugin_abi.module("plugin-abi"),
+            "cli-ui": organic_ui.module("cli-ui"),
+        },
+    })
+
+    const install_cmds = b.cmd("install-commands", {
+        argv: [
+            "bun",
+            "--preload",
+            b.path("../../lang/transplit/bun-z-plugin.mjs"),
+            b.path("scripts/build-commands.sz"),
+        ],
+        deps: [organic],
+        stream: true,
+    })
+
+    b.step("commands", "Build and install all .sz Organic commands and plugins").dependOn(install_cmds)
+}

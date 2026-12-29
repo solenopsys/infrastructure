@@ -1,0 +1,71 @@
+// Organic `revolution-image` section (migrated to Script Z + Z build system).
+import {
+  createCommandProcessor,
+  optionalString,
+  ORGANIC_PLUGINS,
+  plugin,
+} from "../base.sz";
+
+fn runZ(step: string, root: string) any {
+  return plugin(ORGANIC_PLUGINS.execute).command("run", {
+    command: `${root}/lang/Z/z`,
+    args: ["build", ".", step],
+    cwd: `${root}/platform/revolution`,
+  });
+}
+
+fn resultModel(result: any) any {
+  const text = [result.stdout, result.stderr, result.error].filter(Boolean).join("\n");
+  return {
+    view: "text",
+    text: if (result.exitCode == undefined) text else `${text}\nexit code: ${result.exitCode}`,
+  };
+}
+
+const build = {
+  name: "build",
+  description: "Build the bootable Revolution disk image for QEMU/KVM.",
+  usage: "o revolution-image build [JSON arguments]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    return runZ("boot-disk", root);
+  },
+  formatResult: resultModel,
+};
+
+const verify = {
+  name: "verify",
+  description: "Build the Revolution disk image and cold boot it twice in QEMU.",
+  usage: "o revolution-image verify [JSON arguments]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    return runZ("qemu-boot-disk-test", root);
+  },
+  formatResult: resultModel,
+};
+
+const http = {
+  name: "http",
+  description: "Boot Revolution in QEMU and fetch a page from its HTTP server.",
+  usage: "o revolution-image http [JSON arguments]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    return runZ("qemu-http-test", root);
+  },
+  formatResult: resultModel,
+};
+
+const serve = {
+  name: "serve",
+  description: "Run Revolution's HTTP server in QEMU with localhost port 18080 forwarded to guest port 80.",
+  usage: "o revolution-image serve [JSON arguments]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    return runZ("qemu-http", root);
+  },
+  formatResult: resultModel,
+};
+
+pub fn createSection() any {
+  return createCommandProcessor("revolution-image", [build, verify, http, serve]);
+}

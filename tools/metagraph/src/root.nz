@@ -1,9 +1,9 @@
 //! metagraph: Metadata Block format v0.6 and the SCB filesystem schema.
 
-pub const format = @import("format.zig");
-pub const block = @import("block.zig");
-pub const fs = @import("fs.zig");
-pub const schema = @import("schema.zig");
+pub const format = @import("format.nz");
+pub const block = @import("block.nz");
+pub const fs = @import("fs.nz");
+pub const schema = @import("schema.nz");
 
 pub const edge_bytes = format.edge_bytes;
 pub const min_block_bytes = format.min_block_bytes;
@@ -55,7 +55,7 @@ test "module re-exports the metadata surface" {
     try @import("std").testing.expectEqual(@as(usize, 40), edge_bytes);
     try @import("std").testing.expect(@hasDecl(@This(), "writeFsTree"));
     try @import("std").testing.expect(@hasDecl(@This(), "Block"));
-    _ = @import("block.zig");
-    _ = @import("fs.zig");
-    _ = @import("schema.zig");
+    _ = @import("block.nz");
+    _ = @import("fs.nz");
+    _ = @import("schema.nz");
 }

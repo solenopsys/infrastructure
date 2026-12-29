@@ -5,7 +5,7 @@
 //! compiled SHA-256, and Data is serialized as compact canonical JSON.
 
 const std = @import("std");
-const format = @import("format.zig");
+const format = @import("format.nz");
 
 pub const Source = struct {
     context: *anyopaque,

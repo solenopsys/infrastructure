@@ -1,0 +1,212 @@
+// Local Expansion Citadel node: global block directory & cluster/app registry.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+fn parseArgs() any {
+  const args = process.argv.slice(2);
+  var host = "127.0.0.1";
+  var port = 14500;
+  var stateFile = ".zig-cache/local-infra/expansion-state.json";
+  var i = 0;
+  while (i < args.length) {
+    if (args[i] == "--host") {
+      host = args[i + 1];
+      i += 2;
+    } else if (args[i] == "--port") {
+      port = Number(args[i + 1]);
+      i += 2;
+    } else if (args[i] == "--state") {
+      stateFile = args[i + 1];
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return { host, port, stateFile };
+}
+
+const cfg = parseArgs();
+
+var state: any = {
+  clusters: {},
+  blocks: {},
+  apps: {},
+};
+
+fn loadState() void {
+  if (existsSync(cfg.stateFile)) {
+    try {
+      state = JSON.parse(readFileSync(cfg.stateFile, "utf8"));
+    } catch {}
+  }
+}
+
+fn saveState() void {
+  mkdirSync(dirname(cfg.stateFile), { recursive: true });
+  writeFileSync(cfg.stateFile, JSON.stringify(state, null, 2));
+}
+
+fn jsonRes(body: any, status: f64) Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+loadState();
+
+const server = Bun.serve({
+  hostname: cfg.host,
+  port: cfg.port,
+  fetch: async fn(req: Request) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    if (req.method == "GET" and path == "/health") {
+      const clusterIds = Object.keys(state.clusters);
+      const blockCount = Object.keys(state.blocks).length;
+      const appCount = Object.keys(state.apps).length;
+      return jsonRes({
+        ok: true,
+        role: "expansion",
+        clusters: clusterIds.length,
+        blocks: blockCount,
+        apps: appCount,
+      }, 200);
+    }
+
+    if (req.method == "GET" and path == "/clusters") {
+      return jsonRes({ clusters: Object.values(state.clusters) }, 200);
+    }
+
+    if (req.method == "POST" and path == "/clusters/register") {
+      const body: any = await req.json();
+      const id = String(body.id);
+      if (not id or not body.address or not body.port) {
+        return jsonRes({ error: "missing cluster fields" }, 400);
+      }
+      state.clusters[id] = {
+        id: Number(body.id),
+        name: body.name orelse `cluster-${id}`,
+        region: Number(body.region orelse 1),
+        address: body.address,
+        port: Number(body.port),
+        packet_size: Number(body.packet_size orelse 1200),
+        ca_file: body.ca_file orelse "",
+        auth: body.auth orelse "",
+        registered_at: Date.now(),
+      };
+      saveState();
+      return jsonRes({ ok: true, cluster: state.clusters[id] }, 200);
+    }
+
+    if (req.method == "POST" and path == "/blocks/announce") {
+      const body: any = await req.json();
+      const clusterId = Number(body.cluster_id);
+      const hashes: string[] = body.hashes orelse [];
+      if (not state.clusters[String(clusterId)]) {
+        return jsonRes({ error: `unknown cluster ${clusterId}` }, 404);
+      }
+      var added = 0;
+      for (rawHash in hashes) {
+        const h = String(rawHash).toLowerCase();
+        if (h.length != 64) {
+          continue;
+        }
+        var list: number[] = state.blocks[h] orelse [];
+        if (not list.includes(clusterId)) {
+          list.push(clusterId);
+          list.sort(fn(a: number, b: number) { return a - b; });
+          state.blocks[h] = list;
+          added += 1;
+        }
+      }
+      saveState();
+      return jsonRes({ ok: true, cluster_id: clusterId, announced: hashes.length, added }, 200);
+    }
+
+    if (req.method == "POST" and path == "/blocks/withdraw") {
+      const body: any = await req.json();
+      const clusterId = Number(body.cluster_id);
+      const h = String(body.hash orelse "").toLowerCase();
+      const list: number[] = state.blocks[h] orelse [];
+      const next = list.filter(fn(id: number) { return id != clusterId; });
+      if (next.length == 0) {
+        delete state.blocks[h];
+      } else {
+        state.blocks[h] = next;
+      }
+      saveState();
+      return jsonRes({ ok: true, hash: h, remaining: next }, 200);
+    }
+
+    if (req.method == "GET" and path.startsWith("/blocks/locate/")) {
+      const h = path.slice("/blocks/locate/".length).toLowerCase();
+      const ids: number[] = state.blocks[h] orelse [];
+      if (ids.length == 0) {
+        return jsonRes({ error: "not_found", hash: h, sources: [] }, 404);
+      }
+      const sources: any[] = [];
+      for (id in ids) {
+        const c = state.clusters[String(id)];
+        if (c) {
+          sources.push(c);
+        }
+      }
+      return jsonRes({ hash: h, cluster_ids: ids, sources }, 200);
+    }
+
+    if (req.method == "GET" and path.startsWith("/inventory/blocks/")) {
+      const clusterId = Number(path.slice("/inventory/blocks/".length));
+      const hashes: string[] = [];
+      for (entry in Object.entries(state.blocks)) {
+        const h = entry[0];
+        const ids: any = entry[1];
+        if (ids.includes(clusterId)) {
+          hashes.push(h);
+        }
+      }
+      hashes.sort();
+      return jsonRes({ cluster_id: clusterId, count: hashes.length, hashes }, 200);
+    }
+
+    if (req.method == "POST" and path == "/apps/register") {
+      const body: any = await req.json();
+      const name = String(body.name orelse "");
+      const clusterId = Number(body.cluster_id);
+      if (not name or not state.clusters[String(clusterId)]) {
+        return jsonRes({ error: "invalid app registration" }, 400);
+      }
+      state.apps[name] = {
+        name,
+        version: body.version orelse "0.1.0",
+        description: body.description orelse "",
+        cluster_id: clusterId,
+        site_hash: body.site_hash orelse "",
+        services: body.services orelse [],
+        block_count: Number(body.block_count orelse 0),
+        deployed_at: Date.now(),
+      };
+      saveState();
+      return jsonRes({ ok: true, app: state.apps[name] }, 200);
+    }
+
+    if (req.method == "GET" and path == "/apps") {
+      return jsonRes({ apps: Object.values(state.apps) }, 200);
+    }
+
+    if (req.method == "GET" and path.startsWith("/apps/")) {
+      const name = path.slice("/apps/".length);
+      const app = state.apps[name];
+      if (not app) {
+        return jsonRes({ error: "not_found" }, 404);
+      }
+      const cluster = state.clusters[String(app.cluster_id)] orelse null;
+      return jsonRes({ app, cluster }, 200);
+    }
+
+    return jsonRes({ error: "not_found" }, 404);
+  },
+});
+
+console.log(`[expansion] listening on http://${cfg.host}:${server.port} (state=${cfg.stateFile})`);

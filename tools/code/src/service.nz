@@ -1,6 +1,6 @@
 const std = @import("std");
-const block_store = @import("store.zig");
-const chunker = @import("chunk.zig");
+const block_store = @import("store.nz");
+const chunker = @import("chunk.nz");
 
 pub const Context = struct {
     allocator: std.mem.Allocator,

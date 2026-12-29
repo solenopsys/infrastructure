@@ -1,5 +1,5 @@
 const std = @import("std");
-const list = @import("list.zig");
+const list = @import("list.nz");
 
 pub fn render(writer: *std.Io.Writer, columns: []const std.json.Value, rows: []const std.json.Value) !void {
     const widths = try std.heap.page_allocator.alloc(usize, columns.len);

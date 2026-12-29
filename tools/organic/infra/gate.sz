@@ -1,0 +1,205 @@
+// Local Membrane Gate: global block cache + Expansion-routed proxy to Detonation clusters.
+import { fetchBlockRaw, rpc, sha256Hex } from "./nrpc.sz";
+
+fn parseArgs() any {
+  const args = process.argv.slice(2);
+  var host = "127.0.0.1";
+  var port = 14600;
+  var expansionUrl = "http://127.0.0.1:14500";
+  var i = 0;
+  while (i < args.length) {
+    if (args[i] == "--host") {
+      host = args[i + 1];
+      i += 2;
+    } else if (args[i] == "--port") {
+      port = Number(args[i + 1]);
+      i += 2;
+    } else if (args[i] == "--expansion") {
+      expansionUrl = args[i + 1];
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return { host, port, expansionUrl };
+}
+
+const cfg = parseArgs();
+
+const blockCache = new Map();
+const MAX_CACHE_BLOCKS = 256;
+var cacheHits = 0;
+var cacheMisses = 0;
+var expansionLookups = 0;
+var appRequests = 0;
+var rpcRequests = 0;
+
+fn jsonRes(body: any, status: f64) Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+fn cachePut(hash: string, bytes: Uint8Array) void {
+  if (blockCache.size >= MAX_CACHE_BLOCKS) {
+    const firstKey = blockCache.keys().next().value;
+    if (firstKey) {
+      blockCache.delete(firstKey);
+    }
+  }
+  blockCache.set(hash, bytes);
+}
+
+async fn locateSources(hash: string) Promise<any> {
+  expansionLookups += 1;
+  const res = await fetch(`${cfg.expansionUrl}/blocks/locate/${hash}`);
+  if (not res.ok) {
+    return null;
+  }
+  return await res.json();
+}
+
+async fn lookupApp(name: string) Promise<any> {
+  expansionLookups += 1;
+  const res = await fetch(`${cfg.expansionUrl}/apps/${name}`);
+  if (not res.ok) {
+    return null;
+  }
+  return await res.json();
+}
+
+async fn lookupCluster(clusterId: string) Promise<any> {
+  expansionLookups += 1;
+  const res = await fetch(`${cfg.expansionUrl}/clusters`);
+  if (not res.ok) {
+    return null;
+  }
+  const data: any = await res.json();
+  for (c in data.clusters orelse []) {
+    if (String(c.id) == clusterId or c.name == clusterId) {
+      return c;
+    }
+  }
+  return null;
+}
+
+const server = Bun.serve({
+  hostname: cfg.host,
+  port: cfg.port,
+  fetch: async fn(req: Request) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    if (req.method == "GET" and path == "/health") {
+      return jsonRes({
+        ok: true,
+        role: "gate",
+        expansion: cfg.expansionUrl,
+        cached_blocks: blockCache.size,
+        cache_hits: cacheHits,
+        cache_misses: cacheMisses,
+        expansion_lookups: expansionLookups,
+        app_requests: appRequests,
+        rpc_requests: rpcRequests,
+      }, 200);
+    }
+
+    // Global content-addressed block fetch via Expansion -> Detonation WT/QUIC
+    if (req.method == "GET" and path.startsWith("/blocks/")) {
+      const hash = path.slice("/blocks/".length).toLowerCase();
+      if (hash.length != 64) {
+        return jsonRes({ error: "invalid_hash" }, 400);
+      }
+      if (blockCache.has(hash)) {
+        cacheHits += 1;
+        return new Response(blockCache.get(hash), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Gate-Cache": "HIT",
+            "X-Block-Sha256": hash,
+          },
+        });
+      }
+      cacheMisses += 1;
+      const located = await locateSources(hash);
+      if (not located or not located.sources or located.sources.length == 0) {
+        return jsonRes({ error: "block_not_found", hash }, 404);
+      }
+      var lastErr = "";
+      for (src in located.sources) {
+        try {
+          const bytes = fetchBlockRaw(src, hash);
+          if (sha256Hex(bytes) != hash) {
+            throw new Error("sha256_mismatch");
+          }
+          cachePut(hash, bytes);
+          return new Response(bytes, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-Gate-Cache": "MISS",
+              "X-Source-Cluster": String(src.id),
+              "X-Block-Sha256": hash,
+            },
+          });
+        } catch |err| {
+          lastErr = String(err);
+        }
+      }
+      return jsonRes({ error: "upstream_failed", detail: lastErr }, 502);
+    }
+
+    // Proxy app HTTP traffic to the Detonation cluster hosting that app (resolved via Expansion)
+    if (path.startsWith("/apps/")) {
+      appRequests += 1;
+      const rest = path.slice("/apps/".length);
+      const slashIdx = rest.indexOf("/");
+      const appName = if (slashIdx == -1) rest else rest.slice(0, slashIdx);
+      const subPath = if (slashIdx == -1) "/" else (rest.slice(slashIdx) or "/");
+      const info = await lookupApp(appName);
+      if (not info or not info.cluster) {
+        return jsonRes({ error: "app_not_found", app: appName }, 404);
+      }
+      const targetUrl = `http://${info.cluster.address}:${info.cluster.port}${subPath}${url.search}`;
+      const init: any = { method: req.method, headers: req.headers };
+      if (req.method != "GET" and req.method != "HEAD") {
+        init.body = await req.arrayBuffer();
+      }
+      const upstream = await fetch(targetUrl, init);
+      const headers = new Headers(upstream.headers);
+      headers.set("X-Gate-Cluster", String(info.cluster.id));
+      headers.set("X-Gate-App", appName);
+      return new Response(upstream.body, { status: upstream.status, headers });
+    }
+
+    // Proxy NRPC JSON calls to a cluster or app via WT/QUIC
+    if (req.method == "POST" and path.startsWith("/rpc/")) {
+      rpcRequests += 1;
+      const target = path.slice("/rpc/".length);
+      var cluster = await lookupCluster(target);
+      if (not cluster) {
+        const appInfo = await lookupApp(target);
+        if (appInfo and appInfo.cluster) {
+          cluster = appInfo.cluster;
+        }
+      }
+      if (not cluster) {
+        return jsonRes({ error: "target_not_found", target }, 404);
+      }
+      const body: any = await req.json();
+      const calls: any[] = body.calls orelse [[body.service, body.method, body.args orelse []]];
+      try {
+        const results = rpc(cluster, calls);
+        return jsonRes({ ok: true, cluster_id: cluster.id, results }, 200);
+      } catch |err| {
+        return jsonRes({ error: String(err) }, 502);
+      }
+    }
+
+    return jsonRes({ error: "not_found" }, 404);
+  },
+});
+
+console.log(`[gate] listening on http://${cfg.host}:${server.port} (expansion=${cfg.expansionUrl})`);

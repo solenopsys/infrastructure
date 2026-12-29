@@ -1,13 +1,13 @@
 {
   "name": "datasheets",
   "version": "1.0.0",
-  "description": "Electronic component datasheet search demo running on a 3-node Detonation cluster",
+  "description": "Electronic component datasheet search demo running on Detonation",
   "services": [
     {
       "name": "datasheets",
       "runtime": "zrun",
       "source": "service/datasheets.sz",
-      "replicas": 3
+      "replicas": 1
     }
   ],
   "static_spa": {
@@ -15,5 +15,34 @@
     "index": "index.html",
     "storage": "buddyblocks",
     "compression": "lz4"
-  }
+  },
+  "routes": [
+    { "method": "GET", "path": "/api/cluster", "kind": "cluster_info" },
+    {
+      "method": "GET",
+      "path": "/api/search",
+      "kind": "script",
+      "service": "datasheets",
+      "script_method": "search",
+      "args": [
+        { "query": "q", "default": "" },
+        { "query": "limit", "type": "int", "default": 30 },
+        { "query": "offset", "type": "int", "default": 0 },
+        { "query": "mode", "default": "prefix" }
+      ]
+    },
+    {
+      "method": "GET",
+      "prefix": "/api/datasheet/",
+      "suffix": ".pdf",
+      "kind": "script_blob",
+      "service": "datasheets",
+      "script_method": "manifest",
+      "meta_field": "meta",
+      "mime": "application/pdf",
+      "disposition": "inline",
+      "param_hex": true,
+      "param_lower": true
+    }
+  ]
 }

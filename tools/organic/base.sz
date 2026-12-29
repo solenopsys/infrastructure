@@ -1,0 +1,174 @@
+// Organic VM's synchronous capability bridge, shared by all .sz command bundles.
+
+pub const ORGANIC_PLUGINS = {
+  execute: "execute",
+  http: "http",
+  scb: "scb",
+  code: "code",
+  transplit: "transplit",
+};
+
+pub const ZRUN_PLUGINS = {
+  bytecode: "bytecode",
+  nrpc: "nrpc",
+};
+
+pub const CLI_PLUGINS = {
+  cliUi: "cli-ui",
+};
+
+pub fn plugin(name: string) any {
+  return {
+    command: fn(method: string, payload: any) {
+      const response = __host(
+        JSON.stringify({ op: "plugin.call", plugin: name, method, payload }),
+      );
+      return JSON.parse(response);
+    },
+  };
+}
+
+pub fn hostContext() any {
+  const value = JSON.parse(__host(""));
+  if (not value or typeof value != "object" or Array.isArray(value)) {
+    throw new Error("Organic host context must be a JSON object");
+  }
+  return value;
+}
+
+pub fn display(model: any) void {
+  plugin(CLI_PLUGINS.cliUi).command("render", { model });
+}
+
+pub fn requiredString(input: any, key: string) string {
+  const value = input[key];
+  if (typeof value != "string" or value.trim().length == 0) {
+    throw new Error(`Missing or invalid '${key}'`);
+  }
+  return value;
+}
+
+pub fn optionalString(input: any, key: string) any {
+  const value = input[key];
+  if (value == undefined) {
+    return undefined;
+  }
+  if (typeof value != "string" or value.trim().length == 0) {
+    throw new Error(`Invalid '${key}'`);
+  }
+  return value;
+}
+
+pub fn parseJsonObject(param: any) any {
+  if (typeof param != "string" or param.trim().length == 0) {
+    return {};
+  }
+  const raw = param.trim();
+  if (raw[0] != "{") {
+    return { _args: raw };
+  }
+  var value: any = null;
+  try {
+    value = JSON.parse(raw);
+  } catch |err| {
+    throw new Error(`Invalid JSON argument: ${String(err)}`);
+  }
+  if (not value or typeof value != "object" or Array.isArray(value)) {
+    throw new Error("Command argument must be a JSON object");
+  }
+  return value;
+}
+
+fn isHelpCommand(cmd: string) bool {
+  return cmd == "help" or cmd == "--help" or cmd == "-h" or cmd == "";
+}
+
+fn isHelpFlag(arg: string) bool {
+  return arg == "--help" or arg == "-h" or arg == "help";
+}
+
+fn errorMessage(err: any) string {
+  if (err and err.message) {
+    return String(err.message);
+  }
+  return String(err);
+}
+
+fn printSectionHelp(section: string, commands: any[], errText: any) void {
+  const lines: string[] = [];
+  for (entry in commands) {
+    lines.push("  " + section + " " + entry.name + "\t" + entry.description);
+  }
+  const joined = lines.join("\n");
+  var output = section + " commands\n";
+  if (errText) {
+    output += "\n" + errText + "\n";
+  }
+  output += "\nUsage: o " + section + " <command> [JSON arguments]\n\nCommands:\n" + joined + "\n\nUse 'o " + section + " <command> --help' for command details.";
+  display({ view: "text", text: output });
+}
+
+fn printCommandHelp(section: string, entry: any, errText: any) void {
+  var output = section + " " + entry.name + " - " + entry.description + "\n";
+  if (errText) {
+    output += "\n" + errText + "\n";
+  }
+  output += "\nUsage: " + entry.usage;
+  display({ view: "text", text: output });
+}
+
+fn findCommand(commands: any[], name: string) any {
+  for (entry in commands) {
+    if (entry.name == name) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+fn dispatchCommand(section: string, commands: any[], command: string, param: any) void {
+  const argument = if (typeof param == "string") param.trim() else "";
+  if (isHelpCommand(command)) {
+    const entry = findCommand(commands, argument);
+    if (entry) {
+      printCommandHelp(section, entry, null);
+      return;
+    }
+    printSectionHelp(section, commands, if (argument) `Unknown command '${argument}'.` else null);
+    return;
+  }
+
+  const entry = findCommand(commands, command);
+  if (not entry) {
+    printSectionHelp(section, commands, `Unknown command '${command}'.`);
+    return;
+  }
+  if (isHelpFlag(argument)) {
+    printCommandHelp(section, entry, null);
+    return;
+  }
+
+  var input: any = {};
+  try {
+    input = parseJsonObject(argument);
+  } catch |err| {
+    printCommandHelp(section, entry, errorMessage(err));
+    return;
+  }
+
+  try {
+    const result = entry.execute(input);
+    const model = if (entry.formatResult) entry.formatResult(result) else { view: "json", value: result };
+    display(model);
+  } catch |err| {
+    display({ view: "text", text: `error: ${errorMessage(err)}` });
+  }
+}
+
+pub fn createCommandProcessor(section: string, commands: any[]) any {
+  return {
+    processCommand: fn(command: string, param: any) {
+      dispatchCommand(section, commands, command, param);
+    },
+  };
+}

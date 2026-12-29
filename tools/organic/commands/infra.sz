@@ -1,0 +1,107 @@
+// Organic `infra` section: manage local Expansion + Gate + 3x Detonation contour.
+import {
+  createCommandProcessor,
+  optionalString,
+  ORGANIC_PLUGINS,
+  plugin,
+} from "../base.sz";
+
+fn runInfra(args: string[], root: string) any {
+  const fullArgs = [
+    "--preload",
+    `${root}/lang/transplit/bun-z-plugin.mjs`,
+    `${root}/tools/organic/infra/infra_ctl.sz`,
+  ].concat(args);
+  return plugin(ORGANIC_PLUGINS.execute).command("run", {
+    command: "bun",
+    args: fullArgs,
+    cwd: root,
+  });
+}
+
+fn formatOutput(result: any) any {
+  const out = (result.stdout or "").trim();
+  const err = (result.stderr or "").trim();
+  if (out) {
+    try {
+      return { view: "json", value: JSON.parse(out) };
+    } catch {}
+  }
+  const text = [out, err, result.error].filter(Boolean).join("\n");
+  return {
+    view: "text",
+    text: if (result.exitCode == undefined) text else `${text}\nexit code: ${result.exitCode}`,
+  };
+}
+
+const up = {
+  name: "up",
+  description: "Start local Expansion + Gate + 3 isolated Detonation KVM clusters.",
+  usage: "organic infra up [{\"config\":\"...\",\"clean\":true,\"root\":\".\"}]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["up"];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    if (input.clean) {
+      args.push("--clean");
+    }
+    return runInfra(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const down = {
+  name: "down",
+  description: "Stop all local infrastructure nodes (Expansion, Gate, Detonation clusters).",
+  usage: "organic infra down [{\"config\":\"...\",\"root\":\".\"}]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["down"];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    return runInfra(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const status = {
+  name: "status",
+  description: "Check live health of Expansion, Gate, and all 3 Detonation clusters.",
+  usage: "organic infra status [{\"config\":\"...\",\"root\":\".\"}]",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["status"];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    return runInfra(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const locate = {
+  name: "locate",
+  description: "Locate a SHA-256 block via Expansion and verify cached fetch through Gate.",
+  usage: "organic infra locate '{\"hash\":\"<64-hex>\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const hash = optionalString(input, "hash") orelse optionalString(input, "_args") orelse "";
+    const args: string[] = ["locate", "--hash", hash];
+    const cfg = optionalString(input, "config");
+    if (cfg) {
+      args.push("--config", cfg);
+    }
+    return runInfra(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+pub fn createSection() any {
+  return createCommandProcessor("infra", [up, down, status, locate]);
+}

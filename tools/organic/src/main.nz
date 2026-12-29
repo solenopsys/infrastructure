@@ -1,6 +1,6 @@
 const std = @import("std");
 const zrun = @import("zrun");
-const plugins = @import("plugins.zig");
+const plugins = @import("plugins.nz");
 
 const CliContext = struct {
     section: []const u8,

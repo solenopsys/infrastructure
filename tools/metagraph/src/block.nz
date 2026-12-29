@@ -1,7 +1,7 @@
 //! Block parsing, construction, and store adapters.
 
 const std = @import("std");
-const format = @import("format.zig");
+const format = @import("format.nz");
 
 pub const edge_bytes = format.edge_bytes;
 pub const max_block_code = format.max_block_code;

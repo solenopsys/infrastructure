@@ -1,5 +1,5 @@
 const std = @import("std");
-const storage = @import("store.zig");
+const storage = @import("store.nz");
 
 pub const max_chunk_bytes = storage.max_block_bytes;
 const pending_bytes = 2 * max_chunk_bytes;

@@ -1,0 +1,89 @@
+// Unified Z-based Organic commands & plugins installer (.sz -> .zbc + .so plugins).
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "../../..");
+const OUT = resolve(process.env.ORGANIC_BUILD_DIR orelse join(ROOT, "tools/organic/zig-out/z"));
+const BUN_Z_BUILD = join(ROOT, "lang/transplit/bun-z-build.mjs");
+const COMPILER = resolve(
+  process.env.ZRUN_COMPILER orelse (
+    if (existsSync(join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")))
+      join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")
+    else
+      join(ROOT, "lang/zRun/zig-out/z/zrun-compile")
+  ),
+);
+
+fn runCmd(args: string[], cwd: string) Uint8Array {
+  const res = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" });
+  if (res.exitCode != 0) {
+    throw new Error(`${args.join(" ")} failed:\n${res.stderr.toString()}`);
+  }
+  return new Uint8Array(res.stdout);
+}
+
+fn sha256Hex(bytes: Uint8Array) string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+fn buildCommand(name: string, srcPath: string) string {
+  const tmp = mkdtempSync(join(tmpdir(), `organic-cmd-${name}-`));
+  try {
+    const entry = join(tmp, "entry.sz");
+    const entryCode = `import { createSection } from ${JSON.stringify(srcPath)};\nconst request = JSON.parse(__host(""));\ncreateSection().processCommand(request.cli.command, request.cli.param);\n`;
+    writeFileSync(entry, entryCode);
+    const bundle = join(tmp, "bundle.js");
+    runCmd(["bun", BUN_Z_BUILD, entry, "--target", "browser", "--outfile", bundle], ROOT);
+    const bytecode = runCmd([COMPILER, bundle], ROOT);
+    const digest = sha256Hex(bytecode);
+    mkdirSync(join(OUT, "artifacts/bl"), { recursive: true });
+    writeFileSync(join(OUT, `artifacts/bl/${name}.zbc`), bytecode);
+    console.log(`[build-commands] Built ${name}.zbc (${bytecode.length} B)`);
+    return digest;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+fn main() void {
+  mkdirSync(join(OUT, "plugins"), { recursive: true });
+
+  // Copy Z-built shared plugins into OUT/plugins/
+  const execSo = join(ROOT, "tools/organic/plugins/execute/zig-out/z/libexecute.so");
+  if (existsSync(execSo)) {
+    copyFileSync(execSo, join(OUT, "plugins/execute.so"));
+  }
+  const codeSo = join(ROOT, "tools/code/zig-out/z/libcode.so");
+  if (existsSync(codeSo)) {
+    copyFileSync(codeSo, join(OUT, "plugins/code.so"));
+  }
+
+  const indexPath = join(OUT, "organic.json");
+  var index: any = { version: 1, encoding: "identity", artifacts: {} };
+  if (existsSync(indexPath)) {
+    index = JSON.parse(readFileSync(indexPath, "utf8"));
+  }
+  if (not index.artifacts) {
+    index.artifacts = {};
+  }
+
+  const sections = [
+    ["infra", join(ROOT, "tools/organic/commands/infra.sz")],
+    ["app", join(ROOT, "tools/organic/commands/app.sz")],
+    ["code", join(ROOT, "tools/organic/commands/code.sz")],
+    ["revolution-image", join(ROOT, "tools/organic/commands/revolution-image.sz")],
+  ];
+
+  for (sec in sections) {
+    index.artifacts[`bl/${sec[0]}`] = buildCommand(sec[0], sec[1]);
+  }
+
+  const sortedEntries = Object.entries(index.artifacts).sort(fn(a: any, b: any) { return a[0].localeCompare(b[0]); });
+  index.revision = createHash("sha256").update(JSON.stringify(Object.fromEntries(sortedEntries))).digest("hex");
+  writeFileSync(indexPath, JSON.stringify(index, null, 2) + "\n");
+  console.log(`[build-commands] Installed Organic sections and plugins into ${OUT}`);
+}
+
+main();

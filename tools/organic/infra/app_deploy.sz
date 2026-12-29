@@ -1,0 +1,324 @@
+// Universal declarative application deployer driven purely by manifest.json + Expansion.
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join, relative, resolve } from "node:path";
+import { padBuddy, prepareBlob, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
+
+const ROOT = resolve(import.meta.dir, "../../..");
+const DEFAULT_CONFIG = join(ROOT, "tools/organic/infra/topology.json");
+const BUN_Z_BUILD = join(ROOT, "lang/transplit/bun-z-build.mjs");
+const ZRUN_COMPILE = if (existsSync(join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")))
+  join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")
+else
+  join(ROOT, "lang/zRun/zig-out/bin/zrun-compile");
+
+fn mimeFor(filePath: string) string {
+  const ext = extname(filePath).toLowerCase();
+  if (ext == ".html") { return "text/html; charset=utf-8"; }
+  if (ext == ".js" or ext == ".mjs") { return "application/javascript; charset=utf-8"; }
+  if (ext == ".css") { return "text/css; charset=utf-8"; }
+  if (ext == ".wasm") { return "application/wasm"; }
+  if (ext == ".json") { return "application/json; charset=utf-8"; }
+  if (ext == ".svg") { return "image/svg+xml"; }
+  if (ext == ".png") { return "image/png"; }
+  if (ext == ".jpg" or ext == ".jpeg") { return "image/jpeg"; }
+  if (ext == ".txt") { return "text/plain; charset=utf-8"; }
+  return "application/octet-stream";
+}
+
+fn walkFiles(dir: string) string[] {
+  const out: string[] = [];
+  for (entry in readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      for (sub in walkFiles(full)) {
+        out.push(sub);
+      }
+    } else if (st.isFile()) {
+      out.push(full);
+    }
+  }
+  out.sort();
+  return out;
+}
+
+fn loadState(configPath: string) any {
+  const topo = JSON.parse(readFileSync(resolve(ROOT, configPath), "utf8"));
+  const sp = resolve(ROOT, topo.stateDir, "state.json");
+  if (not existsSync(sp)) {
+    throw new Error("Local infrastructure is not running. Run 'organic infra up' first.");
+  }
+  return JSON.parse(readFileSync(sp, "utf8"));
+}
+
+fn compileZrunService(sourcePath: string) Uint8Array {
+  const tmp = mkdtempSync(join(tmpdir(), "organic-app-svc-"));
+  try {
+    const jsOut = join(tmp, "service.js");
+    const build = Bun.spawnSync(["bun", BUN_Z_BUILD, sourcePath, "--target", "browser", "--outfile", jsOut], {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (build.exitCode != 0) {
+      throw new Error(`bun-z-build failed for ${sourcePath}:\n${build.stderr.toString()}`);
+    }
+    const comp = Bun.spawnSync([ZRUN_COMPILE, jsOut], {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (comp.exitCode != 0) {
+      throw new Error(`zrun-compile failed for ${sourcePath}:\n${comp.stderr.toString()}`);
+    }
+    const bc = new Uint8Array(comp.stdout);
+    if (bc.length < 8 or new TextDecoder().decode(bc.subarray(0, 8)) != "ZRUNBC01") {
+      throw new Error(`Invalid zRun bytecode header for ${sourcePath}`);
+    }
+    if (bc.length > 4096) {
+      throw new Error(`Service bytecode exceeds 4096 bytes (${bc.length}) for ${sourcePath}`);
+    }
+    return bc;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<any> {
+  const st = loadState(configPath);
+  const clustersRes = await fetch(`${st.expansion.url}/clusters`);
+  const clustersData: any = await clustersRes.json();
+  var cluster: any = null;
+  for (c in clustersData.clusters orelse []) {
+    if (Number(c.id) == clusterId) {
+      cluster = c;
+    }
+  }
+  if (not cluster) {
+    throw new Error(`Cluster ${clusterId} is not registered in Expansion`);
+  }
+
+  const demoPath = resolve(ROOT, demoArg);
+  const manifestPath = if (demoPath.endsWith(".json")) demoPath else join(demoPath, "manifest.json");
+  if (not existsSync(manifestPath)) {
+    throw new Error(`Manifest not found: ${manifestPath}`);
+  }
+  const appDir = resolve(manifestPath, "..");
+  const manifest: any = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const announcedHashes: string[] = [];
+  const deployedServices: any[] = [];
+
+  // 1. Compile and deploy declared services
+  for (svc in manifest.services orelse []) {
+    const runtime = svc.runtime orelse "zrun";
+    if (runtime != "zrun") {
+      throw new Error(`Unsupported service runtime '${runtime}' in ${manifest.name}`);
+    }
+    const srcPath = resolve(appDir, svc.source);
+    const bc = compileZrunService(srcPath);
+    const block = padBuddy(bc);
+    const h = sha256Hex(block);
+    publishBlocks(cluster, [[h, block]], 1);
+    announcedHashes.push(h);
+    rpc(cluster, [["config", "set", [`/services/${svc.name}`, { hash: h, length: bc.length }]]]);
+    if (svc.migrate) {
+      const mres = rpc(cluster, [[svc.name, svc.migrate, []]]);
+      if (mres[0] and mres[0].error) {
+        throw new Error(`Service ${svc.name}.${svc.migrate} failed: ${JSON.stringify(mres[0])}`);
+      }
+    }
+    deployedServices.push({ name: svc.name, runtime, hash: h, length: bc.length });
+  }
+
+  // 2. Upload static_spa + build declarative /http/site block
+  var siteHash = "";
+  const files: any = {};
+  if (manifest.static_spa) {
+    const distDir = resolve(appDir, manifest.static_spa.dir);
+    if (not existsSync(distDir)) {
+      throw new Error(`static_spa dir not found: ${distDir}`);
+    }
+    const indexFile = manifest.static_spa.index orelse "index.html";
+    const allFiles = walkFiles(distDir);
+    for (absFile in allFiles) {
+      const rel = relative(distDir, absFile).split("\\").join("/");
+      const raw = new Uint8Array(readFileSync(absFile));
+      if (raw.length == 0) {
+        continue;
+      }
+      const prep = prepareBlob(raw);
+      const hashes = publishBlocks(cluster, prep.items, 1);
+      for (h in hashes) {
+        announcedHashes.push(h);
+      }
+      const entry = Object.assign({ mime: mimeFor(absFile) }, prep.meta);
+      files[`/${rel}`] = entry;
+      if (rel == indexFile) {
+        files["/"] = entry;
+      }
+    }
+
+    const routes = manifest.routes orelse manifest.static_spa.routes orelse [
+      { method: "GET", path: "/api/cluster", kind: "cluster_info" },
+    ];
+    const siteRoot = {
+      schema: "site/v1",
+      app: manifest.name,
+      files,
+      routes,
+    };
+    const siteBlock = padBuddy(new TextEncoder().encode(JSON.stringify(siteRoot)));
+    siteHash = sha256Hex(siteBlock);
+    publishBlocks(cluster, [[siteHash, siteBlock]], 1);
+    announcedHashes.push(siteHash);
+    rpc(cluster, [["config", "set", ["/http/site", siteHash]]]);
+  }
+
+  // 3. Announce all blocks to Expansion global directory
+  const annRes = await fetch(`${st.expansion.url}/blocks/announce`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      cluster_id: cluster.id,
+      hashes: announcedHashes,
+    }),
+  });
+  if (not annRes.ok) {
+    throw new Error(`Expansion announce failed: ${await annRes.text()}`);
+  }
+
+  // 4. Register application in Expansion global catalog
+  const regRes = await fetch(`${st.expansion.url}/apps/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: manifest.name,
+      version: manifest.version orelse "0.1.0",
+      description: manifest.description orelse "",
+      cluster_id: cluster.id,
+      site_hash: siteHash,
+      services: deployedServices,
+      block_count: announcedHashes.length,
+    }),
+  });
+  if (not regRes.ok) {
+    throw new Error(`Expansion app register failed: ${await regRes.text()}`);
+  }
+
+  return {
+    ok: true,
+    app: manifest.name,
+    cluster_id: cluster.id,
+    cluster_name: cluster.name,
+    services: deployedServices,
+    site_hash: siteHash,
+    blocks_announced: announcedHashes.length,
+    gate_url: `${st.gate.url}/apps/${manifest.name}/`,
+    direct_url: `http://${cluster.address}:${cluster.port}/`,
+  };
+}
+
+async fn cmdList(configPath: string) Promise<any> {
+  const st = loadState(configPath);
+  const res = await fetch(`${st.expansion.url}/apps`);
+  return await res.json();
+}
+
+async fn cmdVerify(configPath: string, appName: string) Promise<any> {
+  const st = loadState(configPath);
+  const infoRes = await fetch(`${st.expansion.url}/apps/${appName}`);
+  if (not infoRes.ok) {
+    throw new Error(`App '${appName}' not found in Expansion`);
+  }
+  const info: any = await infoRes.json();
+  const app = info.app;
+
+  // 1. Fetch SPA root through Membrane Gate -> Expansion -> Detonation cluster
+  const spaRes = await fetch(`${st.gate.url}/apps/${appName}/`);
+  const spaHtml = await spaRes.text();
+  const routedCluster = spaRes.headers.get("X-Gate-Cluster");
+
+  // 2. Fetch site root block via global SHA-256 routing (Gate -> Expansion -> WT/QUIC Detonation)
+  var blockCheck: any = null;
+  if (app.site_hash) {
+    const b1 = await fetch(`${st.gate.url}/blocks/${app.site_hash}`);
+    const b1Bytes = (await b1.arrayBuffer()).byteLength;
+    const b2 = await fetch(`${st.gate.url}/blocks/${app.site_hash}`);
+    const b2Bytes = (await b2.arrayBuffer()).byteLength;
+    blockCheck = {
+      site_hash: app.site_hash,
+      first: { status: b1.status, bytes: b1Bytes, cache: b1.headers.get("X-Gate-Cache"), source_cluster: b1.headers.get("X-Source-Cluster") },
+      second: { status: b2.status, bytes: b2Bytes, cache: b2.headers.get("X-Gate-Cache") },
+    };
+  }
+
+  // 3. Check /api/cluster route via Gate
+  const apiRes = await fetch(`${st.gate.url}/apps/${appName}/api/cluster`);
+  var apiBody: any = null;
+  try {
+    apiBody = await apiRes.json();
+  } catch {}
+
+  return {
+    ok: spaRes.ok and (not blockCheck or (blockCheck.first.status == 200 and blockCheck.second.status == 200)),
+    app: appName,
+    cluster_id: app.cluster_id,
+    routed_cluster: routedCluster,
+    spa_status: spaRes.status,
+    spa_bytes: spaHtml.length,
+    api_cluster: { status: apiRes.status, body: apiBody },
+    global_block_routing: blockCheck,
+  };
+}
+
+async fn main() Promise<void> {
+  const args = process.argv.slice(2);
+  const cmd = args[0] orelse "list";
+  var configPath = DEFAULT_CONFIG;
+  var demo = "";
+  var app = "";
+  var cluster = 1;
+
+  var i = 1;
+  while (i < args.length) {
+    if (args[i] == "--config") {
+      configPath = args[i + 1];
+      i += 2;
+    } else if (args[i] == "--demo") {
+      demo = args[i + 1];
+      i += 2;
+    } else if (args[i] == "--app") {
+      app = args[i + 1];
+      i += 2;
+    } else if (args[i] == "--cluster") {
+      cluster = Number(args[i + 1]);
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+
+  var out: any = null;
+  if (cmd == "deploy") {
+    if (not demo) {
+      throw new Error("Missing --demo <path-to-demo-or-manifest>");
+    }
+    out = await cmdDeploy(configPath, demo, cluster);
+  } else if (cmd == "list") {
+    out = await cmdList(configPath);
+  } else if (cmd == "verify") {
+    if (not app) {
+      throw new Error("Missing --app <name>");
+    }
+    out = await cmdVerify(configPath, app);
+  } else {
+    throw new Error(`Unknown app_deploy command: ${cmd}`);
+  }
+  console.log(JSON.stringify(out, null, 2));
+}
+
+main().catch(fn(err: any) {
+  console.error(JSON.stringify({ ok: false, error: String(err) }));
+  process.exit(1);
+});
