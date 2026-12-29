@@ -1,0 +1,468 @@
+//! Minimalist Columnar Property Graph engine built directly over Behemoth primitives:
+//! - Typed Node labels backed by Behemoth Columnar `Table(.column)` (projection pushdown + zone maps)
+//!   and a `KV` external-ID -> dense `NodeId` (`u32`) index.
+//! - Typed Relationship labels backed by `CsrRel` bidirectional columnar CSR adjacency
+//!   plus optional Columnar `Table(.column)` edge property storage.
+//! - Atomic snapshot persistence (`save` / `open`) into Behemoth's content-addressed `Store`.
+const std = @import("std");
+const blocks = @import("../storage/blocks.nz");
+const format = @import("../storage/format.nz");
+const schema = @import("../entities/schema.nz");
+const entity = @import("../entities/entity.nz");
+const Table = @import("../table/table.nz").Table;
+const KV = @import("../kv/kv.nz").KV;
+const csr_mod = @import("csr.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const NodeId = csr_mod.NodeId;
+pub const EdgeId = csr_mod.EdgeId;
+pub const CsrRel = csr_mod.CsrRel;
+pub const Direction = csr_mod.Direction;
+pub const Value = schema.Value;
+pub const Field = schema.Field;
+
+pub const NodeTable = struct {
+    name: []u8,
+    /// Dense sequential NodeId counter (`0 .. next_id - 1`).
+    next_id: NodeId = 0,
+    /// Columnar property table keyed by `NodeId` (`u64`).
+    props: Table,
+    /// External string key -> 4-byte little-endian `NodeId`.
+    pk_index: KV,
+    /// Reverse `NodeId` -> external key (`[]u8`) kept in memory for O(1) resolution.
+    ext_keys: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *NodeTable, a: Allocator) void {
+        a.free(self.name);
+        for (self.ext_keys.items) |k| a.free(k);
+        self.ext_keys.deinit(a);
+    }
+};
+
+pub const RelTable = struct {
+    name: []u8,
+    src_label: []u8,
+    dst_label: []u8,
+    weighted: bool,
+    next_edge_id: EdgeId = 0,
+    csr: CsrRel,
+    /// Optional columnar edge property table keyed by `EdgeId` (`u64`).
+    props: ?Table = null,
+
+    fn deinit(self: *RelTable, a: Allocator) void {
+        a.free(self.name);
+        a.free(self.src_label);
+        a.free(self.dst_label);
+        self.csr.deinit();
+    }
+};
+
+const manifest_magic = "BHPG";
+
+pub const PropertyGraph = struct {
+    allocator: Allocator,
+    store: *blocks.Store,
+    node_tables: std.ArrayList(NodeTable) = .empty,
+    rel_tables: std.ArrayList(RelTable) = .empty,
+
+    pub fn init(allocator: Allocator, store: *blocks.Store) PropertyGraph {
+        return .{ .allocator = allocator, .store = store };
+    }
+
+    pub fn deinit(self: *PropertyGraph) void {
+        for (self.node_tables.items) |*nt| nt.deinit(self.allocator);
+        self.node_tables.deinit(self.allocator);
+        for (self.rel_tables.items) |*rt| rt.deinit(self.allocator);
+        self.rel_tables.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Define a new columnar Node Table (e.g. `Place`, `Person`, `Job`, `Skill`).
+    pub fn createNodeTable(self: *PropertyGraph, name: []const u8, fields: []const Field) Error!void {
+        if (name.len == 0 or self.nodeTable(name) != null) return error.EntityExists;
+        const props = try Table.create(self.store, .{ .layout = .column, .partition_width = 4096 }, fields);
+        const pk = try KV.create(self.store, .{});
+        try self.node_tables.append(self.allocator, .{
+            .name = try self.allocator.dupe(u8, name),
+            .props = props,
+            .pk_index = pk,
+        });
+    }
+
+    /// Define a new bidirectional CSR Relationship Table between `src_label` and `dst_label`.
+    /// Optional `edge_fields` creates a companion columnar `Table(.column)` for edge properties.
+    pub fn createRelTable(
+        self: *PropertyGraph,
+        name: []const u8,
+        src_label: []const u8,
+        dst_label: []const u8,
+        weighted: bool,
+        edge_fields: ?[]const Field,
+    ) Error!void {
+        if (name.len == 0 or self.relTable(name) != null) return error.EntityExists;
+        if (self.nodeTable(src_label) == null or self.nodeTable(dst_label) == null) return error.MissingEntity;
+        const props: ?Table = if (edge_fields) |ef|
+            try Table.create(self.store, .{ .layout = .column, .partition_width = 4096 }, ef)
+        else
+            null;
+        try self.rel_tables.append(self.allocator, .{
+            .name = try self.allocator.dupe(u8, name),
+            .src_label = try self.allocator.dupe(u8, src_label),
+            .dst_label = try self.allocator.dupe(u8, dst_label),
+            .weighted = weighted,
+            .csr = CsrRel.init(self.allocator, weighted),
+            .props = props,
+        });
+    }
+
+    pub fn nodeTable(self: *const PropertyGraph, name: []const u8) ?*const NodeTable {
+        for (self.node_tables.items) |*nt| {
+            if (std.mem.eql(u8, nt.name, name)) return nt;
+        }
+        return null;
+    }
+
+    pub fn nodeTableMut(self: *PropertyGraph, name: []const u8) ?*NodeTable {
+        for (self.node_tables.items) |*nt| {
+            if (std.mem.eql(u8, nt.name, name)) return nt;
+        }
+        return null;
+    }
+
+    pub fn relTable(self: *const PropertyGraph, name: []const u8) ?*const RelTable {
+        for (self.rel_tables.items) |*rt| {
+            if (std.mem.eql(u8, rt.name, name)) return rt;
+        }
+        return null;
+    }
+
+    pub fn relTableMut(self: *PropertyGraph, name: []const u8) ?*RelTable {
+        for (self.rel_tables.items) |*rt| {
+            if (std.mem.eql(u8, rt.name, name)) return rt;
+        }
+        return null;
+    }
+
+    /// Upsert (MERGE) a node by external string key, returning its dense `NodeId`.
+    pub fn upsertNode(self: *PropertyGraph, label: []const u8, ext_key: []const u8, values: []const Value) Error!NodeId {
+        const nt = self.nodeTableMut(label) orelse return error.MissingEntity;
+        if (ext_key.len == 0) return error.InvalidValue;
+
+        const id: NodeId = if (try self.lookupNodeId(label, ext_key)) |existing|
+            existing
+        else blk: {
+            const nid = nt.next_id;
+            nt.next_id += 1;
+            var id_bytes: [4]u8 = undefined;
+            format.write(u32, &id_bytes, nid);
+            try nt.pk_index.put(ext_key, &id_bytes);
+            try nt.ext_keys.append(self.allocator, try self.allocator.dupe(u8, ext_key));
+            break :blk nid;
+        };
+
+        try nt.props.putBatch(&.{.{ .id = id, .values = values }});
+        return id;
+    }
+
+    /// Bulk-load new nodes into a columnar Node Table in a single CoW batch.
+    pub const NodeInput = struct { ext_key: []const u8, values: []const Value };
+
+    pub fn putNodesBatch(self: *PropertyGraph, label: []const u8, inputs: []const NodeInput) Error!void {
+        if (inputs.len == 0) return;
+        const nt = self.nodeTableMut(label) orelse return error.MissingEntity;
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const t_inputs = try a.alloc(Table.Input, inputs.len);
+        var kv_changes: std.ArrayList(KV.Change) = .empty;
+
+        for (inputs, t_inputs) |inp, *ti| {
+            if (inp.ext_key.len == 0) return error.InvalidValue;
+            const id: NodeId = if (try self.lookupNodeId(label, inp.ext_key)) |existing|
+                existing
+            else blk: {
+                const nid = nt.next_id;
+                nt.next_id += 1;
+                const id_bytes = try a.alloc(u8, 4);
+                format.write(u32, id_bytes, nid);
+                try kv_changes.append(a, .{ .key = inp.ext_key, .value = id_bytes });
+                try nt.ext_keys.append(self.allocator, try self.allocator.dupe(u8, inp.ext_key));
+                break :blk nid;
+            };
+            ti.* = .{ .id = id, .values = inp.values };
+        }
+
+        if (kv_changes.items.len != 0) try nt.pk_index.applyBatch(kv_changes.items);
+        try nt.props.putBatch(t_inputs);
+    }
+
+    pub fn lookupNodeId(self: *const PropertyGraph, label: []const u8, ext_key: []const u8) Error!?NodeId {
+        const nt = self.nodeTable(label) orelse return error.MissingEntity;
+        const raw = (try nt.pk_index.get(self.allocator, ext_key)) orelse return null;
+        defer self.allocator.free(raw);
+        if (raw.len != 4) return error.BadFormat;
+        return try format.read(u32, raw);
+    }
+
+    pub fn externalKey(self: *const PropertyGraph, label: []const u8, id: NodeId) ?[]const u8 {
+        const nt = self.nodeTable(label) orelse return null;
+        if (id >= nt.ext_keys.items.len) return null;
+        return nt.ext_keys.items[id];
+    }
+
+    pub const NodeRow = struct {
+        values: []const Value,
+        arena: std.heap.ArenaAllocator,
+
+        pub fn deinit(self: *NodeRow) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+
+    /// Read projected properties of a single node directly from its columnar Table.
+    pub fn getNodeProps(
+        self: *const PropertyGraph,
+        allocator: Allocator,
+        label: []const u8,
+        id: NodeId,
+        projection: ?[]const u32,
+    ) Error!?NodeRow {
+        const nt = self.nodeTable(label) orelse return error.MissingEntity;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const Capture = struct {
+            alloc: Allocator,
+            values: ?[]const Value = null,
+            fn visit(raw: ?*anyopaque, _: Table.Route, _: u64, row: []const Value) Error!bool {
+                const cap: *@This() = @ptrCast(@alignCast(raw.?));
+                const out = try cap.alloc.alloc(Value, row.len);
+                for (out, row) |*dst, src| dst.* = try schema.copyValue(cap.alloc, src);
+                cap.values = out;
+                return false;
+            }
+        };
+
+        var cap: Capture = .{ .alloc = a };
+        _ = try nt.props.scan(.{
+            .ids = .{ .start = id, .end = @as(u64, id) + 1 },
+            .select = projection,
+        }, &cap, Capture.visit);
+
+        if (cap.values) |vals| {
+            return .{ .values = vals, .arena = arena };
+        }
+        arena.deinit();
+        return null;
+    }
+
+    /// Stage a directed edge by dense NodeIds (call `compactRel` or `compactAll` before traversal).
+    pub fn addEdgeById(
+        self: *PropertyGraph,
+        rel_name: []const u8,
+        src: NodeId,
+        dst: NodeId,
+        weight: f32,
+        edge_values: ?[]const Value,
+    ) Error!EdgeId {
+        const rt = self.relTableMut(rel_name) orelse return error.MissingEntity;
+        const eid = rt.next_edge_id;
+        rt.next_edge_id += 1;
+        try rt.csr.addEdge(.{ .src = src, .dst = dst, .edge_id = eid, .weight = weight });
+        if (rt.props) |*pt| {
+            const vals = edge_values orelse return error.InvalidValue;
+            try pt.putBatch(&.{.{ .id = eid, .values = vals }});
+        }
+        return eid;
+    }
+
+    /// Stage a directed edge by external string keys (resolves both endpoints automatically).
+    pub fn addEdge(
+        self: *PropertyGraph,
+        rel_name: []const u8,
+        src_key: []const u8,
+        dst_key: []const u8,
+        weight: f32,
+        edge_values: ?[]const Value,
+    ) Error!EdgeId {
+        const rt = self.relTable(rel_name) orelse return error.MissingEntity;
+        const src = (try self.lookupNodeId(rt.src_label, src_key)) orelse return error.MissingEntity;
+        const dst = (try self.lookupNodeId(rt.dst_label, dst_key)) orelse return error.MissingEntity;
+        return self.addEdgeById(rel_name, src, dst, weight, edge_values);
+    }
+
+    /// Compact all staged edges into sorted bidirectional CSR arrays.
+    pub fn compactAll(self: *PropertyGraph) Error!void {
+        for (self.rel_tables.items) |*rt| {
+            const src_n = self.nodeTable(rt.src_label).?.next_id;
+            const dst_n = self.nodeTable(rt.dst_label).?.next_id;
+            try rt.csr.compact(@max(src_n, dst_n));
+        }
+    }
+
+    /// Persist the entire PropertyGraph (all Node Tables + KV indexes + CSR Rel Tables + edge properties)
+    /// into Behemoth's content-addressed Store as one immutable root Hash.
+    pub fn save(self: *PropertyGraph) Error!blocks.Hash {
+        try self.compactAll();
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var buf: format.Bytes = .empty;
+        try buf.appendSlice(a, manifest_magic);
+        try format.append(u32, &buf, a, @intCast(self.node_tables.items.len));
+        for (self.node_tables.items) |*nt| {
+            try format.append(u16, &buf, a, @intCast(nt.name.len));
+            try buf.appendSlice(a, nt.name);
+            try format.append(u32, &buf, a, nt.next_id);
+            try buf.appendSlice(a, &nt.props.snapshot);
+            try buf.appendSlice(a, &nt.pk_index.snapshot);
+        }
+
+        try format.append(u32, &buf, a, @intCast(self.rel_tables.items.len));
+        for (self.rel_tables.items) |*rt| {
+            try format.append(u16, &buf, a, @intCast(rt.name.len));
+            try buf.appendSlice(a, rt.name);
+            try format.append(u16, &buf, a, @intCast(rt.src_label.len));
+            try buf.appendSlice(a, rt.src_label);
+            try format.append(u16, &buf, a, @intCast(rt.dst_label.len));
+            try buf.appendSlice(a, rt.dst_label);
+            try buf.append(a, @intFromBool(rt.weighted));
+            try format.append(u32, &buf, a, rt.next_edge_id);
+            const csr_hash = try rt.csr.save(self.store);
+            try buf.appendSlice(a, &csr_hash);
+            if (rt.props) |pt| {
+                try buf.append(a, 1);
+                try buf.appendSlice(a, &pt.snapshot);
+            } else {
+                try buf.append(a, 0);
+            }
+        }
+
+        const root = try self.store.putObject(.snapshot, buf.items);
+        try self.store.flush();
+        return root;
+    }
+
+    /// Reopen a persisted PropertyGraph from its immutable Behemoth snapshot Hash.
+    pub fn open(allocator: Allocator, store: *blocks.Store, root: blocks.Hash) Error!PropertyGraph {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const bytes = try store.readObject(arena.allocator(), .snapshot, root);
+        var r: format.Reader = .{ .remaining = bytes };
+        if (!std.mem.eql(u8, try r.take(4), manifest_magic)) return error.BadFormat;
+
+        var g = PropertyGraph.init(allocator, store);
+        errdefer g.deinit();
+
+        const n_nodes = try r.int(u32);
+        for (0..n_nodes) |_| {
+            const nlen = try r.int(u16);
+            const name = try allocator.dupe(u8, try r.take(nlen));
+            errdefer allocator.free(name);
+            const next_id = try r.int(u32);
+            const props_hash = (try r.take(32))[0..32].*;
+            const pk_hash = (try r.take(32))[0..32].*;
+            const props = try Table.open(store, props_hash);
+            const pk_index = try KV.open(store, pk_hash);
+
+            var ext_keys: std.ArrayList([]u8) = .empty;
+            try ext_keys.resize(allocator, next_id);
+            @memset(ext_keys.items, &.{});
+
+            // Rehydrate reverse NodeId -> external key map from pk_index.
+            const Rehydrate = struct {
+                alloc: Allocator,
+                keys: [][]u8,
+                fn visit(raw: ?*anyopaque, _: KV.Route, key: []const u8, val: []const u8) Error!bool {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    if (val.len != 4) return error.BadFormat;
+                    const nid = try format.read(u32, val);
+                    if (nid < self.keys.len) self.keys[nid] = try self.alloc.dupe(u8, key);
+                    return true;
+                }
+            };
+            var rh: Rehydrate = .{ .alloc = allocator, .keys = ext_keys.items };
+            _ = try pk_index.scan(.{}, &rh, Rehydrate.visit);
+
+            try g.node_tables.append(allocator, .{
+                .name = name,
+                .next_id = next_id,
+                .props = props,
+                .pk_index = pk_index,
+                .ext_keys = ext_keys,
+            });
+        }
+
+        const n_rels = try r.int(u32);
+        for (0..n_rels) |_| {
+            const name = try allocator.dupe(u8, try r.take(try r.int(u16)));
+            errdefer allocator.free(name);
+            const src_label = try allocator.dupe(u8, try r.take(try r.int(u16)));
+            errdefer allocator.free(src_label);
+            const dst_label = try allocator.dupe(u8, try r.take(try r.int(u16)));
+            errdefer allocator.free(dst_label);
+            const weighted = (try r.int(u8)) != 0;
+            const next_edge_id = try r.int(u32);
+            const csr_hash = (try r.take(32))[0..32].*;
+            const has_props = (try r.int(u8)) != 0;
+            const props: ?Table = if (has_props) try Table.open(store, (try r.take(32))[0..32].*) else null;
+            const csr = try CsrRel.open(store, allocator, csr_hash);
+
+            try g.rel_tables.append(allocator, .{
+                .name = name,
+                .src_label = src_label,
+                .dst_label = dst_label,
+                .weighted = weighted,
+                .next_edge_id = next_edge_id,
+                .csr = csr,
+                .props = props,
+            });
+        }
+        try r.done();
+        return g;
+    }
+};
+
+test "PropertyGraph columnar nodes, CSR rels, and full snapshot save/open round-trip" {
+    var store = blocks.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var g = PropertyGraph.init(std.testing.allocator, &store);
+    defer g.deinit();
+
+    try g.createNodeTable("Place", &.{
+        .{ .id = 1, .name = "name", .kind = .text },
+        .{ .id = 2, .name = "subscribers", .kind = .int },
+    });
+    try g.createRelTable("Link", "Place", "Place", true, &.{
+        .{ .id = 1, .name = "label", .kind = .text },
+    });
+
+    const a = try g.upsertNode("Place", "yt:alpha", &.{ .{ .text = "Alpha YT" }, .{ .int = 120_000 } });
+    const b = try g.upsertNode("Place", "tg:alpha", &.{ .{ .text = "Alpha TG" }, .{ .int = 15_000 } });
+    _ = try g.addEdge("Link", "yt:alpha", "tg:alpha", 0.95, &.{.{ .text = "owns" }});
+
+    const snap = try g.save();
+
+    var reopened = try PropertyGraph.open(std.testing.allocator, &store, snap);
+    defer reopened.deinit();
+
+    try std.testing.expectEqual(@as(?NodeId, a), try reopened.lookupNodeId("Place", "yt:alpha"));
+    try std.testing.expectEqual(@as(?NodeId, b), try reopened.lookupNodeId("Place", "tg:alpha"));
+    try std.testing.expectEqualStrings("yt:alpha", reopened.externalKey("Place", a).?);
+
+    var row = (try reopened.getNodeProps(std.testing.allocator, "Place", a, &.{ 1, 2 })).?;
+    defer row.deinit();
+    try std.testing.expectEqualStrings("Alpha YT", row.values[0].text);
+    try std.testing.expectEqual(@as(i64, 120_000), row.values[1].int);
+
+    const link = reopened.relTable("Link").?;
+    try std.testing.expectEqualSlices(NodeId, &.{b}, link.csr.outNeighbors(a).neighbors);
+}

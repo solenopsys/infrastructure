@@ -1,0 +1,473 @@
+//! Minimalist Columnar Graph Aggregations directly over Behemoth's CSR adjacency
+//! and Columnar `Table(.column)` property stores.
+//!
+//! Covers real analytical patterns from `ico-graph` and `job_finder` without a Cypher engine:
+//! - `degreeStats`: O(V) degree distribution + top-K hubs from CSR `offsets`
+//! - `aggregateByNeighbor`: per-node `count`, `sum`, `avg`, `min`, `max` over a single
+//!   projected columnar numeric property of adjacent nodes (e.g. `AVG(job.score)` per `Skill`)
+//! - `bipartiteProjection`: 2-hop projection `U -[r1]-> M -[r2]-> V` into weighted `(u, v, count)`
+//!   pairs (e.g. `Company <-> Skill` link thickness in D3, or `Channel <-> Channel` via shared projects)
+//! - `findGaps`: research-gap finder (nodes having `degree(rel_missing) == 0`, optionally
+//!   requiring `degree(rel_present) >= min_present`)
+const std = @import("std");
+const csr_mod = @import("csr.nz");
+const pg_mod = @import("property_graph.nz");
+const Table = @import("../table/table.nz").Table;
+const schema = @import("../entities/schema.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const NodeId = csr_mod.NodeId;
+pub const CsrRel = csr_mod.CsrRel;
+pub const Direction = csr_mod.Direction;
+pub const PropertyGraph = pg_mod.PropertyGraph;
+pub const Value = schema.Value;
+
+pub const DegreeHub = struct {
+    id: NodeId,
+    degree: u32,
+};
+
+pub const DegreeStats = struct {
+    node_count: u32,
+    edge_count: u32,
+    isolated_nodes: u32,
+    min_degree: u32,
+    max_degree: u32,
+    avg_degree: f64,
+    top_hubs: []const DegreeHub,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *DegreeStats) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const NeighborAgg = struct {
+    node_id: NodeId,
+    count: u64,
+    sum: f64,
+    min: f64,
+    max: f64,
+
+    pub fn avg(self: NeighborAgg) f64 {
+        return if (self.count == 0) 0 else self.sum / @as(f64, @floatFromInt(self.count));
+    }
+};
+
+pub const NeighborAggResult = struct {
+    groups: []const NeighborAgg,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *NeighborAggResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const ProjectedEdge = struct {
+    u: NodeId,
+    v: NodeId,
+    count: u32,
+    weight_sum: f64,
+};
+
+pub const ProjectionResult = struct {
+    edges: []const ProjectedEdge,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *ProjectionResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const GapsResult = struct {
+    nodes: []const NodeId,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *GapsResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// O(V) degree statistics and top-K hub ranking directly from CSR `offsets`.
+pub fn degreeStats(rel: *const CsrRel, allocator: Allocator, direction: Direction, top_k: usize) Error!DegreeStats {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const n = rel.node_count;
+    if (n == 0) {
+        return .{
+            .node_count = 0,
+            .edge_count = 0,
+            .isolated_nodes = 0,
+            .min_degree = 0,
+            .max_degree = 0,
+            .avg_degree = 0,
+            .top_hubs = &.{},
+            .arena = arena,
+        };
+    }
+
+    var min_d: u32 = std.math.maxInt(u32);
+    var max_d: u32 = 0;
+    var isolated: u32 = 0;
+    var total_d: u64 = 0;
+
+    const all = try a.alloc(DegreeHub, n);
+    for (0..n) |i| {
+        const u: NodeId = @intCast(i);
+        const d: u32 = switch (direction) {
+            .out => rel.outDegree(u),
+            .in => rel.inDegree(u),
+            .both => rel.totalDegree(u),
+        };
+        if (d == 0) isolated += 1;
+        if (d < min_d) min_d = d;
+        if (d > max_d) max_d = d;
+        total_d += d;
+        all[i] = .{ .id = u, .degree = d };
+    }
+
+    std.mem.sortUnstable(DegreeHub, all, {}, struct {
+        fn less(_: void, x: DegreeHub, y: DegreeHub) bool {
+            if (x.degree != y.degree) return x.degree > y.degree;
+            return x.id < y.id;
+        }
+    }.less);
+
+    const take = @min(top_k, n);
+    return .{
+        .node_count = n,
+        .edge_count = rel.edge_count,
+        .isolated_nodes = isolated,
+        .min_degree = min_d,
+        .max_degree = max_d,
+        .avg_degree = @as(f64, @floatFromInt(total_d)) / @as(f64, @floatFromInt(n)),
+        .top_hubs = all[0..take],
+        .arena = arena,
+    };
+}
+
+/// Columnar neighbor aggregation: reads ONLY the projected `prop_field` column from the
+/// adjacent `NodeTable` (zero decoding of unrelated text/description columns!) and computes
+/// `count`, `sum`, `avg`, `min`, `max` grouped by each node on the `group_side` of `rel_name`.
+///
+/// Example (`job_finder`): `rel = "JobUsesSkill"` (`Job -> Skill`), `group_by_dst = true`,
+/// `prop_field = job.score` -> computes `{skill_id, job_count, avg_score, max_score}`!
+pub fn aggregateByNeighbor(
+    graph: *const PropertyGraph,
+    allocator: Allocator,
+    rel_name: []const u8,
+    group_by_dst: bool,
+    prop_field: ?u32,
+    where: []const Table.Predicate,
+    top_k: ?usize,
+) Error!NeighborAggResult {
+    const rt = graph.relTable(rel_name) orelse return error.MissingEntity;
+    const measure_label = if (group_by_dst) rt.src_label else rt.dst_label;
+    const group_label = if (group_by_dst) rt.dst_label else rt.src_label;
+    const measure_nt = graph.nodeTable(measure_label) orelse return error.MissingEntity;
+    const group_nt = graph.nodeTable(group_label) orelse return error.MissingEntity;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const m_count: usize = measure_nt.next_id;
+    const g_count: usize = group_nt.next_id;
+
+    // 1. Single columnar scan of ONLY the needed measure column (+ optional filter predicates).
+    const valid = try a.alloc(bool, m_count);
+    @memset(valid, false);
+    const values = try a.alloc(f64, m_count);
+    @memset(values, 0.0);
+
+    const Loader = struct {
+        valid: []bool,
+        values: []f64,
+        has_prop: bool,
+
+        fn visit(raw: ?*anyopaque, _: Table.Route, id: u64, row: []const Value) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (id >= self.valid.len) return true;
+            if (self.has_prop) {
+                const v = row[0];
+                if (v == .null_value) return true;
+                self.values[id] = switch (v) {
+                    .int => |x| @floatFromInt(x),
+                    .uint => |x| @floatFromInt(x),
+                    .float => |x| x,
+                    .boolean => |b| @floatFromInt(@intFromBool(b)),
+                    else => return error.InvalidValue,
+                };
+            } else {
+                self.values[id] = 1.0;
+            }
+            self.valid[id] = true;
+            return true;
+        }
+    };
+
+    var loader: Loader = .{ .valid = valid, .values = values, .has_prop = prop_field != null };
+    var sel_buf: [1]u32 = .{prop_field orelse 0};
+    const sel: []const u32 = if (prop_field != null) sel_buf[0..1] else &.{};
+    _ = try measure_nt.props.scan(.{ .where = where, .select = sel }, &loader, Loader.visit);
+
+    // 2. Tight linear aggregation directly over CSR neighbor slices.
+    var groups: std.ArrayList(NeighborAgg) = .empty;
+    for (0..g_count) |gi| {
+        const g: NodeId = @intCast(gi);
+        const nbrs = if (group_by_dst) rt.csr.inNeighbors(g).neighbors else rt.csr.outNeighbors(g).neighbors;
+        var count: u64 = 0;
+        var sum: f64 = 0;
+        var vmin: f64 = std.math.inf(f64);
+        var vmax: f64 = -std.math.inf(f64);
+
+        for (nbrs) |m| {
+            if (m >= m_count or !valid[m]) continue;
+            const x = values[m];
+            count += 1;
+            sum += x;
+            if (x < vmin) vmin = x;
+            if (x > vmax) vmax = x;
+        }
+        if (count > 0) {
+            try groups.append(a, .{
+                .node_id = g,
+                .count = count,
+                .sum = sum,
+                .min = vmin,
+                .max = vmax,
+            });
+        }
+    }
+
+    std.mem.sortUnstable(NeighborAgg, groups.items, {}, struct {
+        fn less(_: void, x: NeighborAgg, y: NeighborAgg) bool {
+            if (x.count != y.count) return x.count > y.count;
+            if (x.sum != y.sum) return x.sum > y.sum;
+            return x.node_id < y.node_id;
+        }
+    }.less);
+
+    const limit = if (top_k) |k| @min(k, groups.items.len) else groups.items.len;
+    return .{ .groups = groups.items[0..limit], .arena = arena };
+}
+
+/// 2-hop bipartite projection: given `r1: U -> M` and `r2: M -> V` (or `r1_reverse`/`r2_reverse`),
+/// computes weighted `(u, v, count, weight_sum)` links sorted by `count DESC`.
+///
+/// Example (`job_finder`): `Company -[HAS_JOB]-> Job -[USES_SKILL]-> Skill`
+/// produces `(company_id, skill_id, job_count)` for the D3 Company-Skill graph!
+pub fn bipartiteProjection(
+    r1: *const CsrRel,
+    r2: *const CsrRel,
+    allocator: Allocator,
+    r1_dir: Direction,
+    r2_dir: Direction,
+    min_count: u32,
+    top_k: ?usize,
+) Error!ProjectionResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const u_count = r1.node_count;
+    const v_count = r2.node_count;
+    var out: std.ArrayList(ProjectedEdge) = .empty;
+
+    // Fast path: per-u flat accumulation when v_count is bounded (zero HashMap hashing!).
+    if (v_count > 0 and v_count <= 65536) {
+        const counts = try a.alloc(u32, v_count);
+        const wsums = try a.alloc(f64, v_count);
+        @memset(counts, 0);
+        var touched: std.ArrayList(NodeId) = .empty;
+
+        for (0..u_count) |ui| {
+            const u: NodeId = @intCast(ui);
+            const mid_view = if (r1_dir == .in) r1.inNeighbors(u) else r1.outNeighbors(u);
+            if (mid_view.neighbors.len == 0) continue;
+            touched.clearRetainingCapacity();
+
+            for (mid_view.neighbors, 0..) |m, mi| {
+                const w1: f64 = if (mid_view.weights.len != 0) mid_view.weights[mi] else 1.0;
+                const dst_view = if (r2_dir == .in) r2.inNeighbors(m) else r2.outNeighbors(m);
+                for (dst_view.neighbors, 0..) |v, vi| {
+                    const w2: f64 = if (dst_view.weights.len != 0) dst_view.weights[vi] else 1.0;
+                    if (counts[v] == 0) {
+                        wsums[v] = w1 * w2;
+                        try touched.append(a, v);
+                    } else {
+                        wsums[v] += w1 * w2;
+                    }
+                    counts[v] += 1;
+                }
+            }
+            for (touched.items) |v| {
+                if (counts[v] >= min_count) {
+                    try out.append(a, .{ .u = u, .v = v, .count = counts[v], .weight_sum = wsums[v] });
+                }
+                counts[v] = 0;
+            }
+        }
+    } else {
+        const PairKey = u64;
+        const Acc = struct { count: u32, weight_sum: f64 };
+        var pairs: std.AutoHashMapUnmanaged(PairKey, Acc) = .empty;
+
+        for (0..u_count) |ui| {
+            const u: NodeId = @intCast(ui);
+            const mid_view = if (r1_dir == .in) r1.inNeighbors(u) else r1.outNeighbors(u);
+            for (mid_view.neighbors, 0..) |m, mi| {
+                const w1: f64 = if (mid_view.weights.len != 0) mid_view.weights[mi] else 1.0;
+                const dst_view = if (r2_dir == .in) r2.inNeighbors(m) else r2.outNeighbors(m);
+                for (dst_view.neighbors, 0..) |v, vi| {
+                    const w2: f64 = if (dst_view.weights.len != 0) dst_view.weights[vi] else 1.0;
+                    const key: PairKey = (@as(u64, u) << 32) | @as(u64, v);
+                    const gop = try pairs.getOrPut(a, key);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{ .count = 1, .weight_sum = w1 * w2 };
+                    } else {
+                        gop.value_ptr.count += 1;
+                        gop.value_ptr.weight_sum += w1 * w2;
+                    }
+                }
+            }
+        }
+
+        var it = pairs.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.count < min_count) continue;
+            const key = e.key_ptr.*;
+            try out.append(a, .{
+                .u = @intCast(key >> 32),
+                .v = @intCast(key & 0xffff_ffff),
+                .count = e.value_ptr.count,
+                .weight_sum = e.value_ptr.weight_sum,
+            });
+        }
+    }
+
+    std.mem.sortUnstable(ProjectedEdge, out.items, {}, struct {
+        fn less(_: void, x: ProjectedEdge, y: ProjectedEdge) bool {
+            if (x.count != y.count) return x.count > y.count;
+            if (x.weight_sum != y.weight_sum) return x.weight_sum > y.weight_sum;
+            if (x.u != y.u) return x.u < y.u;
+            return x.v < y.v;
+        }
+    }.less);
+
+    const limit = if (top_k) |k| @min(k, out.items.len) else out.items.len;
+    return .{ .edges = out.items[0..limit], .arena = arena };
+}
+
+/// Research-gap detector (`ico-graph` "Пробелы исследования"):
+/// Finds nodes of `node_label` that have `degree(missing_rel, missing_dir) == 0`
+/// and (when `present_rel` is provided) `degree(present_rel, present_dir) >= min_present`.
+pub fn findGaps(
+    graph: *const PropertyGraph,
+    allocator: Allocator,
+    node_label: []const u8,
+    missing_rel: []const u8,
+    missing_dir: Direction,
+    present_rel: ?[]const u8,
+    present_dir: Direction,
+    min_present: u32,
+) Error!GapsResult {
+    const nt = graph.nodeTable(node_label) orelse return error.MissingEntity;
+    const m_rt = graph.relTable(missing_rel) orelse return error.MissingEntity;
+    const p_rt = if (present_rel) |name| (graph.relTable(name) orelse return error.MissingEntity) else null;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var out: std.ArrayList(NodeId) = .empty;
+    for (0..nt.next_id) |i| {
+        const u: NodeId = @intCast(i);
+        const m_deg = switch (missing_dir) {
+            .out => m_rt.csr.outDegree(u),
+            .in => m_rt.csr.inDegree(u),
+            .both => m_rt.csr.totalDegree(u),
+        };
+        if (m_deg != 0) continue;
+
+        if (p_rt) |prt| {
+            const p_deg = switch (present_dir) {
+                .out => prt.csr.outDegree(u),
+                .in => prt.csr.inDegree(u),
+                .both => prt.csr.totalDegree(u),
+            };
+            if (p_deg < min_present) continue;
+        }
+        try out.append(a, u);
+    }
+
+    return .{ .nodes = out.items, .arena = arena };
+}
+
+test "columnar neighbor aggregation, bipartite projection and research gap detection" {
+    const blocks = @import("../storage/blocks.nz");
+    var store = blocks.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var g = PropertyGraph.init(std.testing.allocator, &store);
+    defer g.deinit();
+
+    try g.createNodeTable("Company", &.{.{ .id = 1, .name = "name", .kind = .text }});
+    try g.createNodeTable("Job", &.{
+        .{ .id = 1, .name = "title", .kind = .text },
+        .{ .id = 2, .name = "score", .kind = .int },
+        .{ .id = 3, .name = "geo_allowed", .kind = .boolean },
+    });
+    try g.createNodeTable("Skill", &.{.{ .id = 1, .name = "name", .kind = .text }});
+
+    try g.createRelTable("HasJob", "Company", "Job", false, null);
+    try g.createRelTable("UsesSkill", "Job", "Skill", false, null);
+
+    const c_stripe = try g.upsertNode("Company", "stripe", &.{.{ .text = "Stripe" }});
+    const c_linear = try g.upsertNode("Company", "linear", &.{.{ .text = "Linear" }});
+    const j1 = try g.upsertNode("Job", "j1", &.{ .{ .text = "Systems Zig" }, .{ .int = 90 }, .{ .boolean = true } });
+    const j2 = try g.upsertNode("Job", "j2", &.{ .{ .text = "Backend Rust" }, .{ .int = 80 }, .{ .boolean = true } });
+    const j3 = try g.upsertNode("Job", "j3", &.{ .{ .text = "US Only" }, .{ .int = 100 }, .{ .boolean = false } });
+    const s_zig = try g.upsertNode("Skill", "zig", &.{.{ .text = "Zig" }});
+    const s_rust = try g.upsertNode("Skill", "rust", &.{.{ .text = "Rust" }});
+
+    _ = try g.addEdgeById("HasJob", c_stripe, j1, 1.0, null);
+    _ = try g.addEdgeById("HasJob", c_stripe, j2, 1.0, null);
+    _ = try g.addEdgeById("HasJob", c_linear, j3, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j1, s_zig, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j1, s_rust, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j2, s_rust, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j3, s_zig, 1.0, null);
+    try g.compactAll();
+
+    // 1. Columnar neighbor aggregation: AVG(job.score) per Skill for geo_allowed == true.
+    var agg = try aggregateByNeighbor(&g, std.testing.allocator, "UsesSkill", true, 2, &.{
+        .{ .field = 3, .op = .eq, .operand = .{ .boolean = true } },
+    }, null);
+    defer agg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), agg.groups.len);
+    // Rust has j1(90) + j2(80) -> count=2, avg=85; Zig has j1(90) -> count=1, avg=90 (j3 filtered out!).
+    try std.testing.expectEqual(s_rust, agg.groups[0].node_id);
+    try std.testing.expectEqual(@as(u64, 2), agg.groups[0].count);
+    try std.testing.expectEqual(@as(f64, 85.0), agg.groups[0].avg());
+
+    // 2. Bipartite projection Company -> Job -> Skill -> (Stripe, Rust, count=2).
+    var proj = try bipartiteProjection(&g.relTable("HasJob").?.csr, &g.relTable("UsesSkill").?.csr, std.testing.allocator, .out, .out, 1, null);
+    defer proj.deinit();
+    try std.testing.expectEqual(c_stripe, proj.edges[0].u);
+    try std.testing.expectEqual(s_rust, proj.edges[0].v);
+    try std.testing.expectEqual(@as(u32, 2), proj.edges[0].count);
+
+    // 3. Degree stats on HasJob.
+    var ds = try degreeStats(&g.relTable("HasJob").?.csr, std.testing.allocator, .out, 2);
+    defer ds.deinit();
+    try std.testing.expectEqual(c_stripe, ds.top_hubs[0].id);
+    try std.testing.expectEqual(@as(u32, 2), ds.top_hubs[0].degree);
+}

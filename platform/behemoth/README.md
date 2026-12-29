@@ -38,4 +38,5 @@ Numbers correspond to the integration scenarios in DATA_WORKLOADS.md. The tests 
 
 ## Benchmarks
 
-See the [SmartWorkshop Comparative Benchmarks Report](benchmarks/README.md) with embedded SVG charts comparing Behemoth (`ReleaseFast`) against SQLite 3.54.1 C, SQL-Monster (Columnar `stanchion` + Vector `vec0`), and `libmdbx`.
+- [SmartWorkshop Comparative Benchmarks Report](benchmarks/README.md) — embedded SVG charts comparing Behemoth (`ReleaseFast`) against SQLite 3.54.1 C, SQL-Monster (Columnar `stanchion` + Vector `vec0`), and `libmdbx`.
+- [Columnar CSR Property Graph Benchmarks](benchmarks/GRAPH_BENCHMARKS.md) — embedded SVG charts comparing Behemoth Columnar CSR PropertyGraph (50k nodes, 500k edges + Job-Finder bipartite aggregations) against SQLite 3.54.1 C and `libmdbx`.

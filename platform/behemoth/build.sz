@@ -24,6 +24,7 @@ pub fn build(b) {
         { name: "bench-catalog", root: "src/bench/catalog.nz", desc: "Load one million orders and query one visible page" },
         { name: "bench-records", root: "src/bench/records.nz", desc: "Load one million indexed records in each format" },
         { name: "bench-smartworkshop", root: "src/bench/smartworkshop.nz", desc: "SmartWorkshop load and algorithm benchmark (graph, interval, window, FTS, HNSW, GC)" },
+        { name: "bench-graph", root: "src/bench/graph.nz", desc: "Columnar CSR PropertyGraph load and algorithm benchmark (50k nodes, 500k edges)" },
     ]
     for (item in benches) {
         const behemoth_fast = b.createModule({

@@ -1,0 +1,33 @@
+{
+  "behemoth": {
+    "g1_build_us": 39780,
+    "g2_ego_us": 14935,
+    "g3_shortest_us": 13214,
+    "g4_pagerank_us": 35827,
+    "g5_wcc_us": 6369,
+    "g5_lpa_us": 98707,
+    "g6_similar_us": 18845,
+    "g7_triangles_us": 79352,
+    "triangles": 135123,
+    "g8_agg_us": 4049,
+    "g8_proj_us": 2693
+  },
+  "sqlite3": {
+    "engine": "sqlite3-c",
+    "g1_build_us": 479607,
+    "g2_ego_us": 33564,
+    "g3_shortest_us": 40939,
+    "g4_pagerank_us": 555273,
+    "g6_similar_us": 20715,
+    "g8_agg_us": 9187,
+    "g8_proj_us": 13701
+  },
+  "libmdbx": {
+    "engine": "libmdbx",
+    "g1_build_us": 519177,
+    "g2_ego_us": 22333,
+    "g3_shortest_us": 45716,
+    "g4_pagerank_us": 252328,
+    "g6_similar_us": 8501
+  }
+}

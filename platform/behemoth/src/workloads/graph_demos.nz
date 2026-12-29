@@ -1,0 +1,193 @@
+//! Applied Property Graph integration workloads modeled after real demonstrators:
+//! 1. Orbit (`ico-graph`): YouTube channels, Telegram communities, Authors, Projects,
+//!    Contacts -> verified shortest paths (confidence-filtered), Adamic-Adar similar targets
+//!    with shared-project evidence, local ego subgraph, PageRank priority, community detection,
+//!    research gaps ("active channel without contact"), and Behemoth snapshot persistence.
+//! 2. `job_finder`: Companies, Jobs (columnar score/geo/remote), Skills ->
+//!    columnar `aggregateByNeighbor` (skill demand + AVG score for geo_allowed jobs),
+//!    bipartite `Company <-> Skill` projection for D3 link thickness, and similar companies
+//!    by shared tech stack (Jaccard).
+const std = @import("std");
+const db = @import("../root.nz");
+const Error = db.Error;
+
+test "Orbit (ico-graph) E2E: paths, Adamic-Adar similarity with evidence, PageRank, ego graph and research gaps" {
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var g = db.PropertyGraph.init(std.testing.allocator, &store);
+    defer g.deinit();
+
+    try g.createNodeTable("Entity", &.{
+        .{ .id = 1, .name = "name", .kind = .text },
+        .{ .id = 2, .name = "kind", .kind = .text }, // team, contact, org, project, youtube, author, telegram
+        .{ .id = 3, .name = "subscribers", .kind = .int },
+    });
+    try g.createRelTable("Relation", "Entity", "Entity", true, &.{
+        .{ .id = 1, .name = "rel_type", .kind = .text }, // contacted, affiliated, backed, covered, owns, admins
+        .{ .id = 2, .name = "source", .kind = .text },
+    });
+    try g.createRelTable("CoveredProject", "Entity", "Entity", false, null);
+    try g.createRelTable("HasContact", "Entity", "Entity", false, null);
+
+    // Build Orbit knowledge graph from Graph-idea.md:
+    // Team -> Contact -> Org -> Project <- YouTube1 <- Author1 -> Telegram1
+    // Also YouTube2 & YouTube3 covering overlapping projects (for similar targets + research gap!).
+    const team = try g.upsertNode("Entity", "team:solenopsys", &.{ .{ .text = "Our Team" }, .{ .text = "team" }, .{ .int = 0 } });
+    const contact = try g.upsertNode("Entity", "person:alice", &.{ .{ .text = "Alice" }, .{ .text = "contact" }, .{ .int = 0 } });
+    const org = try g.upsertNode("Entity", "org:fund_x", &.{ .{ .text = "Fund X" }, .{ .text = "org" }, .{ .int = 0 } });
+    const proj1 = try g.upsertNode("Entity", "proj:l1_zero", &.{ .{ .text = "L1 Zero" }, .{ .text = "project" }, .{ .int = 0 } });
+    const proj2 = try g.upsertNode("Entity", "proj:zk_mesh", &.{ .{ .text = "ZK Mesh" }, .{ .text = "project" }, .{ .int = 0 } });
+    const yt1 = try g.upsertNode("Entity", "yt:crypto_deep", &.{ .{ .text = "Crypto Deep" }, .{ .text = "youtube" }, .{ .int = 180_000 } });
+    const yt2 = try g.upsertNode("Entity", "yt:baremetal_tv", &.{ .{ .text = "Baremetal TV" }, .{ .text = "youtube" }, .{ .int = 95_000 } });
+    const yt3 = try g.upsertNode("Entity", "yt:meme_coin", &.{ .{ .text = "Meme Coin" }, .{ .text = "youtube" }, .{ .int = 50_000 } });
+    const author1 = try g.upsertNode("Entity", "author:bob", &.{ .{ .text = "Bob" }, .{ .text = "author" }, .{ .int = 0 } });
+    const tg1 = try g.upsertNode("Entity", "tg:crypto_deep_chat", &.{ .{ .text = "Crypto Deep Chat" }, .{ .text = "telegram" }, .{ .int = 22_000 } });
+
+    // Confirmed trust-weighted relations (weight = confidence 0..1).
+    _ = try g.addEdgeById("Relation", team, contact, 1.0, &.{ .{ .text = "contacted" }, .{ .text = "crm" } });
+    _ = try g.addEdgeById("Relation", contact, org, 0.9, &.{ .{ .text = "affiliated" }, .{ .text = "linkedin" } });
+    _ = try g.addEdgeById("Relation", org, proj1, 0.95, &.{ .{ .text = "backed" }, .{ .text = "announcement" } });
+    _ = try g.addEdgeById("Relation", yt1, proj1, 0.9, &.{ .{ .text = "covered" }, .{ .text = "yt-video-1" } });
+    _ = try g.addEdgeById("Relation", author1, yt1, 1.0, &.{ .{ .text = "owns" }, .{ .text = "about-page" } });
+    _ = try g.addEdgeById("Relation", author1, tg1, 0.95, &.{ .{ .text = "admins" }, .{ .text = "tg-bio" } });
+    // Unverified rumor shortcut with low confidence (0.2) that min_weight=0.7 must ignore!
+    _ = try g.addEdgeById("Relation", team, tg1, 0.2, &.{ .{ .text = "rumor" }, .{ .text = "unverified" } });
+
+    // Project coverage for similarity & gap analysis.
+    _ = try g.addEdgeById("CoveredProject", yt1, proj1, 1.0, null);
+    _ = try g.addEdgeById("CoveredProject", yt1, proj2, 1.0, null);
+    _ = try g.addEdgeById("CoveredProject", yt2, proj1, 1.0, null);
+    _ = try g.addEdgeById("CoveredProject", yt2, proj2, 1.0, null);
+    _ = try g.addEdgeById("CoveredProject", yt3, proj1, 1.0, null);
+
+    // yt1 and yt3 have contacts; yt2 is active (covered 2 projects) but has NO contact (research gap!).
+    _ = try g.addEdgeById("HasContact", yt1, contact, 1.0, null);
+    _ = try g.addEdgeById("HasContact", yt3, contact, 1.0, null);
+
+    // Persist entire PropertyGraph to Behemoth Store and reopen cleanly!
+    const snap = try g.save();
+    var reopened = try db.PropertyGraph.open(std.testing.allocator, &store, snap);
+    defer reopened.deinit();
+
+    const rel_csr = &reopened.relTable("Relation").?.csr;
+    const cov_csr = &reopened.relTable("CoveredProject").?.csr;
+
+    // 1. Verified path from Our Team to Telegram community (confidence >= 0.7 skips rumor shortcut!).
+    var path = try db.GraphAlgorithms.shortestPath(rel_csr, std.testing.allocator, team, tg1, .both, 8, 0.7);
+    defer path.deinit();
+    try std.testing.expect(path.found);
+    try std.testing.expectEqual(@as(usize, 7), path.nodes.len); // team -> contact -> org -> proj1 <- yt1 <- author1 -> tg1
+    try std.testing.expectEqual(team, path.nodes[0]);
+    try std.testing.expectEqual(tg1, path.nodes[6]);
+
+    // 2. Similar channels to yt1 by shared covered projects (Adamic-Adar + evidence):
+    // yt2 shares BOTH proj1 & proj2 -> ranks #1 ahead of yt3 (shares only proj1).
+    var sim = try db.GraphAlgorithms.similarNodes(cov_csr, std.testing.allocator, yt1, .adamic_adar, 5, true);
+    defer sim.deinit();
+    try std.testing.expectEqual(@as(usize, 2), sim.matches.len);
+    try std.testing.expectEqual(yt2, sim.matches[0].id);
+    try std.testing.expectEqual(@as(usize, 2), sim.matches[0].shared_count);
+    try std.testing.expectEqual(@as(usize, 2), sim.matches[0].evidence.len);
+    try std.testing.expectEqual(yt3, sim.matches[1].id);
+
+    // 3. Local 2-hop ego subgraph around author1 (filtered by confidence >= 0.7).
+    var ego = try db.GraphAlgorithms.egoSubgraph(rel_csr, std.testing.allocator, author1, .both, 2, 32, 0.7);
+    defer ego.deinit();
+    try std.testing.expect(ego.nodes.len >= 4); // author1, yt1, tg1, proj1
+
+    // 4. Research gaps: entities that covered >= 1 project but have NO contact -> exactly [yt2]!
+    var gaps = try db.GraphAggregate.findGaps(&reopened, std.testing.allocator, "Entity", "HasContact", .out, "CoveredProject", .out, 1);
+    defer gaps.deinit();
+    try std.testing.expectEqual(@as(usize, 1), gaps.nodes.len);
+    try std.testing.expectEqual(yt2, gaps.nodes[0]);
+
+    // 5. Personalized PageRank seeded at Our Team ranks direct/close verified neighborhood highest.
+    var ppr = try db.GraphAlgorithms.pageRank(rel_csr, std.testing.allocator, .{ .seed_node = team, .max_iters = 25 });
+    defer ppr.deinit();
+    try std.testing.expect(ppr.scores[contact] > ppr.scores[yt3]);
+}
+
+test "Job-Finder E2E: columnar skill demand aggregation, bipartite Company-Skill projection and similar companies" {
+    var store = db.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var g = db.PropertyGraph.init(std.testing.allocator, &store);
+    defer g.deinit();
+
+    try g.createNodeTable("Company", &.{
+        .{ .id = 1, .name = "name", .kind = .text },
+        .{ .id = 2, .name = "employees", .kind = .int },
+    });
+    try g.createNodeTable("Job", &.{
+        .{ .id = 1, .name = "title", .kind = .text },
+        .{ .id = 2, .name = "score", .kind = .int },
+        .{ .id = 3, .name = "geo_allowed", .kind = .boolean },
+        .{ .id = 4, .name = "remote", .kind = .boolean },
+    });
+    try g.createNodeTable("Skill", &.{.{ .id = 1, .name = "name", .kind = .text }});
+
+    try g.createRelTable("HasJob", "Company", "Job", false, null);
+    try g.createRelTable("UsesSkill", "Job", "Skill", false, null);
+    try g.createRelTable("CompanySkill", "Company", "Skill", true, null);
+
+    const stripe = try g.upsertNode("Company", "stripe", &.{ .{ .text = "Stripe" }, .{ .int = 8000 } });
+    const tiger = try g.upsertNode("Company", "tigerbeetle", &.{ .{ .text = "TigerBeetle" }, .{ .int = 35 } });
+    const acme = try g.upsertNode("Company", "acme", &.{ .{ .text = "Acme" }, .{ .int = 500 } });
+
+    const s_zig = try g.upsertNode("Skill", "zig", &.{.{ .text = "Zig" }});
+    const s_rust = try g.upsertNode("Skill", "rust", &.{.{ .text = "Rust" }});
+    const s_ts = try g.upsertNode("Skill", "ts", &.{.{ .text = "TypeScript" }});
+
+    const j1 = try g.upsertNode("Job", "j1", &.{ .{ .text = "Storage Systems Engineer" }, .{ .int = 95 }, .{ .boolean = true }, .{ .boolean = true } });
+    const j2 = try g.upsertNode("Job", "j2", &.{ .{ .text = "Distributed DB Engineer" }, .{ .int = 90 }, .{ .boolean = true }, .{ .boolean = true } });
+    const j3 = try g.upsertNode("Job", "j3", &.{ .{ .text = "Frontend Engineer" }, .{ .int = 70 }, .{ .boolean = true }, .{ .boolean = true } });
+    const j4 = try g.upsertNode("Job", "j4", &.{ .{ .text = "US-Only Rust Role" }, .{ .int = 99 }, .{ .boolean = false }, .{ .boolean = false } });
+
+    _ = try g.addEdgeById("HasJob", tiger, j1, 1.0, null);
+    _ = try g.addEdgeById("HasJob", stripe, j2, 1.0, null);
+    _ = try g.addEdgeById("HasJob", stripe, j3, 1.0, null);
+    _ = try g.addEdgeById("HasJob", acme, j4, 1.0, null);
+
+    _ = try g.addEdgeById("UsesSkill", j1, s_zig, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j1, s_rust, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j2, s_zig, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j2, s_rust, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j3, s_ts, 1.0, null);
+    _ = try g.addEdgeById("UsesSkill", j4, s_rust, 1.0, null);
+    try g.compactAll();
+
+    // 1. Skill demand & average relevance score for remote + geo_allowed roles only!
+    var demand = try db.GraphAggregate.aggregateByNeighbor(&g, std.testing.allocator, "UsesSkill", true, 2, &.{
+        .{ .field = 3, .op = .eq, .operand = .{ .boolean = true } },
+        .{ .field = 4, .op = .eq, .operand = .{ .boolean = true } },
+    }, null);
+    defer demand.deinit();
+    try std.testing.expectEqual(@as(usize, 3), demand.groups.len);
+    // Zig & Rust both have 2 eligible jobs (j1=95, j2=90 -> avg=92.5); j4 excluded by geo_allowed=false!
+    try std.testing.expectEqual(@as(u64, 2), demand.groups[0].count);
+    try std.testing.expectEqual(@as(f64, 92.5), demand.groups[0].avg());
+
+    // 2. Bipartite projection Company -> Job -> Skill -> populate CompanySkill CSR and find similar companies!
+    var proj = try db.GraphAggregate.bipartiteProjection(
+        &g.relTable("HasJob").?.csr,
+        &g.relTable("UsesSkill").?.csr,
+        std.testing.allocator,
+        .out,
+        .out,
+        1,
+        null,
+    );
+    defer proj.deinit();
+    for (proj.edges) |e| {
+        _ = try g.addEdgeById("CompanySkill", e.u, e.v, @floatFromInt(e.count), null);
+    }
+    try g.compactAll();
+
+    // Companies most similar to TigerBeetle (Zig + Rust) by Jaccard: Stripe shares {Zig, Rust} (Jaccard=2/3) > Acme (1/2).
+    var sim_co = try db.GraphAlgorithms.similarNodes(&g.relTable("CompanySkill").?.csr, std.testing.allocator, tiger, .jaccard, 5, true);
+    defer sim_co.deinit();
+    try std.testing.expectEqual(stripe, sim_co.matches[0].id);
+    try std.testing.expectEqual(@as(usize, 2), sim_co.matches[0].shared_count);
+    try std.testing.expectEqual(acme, sim_co.matches[1].id);
+}

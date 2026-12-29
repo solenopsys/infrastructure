@@ -1,0 +1,1201 @@
+//! High-performance graph algorithms executing directly over Behemoth's contiguous
+//! bidirectional CSR arrays (`CsrRel`):
+//!
+//! - `shortestPath` (Bidirectional BFS with direction & min-weight/confidence filter)
+//! - `dijkstra` (Weighted shortest path with custom cost transform)
+//! - `egoSubgraph` (k-hop local neighborhood with edge-confidence filter for UI visualization)
+//! - `similarNodes` (Common Neighbors, Jaccard, and Adamic-Adar with shared-neighbor evidence)
+//! - `pageRank` & `personalizedPageRank` (zero-allocation power iteration over CSR)
+//! - `connectedComponents` (Weakly Connected Components)
+//! - `labelPropagation` (Community detection over CSR)
+//! - `triangleCount` (Directed-ordered sorted CSR merge-intersection)
+const std = @import("std");
+const csr_mod = @import("csr.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const NodeId = csr_mod.NodeId;
+pub const EdgeId = csr_mod.EdgeId;
+pub const CsrRel = csr_mod.CsrRel;
+pub const Direction = csr_mod.Direction;
+
+pub const PathResult = struct {
+    found: bool,
+    nodes: []const NodeId,
+    total_cost: f64,
+    visited: usize,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *PathResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const EgoNode = struct {
+    id: NodeId,
+    hop: u16,
+};
+
+pub const EgoEdge = struct {
+    src: NodeId,
+    dst: NodeId,
+    edge_id: EdgeId,
+    weight: f32,
+};
+
+pub const EgoResult = struct {
+    nodes: []const EgoNode,
+    edges: []const EgoEdge,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *EgoResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const SimilarityMetric = enum {
+    common_neighbors,
+    jaccard,
+    adamic_adar,
+};
+
+pub const SimilarNode = struct {
+    id: NodeId,
+    score: f64,
+    shared_count: usize,
+    /// Populated when `collect_evidence == true`: the exact shared intermediate NodeIds.
+    evidence: []const NodeId,
+};
+
+pub const SimilarityResult = struct {
+    matches: []const SimilarNode,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *SimilarityResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const PageRankOptions = struct {
+    damping: f64 = 0.85,
+    max_iters: usize = 20,
+    tolerance: f64 = 1e-6,
+    /// Optional seed node for Personalized PageRank (PPR).
+    seed_node: ?NodeId = null,
+};
+
+pub const PageRankResult = struct {
+    scores: []f64,
+    iterations: usize,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *PageRankResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Return top-K nodes sorted by PageRank descending (caller frees returned slice).
+    pub fn topK(self: *const PageRankResult, alloc: Allocator, k: usize) Error![]NodeId {
+        const n = self.scores.len;
+        const take = @min(k, n);
+        const ids = try alloc.alloc(NodeId, n);
+        defer alloc.free(ids);
+        for (ids, 0..) |*slot, i| slot.* = @intCast(i);
+
+        const Cmp = struct {
+            scores: []const f64,
+            fn less(ctx: @This(), a: NodeId, b: NodeId) bool {
+                if (ctx.scores[a] != ctx.scores[b]) return ctx.scores[a] > ctx.scores[b];
+                return a < b;
+            }
+        };
+        std.mem.sortUnstable(NodeId, ids, Cmp{ .scores = self.scores }, Cmp.less);
+        return alloc.dupe(NodeId, ids[0..take]);
+    }
+};
+
+pub const ComponentsResult = struct {
+    component_of: []u32,
+    component_count: u32,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *ComponentsResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const CommunitiesResult = struct {
+    label_of: []u32,
+    iterations: usize,
+    community_count: usize,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *CommunitiesResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const sentinel = std.math.maxInt(u32);
+
+/// Reusable generation-stamped workspace for high-throughput repeated CSR queries
+/// (`shortestPathWithScratch`, `egoSubgraphWithScratch`, `similarNodesWithScratch`).
+/// Avoids O(V) zeroing and HashMap rehashing across thousands of queries per second.
+pub const QueryScratch = struct {
+    allocator: Allocator,
+    f_gen: []u32 = &.{},
+    b_gen: []u32 = &.{},
+    f_parent: []u32 = &.{},
+    b_parent: []u32 = &.{},
+    f_dist: []u32 = &.{},
+    b_dist: []u32 = &.{},
+    scores: []f64 = &.{},
+    counts: []u32 = &.{},
+    gen: u32 = 1,
+
+    pub fn init(allocator: Allocator) QueryScratch {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *QueryScratch) void {
+        if (self.f_gen.len != 0) self.allocator.free(self.f_gen);
+        if (self.b_gen.len != 0) self.allocator.free(self.b_gen);
+        if (self.f_parent.len != 0) self.allocator.free(self.f_parent);
+        if (self.b_parent.len != 0) self.allocator.free(self.b_parent);
+        if (self.f_dist.len != 0) self.allocator.free(self.f_dist);
+        if (self.b_dist.len != 0) self.allocator.free(self.b_dist);
+        if (self.scores.len != 0) self.allocator.free(self.scores);
+        if (self.counts.len != 0) self.allocator.free(self.counts);
+        self.* = undefined;
+    }
+
+    fn ensure(self: *QueryScratch, n: usize) Error!u32 {
+        if (self.f_gen.len < n) {
+            if (self.f_gen.len != 0) {
+                self.allocator.free(self.f_gen);
+                self.allocator.free(self.b_gen);
+                self.allocator.free(self.f_parent);
+                self.allocator.free(self.b_parent);
+                self.allocator.free(self.f_dist);
+                self.allocator.free(self.b_dist);
+                self.allocator.free(self.scores);
+                self.allocator.free(self.counts);
+            }
+            self.f_gen = try self.allocator.alloc(u32, n);
+            self.b_gen = try self.allocator.alloc(u32, n);
+            self.f_parent = try self.allocator.alloc(u32, n);
+            self.b_parent = try self.allocator.alloc(u32, n);
+            self.f_dist = try self.allocator.alloc(u32, n);
+            self.b_dist = try self.allocator.alloc(u32, n);
+            self.scores = try self.allocator.alloc(f64, n);
+            self.counts = try self.allocator.alloc(u32, n);
+            @memset(self.f_gen, 0);
+            @memset(self.b_gen, 0);
+            self.gen = 1;
+        } else {
+            self.gen +%= 1;
+            if (self.gen == 0) {
+                @memset(self.f_gen, 0);
+                @memset(self.b_gen, 0);
+                self.gen = 1;
+            }
+        }
+        return self.gen;
+    }
+};
+
+/// Bidirectional BFS shortest path using a reusable `QueryScratch` (O(1) per-node visit, zero hashing!).
+pub fn shortestPathWithScratch(
+    rel: *const CsrRel,
+    scratch: *QueryScratch,
+    allocator: Allocator,
+    src: NodeId,
+    dst: NodeId,
+    direction: Direction,
+    max_hops: u32,
+    min_weight: ?f32,
+) Error!PathResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (src >= rel.node_count or dst >= rel.node_count) {
+        return .{ .found = false, .nodes = &.{}, .total_cost = 0, .visited = 0, .arena = arena };
+    }
+    if (src == dst) {
+        const single = try a.alloc(NodeId, 1);
+        single[0] = src;
+        return .{ .found = true, .nodes = single, .total_cost = 0, .visited = 1, .arena = arena };
+    }
+
+    const g = try scratch.ensure(rel.node_count);
+    var f_frontier: std.ArrayList(NodeId) = .empty;
+    var b_frontier: std.ArrayList(NodeId) = .empty;
+    var next_frontier: std.ArrayList(NodeId) = .empty;
+
+    scratch.f_gen[src] = g;
+    scratch.f_dist[src] = 0;
+    scratch.f_parent[src] = sentinel;
+    scratch.b_gen[dst] = g;
+    scratch.b_dist[dst] = 0;
+    scratch.b_parent[dst] = sentinel;
+    try f_frontier.append(a, src);
+    try b_frontier.append(a, dst);
+
+    var visited: usize = 2;
+    var meet: ?NodeId = null;
+    var f_depth: u32 = 0;
+    var b_depth: u32 = 0;
+
+    outer: while (f_frontier.items.len > 0 and b_frontier.items.len > 0) {
+        if (f_depth + b_depth >= max_hops) break;
+        const expand_fwd = f_frontier.items.len <= b_frontier.items.len;
+        next_frontier.clearRetainingCapacity();
+
+        if (expand_fwd) {
+            f_depth += 1;
+            for (f_frontier.items) |u| {
+                const views = neighborViews(rel, u, direction);
+                for (views.slice()) |v| {
+                    for (v.neighbors, 0..) |nb, j| {
+                        if (min_weight) |mw| {
+                            if (v.weights.len != 0 and v.weights[j] < mw) continue;
+                        }
+                        if (scratch.f_gen[nb] == g) continue;
+                        scratch.f_gen[nb] = g;
+                        scratch.f_dist[nb] = f_depth;
+                        scratch.f_parent[nb] = u;
+                        visited += 1;
+                        if (scratch.b_gen[nb] == g and f_depth + scratch.b_dist[nb] <= max_hops) {
+                            meet = nb;
+                            break :outer;
+                        }
+                        try next_frontier.append(a, nb);
+                    }
+                }
+            }
+            std.mem.swap(std.ArrayList(NodeId), &f_frontier, &next_frontier);
+        } else {
+            b_depth += 1;
+            const rev_dir: Direction = switch (direction) {
+                .out => .in,
+                .in => .out,
+                .both => .both,
+            };
+            for (b_frontier.items) |u| {
+                const views = neighborViews(rel, u, rev_dir);
+                for (views.slice()) |v| {
+                    for (v.neighbors, 0..) |nb, j| {
+                        if (min_weight) |mw| {
+                            if (v.weights.len != 0 and v.weights[j] < mw) continue;
+                        }
+                        if (scratch.b_gen[nb] == g) continue;
+                        scratch.b_gen[nb] = g;
+                        scratch.b_dist[nb] = b_depth;
+                        scratch.b_parent[nb] = u;
+                        visited += 1;
+                        if (scratch.f_gen[nb] == g and scratch.f_dist[nb] + b_depth <= max_hops) {
+                            meet = nb;
+                            break :outer;
+                        }
+                        try next_frontier.append(a, nb);
+                    }
+                }
+            }
+            std.mem.swap(std.ArrayList(NodeId), &b_frontier, &next_frontier);
+        }
+    }
+
+    const m = meet orelse return .{
+        .found = false,
+        .nodes = &.{},
+        .total_cost = 0,
+        .visited = visited,
+        .arena = arena,
+    };
+
+    var left: std.ArrayList(NodeId) = .empty;
+    var cur: u32 = m;
+    while (cur != sentinel) {
+        try left.append(a, cur);
+        if (cur == src) break;
+        cur = scratch.f_parent[cur];
+    }
+    std.mem.reverse(NodeId, left.items);
+
+    cur = scratch.b_parent[m];
+    while (cur != sentinel) {
+        try left.append(a, cur);
+        if (cur == dst) break;
+        cur = scratch.b_parent[cur];
+    }
+
+    return .{
+        .found = true,
+        .nodes = left.items,
+        .total_cost = @floatFromInt(left.items.len - 1),
+        .visited = visited,
+        .arena = arena,
+    };
+}
+
+/// Fast ego-subgraph extraction using a reusable `QueryScratch` (zero hashing!).
+pub fn egoSubgraphWithScratch(
+    rel: *const CsrRel,
+    scratch: *QueryScratch,
+    allocator: Allocator,
+    center: NodeId,
+    direction: Direction,
+    max_hops: u16,
+    max_nodes: usize,
+    min_weight: ?f32,
+) Error!EgoResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (center >= rel.node_count or max_nodes == 0) {
+        return .{ .nodes = &.{}, .edges = &.{}, .arena = arena };
+    }
+
+    const g = try scratch.ensure(rel.node_count);
+    var nodes: std.ArrayList(EgoNode) = .empty;
+    var edges: std.ArrayList(EgoEdge) = .empty;
+    try nodes.ensureTotalCapacity(a, @min(max_nodes, 256));
+
+    scratch.f_gen[center] = g;
+    try nodes.append(a, .{ .id = center, .hop = 0 });
+
+    var head: usize = 0;
+    while (head < nodes.items.len) : (head += 1) {
+        const cur = nodes.items[head];
+        if (cur.hop >= max_hops) continue;
+
+        const views = neighborViews(rel, cur.id, direction);
+        for (views.slice(), 0..) |v, vi| {
+            const is_out = (direction == .out) or (direction == .both and vi == 0);
+            for (v.neighbors, 0..) |nb, j| {
+                const w: f32 = if (v.weights.len != 0) v.weights[j] else 1.0;
+                if (min_weight) |mw| if (w < mw) continue;
+
+                if (scratch.f_gen[nb] != g) {
+                    if (nodes.items.len >= max_nodes) continue;
+                    scratch.f_gen[nb] = g;
+                    try nodes.append(a, .{ .id = nb, .hop = cur.hop + 1 });
+                }
+                const s = if (is_out) cur.id else nb;
+                const d = if (is_out) nb else cur.id;
+                try edges.append(a, .{ .src = s, .dst = d, .edge_id = v.edge_ids[j], .weight = w });
+            }
+        }
+    }
+
+    return .{ .nodes = nodes.items, .edges = edges.items, .arena = arena };
+}
+
+/// Fast structural similarity using a reusable `QueryScratch` (zero HashMap probing!).
+pub fn similarNodesWithScratch(
+    rel: *const CsrRel,
+    scratch: *QueryScratch,
+    allocator: Allocator,
+    target: NodeId,
+    metric: SimilarityMetric,
+    top_k: usize,
+    collect_evidence: bool,
+) Error!SimilarityResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (target >= rel.node_count or top_k == 0) {
+        return .{ .matches = &.{}, .arena = arena };
+    }
+    const target_nbrs = rel.outNeighbors(target).neighbors;
+    if (target_nbrs.len == 0) return .{ .matches = &.{}, .arena = arena };
+
+    const g = try scratch.ensure(rel.node_count);
+    var touched: std.ArrayList(NodeId) = .empty;
+
+    var prev_mid: ?NodeId = null;
+    for (target_nbrs) |mid| {
+        if (prev_mid != null and prev_mid.? == mid) continue;
+        prev_mid = mid;
+
+        const in_nbrs = rel.inNeighbors(mid).neighbors;
+        const deg = csr_mod.uniqueCount(in_nbrs);
+        const aa_weight: f64 = if (deg <= 1) 1.0 else 1.0 / @log(@as(f64, @floatFromInt(deg)));
+
+        var prev_cand: ?NodeId = null;
+        for (in_nbrs) |cand| {
+            if (cand == target) continue;
+            if (prev_cand != null and prev_cand.? == cand) continue;
+            prev_cand = cand;
+
+            if (scratch.f_gen[cand] != g) {
+                scratch.f_gen[cand] = g;
+                scratch.counts[cand] = 1;
+                scratch.scores[cand] = aa_weight;
+                try touched.append(a, cand);
+            } else {
+                scratch.counts[cand] += 1;
+                scratch.scores[cand] += aa_weight;
+            }
+        }
+    }
+
+    const target_deg = csr_mod.uniqueCount(target_nbrs);
+    const scored = try a.alloc(SimilarNode, touched.items.len);
+    for (touched.items, scored) |cid, *out| {
+        const shared = scratch.counts[cid];
+        const score: f64 = switch (metric) {
+            .common_neighbors => @floatFromInt(shared),
+            .adamic_adar => scratch.scores[cid],
+            .jaccard => blk: {
+                const cand_deg = csr_mod.uniqueCount(rel.outNeighbors(cid).neighbors);
+                const uni = target_deg + cand_deg - shared;
+                break :blk if (uni == 0) 0 else @as(f64, @floatFromInt(shared)) / @as(f64, @floatFromInt(uni));
+            },
+        };
+        out.* = .{ .id = cid, .score = score, .shared_count = shared, .evidence = &.{} };
+    }
+
+    std.mem.sortUnstable(SimilarNode, scored, {}, struct {
+        fn less(_: void, x: SimilarNode, y: SimilarNode) bool {
+            if (x.score != y.score) return x.score > y.score;
+            if (x.shared_count != y.shared_count) return x.shared_count > y.shared_count;
+            return x.id < y.id;
+        }
+    }.less);
+
+    const take = @min(top_k, scored.len);
+    if (collect_evidence) {
+        for (scored[0..take]) |*m| {
+            var ev: std.ArrayList(NodeId) = .empty;
+            try csr_mod.intersectCollect(a, target_nbrs, rel.outNeighbors(m.id).neighbors, &ev);
+            m.evidence = ev.items;
+        }
+    }
+
+    return .{ .matches = scored[0..take], .arena = arena };
+}
+
+/// Bidirectional BFS shortest path directly over contiguous CSR arrays.
+/// Expands the smaller frontier at each step for O(b^(d/2)) latency on social/knowledge graphs.
+pub fn shortestPath(
+    rel: *const CsrRel,
+    allocator: Allocator,
+    src: NodeId,
+    dst: NodeId,
+    direction: Direction,
+    max_hops: u32,
+    min_weight: ?f32,
+) Error!PathResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (src >= rel.node_count or dst >= rel.node_count) {
+        return .{ .found = false, .nodes = &.{}, .total_cost = 0, .visited = 0, .arena = arena };
+    }
+    if (src == dst) {
+        const single = try a.alloc(NodeId, 1);
+        single[0] = src;
+        return .{ .found = true, .nodes = single, .total_cost = 0, .visited = 1, .arena = arena };
+    }
+
+    const NodeState = struct { parent: u32, dist: u32 };
+    var f_map: std.AutoHashMapUnmanaged(NodeId, NodeState) = .empty;
+    var b_map: std.AutoHashMapUnmanaged(NodeId, NodeState) = .empty;
+    try f_map.ensureTotalCapacity(a, 128);
+    try b_map.ensureTotalCapacity(a, 128);
+
+    var f_frontier: std.ArrayList(NodeId) = .empty;
+    var b_frontier: std.ArrayList(NodeId) = .empty;
+    var next_frontier: std.ArrayList(NodeId) = .empty;
+
+    f_map.putAssumeCapacity(src, .{ .parent = sentinel, .dist = 0 });
+    b_map.putAssumeCapacity(dst, .{ .parent = sentinel, .dist = 0 });
+    try f_frontier.append(a, src);
+    try b_frontier.append(a, dst);
+
+    var visited: usize = 2;
+    var meet: ?NodeId = null;
+    var best_len: u32 = sentinel;
+    var f_depth: u32 = 0;
+    var b_depth: u32 = 0;
+
+    while (f_frontier.items.len > 0 and b_frontier.items.len > 0) {
+        if (f_depth + b_depth >= max_hops) break;
+        const expand_fwd = f_frontier.items.len <= b_frontier.items.len;
+        next_frontier.clearRetainingCapacity();
+
+        if (expand_fwd) {
+            f_depth += 1;
+            for (f_frontier.items) |u| {
+                const views = neighborViews(rel, u, direction);
+                for (views.slice()) |v| {
+                    for (v.neighbors, 0..) |nb, j| {
+                        if (min_weight) |mw| {
+                            if (v.weights.len != 0 and v.weights[j] < mw) continue;
+                        }
+                        const gop = try f_map.getOrPut(a, nb);
+                        if (gop.found_existing) continue;
+                        gop.value_ptr.* = .{ .parent = u, .dist = f_depth };
+                        visited += 1;
+                        if (b_map.get(nb)) |bs| {
+                            const total = f_depth + bs.dist;
+                            if (total <= max_hops and total < best_len) {
+                                best_len = total;
+                                meet = nb;
+                            }
+                        } else {
+                            try next_frontier.append(a, nb);
+                        }
+                    }
+                }
+            }
+            std.mem.swap(std.ArrayList(NodeId), &f_frontier, &next_frontier);
+        } else {
+            b_depth += 1;
+            const rev_dir: Direction = switch (direction) {
+                .out => .in,
+                .in => .out,
+                .both => .both,
+            };
+            for (b_frontier.items) |u| {
+                const views = neighborViews(rel, u, rev_dir);
+                for (views.slice()) |v| {
+                    for (v.neighbors, 0..) |nb, j| {
+                        if (min_weight) |mw| {
+                            if (v.weights.len != 0 and v.weights[j] < mw) continue;
+                        }
+                        const gop = try b_map.getOrPut(a, nb);
+                        if (gop.found_existing) continue;
+                        gop.value_ptr.* = .{ .parent = u, .dist = b_depth };
+                        visited += 1;
+                        if (f_map.get(nb)) |fs| {
+                            const total = fs.dist + b_depth;
+                            if (total <= max_hops and total < best_len) {
+                                best_len = total;
+                                meet = nb;
+                            }
+                        } else {
+                            try next_frontier.append(a, nb);
+                        }
+                    }
+                }
+            }
+            std.mem.swap(std.ArrayList(NodeId), &b_frontier, &next_frontier);
+        }
+
+        if (meet != null) break;
+    }
+
+    const m = meet orelse return .{
+        .found = false,
+        .nodes = &.{},
+        .total_cost = 0,
+        .visited = visited,
+        .arena = arena,
+    };
+
+    // Reconstruct src -> ... -> m -> ... -> dst.
+    var left: std.ArrayList(NodeId) = .empty;
+    var cur: u32 = m;
+    while (cur != sentinel) {
+        try left.append(a, cur);
+        if (cur == src) break;
+        cur = f_map.get(cur).?.parent;
+    }
+    std.mem.reverse(NodeId, left.items);
+
+    cur = b_map.get(m).?.parent;
+    while (cur != sentinel) {
+        try left.append(a, cur);
+        if (cur == dst) break;
+        cur = b_map.get(cur).?.parent;
+    }
+
+    return .{
+        .found = true,
+        .nodes = left.items,
+        .total_cost = @floatFromInt(left.items.len - 1),
+        .visited = visited,
+        .arena = arena,
+    };
+}
+
+/// Weighted shortest path (Dijkstra) over CSR. When `invert_confidence == true`,
+/// treats edge weights in `(0, 1]` as confidence and minimizes `1.0 / weight`.
+pub fn dijkstra(
+    rel: *const CsrRel,
+    allocator: Allocator,
+    src: NodeId,
+    dst: NodeId,
+    direction: Direction,
+    invert_confidence: bool,
+) Error!PathResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (src >= rel.node_count or dst >= rel.node_count) {
+        return .{ .found = false, .nodes = &.{}, .total_cost = 0, .visited = 0, .arena = arena };
+    }
+    if (src == dst) {
+        const single = try a.alloc(NodeId, 1);
+        single[0] = src;
+        return .{ .found = true, .nodes = single, .total_cost = 0, .visited = 1, .arena = arena };
+    }
+
+    const n: usize = rel.node_count;
+    const dist = try a.alloc(f64, n);
+    const parent = try a.alloc(u32, n);
+    @memset(dist, std.math.inf(f64));
+    @memset(parent, sentinel);
+
+    const QItem = struct {
+        node: NodeId,
+        cost: f64,
+        fn less(_: void, x: @This(), y: @This()) std.math.Order {
+            return std.math.order(x.cost, y.cost);
+        }
+    };
+    var pq = std.PriorityQueue(QItem, void, QItem.less).empty;
+    dist[src] = 0;
+    try pq.push(a, .{ .node = src, .cost = 0 });
+
+    var visited: usize = 0;
+    while (pq.pop()) |item| {
+        if (item.cost > dist[item.node]) continue;
+        visited += 1;
+        if (item.node == dst) break;
+
+        const views = neighborViews(rel, item.node, direction);
+        for (views.slice()) |v| {
+            for (v.neighbors, 0..) |nb, j| {
+                const raw_w: f64 = if (v.weights.len != 0) @as(f64, v.weights[j]) else 1.0;
+                if (raw_w <= 0) continue;
+                const step = if (invert_confidence) 1.0 / raw_w else raw_w;
+                const nc = item.cost + step;
+                if (nc < dist[nb]) {
+                    dist[nb] = nc;
+                    parent[nb] = item.node;
+                    try pq.push(a, .{ .node = nb, .cost = nc });
+                }
+            }
+        }
+    }
+
+    if (!std.math.isFinite(dist[dst])) {
+        return .{ .found = false, .nodes = &.{}, .total_cost = 0, .visited = visited, .arena = arena };
+    }
+
+    var path: std.ArrayList(NodeId) = .empty;
+    var cur: u32 = dst;
+    while (cur != sentinel) {
+        try path.append(a, cur);
+        if (cur == src) break;
+        cur = parent[cur];
+    }
+    std.mem.reverse(NodeId, path.items);
+
+    return .{
+        .found = true,
+        .nodes = path.items,
+        .total_cost = dist[dst],
+        .visited = visited,
+        .arena = arena,
+    };
+}
+
+/// Extract a local k-hop ego subgraph around `center` (for interactive graph UIs like Orbit).
+pub fn egoSubgraph(
+    rel: *const CsrRel,
+    allocator: Allocator,
+    center: NodeId,
+    direction: Direction,
+    max_hops: u16,
+    max_nodes: usize,
+    min_weight: ?f32,
+) Error!EgoResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (center >= rel.node_count or max_nodes == 0) {
+        return .{ .nodes = &.{}, .edges = &.{}, .arena = arena };
+    }
+
+    var seen: std.AutoHashMapUnmanaged(NodeId, u16) = .empty;
+    try seen.ensureTotalCapacity(a, @intCast(@min(max_nodes * 2, 1024)));
+
+    var nodes: std.ArrayList(EgoNode) = .empty;
+    var edges: std.ArrayList(EgoEdge) = .empty;
+    try nodes.ensureTotalCapacity(a, @min(max_nodes, 256));
+
+    try seen.put(a, center, 0);
+    try nodes.append(a, .{ .id = center, .hop = 0 });
+
+    var head: usize = 0;
+    while (head < nodes.items.len) : (head += 1) {
+        const cur = nodes.items[head];
+        if (cur.hop >= max_hops) continue;
+
+        const views = neighborViews(rel, cur.id, direction);
+        for (views.slice(), 0..) |v, vi| {
+            const is_out = (direction == .out) or (direction == .both and vi == 0);
+            for (v.neighbors, 0..) |nb, j| {
+                const w: f32 = if (v.weights.len != 0) v.weights[j] else 1.0;
+                if (min_weight) |mw| if (w < mw) continue;
+
+                const gop = try seen.getOrPut(a, nb);
+                if (!gop.found_existing) {
+                    if (nodes.items.len >= max_nodes) {
+                        _ = seen.remove(nb);
+                        continue;
+                    }
+                    gop.value_ptr.* = cur.hop + 1;
+                    try nodes.append(a, .{ .id = nb, .hop = cur.hop + 1 });
+                }
+                const s = if (is_out) cur.id else nb;
+                const d = if (is_out) nb else cur.id;
+                try edges.append(a, .{ .src = s, .dst = d, .edge_id = v.edge_ids[j], .weight = w });
+            }
+        }
+    }
+
+    return .{ .nodes = nodes.items, .edges = edges.items, .arena = arena };
+}
+
+/// Structural similarity over CSR via 2-hop candidate generation (Out -> In) +
+/// exact Common Neighbors / Jaccard / Adamic-Adar scoring.
+/// Ideal for "similar channels covering the same projects" (ico-graph) and
+/// "similar companies sharing the same tech stack" (job_finder).
+pub fn similarNodes(
+    rel: *const CsrRel,
+    allocator: Allocator,
+    target: NodeId,
+    metric: SimilarityMetric,
+    top_k: usize,
+    collect_evidence: bool,
+) Error!SimilarityResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    if (target >= rel.node_count or top_k == 0) {
+        return .{ .matches = &.{}, .arena = arena };
+    }
+
+    const target_nbrs = rel.outNeighbors(target).neighbors;
+    if (target_nbrs.len == 0) return .{ .matches = &.{}, .arena = arena };
+
+    // 2-hop accumulation: target -> shared_mid -> candidate (via backward CSR on shared_mid).
+    // Only touches nodes that share at least 1 neighbor with `target` (never scans full graph!).
+    const Acc = struct {
+        shared: usize = 0,
+        adamic: f64 = 0,
+    };
+    var cands: std.AutoHashMapUnmanaged(NodeId, Acc) = .empty;
+
+    var prev_mid: ?NodeId = null;
+    for (target_nbrs) |mid| {
+        if (prev_mid != null and prev_mid.? == mid) continue;
+        prev_mid = mid;
+
+        const in_nbrs = rel.inNeighbors(mid).neighbors;
+        const deg = csr_mod.uniqueCount(in_nbrs);
+        const aa_weight: f64 = if (deg <= 1) 1.0 else 1.0 / @log(@as(f64, @floatFromInt(deg)));
+
+        var prev_cand: ?NodeId = null;
+        for (in_nbrs) |cand| {
+            if (cand == target) continue;
+            if (prev_cand != null and prev_cand.? == cand) continue;
+            prev_cand = cand;
+
+            const gop = try cands.getOrPut(a, cand);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .{ .shared = 1, .adamic = aa_weight };
+            } else {
+                gop.value_ptr.shared += 1;
+                gop.value_ptr.adamic += aa_weight;
+            }
+        }
+    }
+
+    const target_deg = csr_mod.uniqueCount(target_nbrs);
+    var scored: std.ArrayList(SimilarNode) = .empty;
+    try scored.ensureTotalCapacity(a, cands.count());
+
+    var it = cands.iterator();
+    while (it.next()) |e| {
+        const cid = e.key_ptr.*;
+        const acc = e.value_ptr.*;
+        const score: f64 = switch (metric) {
+            .common_neighbors => @floatFromInt(acc.shared),
+            .adamic_adar => acc.adamic,
+            .jaccard => blk: {
+                const cand_deg = csr_mod.uniqueCount(rel.outNeighbors(cid).neighbors);
+                const uni = target_deg + cand_deg - acc.shared;
+                break :blk if (uni == 0) 0 else @as(f64, @floatFromInt(acc.shared)) / @as(f64, @floatFromInt(uni));
+            },
+        };
+        scored.appendAssumeCapacity(.{
+            .id = cid,
+            .score = score,
+            .shared_count = acc.shared,
+            .evidence = &.{},
+        });
+    }
+
+    std.mem.sortUnstable(SimilarNode, scored.items, {}, struct {
+        fn less(_: void, x: SimilarNode, y: SimilarNode) bool {
+            if (x.score != y.score) return x.score > y.score;
+            if (x.shared_count != y.shared_count) return x.shared_count > y.shared_count;
+            return x.id < y.id;
+        }
+    }.less);
+
+    const take = @min(top_k, scored.items.len);
+    if (collect_evidence) {
+        for (scored.items[0..take]) |*m| {
+            var ev: std.ArrayList(NodeId) = .empty;
+            try csr_mod.intersectCollect(a, target_nbrs, rel.outNeighbors(m.id).neighbors, &ev);
+            m.evidence = ev.items;
+        }
+    }
+
+    return .{ .matches = scored.items[0..take], .arena = arena };
+}
+
+/// Power-iteration PageRank & Personalized PageRank directly over contiguous CSR arrays.
+/// Zero allocations inside the iteration loop.
+pub fn pageRank(rel: *const CsrRel, allocator: Allocator, options: PageRankOptions) Error!PageRankResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const n: usize = rel.node_count;
+    const rank = try a.alloc(f64, n);
+    if (n == 0) return .{ .scores = rank, .iterations = 0, .arena = arena };
+
+    const next = try a.alloc(f64, n);
+    const inv_n = 1.0 / @as(f64, @floatFromInt(n));
+    const d = options.damping;
+
+    if (options.seed_node) |seed| {
+        if (seed >= n) return error.InvalidValue;
+        @memset(rank, 0.0);
+        rank[seed] = 1.0;
+    } else {
+        @memset(rank, inv_n);
+    }
+
+    // Precompute inverse out-degree to replace divisions inside the inner loop.
+    const inv_deg = try a.alloc(f64, n);
+    for (0..n) |u| {
+        const deg = rel.outDegree(@intCast(u));
+        inv_deg[u] = if (deg == 0) 0.0 else 1.0 / @as(f64, @floatFromInt(deg));
+    }
+
+    var iters: usize = 0;
+    while (iters < options.max_iters) : (iters += 1) {
+        @memset(next, 0.0);
+        var dangling_sum: f64 = 0.0;
+
+        for (0..n) |u| {
+            const r = rank[u];
+            if (r == 0.0) continue;
+            const id = inv_deg[u];
+            if (id == 0.0) {
+                dangling_sum += r;
+                continue;
+            }
+            const contrib = d * r * id;
+            const nbrs = rel.outNeighbors(@intCast(u)).neighbors;
+            for (nbrs) |v| next[v] += contrib;
+        }
+
+        const teleport = (1.0 - d) + d * dangling_sum;
+        if (options.seed_node) |seed| {
+            next[seed] += teleport;
+        } else {
+            const base = teleport * inv_n;
+            for (next) |*v| v.* += base;
+        }
+
+        var diff: f64 = 0.0;
+        for (rank, next) |old_v, new_v| diff += @abs(new_v - old_v);
+        @memcpy(rank, next);
+        if (diff < options.tolerance) {
+            iters += 1;
+            break;
+        }
+    }
+
+    return .{ .scores = rank, .iterations = iters, .arena = arena };
+}
+
+/// Weakly Connected Components (WCC) over bidirectional CSR in O(V + E).
+pub fn connectedComponents(rel: *const CsrRel, allocator: Allocator) Error!ComponentsResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const n: usize = rel.node_count;
+    const comp = try a.alloc(u32, n);
+    @memset(comp, sentinel);
+    const queue = try a.alloc(NodeId, n);
+
+    var cid: u32 = 0;
+    for (0..n) |start| {
+        if (comp[start] != sentinel) continue;
+        comp[start] = cid;
+        var qh: usize = 0;
+        var qt: usize = 0;
+        queue[qt] = @intCast(start);
+        qt += 1;
+        while (qh < qt) : (qh += 1) {
+            const u = queue[qh];
+            for (rel.outNeighbors(u).neighbors) |v| {
+                if (comp[v] == sentinel) {
+                    comp[v] = cid;
+                    queue[qt] = v;
+                    qt += 1;
+                }
+            }
+            for (rel.inNeighbors(u).neighbors) |v| {
+                if (comp[v] == sentinel) {
+                    comp[v] = cid;
+                    queue[qt] = v;
+                    qt += 1;
+                }
+            }
+        }
+        cid += 1;
+    }
+
+    return .{ .component_of = comp, .component_count = cid, .arena = arena };
+}
+
+/// Deterministic Label Propagation Algorithm (LPA) for community detection over CSR.
+pub fn labelPropagation(rel: *const CsrRel, allocator: Allocator, max_iters: usize) Error!CommunitiesResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const n: usize = rel.node_count;
+    const labels = try a.alloc(u32, n);
+    for (labels, 0..) |*l, i| l.* = @intCast(i);
+
+    var scratch_buf: std.ArrayList(u32) = .empty;
+    var iters: usize = 0;
+
+    while (iters < max_iters) : (iters += 1) {
+        var changed = false;
+        for (0..n) |u_usize| {
+            const u: NodeId = @intCast(u_usize);
+            const out_n = rel.outNeighbors(u).neighbors;
+            const in_n = rel.inNeighbors(u).neighbors;
+            const deg = out_n.len + in_n.len;
+            if (deg == 0) continue;
+
+            // Collect neighbor labels into stack/scratch slice, sort, and find mode (zero hashing!).
+            var stack_lbls: [64]u32 = undefined;
+            const slice: []u32 = if (deg <= stack_lbls.len) blk: {
+                var p: usize = 0;
+                for (out_n) |v| {
+                    stack_lbls[p] = labels[v];
+                    p += 1;
+                }
+                for (in_n) |v| {
+                    stack_lbls[p] = labels[v];
+                    p += 1;
+                }
+                break :blk stack_lbls[0..deg];
+            } else blk: {
+                scratch_buf.clearRetainingCapacity();
+                try scratch_buf.ensureTotalCapacity(a, deg);
+                for (out_n) |v| scratch_buf.appendAssumeCapacity(labels[v]);
+                for (in_n) |v| scratch_buf.appendAssumeCapacity(labels[v]);
+                break :blk scratch_buf.items;
+            };
+
+            std.mem.sortUnstable(u32, slice, {}, std.sort.asc(u32));
+
+            var best_label: u32 = slice[0];
+            var best_freq: u32 = 1;
+            var cur_label: u32 = slice[0];
+            var cur_freq: u32 = 1;
+            for (slice[1..]) |lbl| {
+                if (lbl == cur_label) {
+                    cur_freq += 1;
+                } else {
+                    if (cur_freq > best_freq) {
+                        best_freq = cur_freq;
+                        best_label = cur_label;
+                    }
+                    cur_label = lbl;
+                    cur_freq = 1;
+                }
+            }
+            if (cur_freq > best_freq) {
+                best_freq = cur_freq;
+                best_label = cur_label;
+            }
+            if (best_label != labels[u]) {
+                labels[u] = best_label;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            iters += 1;
+            break;
+        }
+    }
+
+    var distinct: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (labels) |l| try distinct.put(a, l, {});
+
+    return .{
+        .label_of = labels,
+        .iterations = iters,
+        .community_count = distinct.count(),
+        .arena = arena,
+    };
+}
+
+/// Exact undirected triangle count using forward-ordered sorted CSR merge-intersection.
+/// Counts triangles `(u < v < w)` where each pair is connected in `rel` (treats edges as undirected).
+pub fn triangleCount(rel: *const CsrRel, allocator: Allocator) Error!u64 {
+    const n: usize = rel.node_count;
+    if (n < 3) return 0;
+
+    // Build deduplicated undirected adjacency lists restricted to higher-ID neighbors (`v > u`),
+    // so every triangle `{u, v, w}` with `u < v < w` is counted ONCE via sorted intersection!
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const higher = try a.alloc([]NodeId, n);
+    var scratch: std.ArrayList(NodeId) = .empty;
+
+    for (0..n) |u_usize| {
+        const u: NodeId = @intCast(u_usize);
+        scratch.clearRetainingCapacity();
+        for (rel.outNeighbors(u).neighbors) |v| if (v > u) try scratch.append(a, v);
+        for (rel.inNeighbors(u).neighbors) |v| if (v > u) try scratch.append(a, v);
+        if (scratch.items.len > 1) {
+            std.mem.sortUnstable(NodeId, scratch.items, {}, std.sort.asc(NodeId));
+            // Deduplicate in-place.
+            var w: usize = 1;
+            for (1..scratch.items.len) |i| {
+                if (scratch.items[i] != scratch.items[w - 1]) {
+                    scratch.items[w] = scratch.items[i];
+                    w += 1;
+                }
+            }
+            scratch.shrinkRetainingCapacity(w);
+        }
+        higher[u] = try a.dupe(NodeId, scratch.items);
+    }
+
+    var triangles: u64 = 0;
+    for (0..n) |u| {
+        const nu = higher[u];
+        for (nu) |v| {
+            triangles += csr_mod.intersectCount(nu, higher[v]);
+        }
+    }
+    return triangles;
+}
+
+const ViewsPair = struct {
+    items: [2]csr_mod.NeighborView = undefined,
+    len: usize = 0,
+    fn slice(self: *const ViewsPair) []const csr_mod.NeighborView {
+        return self.items[0..self.len];
+    }
+};
+
+fn neighborViews(rel: *const CsrRel, u: NodeId, dir: Direction) ViewsPair {
+    var pair: ViewsPair = .{};
+    switch (dir) {
+        .out => {
+            pair.items[0] = rel.outNeighbors(u);
+            pair.len = 1;
+        },
+        .in => {
+            pair.items[0] = rel.inNeighbors(u);
+            pair.len = 1;
+        },
+        .both => {
+            pair.items[0] = rel.outNeighbors(u);
+            pair.items[1] = rel.inNeighbors(u);
+            pair.len = 2;
+        },
+    }
+    return pair;
+}
+
+test "bidirectional BFS, Dijkstra, ego subgraph, Adamic-Adar similarity, PageRank, WCC, LPA, triangles" {
+    // 6-node graph:
+    // Cluster 1 (triangle 0-1-2) + bridge 2->3 + Cluster 2 (triangle 3-4-5)
+    var rel = try CsrRel.build(std.testing.allocator, 6, &.{
+        .{ .src = 0, .dst = 1, .weight = 0.9 },
+        .{ .src = 1, .dst = 2, .weight = 0.9 },
+        .{ .src = 0, .dst = 2, .weight = 0.3 }, // low-confidence shortcut
+        .{ .src = 2, .dst = 3, .weight = 0.8 },
+        .{ .src = 3, .dst = 4, .weight = 0.95 },
+        .{ .src = 4, .dst = 5, .weight = 0.95 },
+        .{ .src = 3, .dst = 5, .weight = 0.95 },
+    }, true);
+    defer rel.deinit();
+
+    // 1. Bidirectional BFS with min_weight=0.5 skips low-confidence edge 0->2, taking 0->1->2->3->5 (4 hops).
+    var sp = try shortestPath(&rel, std.testing.allocator, 0, 5, .out, 8, 0.5);
+    defer sp.deinit();
+    try std.testing.expect(sp.found);
+    try std.testing.expectEqualSlices(NodeId, &.{ 0, 1, 2, 3, 5 }, sp.nodes);
+
+    // 2. Dijkstra minimizing inverse confidence prefers high-confidence path 0->1->2 (1/0.9+1/0.9=2.22) over 0->2 (1/0.3=3.33).
+    var dj = try dijkstra(&rel, std.testing.allocator, 0, 2, .out, true);
+    defer dj.deinit();
+    try std.testing.expect(dj.found);
+    try std.testing.expectEqualSlices(NodeId, &.{ 0, 1, 2 }, dj.nodes);
+
+    // 3. Ego subgraph around node 2 (1 hop both directions) finds {2, 0, 1, 3}.
+    var ego = try egoSubgraph(&rel, std.testing.allocator, 2, .both, 1, 32, null);
+    defer ego.deinit();
+    try std.testing.expectEqual(@as(usize, 4), ego.nodes.len);
+
+    // 4. Similar nodes to 0: node 1 shares target 2 -> Adamic-Adar > 0 with evidence [2].
+    var sim = try similarNodes(&rel, std.testing.allocator, 0, .adamic_adar, 5, true);
+    defer sim.deinit();
+    try std.testing.expectEqual(@as(usize, 1), sim.matches.len);
+    try std.testing.expectEqual(@as(NodeId, 1), sim.matches[0].id);
+    try std.testing.expectEqualSlices(NodeId, &.{2}, sim.matches[0].evidence);
+
+    // 5. PageRank converges and sums to ~1.0.
+    var pr = try pageRank(&rel, std.testing.allocator, .{ .max_iters = 30 });
+    defer pr.deinit();
+    var sum: f64 = 0;
+    for (pr.scores) |s| sum += s;
+    try std.testing.expect(@abs(sum - 1.0) < 1e-4);
+
+    // 6. WCC = 1 connected component; Triangle count = 2 triangles ({0,1,2} and {3,4,5}).
+    var wcc = try connectedComponents(&rel, std.testing.allocator);
+    defer wcc.deinit();
+    try std.testing.expectEqual(@as(u32, 1), wcc.component_count);
+    try std.testing.expectEqual(@as(u64, 2), try triangleCount(&rel, std.testing.allocator));
+
+    // 7. LPA completes cleanly.
+    var lpa = try labelPropagation(&rel, std.testing.allocator, 20);
+    defer lpa.deinit();
+    try std.testing.expect(lpa.community_count >= 1 and lpa.community_count <= 6);
+}

@@ -1,0 +1,240 @@
+//! Columnar CSR Property Graph load benchmark for Behemoth (ReleaseFast).
+//! Benchmarks a realistic 50,000-node / 500,000-edge graph + bipartite Job-Finder projection
+//! and emits `BENCH_JSON:` for direct comparison against SQLite 3.54.1 C and libmdbx.
+const std = @import("std");
+const db = @import("behemoth");
+
+fn elapsedUs(io: std.Io, start: std.Io.Timestamp) i64 {
+    return @intCast(@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1_000));
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.gpa;
+    const io = init.io;
+
+    const n_nodes: u32 = 50_000;
+    const n_edges: usize = 500_000;
+
+    // Deterministic scale-free-ish power-law + local-cluster edge generator
+    // (identical PRNG LCG formula used in sqlite_graph_bench.c and mdbx_graph_bench.c!).
+    const edges = try alloc.alloc(db.Csr.EdgeInput, n_edges);
+    defer alloc.free(edges);
+    var rng: u64 = 0x1234_5678_9abc_def0;
+    for (0..n_edges) |i| {
+        const src: u32 = @intCast(i % n_nodes);
+        rng = rng *% 6364136223846793005 +% 1442695040888963407;
+        // 60% local cluster edges (create real triangles & communities), 40% long-range links.
+        const dst: u32 = if ((rng & 0xFF) < 153)
+            @intCast((@as(u64, src) + 1 + ((rng >> 16) % 25)) % n_nodes)
+        else
+            @intCast((rng >> 24) % n_nodes);
+        const final_dst = if (dst == src) (src + 1) % n_nodes else dst;
+        edges[i] = .{
+            .src = src,
+            .dst = final_dst,
+            .edge_id = @intCast(i),
+            .weight = @as(f32, @floatFromInt(50 + ((rng >> 8) % 51))) / 100.0,
+        };
+    }
+
+    // G1: Build bidirectional CSR (50k nodes, 500k edges)
+    const t0 = std.Io.Clock.awake.now(io);
+    var csr = try db.CsrRel.build(alloc, n_nodes, edges, true);
+    defer csr.deinit();
+    const g1_build_us = elapsedUs(io, t0);
+
+    // G2: 2,000 2-hop ego expansions (max 128 nodes per ego) using reusable QueryScratch
+    var qscratch = db.GraphAlgorithms.QueryScratch.init(alloc);
+    defer qscratch.deinit();
+
+    const t1 = std.Io.Clock.awake.now(io);
+    var ego_nodes_total: usize = 0;
+    for (0..2_000) |i| {
+        const center: u32 = @intCast((i * 997) % n_nodes);
+        var ego = try db.GraphAlgorithms.egoSubgraphWithScratch(&csr, &qscratch, alloc, center, .out, 2, 128, 0.6);
+        ego_nodes_total += ego.nodes.len;
+        ego.deinit();
+    }
+    if (ego_nodes_total == 0) return error.BadChecksum;
+    const g2_ego_us = elapsedUs(io, t1);
+
+    // G3: 500 Bidirectional BFS shortest paths
+    const t2 = std.Io.Clock.awake.now(io);
+    var paths_found: usize = 0;
+    for (0..500) |i| {
+        const s: u32 = @intCast((i * 1009) % n_nodes);
+        const d: u32 = @intCast((i * 2741 + 17) % n_nodes);
+        var sp = try db.GraphAlgorithms.shortestPathWithScratch(&csr, &qscratch, alloc, s, d, .out, 6, null);
+        if (sp.found) paths_found += 1;
+        sp.deinit();
+    }
+    if (paths_found == 0) return error.BadChecksum;
+    const g3_shortest_us = elapsedUs(io, t2);
+
+    // G4: PageRank (20 iterations over 50k nodes / 500k edges)
+    const t3 = std.Io.Clock.awake.now(io);
+    var pr = try db.GraphAlgorithms.pageRank(&csr, alloc, .{ .max_iters = 20, .tolerance = 0.0 });
+    defer pr.deinit();
+    const g4_pagerank_us = elapsedUs(io, t3);
+
+    // G5: Connected Components (WCC) + Label Propagation (10 iters)
+    const t4 = std.Io.Clock.awake.now(io);
+    var wcc = try db.GraphAlgorithms.connectedComponents(&csr, alloc);
+    defer wcc.deinit();
+    const g5_wcc_us = elapsedUs(io, t4);
+
+    const t5 = std.Io.Clock.awake.now(io);
+    var lpa = try db.GraphAlgorithms.labelPropagation(&csr, alloc, 10);
+    defer lpa.deinit();
+    const g5_lpa_us = elapsedUs(io, t5);
+
+    // G6: 500 Adamic-Adar similar-node queries (top-10 with evidence)
+    const t6 = std.Io.Clock.awake.now(io);
+    var sim_total: usize = 0;
+    for (0..500) |i| {
+        const u: u32 = @intCast((i * 97) % n_nodes);
+        var sim = try db.GraphAlgorithms.similarNodesWithScratch(&csr, &qscratch, alloc, u, .adamic_adar, 10, true);
+        sim_total += sim.matches.len;
+        sim.deinit();
+    }
+    if (sim_total == 0) return error.BadChecksum;
+    const g6_similar_us = elapsedUs(io, t6);
+
+    // G7: Exact Triangle Count over 50k nodes / 500k edges (sorted CSR intersection!)
+    const t7 = std.Io.Clock.awake.now(io);
+    const triangles = try db.GraphAlgorithms.triangleCount(&csr, alloc);
+    if (triangles == 0) return error.BadChecksum;
+    const g7_triangles_us = elapsedUs(io, t7);
+
+    // G8: Columnar PropertyGraph Job-Finder Aggregation (20k jobs, 200 companies, 64 skills, 60k edges)
+    var g8_agg_us: i64 = 0;
+    var g8_proj_us: i64 = 0;
+    {
+        var store = db.Store.init(alloc);
+        defer store.deinit();
+        var pg = db.PropertyGraph.init(alloc, &store);
+        defer pg.deinit();
+
+        try pg.createNodeTable("Company", &.{.{ .id = 1, .name = "size", .kind = .int }});
+        try pg.createNodeTable("Job", &.{
+            .{ .id = 1, .name = "score", .kind = .int },
+            .{ .id = 2, .name = "geo_allowed", .kind = .boolean },
+        });
+        try pg.createNodeTable("Skill", &.{.{ .id = 1, .name = "cat", .kind = .int }});
+        try pg.createRelTable("HasJob", "Company", "Job", false, null);
+        try pg.createRelTable("UsesSkill", "Job", "Skill", false, null);
+
+        // Bulk load nodes via direct columnar putNodesBatch
+        const n_co: usize = 200;
+        const n_sk: usize = 64;
+        const n_jobs: usize = 20_000;
+
+        {
+            const co_in = try alloc.alloc(db.PropertyGraph.NodeInput, n_co);
+            defer alloc.free(co_in);
+            const co_vals = try alloc.alloc([1]db.Value, n_co);
+            defer alloc.free(co_vals);
+            const co_keys = try alloc.alloc([12]u8, n_co);
+            defer alloc.free(co_keys);
+            for (0..n_co) |i| {
+                const k = std.fmt.bufPrint(&co_keys[i], "co-{d:0>4}", .{i}) catch unreachable;
+                co_vals[i] = .{.{ .int = @intCast(50 + i * 20) }};
+                co_in[i] = .{ .ext_key = k, .values = &co_vals[i] };
+            }
+            try pg.putNodesBatch("Company", co_in);
+        }
+        {
+            const sk_in = try alloc.alloc(db.PropertyGraph.NodeInput, n_sk);
+            defer alloc.free(sk_in);
+            const sk_vals = try alloc.alloc([1]db.Value, n_sk);
+            defer alloc.free(sk_vals);
+            const sk_keys = try alloc.alloc([12]u8, n_sk);
+            defer alloc.free(sk_keys);
+            for (0..n_sk) |i| {
+                const k = std.fmt.bufPrint(&sk_keys[i], "sk-{d:0>4}", .{i}) catch unreachable;
+                sk_vals[i] = .{.{ .int = @intCast(i % 8) }};
+                sk_in[i] = .{ .ext_key = k, .values = &sk_vals[i] };
+            }
+            try pg.putNodesBatch("Skill", sk_in);
+        }
+        {
+            const jb_in = try alloc.alloc(db.PropertyGraph.NodeInput, n_jobs);
+            defer alloc.free(jb_in);
+            const jb_vals = try alloc.alloc([2]db.Value, n_jobs);
+            defer alloc.free(jb_vals);
+            const jb_keys = try alloc.alloc([14]u8, n_jobs);
+            defer alloc.free(jb_keys);
+            for (0..n_jobs) |i| {
+                const k = std.fmt.bufPrint(&jb_keys[i], "job-{d:0>6}", .{i}) catch unreachable;
+                jb_vals[i] = .{ .{ .int = @intCast(40 + (i * 17) % 60) }, .{ .boolean = (i % 4) != 0 } };
+                jb_in[i] = .{ .ext_key = k, .values = &jb_vals[i] };
+            }
+            try pg.putNodesBatch("Job", jb_in);
+        }
+        for (0..n_jobs) |j| {
+            _ = try pg.addEdgeById("HasJob", @intCast(j % n_co), @intCast(j), 1.0, null);
+            _ = try pg.addEdgeById("UsesSkill", @intCast(j), @intCast(j % n_sk), 1.0, null);
+            _ = try pg.addEdgeById("UsesSkill", @intCast(j), @intCast((j * 7 + 3) % n_sk), 1.0, null);
+            _ = try pg.addEdgeById("UsesSkill", @intCast(j), @intCast((j * 13 + 5) % n_sk), 1.0, null);
+        }
+        try pg.compactAll();
+
+        const ta = std.Io.Clock.awake.now(io);
+        var agg = try db.GraphAggregate.aggregateByNeighbor(&pg, alloc, "UsesSkill", true, 1, &.{
+            .{ .field = 2, .op = .eq, .operand = .{ .boolean = true } },
+        }, null);
+        if (agg.groups.len != n_sk) return error.BadChecksum;
+        agg.deinit();
+        g8_agg_us = elapsedUs(io, ta);
+
+        const tb = std.Io.Clock.awake.now(io);
+        var proj = try db.GraphAggregate.bipartiteProjection(
+            &pg.relTable("HasJob").?.csr,
+            &pg.relTable("UsesSkill").?.csr,
+            alloc,
+            .out,
+            .out,
+            1,
+            null,
+        );
+        if (proj.edges.len == 0) return error.BadChecksum;
+        proj.deinit();
+        g8_proj_us = elapsedUs(io, tb);
+    }
+
+    var buf: [2048]u8 = undefined;
+    const summary = try std.fmt.bufPrint(
+        &buf,
+        \\=== Behemoth Columnar CSR Graph Benchmark (50k nodes, 500k edges, ReleaseFast) ===
+        \\G1 CSR Build (50k V, 500k E): {d} us
+        \\G2 2,000 2-Hop Ego Graphs:    {d} us (nodes={d})
+        \\G3 500 Bidir Shortest Paths:  {d} us (found={d})
+        \\G4 PageRank (20 iters):       {d} us
+        \\G5 Connected Components:      {d} us (comps={d}) | LPA (10 iters): {d} us
+        \\G6 500 Adamic-Adar Top-10:    {d} us
+        \\G7 Exact Triangle Count:      {d} us (triangles={d})
+        \\G8 Columnar Agg (20k jobs):   agg={d} us | bipartite_proj={d} us
+        \\
+    ,
+        .{
+            g1_build_us,
+            g2_ego_us,       ego_nodes_total,
+            g3_shortest_us,  paths_found,
+            g4_pagerank_us,
+            g5_wcc_us,       wcc.component_count, g5_lpa_us,
+            g6_similar_us,
+            g7_triangles_us, triangles,
+            g8_agg_us,       g8_proj_us,
+        },
+    );
+    try std.Io.File.stdout().writeStreamingAll(io, summary);
+
+    const json = try std.fmt.bufPrint(
+        &buf,
+        "BENCH_JSON:{{\"g1_build_us\":{d},\"g2_ego_us\":{d},\"g3_shortest_us\":{d},\"g4_pagerank_us\":{d},\"g5_wcc_us\":{d},\"g5_lpa_us\":{d},\"g6_similar_us\":{d},\"g7_triangles_us\":{d},\"triangles\":{d},\"g8_agg_us\":{d},\"g8_proj_us\":{d}}}\n",
+        .{
+            g1_build_us, g2_ego_us, g3_shortest_us, g4_pagerank_us, g5_wcc_us, g5_lpa_us, g6_similar_us, g7_triangles_us, triangles, g8_agg_us, g8_proj_us,
+        },
+    );
+    try std.Io.File.stdout().writeStreamingAll(io, json);
+}

@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="528" viewBox="0 0 920 528">
+<style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { font: 700 17px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+  .sub { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #8b949e; }
+  .label { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #e6edf3; }
+  .tick { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+  .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e6edf3; }
+  .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .axis { stroke: #30363d; stroke-width: 1; }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="919" height="527" rx="10" />
+<text class="title" x="24" y="30">Columnar CSR Graph Algorithms (50k Nodes, 500k Edges)</text>
+<text class="sub" x="24" y="48">Log10 scale (milliseconds, lower is better) — Behemoth CSR vs SQLite 3.54.1 C &amp; libmdbx</text>
+<rect x="24" y="58" width="12" height="12" rx="3" fill="#38bdf8" />
+<text class="legend" x="42" y="68">Behemoth (Z)</text>
+<rect x="138.4" y="58" width="12" height="12" rx="3" fill="#a78bfa" />
+<text class="legend" x="156.4" y="68">SQLite 3.54.1 (C)</text>
+<rect x="288.8" y="58" width="12" height="12" rx="3" fill="#fbbf24" />
+<text class="legend" x="306.8" y="68">libmdbx (C)</text>
+<line class="grid" x1="240.0" y1="86" x2="240.0" y2="490" />
+<text class="tick" x="240.0" y="506" text-anchor="middle">0.1 ms</text>
+<line class="grid" x1="382.5" y1="86" x2="382.5" y2="490" />
+<text class="tick" x="382.5" y="506" text-anchor="middle">1 ms</text>
+<line class="grid" x1="525.0" y1="86" x2="525.0" y2="490" />
+<text class="tick" x="525.0" y="506" text-anchor="middle">10 ms</text>
+<line class="grid" x1="667.5" y1="86" x2="667.5" y2="490" />
+<text class="tick" x="667.5" y="506" text-anchor="middle">100 ms</text>
+<line class="grid" x1="810.0" y1="86" x2="810.0" y2="490" />
+<text class="tick" x="810.0" y="506" text-anchor="middle">1000 ms</text>
+<line class="axis" x1="240" y1="86" x2="240" y2="490" />
+<text class="label" x="228" y="128.0" text-anchor="end">G1: Build 50k V / 500k E</text>
+<rect x="240" y="92" width="370.5" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>G1: Build 50k V / 500k E — Behemoth (Z): 39.8 ms</title></rect>
+<text class="val" x="617.5" y="105">39.8 ms</text>
+<rect x="240" y="115" width="524.5" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>G1: Build 50k V / 500k E — SQLite 3.54.1 (C): 479.6 ms</title></rect>
+<text class="val" x="771.5" y="128">479.6 ms</text>
+<rect x="240" y="138" width="529.4" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>G1: Build 50k V / 500k E — libmdbx (C): 519.2 ms</title></rect>
+<text class="val" x="776.4" y="151">519.2 ms</text>
+<text class="label" x="228" y="210.0" text-anchor="end">G2: 2,000 2-Hop Ego Graphs</text>
+<rect x="240" y="174" width="309.8" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>G2: 2,000 2-Hop Ego Graphs — Behemoth (Z): 14.9 ms</title></rect>
+<text class="val" x="556.8" y="187">14.9 ms</text>
+<rect x="240" y="197" width="359.9" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>G2: 2,000 2-Hop Ego Graphs — SQLite 3.54.1 (C): 33.6 ms</title></rect>
+<text class="val" x="606.9" y="210">33.6 ms</text>
+<rect x="240" y="220" width="334.7" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>G2: 2,000 2-Hop Ego Graphs — libmdbx (C): 22.3 ms</title></rect>
+<text class="val" x="581.7" y="233">22.3 ms</text>
+<text class="label" x="228" y="292.0" text-anchor="end">G3: 500 Bidir Shortest Paths</text>
+<rect x="240" y="256" width="302.2" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>G3: 500 Bidir Shortest Paths — Behemoth (Z): 13.2 ms</title></rect>
+<text class="val" x="549.2" y="269">13.2 ms</text>
+<rect x="240" y="279" width="372.2" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>G3: 500 Bidir Shortest Paths — SQLite 3.54.1 (C): 40.9 ms</title></rect>
+<text class="val" x="619.2" y="292">40.9 ms</text>
+<rect x="240" y="302" width="379.1" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>G3: 500 Bidir Shortest Paths — libmdbx (C): 45.7 ms</title></rect>
+<text class="val" x="626.1" y="315">45.7 ms</text>
+<text class="label" x="228" y="374.0" text-anchor="end">G4: PageRank (20 iters)</text>
+<rect x="240" y="338" width="364.0" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>G4: PageRank (20 iters) — Behemoth (Z): 35.8 ms</title></rect>
+<text class="val" x="611.0" y="351">35.8 ms</text>
+<rect x="240" y="361" width="533.6" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>G4: PageRank (20 iters) — SQLite 3.54.1 (C): 555.3 ms</title></rect>
+<text class="val" x="780.6" y="374">555.3 ms</text>
+<rect x="240" y="384" width="484.8" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>G4: PageRank (20 iters) — libmdbx (C): 252.3 ms</title></rect>
+<text class="val" x="731.8" y="397">252.3 ms</text>
+<text class="label" x="228" y="456.0" text-anchor="end">G6: 500 Adamic-Adar Top-10</text>
+<rect x="240" y="420" width="324.2" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>G6: 500 Adamic-Adar Top-10 — Behemoth (Z): 18.8 ms</title></rect>
+<text class="val" x="571.2" y="433">18.8 ms</text>
+<rect x="240" y="443" width="330.1" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>G6: 500 Adamic-Adar Top-10 — SQLite 3.54.1 (C): 20.7 ms</title></rect>
+<text class="val" x="577.1" y="456">20.7 ms</text>
+<rect x="240" y="466" width="274.9" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>G6: 500 Adamic-Adar Top-10 — libmdbx (C): 8.50 ms</title></rect>
+<text class="val" x="521.9" y="479">8.50 ms</text>
+</svg>
