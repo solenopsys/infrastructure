@@ -1,13 +1,26 @@
+//! Crypto-agile, key-size-independent identity and authorization primitives.
+//!
+//! `AuthPolicy` stores only 32-byte key commitments (`SHA-256(domain || alg || pubkey)`),
+//! so Ed25519 (32/64 B), ML-DSA-44 (1312/2420 B), ML-DSA-87 (2592/4627 B), and
+//! SLH-DSA-128s (32/7856 B) all share the exact same fixed-size policy layout.
 const std = @import("std");
+const sec = @import("rutineset").security;
 
 pub const AccountId = u256;
+pub const Hash32 = [32]u8;
+
 pub fn accountId(identity_block: []const u8) AccountId {
-    return std.mem.readInt(u256, &@import("rutineset").security.hash(identity_block), .big);
+    return std.mem.readInt(u256, &sec.hash(identity_block), .big);
 }
+
 pub fn encode(id: AccountId) [32]u8 {
     var bytes: [32]u8 = undefined;
     std.mem.writeInt(u256, &bytes, id, .big);
     return bytes;
+}
+
+pub fn decode(bytes: *const [32]u8) AccountId {
+    return std.mem.readInt(u256, bytes, .big);
 }
 
 /// Versioned cryptographic signature schemes (Crypto-Agility per `evolution/postquantum.md`).
@@ -18,43 +31,114 @@ pub const SigAlgorithm = enum(u16) {
     slh_dsa_128s_v1 = 4, // FIPS 205 (hash-based)
 };
 
-pub const PublicKey = struct {
-    algorithm: SigAlgorithm,
-    bytes: []const u8,
-};
+/// Compute the canonical 32-byte commitment to a versioned public key of arbitrary length.
+pub fn keyCommitment(alg: SigAlgorithm, public_key: []const u8) Hash32 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("Evolution/pubkey/v1");
+    h.update(&sec.be(@backingInt(alg)));
+    h.update(&sec.be(@as(u64, public_key.len)));
+    h.update(public_key);
+    var out: Hash32 = undefined;
+    h.final(&out);
+    return out;
+}
 
 /// Cryptography-independent account identity: `AccountId` never changes when keys or algorithms rotate.
 pub const AuthPolicy = struct {
     account: AccountId,
     primary_alg: SigAlgorithm,
-    primary_key: [32]u8, // For prototype: 32-byte key or key-commitment hash
+    primary_key_commitment: Hash32,
     recovery_alg: ?SigAlgorithm = null,
-    recovery_key: ?[32]u8 = null,
+    recovery_key_commitment: ?Hash32 = null,
     key_epoch: u32 = 1,
 
-    pub fn rotatePrimary(self: *AuthPolicy, new_alg: SigAlgorithm, new_key: [32]u8) void {
+    pub fn fromPublicKey(account: AccountId, alg: SigAlgorithm, pubkey: []const u8) AuthPolicy {
+        return .{
+            .account = account,
+            .primary_alg = alg,
+            .primary_key_commitment = keyCommitment(alg, pubkey),
+        };
+    }
+
+    pub fn withRecovery(self: AuthPolicy, alg: SigAlgorithm, recovery_pubkey: []const u8) AuthPolicy {
+        var copy = self;
+        copy.recovery_alg = alg;
+        copy.recovery_key_commitment = keyCommitment(alg, recovery_pubkey);
+        return copy;
+    }
+
+    pub fn rotatePrimary(self: *AuthPolicy, new_alg: SigAlgorithm, new_key_commitment: Hash32) void {
         self.primary_alg = new_alg;
-        self.primary_key = new_key;
+        self.primary_key_commitment = new_key_commitment;
         self.key_epoch += 1;
+    }
+
+    pub fn rotatePrimaryKey(self: *AuthPolicy, new_alg: SigAlgorithm, new_pubkey: []const u8) void {
+        self.rotatePrimary(new_alg, keyCommitment(new_alg, new_pubkey));
     }
 };
 
-/// Detached user authorization proof (separated from operational TxBody so it can be pruned after finality).
+/// Detached variable-length user authorization proof (separated from operational TxBody
+/// and stored in Behemoth Expiring KV until pruned after finality).
 pub const AuthProof = struct {
     algorithm: SigAlgorithm,
-    signature: [64]u8,
+    public_key: []const u8,
+    signature: []const u8,
+
+    /// Canonical binary encoding: `[alg: u16][pk_len: u32][sig_len: u32][pk][sig]`.
+    pub fn encodeAlloc(self: *const AuthProof, allocator: std.mem.Allocator) ![]u8 {
+        const header_len = 2 + 4 + 4;
+        const total = header_len + self.public_key.len + self.signature.len;
+        const buf = try allocator.alloc(u8, total);
+        std.mem.writeInt(u16, buf[0..2], @backingInt(self.algorithm), .big);
+        std.mem.writeInt(u32, buf[2..6], @intCast(self.public_key.len), .big);
+        std.mem.writeInt(u32, buf[6..10], @intCast(self.signature.len), .big);
+        @memcpy(buf[header_len .. header_len + self.public_key.len], self.public_key);
+        @memcpy(buf[header_len + self.public_key.len .. total], self.signature);
+        return buf;
+    }
+
+    /// Zero-copy decode borrowing slices from `raw`.
+    pub fn decodeSlice(raw: []const u8) !AuthProof {
+        if (raw.len < 10) return error.InvalidAuthProof;
+        const alg = std.enums.fromInt(SigAlgorithm, std.mem.readInt(u16, raw[0..2], .big)) orelse return error.InvalidAuthProof;
+        const pk_len = std.mem.readInt(u32, raw[2..6], .big);
+        const sig_len = std.mem.readInt(u32, raw[6..10], .big);
+        if (10 + @as(usize, pk_len) + @as(usize, sig_len) != raw.len) return error.InvalidAuthProof;
+        return .{
+            .algorithm = alg,
+            .public_key = raw[10 .. 10 + pk_len],
+            .signature = raw[10 + pk_len .. raw.len],
+        };
+    }
 };
 
-pub fn verifyProof(policy: *const AuthPolicy, message_digest: [32]u8, proof: *const AuthProof) bool {
-    if (proof.algorithm != policy.primary_alg) return false;
-    return switch (proof.algorithm) {
+fn verifyAlgorithm(alg: SigAlgorithm, public_key: []const u8, message_digest: Hash32, signature: []const u8) bool {
+    return switch (alg) {
         .ed25519_v1 => blk: {
-            const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(policy.primary_key) catch break :blk false;
-            const sig = std.crypto.sign.Ed25519.Signature.fromBytes(proof.signature);
+            if (public_key.len != 32 or signature.len != 64) break :blk false;
+            const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(public_key[0..32].*) catch break :blk false;
+            const sig = std.crypto.sign.Ed25519.Signature.fromBytes(signature[0..64].*);
             sig.verify(&message_digest, pk) catch break :blk false;
             break :blk true;
         },
-        // Placeholder verification slot for FIPS 204/205 native Revolution routines.
+        // Placeholder verification slots for FIPS 204/205 native Revolution routines.
         .ml_dsa_44_v1, .ml_dsa_87_v1, .slh_dsa_128s_v1 => false,
     };
+}
+
+pub fn verifyProof(policy: *const AuthPolicy, message_digest: Hash32, proof: *const AuthProof) bool {
+    if (proof.algorithm != policy.primary_alg) return false;
+    const commit = keyCommitment(proof.algorithm, proof.public_key);
+    if (!std.mem.eql(u8, &commit, &policy.primary_key_commitment)) return false;
+    return verifyAlgorithm(proof.algorithm, proof.public_key, message_digest, proof.signature);
+}
+
+pub fn verifyRecoveryProof(policy: *const AuthPolicy, message_digest: Hash32, proof: *const AuthProof) bool {
+    const rec_alg = policy.recovery_alg orelse return false;
+    const rec_commit = policy.recovery_key_commitment orelse return false;
+    if (proof.algorithm != rec_alg) return false;
+    const commit = keyCommitment(proof.algorithm, proof.public_key);
+    if (!std.mem.eql(u8, &commit, &rec_commit)) return false;
+    return verifyAlgorithm(proof.algorithm, proof.public_key, message_digest, proof.signature);
 }

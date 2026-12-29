@@ -11,8 +11,9 @@ test {
     _ = rutines;
 }
 
-/// Minimal Evolution node integrating crypto-agile auth, DAG BFT consensus,
-/// canonical state root, and live Fujin MCB1 smart-contract execution.
+/// Minimal Evolution node integrating crypto-agile auth, shared Expansion DAG BFT
+/// consensus, Behemoth-backed hot state + Expiring AuthProofs, deterministic STF,
+/// and live Fujin MCB1 smart-contract execution.
 pub const EvolutionNode = struct {
     allocator: std.mem.Allocator,
     chain_id: u64 = 1,
@@ -21,10 +22,14 @@ pub const EvolutionNode = struct {
     contracts: executor.ContractRegistry,
 
     pub fn init(allocator: std.mem.Allocator, epoch: dag_consensus.Epoch, members: []const dag_consensus.Member) !EvolutionNode {
+        var st = try state.StateStore.init(allocator);
+        errdefer st.deinit();
+        var cons = try dag_consensus.ChainConsensus.init(allocator, epoch, members);
+        errdefer cons.deinit();
         return .{
             .allocator = allocator,
-            .state_store = state.StateStore.init(allocator),
-            .consensus = try dag_consensus.ChainConsensus.init(allocator, epoch, members),
+            .state_store = st,
+            .consensus = cons,
             .contracts = executor.ContractRegistry.init(allocator),
         };
     }
@@ -37,17 +42,105 @@ pub const EvolutionNode = struct {
 
     /// Pre-consensus validation: verify detached user signature and nonce.
     pub fn validateSignedTx(self: *const EvolutionNode, tx: *const state.SignedTx) bool {
-        const acc = self.state_store.getAccount(tx.body.sender) orelse return false;
+        const acc = (self.state_store.getAccount(tx.body.sender) catch return false) orelse return false;
         return self.validateAt(tx, acc, acc.nonce);
+    }
+
+    /// Stage a verified detached `AuthProof` in Behemoth `Expiring` KV until post-finality pruning.
+    pub fn stageSignedTxProof(self: *EvolutionNode, tx: *const state.SignedTx, expires_at_ms: u64) !void {
+        if (!self.validateSignedTx(tx)) return error.InvalidProof;
+        try self.state_store.putAuthProof(tx.body.digest(), &tx.proof, expires_at_ms);
     }
 
     fn validateAt(self: *const EvolutionNode, tx: *const state.SignedTx, acc: state.AccountState, nonce: u64) bool {
         if (tx.body.chain_id != self.chain_id or tx.body.key_epoch != acc.auth.key_epoch or
-            tx.body.contract != acc.allowed_contract or tx.body.nonce != nonce or nonce == std.math.maxInt(u64)) return false;
+            tx.body.nonce != nonce or nonce == std.math.maxInt(u64)) return false;
+        switch (tx.body.action) {
+            .call_contract => {
+                if (tx.body.contract != acc.allowed_contract) return false;
+            },
+            .recover_account => {
+                return identity.verifyRecoveryProof(&acc.auth, tx.body.digest(), &tx.proof);
+            },
+            else => {},
+        }
         return identity.verifyProof(&acc.auth, tx.body.digest(), &tx.proof);
     }
 
-    /// Execute all transactions in a committed inter-cluster batch and advance account nonces.
+    /// Apply a single already-validated `TxBody` deterministically against Behemoth state.
+    pub fn applyTxBody(self: *EvolutionNode, tx: *const state.TxBody) !?executor.ExecutionResult {
+        var sender_acc = (try self.state_store.getAccount(tx.sender)) orelse return error.UnknownAccount;
+        if (tx.nonce != sender_acc.nonce) return error.InvalidNonce;
+        if (tx.key_epoch != sender_acc.auth.key_epoch) return error.InvalidKeyEpoch;
+
+        var exec_res: ?executor.ExecutionResult = null;
+        switch (tx.action) {
+            .call_contract => |payload| {
+                if (tx.contract != sender_acc.allowed_contract) return error.UnauthorizedContract;
+                exec_res = try self.contracts.executeX86_64(
+                    self.allocator,
+                    tx.contract,
+                    sender_acc.endpoint,
+                    payload,
+                );
+            },
+            .create_account => |ca| {
+                if ((try self.state_store.getAccount(ca.account)) != null) return error.AccountAlreadyExists;
+                if (sender_acc.balance < ca.initial_balance) return error.InsufficientBalance;
+                sender_acc.balance -= ca.initial_balance;
+                try self.state_store.putAccount(.{
+                    .id = ca.account,
+                    .endpoint = ca.endpoint,
+                    .allowed_contract = ca.allowed_contract,
+                    .nonce = 0,
+                    .balance = ca.initial_balance,
+                    .auth = .{
+                        .account = ca.account,
+                        .primary_alg = ca.primary_alg,
+                        .primary_key_commitment = ca.primary_key_commitment,
+                        .recovery_alg = ca.recovery_alg,
+                        .recovery_key_commitment = ca.recovery_key_commitment,
+                    },
+                });
+            },
+            .transfer => |tr| {
+                if (tr.recipient == tx.sender) return error.SelfTransfer;
+                if (sender_acc.balance < tr.amount) return error.InsufficientBalance;
+                var rec_acc = (try self.state_store.getAccount(tr.recipient)) orelse return error.UnknownRecipient;
+                sender_acc.balance -= tr.amount;
+                rec_acc.balance = std.math.add(u128, rec_acc.balance, tr.amount) catch return error.BalanceOverflow;
+                try self.state_store.putAccount(rec_acc);
+            },
+            .rotate_key, .recover_account => |rk| {
+                sender_acc.auth.rotatePrimary(rk.new_alg, rk.new_key_commitment);
+            },
+            .grant_access => |ga| {
+                if (ga.issuer != tx.sender) return error.UnauthorizedGrant;
+                try self.state_store.putGrant(ga);
+            },
+            .revoke_access => |gid| {
+                var grant = (try self.state_store.getGrant(gid)) orelse return error.UnknownGrant;
+                if (grant.issuer != tx.sender) return error.UnauthorizedGrant;
+                grant.revoked = true;
+                try self.state_store.putGrant(grant);
+            },
+            .settle_usage => |su| {
+                if (try self.state_store.hasReceipt(su.receipt_id)) return error.DuplicateReceipt;
+                if (sender_acc.balance < su.amount) return error.InsufficientBalance;
+                var provider_acc = (try self.state_store.getAccount(su.provider)) orelse return error.UnknownRecipient;
+                sender_acc.balance -= su.amount;
+                provider_acc.balance = std.math.add(u128, provider_acc.balance, su.amount) catch return error.BalanceOverflow;
+                try self.state_store.putAccount(provider_acc);
+                try self.state_store.markReceiptApplied(su.receipt_id, su.epoch);
+            },
+        }
+
+        sender_acc.nonce += 1;
+        try self.state_store.putAccount(sender_acc);
+        return exec_res;
+    }
+
+    /// Execute all transactions in a committed inter-cluster batch using conflict-free parallel waves.
     pub fn applyCommittedBatch(
         self: *EvolutionNode,
         committed: dag_consensus.CommittedBatch,
@@ -58,70 +151,122 @@ pub const EvolutionNode = struct {
 
         // Validate the entire batch before execution, while detached proofs are available.
         if (txs.len != proofs.len or !std.mem.eql(u8, &committed.detached_proofs_digest, &proofDigest(proofs))) return error.InvalidProof;
-        var next: std.AutoHashMapUnmanaged(identity.AccountId, u64) = .empty;
-        defer next.deinit(self.allocator);
+        var next_nonce: std.AutoHashMapUnmanaged(identity.AccountId, u64) = .empty;
+        defer next_nonce.deinit(self.allocator);
         for (txs, proofs) |body, proof| {
-            const acc = self.state_store.getAccount(body.sender) orelse return error.UnknownAccount;
-            const nonce = next.get(body.sender) orelse acc.nonce;
+            const acc = (try self.state_store.getAccount(body.sender)) orelse return error.UnknownAccount;
+            const nonce = next_nonce.get(body.sender) orelse acc.nonce;
             if (!self.validateAt(&.{ .body = body, .proof = proof }, acc, nonce)) return error.InvalidProof;
-            try next.put(self.allocator, body.sender, nonce + 1);
+            try next_nonce.put(self.allocator, body.sender, nonce + 1);
         }
+
+        var waves = try state.partitionParallelWaves(self.allocator, txs);
+        defer {
+            for (waves.items) |*w| w.deinit(self.allocator);
+            waves.deinit(self.allocator);
+        }
+
         var results: std.ArrayList(executor.ExecutionResult) = .empty;
         errdefer {
             for (results.items) |*r| r.deinit(self.allocator);
             results.deinit(self.allocator);
         }
 
-        try results.ensureTotalCapacity(self.allocator, txs.len);
-        for (txs) |tx| {
-            const acc = self.state_store.getAccountPtr(tx.sender) orelse return error.UnknownAccount;
-
-            const exec_res = try self.contracts.executeX86_64(
-                self.allocator,
-                tx.contract,
-                acc.endpoint,
-                tx.payload,
-            );
-            results.appendAssumeCapacity(exec_res);
+        for (waves.items) |wave| {
+            for (wave.items) |tx_idx| {
+                if (try self.applyTxBody(&txs[tx_idx])) |exec_res| {
+                    try results.append(self.allocator, exec_res);
+                }
+            }
         }
-        var updates = next.iterator();
-        while (updates.next()) |entry| self.state_store.getAccountPtr(entry.key_ptr.*).?.nonce = entry.value_ptr.*;
         return results;
     }
 };
 
-test "Evolution: crypto-agile key rotation preserves AccountId" {
-    const kp1 = std.crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
-    const kp2 = std.crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
-
-    var policy = identity.AuthPolicy{
-        .account = 42,
-        .primary_alg = .ed25519_v1,
-        .primary_key = kp1.public_key.toBytes(),
-        .recovery_alg = .slh_dsa_128s_v1,
-        .recovery_key = @splat(0x77),
-    };
-
-    const msg: state.Hash32 = @splat(0x11);
-    const sig1 = try kp1.sign(&msg, null);
-    try std.testing.expect(identity.verifyProof(&policy, msg, &.{ .algorithm = .ed25519_v1, .signature = sig1.toBytes() }));
-
-    // Rotate key without changing AccountId (42).
-    policy.rotatePrimary(.ed25519_v1, kp2.public_key.toBytes());
-    try std.testing.expectEqual(@as(identity.AccountId, 42), policy.account);
-    try std.testing.expectEqual(@as(u32, 2), policy.key_epoch);
-    try std.testing.expect(!identity.verifyProof(&policy, msg, &.{ .algorithm = .ed25519_v1, .signature = sig1.toBytes() }));
-
-    const sig2 = try kp2.sign(&msg, null);
-    try std.testing.expect(identity.verifyProof(&policy, msg, &.{ .algorithm = .ed25519_v1, .signature = sig2.toBytes() }));
+pub fn proofDigest(proofs: []const identity.AuthProof) state.Hash32 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("Evolution/proofs/v2");
+    h.update(&network.be(@as(u64, proofs.len)));
+    for (proofs) |proof| {
+        h.update(&network.be(@backingInt(proof.algorithm)));
+        h.update(&network.be(@as(u64, proof.public_key.len)));
+        h.update(proof.public_key);
+        h.update(&network.be(@as(u64, proof.signature.len)));
+        h.update(proof.signature);
+    }
+    var digest: state.Hash32 = undefined;
+    h.final(&digest);
+    return digest;
 }
 
-test "Evolution: optimistic parallel wave partitioning detects write conflicts" {
+/// Owner-side AUTHORIZE. The caller supplies the current identity and
+/// grant from the owner's authority, never from the remote request.
+pub fn sharePrivateKey(session: *network.Session, current: ?network.Principal, epoch: u64, access: network.Access, active: ?network.Key, now: u64, protection: network.Protection) ![48]u8 {
+    try session.check(current, epoch);
+    if (protection.mode != .private or !access.authorize(session.local, session.peer.id, protection.resource, read_key, now, active)) return error.AccessDenied;
+    var frame: [48]u8 = undefined;
+    try session.send(current, epoch, &(access.id() ++ network.be(protection.epoch)), &frame, &protection.key);
+    return frame;
+}
+
+pub const read_key: u64 = 2;
+pub fn receivePrivateKey(session: *network.Session, owner: network.Principal, epoch: u64, access: network.Access, key_epoch: u64, frame: *const [48]u8) !network.Protection {
+    if (access.operation != read_key or !std.mem.eql(u8, &access.subject, &session.local.id) or !std.mem.eql(u8, &access.issuer, &owner.id)) return error.AccessDenied;
+    var result = network.Protection{ .mode = .private, .resource = access.resource, .epoch = key_epoch, .key = undefined };
+    try session.receive(owner, epoch, &(access.id() ++ network.be(key_epoch)), &result.key, frame);
+    return result;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn makeTestCommittee(io: std.Io, kps: *[4]dag_consensus.KeyPair, members: *[4]dag_consensus.Member) void {
+    for (0..4) |i| {
+        kps[i] = dag_consensus.KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+}
+
+test "Evolution: crypto-agile key rotation & variable-length AuthProof preserve AccountId" {
+    const gpa = std.testing.allocator;
+    const kp1 = std.crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
+    const kp2 = std.crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
+    const pk1 = kp1.public_key.toBytes();
+    const pk2 = kp2.public_key.toBytes();
+
+    var policy = identity.AuthPolicy.fromPublicKey(42, .ed25519_v1, &pk1).withRecovery(.slh_dsa_128s_v1, "slh-recovery-key-commitment-material");
+
+    const msg: state.Hash32 = @splat(0x11);
+    const sig1 = (try kp1.sign(&msg, null)).toBytes();
+    const proof1 = identity.AuthProof{ .algorithm = .ed25519_v1, .public_key = &pk1, .signature = &sig1 };
+    try std.testing.expect(identity.verifyProof(&policy, msg, &proof1));
+
+    // Variable-length AuthProof round-trip encoding (works for PQ sizes too).
+    const encoded = try proof1.encodeAlloc(gpa);
+    defer gpa.free(encoded);
+    const decoded = try identity.AuthProof.decodeSlice(encoded);
+    try std.testing.expectEqual(proof1.algorithm, decoded.algorithm);
+    try std.testing.expectEqualSlices(u8, proof1.public_key, decoded.public_key);
+    try std.testing.expectEqualSlices(u8, proof1.signature, decoded.signature);
+
+    // Rotate key without changing AccountId (42).
+    policy.rotatePrimaryKey(.ed25519_v1, &pk2);
+    try std.testing.expectEqual(@as(identity.AccountId, 42), policy.account);
+    try std.testing.expectEqual(@as(u32, 2), policy.key_epoch);
+    try std.testing.expect(!identity.verifyProof(&policy, msg, &proof1));
+
+    const sig2 = (try kp2.sign(&msg, null)).toBytes();
+    const proof2 = identity.AuthProof{ .algorithm = .ed25519_v1, .public_key = &pk2, .signature = &sig2 };
+    try std.testing.expect(identity.verifyProof(&policy, msg, &proof2));
+}
+
+test "Evolution: optimistic parallel wave partitioning detects write & transfer conflicts" {
     const gpa = std.testing.allocator;
     const txs = [_]state.TxBody{
-        .{ .sender = 1, .nonce = 0, .contract = 10, .write_accounts = &.{100}, .payload = "" },
-        .{ .sender = 2, .nonce = 0, .contract = 10, .write_accounts = &.{200}, .payload = "" }, // independent -> same wave
-        .{ .sender = 3, .nonce = 0, .contract = 10, .write_accounts = &.{100}, .payload = "" }, // conflicts on 100 -> wave 2
+        .{ .sender = 1, .nonce = 0, .contract = 10, .write_accounts = &.{100}, .action = .{ .call_contract = "" } },
+        .{ .sender = 2, .nonce = 0, .contract = 10, .write_accounts = &.{200}, .action = .{ .call_contract = "" } }, // independent -> wave 1
+        .{ .sender = 3, .nonce = 0, .contract = 10, .write_accounts = &.{100}, .action = .{ .call_contract = "" } }, // conflicts on 100 -> wave 2
     };
     var waves = try state.partitionParallelWaves(gpa, &txs);
     defer {
@@ -133,16 +278,187 @@ test "Evolution: optimistic parallel wave partitioning detects write conflicts" 
     try std.testing.expectEqual(@as(usize, 1), waves.items[1].items.len);
 }
 
+test "Evolution STF: Behemoth state, transfers, recovery, grants, usage settlement, and Expiring AuthProofs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    makeTestCommittee(io, &kps, &members);
+
+    var node = try EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+
+    const alice_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const alice_rec_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const alice_new_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const bob_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+
+    const alice_pk = alice_kp.public_key.toBytes();
+    const alice_rec_pk = alice_rec_kp.public_key.toBytes();
+    const alice_new_pk = alice_new_kp.public_key.toBytes();
+    const bob_pk = bob_kp.public_key.toBytes();
+
+    const alice_id = identity.accountId("alice");
+    const bob_id = identity.accountId("bob");
+
+    try node.state_store.putAccount(.{
+        .id = alice_id,
+        .endpoint = 1,
+        .nonce = 0,
+        .balance = 10_000,
+        .auth = identity.AuthPolicy.fromPublicKey(alice_id, .ed25519_v1, &alice_pk).withRecovery(.ed25519_v1, &alice_rec_pk),
+    });
+
+    // 1. Create Bob's account funded from Alice (nonce 0) + stage detached AuthProof in Behemoth Expiring KV.
+    const create_bob = state.TxBody{
+        .sender = alice_id,
+        .nonce = 0,
+        .action = .{ .create_account = .{
+            .account = bob_id,
+            .endpoint = 2,
+            .initial_balance = 3_000,
+            .primary_alg = .ed25519_v1,
+            .primary_key_commitment = identity.keyCommitment(.ed25519_v1, &bob_pk),
+        } },
+    };
+    const create_sig = (try alice_kp.sign(&create_bob.digest(), null)).toBytes();
+    const create_signed = state.SignedTx{
+        .body = create_bob,
+        .proof = .{ .algorithm = .ed25519_v1, .public_key = &alice_pk, .signature = &create_sig },
+    };
+    try node.stageSignedTxProof(&create_signed, 5_000);
+    const fetched_raw = (try node.state_store.getAuthProofBytes(gpa, create_bob.digest(), 1_000)).?;
+    defer gpa.free(fetched_raw);
+    try std.testing.expectEqualSlices(u8, &create_sig, (try identity.AuthProof.decodeSlice(fetched_raw)).signature);
+
+    _ = try node.applyTxBody(&create_bob);
+    try std.testing.expectEqual(@as(u128, 7_000), (try node.state_store.getAccount(alice_id)).?.balance);
+    try std.testing.expectEqual(@as(u128, 3_000), (try node.state_store.getAccount(bob_id)).?.balance);
+
+    // Pruning expired AuthProofs must NOT alter the canonical Behemoth stateRoot().
+    const root_before_prune = node.state_store.stateRoot();
+    try std.testing.expectEqual(@as(usize, 1), try node.state_store.purgeExpiredAuthProofs(6_000, 16));
+    try std.testing.expect((try node.state_store.getAuthProofBytes(gpa, create_bob.digest(), 6_000)) == null);
+    try std.testing.expectEqualSlices(u8, &root_before_prune, &node.state_store.stateRoot());
+
+    // 2. Grant & revoke Access permission (nonce 1, 2).
+    const grant_id: state.Hash32 = @splat(0xaa);
+    const grant_tx = state.TxBody{
+        .sender = alice_id,
+        .nonce = 1,
+        .action = .{ .grant_access = .{
+            .grant_id = grant_id,
+            .issuer = alice_id,
+            .subject = bob_id,
+            .resource = @splat(0xbb),
+            .operation = read_key,
+            .expires_ms = 20_000,
+        } },
+    };
+    _ = try node.applyTxBody(&grant_tx);
+    try std.testing.expect(try node.state_store.isGrantActive(grant_id, 10_000));
+    try std.testing.expect(!(try node.state_store.isGrantActive(grant_id, 25_000)));
+
+    const revoke_tx = state.TxBody{ .sender = alice_id, .nonce = 2, .action = .{ .revoke_access = grant_id } };
+    _ = try node.applyTxBody(&revoke_tx);
+    try std.testing.expect(!(try node.state_store.isGrantActive(grant_id, 10_000)));
+
+    // 3. Settle Expansion UsageReceipt (idempotent: duplicate receipt rejected).
+    const receipt_id: state.Hash32 = @splat(0xcc);
+    const settle_tx = state.TxBody{
+        .sender = alice_id,
+        .nonce = 3,
+        .action = .{ .settle_usage = .{ .receipt_id = receipt_id, .provider = bob_id, .amount = 500, .epoch = 1 } },
+    };
+    _ = try node.applyTxBody(&settle_tx);
+    try std.testing.expectEqual(@as(u128, 6_500), (try node.state_store.getAccount(alice_id)).?.balance);
+    try std.testing.expectEqual(@as(u128, 3_500), (try node.state_store.getAccount(bob_id)).?.balance);
+    const dup_settle = state.TxBody{ .sender = alice_id, .nonce = 4, .action = settle_tx.action };
+    try std.testing.expectError(error.DuplicateReceipt, node.applyTxBody(&dup_settle));
+
+    // 4. Recover Alice's primary key using her recovery key (nonce 4).
+    const recover_tx = state.TxBody{
+        .sender = alice_id,
+        .nonce = 4,
+        .action = .{ .recover_account = .{
+            .new_alg = .ed25519_v1,
+            .new_key_commitment = identity.keyCommitment(.ed25519_v1, &alice_new_pk),
+        } },
+    };
+    const rec_sig = (try alice_rec_kp.sign(&recover_tx.digest(), null)).toBytes();
+    try std.testing.expect(node.validateSignedTx(&.{
+        .body = recover_tx,
+        .proof = .{ .algorithm = .ed25519_v1, .public_key = &alice_rec_pk, .signature = &rec_sig },
+    }));
+    _ = try node.applyTxBody(&recover_tx);
+    const alice_after = (try node.state_store.getAccount(alice_id)).?;
+    try std.testing.expectEqual(@as(u32, 2), alice_after.auth.key_epoch);
+}
+
+test "Evolution STF invariant: sequential vs reversed wave-parallel execution produce identical Behemoth stateRoot" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    makeTestCommittee(io, &kps, &members);
+
+    var seq_node = try EvolutionNode.init(gpa, 1, &members);
+    defer seq_node.deinit();
+    var par_node = try EvolutionNode.init(gpa, 1, &members);
+    defer par_node.deinit();
+
+    // Seed 6 accounts identically in both nodes.
+    for (1..7) |i| {
+        const pk: [32]u8 = @splat(@intCast(i));
+        const acc = state.AccountState{
+            .id = i,
+            .endpoint = @intCast(i),
+            .nonce = 0,
+            .balance = 10_000,
+            .auth = identity.AuthPolicy.fromPublicKey(i, .ed25519_v1, &pk),
+        };
+        try seq_node.state_store.putAccount(acc);
+        try par_node.state_store.putAccount(acc);
+    }
+
+    // Batch with independent transfers (1->2, 3->4, 5->6) plus conflicting follow-up (2->3).
+    const txs = [_]state.TxBody{
+        .{ .sender = 1, .nonce = 0, .action = .{ .transfer = .{ .recipient = 2, .amount = 100 } } },
+        .{ .sender = 3, .nonce = 0, .action = .{ .transfer = .{ .recipient = 4, .amount = 200 } } },
+        .{ .sender = 5, .nonce = 0, .action = .{ .transfer = .{ .recipient = 6, .amount = 300 } } },
+        .{ .sender = 2, .nonce = 0, .action = .{ .transfer = .{ .recipient = 3, .amount = 50 } } },
+    };
+
+    // Execute strictly sequentially on seq_node.
+    for (&txs) |*tx| _ = try seq_node.applyTxBody(tx);
+
+    // Execute via parallel waves on par_node, reversing intra-wave order to simulate arbitrary thread scheduling.
+    var waves = try state.partitionParallelWaves(gpa, &txs);
+    defer {
+        for (waves.items) |*w| w.deinit(gpa);
+        waves.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 2), waves.items.len);
+    for (waves.items) |wave| {
+        var idx = wave.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            _ = try par_node.applyTxBody(&txs[wave.items[idx]]);
+        }
+    }
+
+    try std.testing.expectEqualSlices(u8, &seq_node.state_store.stateRoot(), &par_node.state_store.stateRoot());
+}
+
 test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live Fujin 04_quote.fjc MCB1 execution" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
     var kps: [4]dag_consensus.KeyPair = undefined;
     var members: [4]dag_consensus.Member = undefined;
-    for (0..4) |i| {
-        kps[i] = dag_consensus.KeyPair.generate(io);
-        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
-    }
+    makeTestCommittee(io, &kps, &members);
 
     var node = try EvolutionNode.init(gpa, 1, &members); // n=4, f=1, quorum=3
     defer node.deinit();
@@ -159,21 +475,18 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
     );
     try node.contracts.deployMcb(10, mcb);
 
-    // 2. Register user account 77 with Ed25519 key.
+    // 2. Register user account 77 with Ed25519 key in Behemoth state.
     const kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const pk = kp.public_key.toBytes();
     try node.state_store.putAccount(.{
         .id = 77,
         .endpoint = 77,
         .allowed_contract = 10,
         .nonce = 0,
         .balance = 10_000,
-        .auth = .{
-            .account = 77,
-            .primary_alg = .ed25519_v1,
-            .primary_key = kp.public_key.toBytes(),
-        },
+        .auth = identity.AuthPolicy.fromPublicKey(77, .ed25519_v1, &pk),
     });
-    const root_before = try node.state_store.stateRoot();
+    const root_before = node.state_store.stateRoot();
 
     // 3. Build & sign Quote transaction (id=1, amount=2501 -> canonical 24 bytes).
     const quote_in = [_]u8{
@@ -185,25 +498,24 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
         .sender = 77,
         .nonce = 0,
         .contract = 10,
-        .payload = &quote_in,
+        .action = .{ .call_contract = &quote_in },
     };
-    const sig = try kp.sign(&body.digest(), null);
+    const sig = (try kp.sign(&body.digest(), null)).toBytes();
     const signed_tx = state.SignedTx{
         .body = body,
-        .proof = .{ .algorithm = .ed25519_v1, .signature = sig.toBytes() },
+        .proof = .{ .algorithm = .ed25519_v1, .public_key = &pk, .signature = &sig },
     };
 
     // Pre-consensus verification of detached user signature.
     try std.testing.expect(node.validateSignedTx(&signed_tx));
 
-    // 4. Round-0 leader (author 1 for epoch=1, round=0) proposes the signature-stripped operational batch.
+    // 4. Round-0 leader proposes the signature-stripped operational batch.
     const leader0 = node.consensus.leaderForRound(0);
     const tx_slice = [_]state.TxBody{signed_tx.body};
     const batch_hash = try node.consensus.registerHotBatch(&tx_slice);
     const empty_batch = try node.consensus.registerHotBatch(&.{});
 
     var r0_hashes: [3]dag_consensus.VertexHash = undefined;
-    var r0_idx: usize = 0;
     for (0..3) |i| {
         const author: dag_consensus.MemberId = @intCast(i);
         const v0 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
@@ -216,8 +528,7 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
         const res = try node.consensus.submitVertex(v0);
         defer res.deinit(gpa);
         try std.testing.expect(res == .accepted);
-        r0_hashes[r0_idx] = res.accepted;
-        r0_idx += 1;
+        r0_hashes[i] = res.accepted;
     }
 
     // 5. Round 1: 3 of 4 clusters reference round-0 vertices -> Mysticeti-like direct wave commit of leader0!
@@ -260,9 +571,9 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
     };
     try std.testing.expectEqualSlices(u8, &expected_price, exec_results.items[0].emitted.items[0].payload);
 
-    // Nonce advanced and canonical state root changed deterministically.
-    try std.testing.expectEqual(@as(u64, 1), node.state_store.getAccount(77).?.nonce);
-    const root_after = try node.state_store.stateRoot();
+    // Nonce advanced and canonical Behemoth state root changed deterministically.
+    try std.testing.expectEqual(@as(u64, 1), (try node.state_store.getAccount(77)).?.nonce);
+    const root_after = node.state_store.stateRoot();
     try std.testing.expect(!std.mem.eql(u8, &root_before, &root_after));
 
     // 7. Sign & finalize Checkpoint (3/4 quorum), then offload cold round-0 batch from hot validator storage.
@@ -277,36 +588,6 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
     const pruned = node.consensus.offloadColdBefore(1, &.{batch_hash});
     try std.testing.expectEqual(@as(usize, 1), pruned);
     try std.testing.expect(node.consensus.getHotBatch(batch_hash) == null);
-}
-
-pub fn proofDigest(proofs: []const identity.AuthProof) state.Hash32 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("Evolution/proofs/v1");
-    for (proofs) |proof| {
-        h.update(&network.be(@backingInt(proof.algorithm)));
-        h.update(&proof.signature);
-    }
-    var digest: state.Hash32 = undefined;
-    h.final(&digest);
-    return digest;
-}
-
-/// Owner-side AUTHORIZE. The caller supplies the current identity and
-/// grant from the owner's authority, never from the remote request.
-pub fn sharePrivateKey(session: *network.Session, current: ?network.Principal, epoch: u64, access: network.Access, active: ?network.Key, now: u64, protection: network.Protection) ![48]u8 {
-    try session.check(current, epoch);
-    if (protection.mode != .private or !access.authorize(session.local, session.peer.id, protection.resource, read_key, now, active)) return error.AccessDenied;
-    var frame: [48]u8 = undefined;
-    try session.send(current, epoch, &(access.id() ++ network.be(protection.epoch)), &frame, &protection.key);
-    return frame;
-}
-
-pub const read_key: u64 = 2;
-pub fn receivePrivateKey(session: *network.Session, owner: network.Principal, epoch: u64, access: network.Access, key_epoch: u64, frame: *const [48]u8) !network.Protection {
-    if (access.operation != read_key or !std.mem.eql(u8, &access.subject, &session.local.id) or !std.mem.eql(u8, &access.issuer, &owner.id)) return error.AccessDenied;
-    var result = network.Protection{ .mode = .private, .resource = access.resource, .epoch = key_epoch, .key = undefined };
-    try session.receive(owner, epoch, &(access.id() ++ network.be(key_epoch)), &result.key, frame);
-    return result;
 }
 
 test "owner releases resource key only under active Access" {
@@ -333,18 +614,24 @@ test "owner releases resource key only under active Access" {
 
 test "transaction signature commits chain, permissions, epoch and write accounts" {
     const t = std.testing;
+    var kps: [4]dag_consensus.KeyPair = undefined;
     var members: [4]dag_consensus.Member = undefined;
-    for (0..4) |i| {
-        const mkp = dag_consensus.KeyPair.generate(t.io);
-        members[i] = .{ .id = @intCast(i), .cluster_id = i + 1, .public_key = mkp.public_key.toBytes() };
-    }
+    makeTestCommittee(t.io, &kps, &members);
     var node = try EvolutionNode.init(t.allocator, 1, &members);
     defer node.deinit();
+
     const key = network.PrivateKey.generate(t.io);
+    const pk = key.public_key.toBytes();
     const id = identity.accountId("identity");
-    try node.state_store.putAccount(.{ .id = id, .endpoint = 1, .allowed_contract = 7, .auth = .{ .account = id, .primary_alg = .ed25519_v1, .primary_key = key.public_key.toBytes() } });
-    var body = state.TxBody{ .sender = id, .nonce = 0, .contract = 7, .payload = "test" };
-    const proof = identity.AuthProof{ .algorithm = .ed25519_v1, .signature = (try key.sign(&body.digest(), null)).toBytes() };
+    try node.state_store.putAccount(.{
+        .id = id,
+        .endpoint = 1,
+        .allowed_contract = 7,
+        .auth = identity.AuthPolicy.fromPublicKey(id, .ed25519_v1, &pk),
+    });
+    var body = state.TxBody{ .sender = id, .nonce = 0, .contract = 7, .action = .{ .call_contract = "test" } };
+    const sig = (try key.sign(&body.digest(), null)).toBytes();
+    const proof = identity.AuthProof{ .algorithm = .ed25519_v1, .public_key = &pk, .signature = &sig };
     try t.expect(node.validateSignedTx(&.{ .body = body, .proof = proof }));
     node.chain_id = 2;
     try t.expect(!node.validateSignedTx(&.{ .body = body, .proof = proof }));
@@ -352,6 +639,8 @@ test "transaction signature commits chain, permissions, epoch and write accounts
     body.write_accounts = &.{9};
     try t.expect(!node.validateSignedTx(&.{ .body = body, .proof = proof }));
     body.write_accounts = &.{};
-    node.state_store.getAccountPtr(id).?.auth.rotatePrimary(.ed25519_v1, key.public_key.toBytes());
+    var acc = (try node.state_store.getAccount(id)).?;
+    acc.auth.rotatePrimaryKey(.ed25519_v1, &pk);
+    try node.state_store.putAccount(acc);
     try t.expect(!node.validateSignedTx(&.{ .body = body, .proof = proof }));
 }

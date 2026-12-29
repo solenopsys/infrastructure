@@ -1,8 +1,80 @@
+//! Encapsulated Evolution hot state backed by `Behemoth` KVs and `Behemoth.Expiring`.
+//!
+//! No custom HashMap state store or O(N log N) full-state rehashing:
+//! - Accounts, access grants, contract metadata, and applied usage receipts live in
+//!   dedicated `Behemoth` CoW/MVCC KV trees.
+//! - Detached user `AuthProof` records live in a dedicated `Behemoth.Expiring` KV tree
+//!   for deterministic TTL-based pruning after finality.
+//! - `stateRoot()` is O(1), combining the cryptographic Behemoth snapshot roots.
 const std = @import("std");
+const behemoth = @import("behemoth");
+const sec = @import("rutineset").security;
 const identity = @import("identity.nz");
 
 pub const ContractId = u16;
 pub const Hash32 = [32]u8;
+
+pub const TransferAction = struct {
+    recipient: identity.AccountId,
+    amount: u128,
+};
+
+pub const CreateAccountAction = struct {
+    account: identity.AccountId,
+    endpoint: u16,
+    allowed_contract: ContractId = 0,
+    initial_balance: u128 = 0,
+    primary_alg: identity.SigAlgorithm,
+    primary_key_commitment: Hash32,
+    recovery_alg: ?identity.SigAlgorithm = null,
+    recovery_key_commitment: ?Hash32 = null,
+};
+
+pub const RotateKeyAction = struct {
+    new_alg: identity.SigAlgorithm,
+    new_key_commitment: Hash32,
+};
+
+pub const AccessGrant = struct {
+    grant_id: Hash32,
+    issuer: identity.AccountId,
+    subject: identity.AccountId,
+    resource: Hash32,
+    operation: u64,
+    expires_ms: u64,
+    revoked: bool = false,
+};
+
+pub const UsageSettlement = struct {
+    receipt_id: Hash32,
+    provider: identity.AccountId,
+    amount: u128,
+    epoch: u64,
+};
+
+pub const ContractMeta = struct {
+    id: ContractId,
+    owner: identity.AccountId,
+    mcb_hash: Hash32,
+    active: bool = true,
+};
+
+pub const Action = union(enum) {
+    call_contract: []const u8,
+    create_account: CreateAccountAction,
+    transfer: TransferAction,
+    rotate_key: RotateKeyAction,
+    recover_account: RotateKeyAction,
+    grant_access: AccessGrant,
+    revoke_access: Hash32,
+    settle_usage: UsageSettlement,
+};
+
+fn be128(n: u128) [16]u8 {
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u128, &out, n, .big);
+    return out;
+}
 
 /// Operational transaction body (stored in finalized DAG blocks WITHOUT user signatures).
 pub const TxBody = struct {
@@ -10,25 +82,63 @@ pub const TxBody = struct {
     key_epoch: u32 = 1,
     sender: identity.AccountId,
     nonce: u64,
-    contract: ContractId,
+    contract: ContractId = 0,
     /// Explicit write-set hint for optimistic parallel conflict detection.
     write_accounts: []const identity.AccountId = &.{},
-    payload: []const u8,
+    action: Action,
 
     pub fn digest(self: *const TxBody) Hash32 {
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        const be = @import("rutineset").security.be;
-        hasher.update("Evolution/tx/v2");
-        hasher.update(&be(self.chain_id));
-        hasher.update(&identity.encode(self.sender));
-        hasher.update(&be(self.key_epoch));
-        hasher.update(&be(self.nonce));
-        hasher.update(&be(self.contract));
-        hasher.update(&be(self.write_accounts.len));
-        for (self.write_accounts) |id| hasher.update(&identity.encode(id));
-        hasher.update(self.payload);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Evolution/tx/v3");
+        h.update(&sec.be(self.chain_id));
+        h.update(&identity.encode(self.sender));
+        h.update(&sec.be(self.key_epoch));
+        h.update(&sec.be(self.nonce));
+        h.update(&sec.be(self.contract));
+        h.update(&sec.be(@as(u64, self.write_accounts.len)));
+        for (self.write_accounts) |id| h.update(&identity.encode(id));
+        h.update(&sec.be(@as(u16, @intFromEnum(self.action))));
+        switch (self.action) {
+            .call_contract => |payload| {
+                h.update(&sec.be(@as(u64, payload.len)));
+                h.update(payload);
+            },
+            .create_account => |ca| {
+                h.update(&identity.encode(ca.account));
+                h.update(&sec.be(ca.endpoint));
+                h.update(&sec.be(ca.allowed_contract));
+                h.update(&be128(ca.initial_balance));
+                h.update(&sec.be(@backingInt(ca.primary_alg)));
+                h.update(&ca.primary_key_commitment);
+                h.update(&sec.be(if (ca.recovery_alg) |a| @backingInt(a) else @as(u16, 0)));
+                h.update(&(ca.recovery_key_commitment orelse @as(Hash32, @splat(0))));
+            },
+            .transfer => |tr| {
+                h.update(&identity.encode(tr.recipient));
+                h.update(&be128(tr.amount));
+            },
+            .rotate_key, .recover_account => |rk| {
+                h.update(&sec.be(@backingInt(rk.new_alg)));
+                h.update(&rk.new_key_commitment);
+            },
+            .grant_access => |ga| {
+                h.update(&ga.grant_id);
+                h.update(&identity.encode(ga.issuer));
+                h.update(&identity.encode(ga.subject));
+                h.update(&ga.resource);
+                h.update(&sec.be(ga.operation));
+                h.update(&sec.be(ga.expires_ms));
+            },
+            .revoke_access => |gid| h.update(&gid),
+            .settle_usage => |su| {
+                h.update(&su.receipt_id);
+                h.update(&identity.encode(su.provider));
+                h.update(&be128(su.amount));
+                h.update(&sec.be(su.epoch));
+            },
+        }
         var out: Hash32 = undefined;
-        hasher.final(&out);
+        h.final(&out);
         return out;
     }
 };
@@ -46,77 +156,242 @@ pub const AccountState = struct {
     auth: identity.AuthPolicy,
     /// Local IPC endpoint, assigned independently of the 256-bit address.
     endpoint: u16,
-    allowed_contract: ContractId,
+    allowed_contract: ContractId = 0,
 };
 
-pub const TxOutcome = struct {
-    tx_digest: Hash32,
-    accepted: bool,
-    emitted_count: usize,
-    first_emit_payload: ?[]u8 = null,
-};
-
-/// Canonical state store with deterministic SHA-256 state root (sorted by AccountId).
+/// Encapsulated hot state store backed by `Behemoth` KVs + `Behemoth.Expiring` for detached `AuthProof`.
 pub const StateStore = struct {
-    allocator: std.mem.Allocator,
-    accounts: std.AutoHashMapUnmanaged(identity.AccountId, AccountState) = .empty,
+    inner: *Inner,
 
-    pub fn init(allocator: std.mem.Allocator) StateStore {
-        return .{ .allocator = allocator };
+    pub fn init(allocator: std.mem.Allocator) !StateStore {
+        const inner = try allocator.create(Inner);
+        errdefer allocator.destroy(inner);
+        inner.allocator = allocator;
+        inner.store = behemoth.Store.init(allocator);
+        errdefer inner.store.deinit();
+        inner.accounts_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.grants_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.contracts_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.receipts_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.auth_proofs_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.endpoints_kv = try behemoth.KV.create(&inner.store, .{});
+        return .{ .inner = inner };
     }
 
     pub fn deinit(self: *StateStore) void {
-        self.accounts.deinit(self.allocator);
+        const allocator = self.inner.allocator;
+        self.inner.store.deinit();
+        allocator.destroy(self.inner);
+        self.inner = undefined;
     }
 
     pub fn putAccount(self: *StateStore, acc: AccountState) !void {
         if (acc.id != acc.auth.account) return error.IdentityMismatch;
-        var entries = self.accounts.valueIterator();
-        while (entries.next()) |other| if (other.id != acc.id and other.endpoint == acc.endpoint) return error.DuplicateEndpoint;
-        try self.accounts.put(self.allocator, acc.id, acc);
-    }
-
-    pub fn getAccount(self: *const StateStore, id: identity.AccountId) ?AccountState {
-        return self.accounts.get(id);
-    }
-
-    pub fn getAccountPtr(self: *StateStore, id: identity.AccountId) ?*AccountState {
-        return self.accounts.getPtr(id);
-    }
-
-    /// Compute canonical SHA-256 state root over accounts sorted by `AccountId`.
-    pub fn stateRoot(self: *const StateStore) !Hash32 {
-        var ids: std.ArrayList(identity.AccountId) = .empty;
-        defer ids.deinit(self.allocator);
-
-        var it = self.accounts.keyIterator();
-        while (it.next()) |k| try ids.append(self.allocator, k.*);
-        std.mem.sort(identity.AccountId, ids.items, {}, std.sort.asc(identity.AccountId));
-
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        for (ids.items) |id| {
-            const acc = self.accounts.get(id).?;
-            var buf: [36]u8 = undefined;
-            hasher.update(&identity.encode(acc.id));
-            hasher.update(&acc.auth.primary_key);
-            hasher.update(&(acc.auth.recovery_key orelse @as(Hash32, @splat(0))));
-            std.mem.writeInt(u16, buf[0..2], acc.endpoint, .little);
-            std.mem.writeInt(u16, buf[2..4], acc.allowed_contract, .little);
-            std.mem.writeInt(u16, buf[4..6], @backingInt(acc.auth.primary_alg), .little);
-            std.mem.writeInt(u16, buf[6..8], if (acc.auth.recovery_alg) |alg| @backingInt(alg) else 0, .little);
-            std.mem.writeInt(u64, buf[8..16], acc.nonce, .little);
-            std.mem.writeInt(u128, buf[16..32], acc.balance, .little);
-            std.mem.writeInt(u32, buf[32..36], acc.auth.key_epoch, .little);
-            hasher.update(&buf);
+        var ep_key: [2]u8 = undefined;
+        std.mem.writeInt(u16, &ep_key, acc.endpoint, .big);
+        if (try self.inner.endpoints_kv.get(self.inner.allocator, &ep_key)) |existing_id| {
+            defer self.inner.allocator.free(existing_id);
+            if (existing_id.len == 32 and identity.decode(existing_id[0..32]) != acc.id) {
+                return error.DuplicateEndpoint;
+            }
         }
-        var root: Hash32 = undefined;
-        hasher.final(&root);
-        return root;
+        const id_bytes = identity.encode(acc.id);
+        const encoded = encodeAccount(&acc);
+        try self.inner.accounts_kv.put(&id_bytes, &encoded);
+        try self.inner.endpoints_kv.put(&ep_key, &id_bytes);
+    }
+
+    pub fn getAccount(self: *const StateStore, id: identity.AccountId) !?AccountState {
+        const id_bytes = identity.encode(id);
+        const raw = (try self.inner.accounts_kv.get(self.inner.allocator, &id_bytes)) orelse return null;
+        defer self.inner.allocator.free(raw);
+        return try decodeAccount(raw);
+    }
+
+    pub fn putGrant(self: *StateStore, grant: AccessGrant) !void {
+        const encoded = encodeGrant(&grant);
+        try self.inner.grants_kv.put(&grant.grant_id, &encoded);
+    }
+
+    pub fn getGrant(self: *const StateStore, grant_id: Hash32) !?AccessGrant {
+        const raw = (try self.inner.grants_kv.get(self.inner.allocator, &grant_id)) orelse return null;
+        defer self.inner.allocator.free(raw);
+        return try decodeGrant(raw);
+    }
+
+    pub fn isGrantActive(self: *const StateStore, grant_id: Hash32, now_ms: u64) !bool {
+        const grant = (try self.getGrant(grant_id)) orelse return false;
+        return !grant.revoked and grant.expires_ms > now_ms;
+    }
+
+    pub fn putContractMeta(self: *StateStore, meta: ContractMeta) !void {
+        var key: [2]u8 = undefined;
+        std.mem.writeInt(u16, &key, meta.id, .big);
+        const encoded = encodeContractMeta(&meta);
+        try self.inner.contracts_kv.put(&key, &encoded);
+    }
+
+    pub fn getContractMeta(self: *const StateStore, id: ContractId) !?ContractMeta {
+        var key: [2]u8 = undefined;
+        std.mem.writeInt(u16, &key, id, .big);
+        const raw = (try self.inner.contracts_kv.get(self.inner.allocator, &key)) orelse return null;
+        defer self.inner.allocator.free(raw);
+        return try decodeContractMeta(raw);
+    }
+
+    pub fn hasReceipt(self: *const StateStore, receipt_id: Hash32) !bool {
+        const raw = (try self.inner.receipts_kv.get(self.inner.allocator, &receipt_id)) orelse return false;
+        self.inner.allocator.free(raw);
+        return true;
+    }
+
+    pub fn markReceiptApplied(self: *StateStore, receipt_id: Hash32, epoch: u64) !void {
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, epoch, .big);
+        try self.inner.receipts_kv.put(&receipt_id, &buf);
+    }
+
+    /// Store a detached `AuthProof` in Behemoth `Expiring` KV with a deterministic deadline (ms).
+    pub fn putAuthProof(self: *StateStore, tx_digest: Hash32, proof: *const identity.AuthProof, expires_at_ms: u64) !void {
+        const encoded = try proof.encodeAlloc(self.inner.allocator);
+        defer self.inner.allocator.free(encoded);
+        try behemoth.Expiring.put(&self.inner.auth_proofs_kv, &tx_digest, encoded, expires_at_ms);
+    }
+
+    /// Fetch an active (non-expired) detached `AuthProof`. Caller frees returned raw buffer.
+    pub fn getAuthProofBytes(self: *const StateStore, allocator: std.mem.Allocator, tx_digest: Hash32, now_ms: u64) !?[]u8 {
+        return behemoth.Expiring.get(self.inner.auth_proofs_kv, allocator, &tx_digest, now_ms);
+    }
+
+    /// Deterministically prune expired detached `AuthProof` records from hot Behemoth storage.
+    pub fn purgeExpiredAuthProofs(self: *StateStore, now_ms: u64, max_deletes: usize) !usize {
+        return behemoth.Expiring.purge(&self.inner.auth_proofs_kv, .all, now_ms, max_deletes);
+    }
+
+    /// O(1) canonical SHA-256 state root combining Behemoth CoW KV snapshot hashes.
+    /// Intentionally excludes `auth_proofs_kv` so pruning expired proofs never alters stateRoot().
+    pub fn stateRoot(self: *const StateStore) Hash32 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Evolution/state-root/v2");
+        h.update(&self.inner.accounts_kv.snapshot);
+        h.update(&self.inner.grants_kv.snapshot);
+        h.update(&self.inner.contracts_kv.snapshot);
+        h.update(&self.inner.receipts_kv.snapshot);
+        var out: Hash32 = undefined;
+        h.final(&out);
+        return out;
     }
 };
 
+// ============================================================================
+// Private Behemoth backing & canonical binary codecs
+// ============================================================================
+
+const Inner = struct {
+    allocator: std.mem.Allocator,
+    store: behemoth.Store,
+    accounts_kv: behemoth.KV,
+    grants_kv: behemoth.KV,
+    contracts_kv: behemoth.KV,
+    receipts_kv: behemoth.KV,
+    auth_proofs_kv: behemoth.KV,
+    endpoints_kv: behemoth.KV,
+};
+
+const account_encoded_size = 32 + 32 + 32 + 2 + 2 + 2 + 2 + 8 + 16 + 4; // 132 bytes
+
+fn encodeAccount(acc: *const AccountState) [account_encoded_size]u8 {
+    var buf: [account_encoded_size]u8 = undefined;
+    buf[0..32].* = identity.encode(acc.id);
+    buf[32..64].* = acc.auth.primary_key_commitment;
+    buf[64..96].* = acc.auth.recovery_key_commitment orelse @as(Hash32, @splat(0));
+    std.mem.writeInt(u16, buf[96..98], acc.endpoint, .big);
+    std.mem.writeInt(u16, buf[98..100], acc.allowed_contract, .big);
+    std.mem.writeInt(u16, buf[100..102], @backingInt(acc.auth.primary_alg), .big);
+    std.mem.writeInt(u16, buf[102..104], if (acc.auth.recovery_alg) |a| @backingInt(a) else 0, .big);
+    std.mem.writeInt(u64, buf[104..112], acc.nonce, .big);
+    std.mem.writeInt(u128, buf[112..128], acc.balance, .big);
+    std.mem.writeInt(u32, buf[128..132], acc.auth.key_epoch, .big);
+    return buf;
+}
+
+fn decodeAccount(raw: []const u8) !AccountState {
+    if (raw.len != account_encoded_size) return error.CorruptAccountState;
+    const id = identity.decode(raw[0..32]);
+    const primary_alg = std.enums.fromInt(identity.SigAlgorithm, std.mem.readInt(u16, raw[100..102], .big)) orelse return error.CorruptAccountState;
+    const rec_raw = std.mem.readInt(u16, raw[102..104], .big);
+    const recovery_alg: ?identity.SigAlgorithm = if (rec_raw == 0) null else (std.enums.fromInt(identity.SigAlgorithm, rec_raw) orelse return error.CorruptAccountState);
+    return .{
+        .id = id,
+        .endpoint = std.mem.readInt(u16, raw[96..98], .big),
+        .allowed_contract = std.mem.readInt(u16, raw[98..100], .big),
+        .nonce = std.mem.readInt(u64, raw[104..112], .big),
+        .balance = std.mem.readInt(u128, raw[112..128], .big),
+        .auth = .{
+            .account = id,
+            .primary_alg = primary_alg,
+            .primary_key_commitment = raw[32..64].*,
+            .recovery_alg = recovery_alg,
+            .recovery_key_commitment = if (recovery_alg != null) raw[64..96].* else null,
+            .key_epoch = std.mem.readInt(u32, raw[128..132], .big),
+        },
+    };
+}
+
+const grant_encoded_size = 32 + 32 + 32 + 32 + 8 + 8 + 1; // 145 bytes
+
+fn encodeGrant(g: *const AccessGrant) [grant_encoded_size]u8 {
+    var buf: [grant_encoded_size]u8 = undefined;
+    buf[0..32].* = g.grant_id;
+    buf[32..64].* = identity.encode(g.issuer);
+    buf[64..96].* = identity.encode(g.subject);
+    buf[96..128].* = g.resource;
+    std.mem.writeInt(u64, buf[128..136], g.operation, .big);
+    std.mem.writeInt(u64, buf[136..144], g.expires_ms, .big);
+    buf[144] = if (g.revoked) 1 else 0;
+    return buf;
+}
+
+fn decodeGrant(raw: []const u8) !AccessGrant {
+    if (raw.len != grant_encoded_size) return error.CorruptGrantState;
+    return .{
+        .grant_id = raw[0..32].*,
+        .issuer = identity.decode(raw[32..64]),
+        .subject = identity.decode(raw[64..96]),
+        .resource = raw[96..128].*,
+        .operation = std.mem.readInt(u64, raw[128..136], .big),
+        .expires_ms = std.mem.readInt(u64, raw[136..144], .big),
+        .revoked = raw[144] != 0,
+    };
+}
+
+const contract_meta_size = 2 + 32 + 32 + 1; // 67 bytes
+
+fn encodeContractMeta(m: *const ContractMeta) [contract_meta_size]u8 {
+    var buf: [contract_meta_size]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], m.id, .big);
+    buf[2..34].* = identity.encode(m.owner);
+    buf[34..66].* = m.mcb_hash;
+    buf[66] = if (m.active) 1 else 0;
+    return buf;
+}
+
+fn decodeContractMeta(raw: []const u8) !ContractMeta {
+    if (raw.len != contract_meta_size) return error.CorruptContractMeta;
+    return .{
+        .id = std.mem.readInt(u16, raw[0..2], .big),
+        .owner = identity.decode(raw[2..34]),
+        .mcb_hash = raw[34..66].*,
+        .active = raw[66] != 0,
+    };
+}
+
+// ============================================================================
+// Optimistic parallel conflict wave partitioning
+// ============================================================================
+
 /// Partition a batch of transactions into conflict-free parallel execution waves.
-/// Two transactions conflict if they share a `sender` or overlap in `write_accounts`.
+/// Two transactions conflict if their touched accounts (sender, action target, or write_accounts) overlap.
 pub fn partitionParallelWaves(
     allocator: std.mem.Allocator,
     txs: []const TxBody,
@@ -153,16 +428,29 @@ pub fn partitionParallelWaves(
     return waves;
 }
 
-fn txsConflict(a: *const TxBody, b: *const TxBody) bool {
-    if (a.sender == b.sender) return true;
-    for (a.write_accounts) |wa| {
-        if (wa == b.sender) return true;
-        for (b.write_accounts) |wb| {
-            if (wa == wb) return true;
-        }
+fn implicitTargetAccount(tx: *const TxBody) ?identity.AccountId {
+    return switch (tx.action) {
+        .transfer => |tr| tr.recipient,
+        .create_account => |ca| ca.account,
+        .settle_usage => |su| su.provider,
+        else => null,
+    };
+}
+
+fn touchesAccount(tx: *const TxBody, target: identity.AccountId) bool {
+    if (tx.sender == target) return true;
+    if (implicitTargetAccount(tx)) |imp| if (imp == target) return true;
+    for (tx.write_accounts) |wa| {
+        if (wa == target) return true;
     }
-    for (b.write_accounts) |wb| {
-        if (wb == a.sender) return true;
+    return false;
+}
+
+fn txsConflict(a: *const TxBody, b: *const TxBody) bool {
+    if (touchesAccount(b, a.sender)) return true;
+    if (implicitTargetAccount(a)) |imp| if (touchesAccount(b, imp)) return true;
+    for (a.write_accounts) |wa| {
+        if (touchesAccount(b, wa)) return true;
     }
     return false;
 }

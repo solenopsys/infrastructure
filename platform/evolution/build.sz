@@ -6,6 +6,7 @@ pub const package = {
         fujin: { path: "../../lang/fujin" },
         revolution: { path: "../revolution" },
         expansion: { path: "../expansion" },
+        behemoth: { path: "../behemoth" },
     },
     paths: ["build.sz", "src", "README.md"],
 }
@@ -17,6 +18,7 @@ pub fn build(b) {
     const fujin = b.dependency("fujin")
     const revolution = b.dependency("revolution")
     const expansion = b.dependency("expansion")
+    const behemoth = b.dependency("behemoth")
 
     const evolution = b.module("evolution", {
         root: "src/root.nz",
@@ -27,6 +29,7 @@ pub fn build(b) {
             "revolution-abi": revolution.module("revolution-abi"),
             rutineset: revolution.module("rutineset"),
             expansion: expansion.module("expansion"),
+            behemoth: behemoth.module("behemoth"),
         },
     })
 
