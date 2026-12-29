@@ -111,6 +111,17 @@ pub const PlacementDecision = struct {
     score: i64,
 };
 
+/// Locally cached authorization lease issued by Evolution so Expansion can admit
+/// ongoing workloads without querying the blockchain on every execution step.
+pub const AccessLease = struct {
+    grant_id: [32]u8,
+    escrow_id: [32]u8,
+    consumer: AccountId,
+    provider: AccountId,
+    max_budget: u128,
+    expires_ms: u64,
+};
+
 /// Resource consumption record batched by Expansion for settlement in Evolution.
 pub const UsageReceipt = struct {
     provider: AccountId,
@@ -120,6 +131,9 @@ pub const UsageReceipt = struct {
     storage_gib_hours: u64,
     egress_mib: u64,
     epoch: Epoch,
+    receipt_id: [32]u8 = @splat(0),
+    escrow_id: [32]u8 = @splat(0),
+    billed_amount: u128 = 0,
 };
 
 test "NetEndpoint validation and ResourceCapacity arithmetic" {

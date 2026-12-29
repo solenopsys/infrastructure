@@ -9,6 +9,8 @@ pub const Orchestrator = struct {
     clusters: std.AutoHashMapUnmanaged(t.ClusterId, t.ClusterNode) = .empty,
     directory: storage.BlockDirectory,
     pending_receipts: std.ArrayList(t.UsageReceipt) = .empty,
+    access_leases: std.AutoHashMapUnmanaged([32]u8, t.AccessLease) = .empty,
+    revoked_grants: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     heartbeat_timeout_ms: u64 = 15_000,
 
     pub fn init(allocator: std.mem.Allocator) Orchestrator {
@@ -22,6 +24,48 @@ pub const Orchestrator = struct {
         self.clusters.deinit(self.allocator);
         self.directory.deinit();
         self.pending_receipts.deinit(self.allocator);
+        self.access_leases.deinit(self.allocator);
+        self.revoked_grants.deinit(self.allocator);
+    }
+
+    /// Cache a confirmed Evolution authorization lease (with TTL & escrow budget) locally.
+    pub fn cacheAccessLease(self: *Orchestrator, lease: t.AccessLease) !void {
+        if (self.revoked_grants.contains(lease.grant_id)) return error.AccessRevoked;
+        try self.access_leases.put(self.allocator, lease.grant_id, lease);
+    }
+
+    /// Apply a revocation event from Evolution immediately, invalidating any cached lease.
+    pub fn revokeAccessLease(self: *Orchestrator, grant_id: [32]u8) !void {
+        _ = self.access_leases.remove(grant_id);
+        try self.revoked_grants.put(self.allocator, grant_id, {});
+    }
+
+    /// O(1) local authorization check without hitting the Evolution ledger on every step.
+    pub fn authorizeLease(
+        self: *const Orchestrator,
+        grant_id: [32]u8,
+        consumer: t.AccountId,
+        required_budget: u128,
+        now_ms: u64,
+    ) !t.AccessLease {
+        if (self.revoked_grants.contains(grant_id)) return error.AccessRevoked;
+        const lease = self.access_leases.get(grant_id) orelse return error.UnknownAccessLease;
+        if (lease.consumer != consumer) return error.AccessDenied;
+        if (now_ms >= lease.expires_ms) return error.AccessLeaseExpired;
+        if (required_budget > lease.max_budget) return error.InsufficientEscrowBudget;
+        return lease;
+    }
+
+    /// Schedule a workload only after verifying its cached Evolution lease & escrow budget.
+    pub fn scheduleAuthorizedWorkload(
+        self: *Orchestrator,
+        req: t.WorkloadRequest,
+        grant_id: [32]u8,
+        required_budget: u128,
+        now_ms: u64,
+    ) !t.PlacementDecision {
+        _ = try self.authorizeLease(grant_id, req.requester, required_budget, now_ms);
+        return self.scheduleWorkload(req);
     }
 
     pub fn registerCluster(self: *Orchestrator, node: t.ClusterNode) !void {

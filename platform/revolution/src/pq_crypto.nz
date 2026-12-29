@@ -1,0 +1,680 @@
+//! Versioned Post-Quantum & Post-LLM cryptographic signature suite owned by `Revolution`.
+//!
+//! Provides mathematical diversity against both quantum computers AND AI/LLM-accelerated
+//! algebraic cryptanalysis (e.g. breakthroughs targeting structured Ring/Module-LWE lattices):
+//! - `ed25519_v1`: Classical Edwards curve (legacy / transition).
+//! - `ml_dsa_44_v1`: NIST FIPS 204 ML-DSA-44 (Module-LWE/MSIS, Category 2).
+//! - `ml_dsa_87_v1`: NIST FIPS 204 ML-DSA-87 (Module-LWE/MSIS, Category 5).
+//! - `slh_dsa_shake_128f_v1`: NIST FIPS 205 SLH-DSA-SHAKE-128f (pure hash-based SHAKE256,
+//!   zero algebraic structure -> immune to algebraic / lattice cryptanalysis).
+//! - `hybrid_mldsa44_slh128f_v1`: Composite Post-Quantum + Post-LLM signature requiring BOTH
+//!   ML-DSA-44 AND SLH-DSA-SHAKE-128f to verify independently.
+const std = @import("std");
+const Shake256 = std.crypto.hash.sha3.Shake256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const mldsa = std.crypto.sign.mldsa;
+
+pub const SigAlgorithm = enum(u16) {
+    ed25519_v1 = 1,
+    ml_dsa_44_v1 = 2, // NIST FIPS 204 (1312 B pk, 2420 B sig)
+    ml_dsa_87_v1 = 3, // NIST FIPS 204 (2592 B pk, 4627 B sig)
+    slh_dsa_shake_128f_v1 = 4, // NIST FIPS 205 (32 B pk, 17088 B sig — pure hash-based, Post-LLM)
+    hybrid_mldsa44_slh128f_v1 = 5, // Composite ML-DSA-44 + SLH-DSA-SHAKE-128f (1344 B pk, 19508 B sig)
+
+    pub fn publicKeyLen(self: SigAlgorithm) usize {
+        return switch (self) {
+            .ed25519_v1 => 32,
+            .ml_dsa_44_v1 => mldsa.MLDSA44.PublicKey.encoded_length,
+            .ml_dsa_87_v1 => mldsa.MLDSA87.PublicKey.encoded_length,
+            .slh_dsa_shake_128f_v1 => SlhDsaShake128f.public_key_len,
+            .hybrid_mldsa44_slh128f_v1 => HybridMlDsa44Slh128f.public_key_len,
+        };
+    }
+
+    pub fn signatureLen(self: SigAlgorithm) usize {
+        return switch (self) {
+            .ed25519_v1 => 64,
+            .ml_dsa_44_v1 => mldsa.MLDSA44.Signature.encoded_length,
+            .ml_dsa_87_v1 => mldsa.MLDSA87.Signature.encoded_length,
+            .slh_dsa_shake_128f_v1 => SlhDsaShake128f.signature_len,
+            .hybrid_mldsa44_slh128f_v1 => HybridMlDsa44Slh128f.signature_len,
+        };
+    }
+};
+
+/// Unified crypto-agile verification entry point for all layers (Revolution, Expansion, Evolution).
+pub fn verify(alg: SigAlgorithm, public_key: []const u8, msg: []const u8, signature: []const u8) bool {
+    if (public_key.len != alg.publicKeyLen() or signature.len != alg.signatureLen()) return false;
+    return switch (alg) {
+        .ed25519_v1 => blk: {
+            const pk = Ed25519.PublicKey.fromBytes(public_key[0..32].*) catch break :blk false;
+            const sig = Ed25519.Signature.fromBytes(signature[0..64].*);
+            sig.verify(msg, pk) catch break :blk false;
+            break :blk true;
+        },
+        .ml_dsa_44_v1 => blk: {
+            const pk = mldsa.MLDSA44.PublicKey.fromBytes(public_key[0..mldsa.MLDSA44.PublicKey.encoded_length].*) catch break :blk false;
+            const sig = mldsa.MLDSA44.Signature.fromBytes(signature[0..mldsa.MLDSA44.Signature.encoded_length].*) catch break :blk false;
+            sig.verify(msg, pk) catch break :blk false;
+            break :blk true;
+        },
+        .ml_dsa_87_v1 => blk: {
+            const pk = mldsa.MLDSA87.PublicKey.fromBytes(public_key[0..mldsa.MLDSA87.PublicKey.encoded_length].*) catch break :blk false;
+            const sig = mldsa.MLDSA87.Signature.fromBytes(signature[0..mldsa.MLDSA87.Signature.encoded_length].*) catch break :blk false;
+            sig.verify(msg, pk) catch break :blk false;
+            break :blk true;
+        },
+        .slh_dsa_shake_128f_v1 => SlhDsaShake128f.verify(
+            public_key[0..SlhDsaShake128f.public_key_len],
+            msg,
+            signature[0..SlhDsaShake128f.signature_len],
+        ),
+        .hybrid_mldsa44_slh128f_v1 => HybridMlDsa44Slh128f.verify(
+            public_key[0..HybridMlDsa44Slh128f.public_key_len],
+            msg,
+            signature[0..HybridMlDsa44Slh128f.signature_len],
+        ),
+    };
+}
+
+// ============================================================================
+// NIST FIPS 205: SLH-DSA-SHAKE-128f (Stateless Hash-Based Signature)
+// Parameters: n=16, h=66, d=22, h'=3, a=6, k=33, lg_w=4 (w=16), len=35, m=34
+// Public Key = 32 B (PK.seed || PK.root)
+// Secret Key = 64 B (SK.seed || SK.prf || PK.seed || PK.root)
+// Signature  = 17088 B (R || SIG_FORS || SIG_HT)
+// ============================================================================
+
+pub const SlhDsaShake128f = struct {
+    pub const n: usize = 16;
+    pub const h: usize = 66;
+    pub const d: usize = 22;
+    pub const hp: usize = 3; // h / d = 3 (8 leaves per XMSS tree)
+    pub const a: usize = 6; // 64 leaves per FORS tree
+    pub const k: usize = 33;
+    pub const w: u32 = 16;
+    pub const len1: usize = 32; // 2 * n
+    pub const len2: usize = 3;
+    pub const wots_len: usize = len1 + len2; // 35
+    pub const m_bytes: usize = 34;
+
+    pub const public_key_len: usize = 2 * n; // 32 B
+    pub const secret_key_len: usize = 4 * n; // 64 B
+    pub const fors_sig_len: usize = k * (1 + a) * n; // 3696 B
+    pub const xmss_sig_len: usize = (wots_len + hp) * n; // 608 B
+    pub const ht_sig_len: usize = d * xmss_sig_len; // 13376 B
+    pub const signature_len: usize = n + fors_sig_len + ht_sig_len; // 17088 B
+
+    pub const PublicKey = [public_key_len]u8;
+    pub const SecretKey = [secret_key_len]u8;
+    pub const Signature = [signature_len]u8;
+
+    pub const KeyPair = struct {
+        public_key: PublicKey,
+        secret_key: SecretKey,
+
+        pub fn generate(io: std.Io) KeyPair {
+            var seed: [3 * n]u8 = undefined;
+            io.random(&seed);
+            return generateFromSeed(seed);
+        }
+
+        pub fn generateFromSeed(seed: [3 * n]u8) KeyPair {
+            const sk_seed = seed[0..n].*;
+            const sk_prf = seed[n .. 2 * n].*;
+            const pk_seed = seed[2 * n .. 3 * n].*;
+
+            var adrs = Adrs{};
+            adrs.setLayer(@intCast(d - 1));
+            const pk_root = xmssNode(sk_seed, 0, hp, pk_seed, &adrs);
+
+            var pk: PublicKey = undefined;
+            pk[0..n].* = pk_seed;
+            pk[n .. 2 * n].* = pk_root;
+
+            var sk: SecretKey = undefined;
+            sk[0..n].* = sk_seed;
+            sk[n .. 2 * n].* = sk_prf;
+            sk[2 * n .. 3 * n].* = pk_seed;
+            sk[3 * n .. 4 * n].* = pk_root;
+
+            return .{ .public_key = pk, .secret_key = sk };
+        }
+
+        pub fn sign(self: *const KeyPair, msg: []const u8, opt_rand: ?[n]u8) Signature {
+            const sk_seed = self.secret_key[0..n].*;
+            const sk_prf = self.secret_key[n .. 2 * n].*;
+            const pk_seed = self.secret_key[2 * n .. 3 * n].*;
+            const pk_root = self.secret_key[3 * n .. 4 * n].*;
+
+            var sig: Signature = undefined;
+            const r_opt = opt_rand orelse pk_seed;
+            const randomizer = prfMsg(sk_prf, r_opt, msg);
+            sig[0..n].* = randomizer;
+
+            const digest = hMsg(randomizer, pk_seed, pk_root, msg);
+            const md = digest[0..25]; // ceil(k*a/8) = ceil(198/8) = 25 bytes
+            // idx_tree: 63 bits (8 bytes big-endian masked to 63 bits)
+            const idx_tree: u64 = std.mem.readInt(u64, digest[25..33], .big) & ((@as(u64, 1) << 63) - 1);
+            // idx_leaf: 3 bits
+            const idx_leaf: u32 = @as(u32, digest[33]) & ((@as(u32, 1) << hp) - 1);
+
+            var adrs = Adrs{};
+            adrs.setTree(idx_tree);
+            adrs.setType(.fors_tree);
+            adrs.setKeyPair(idx_leaf);
+
+            var offset: usize = n;
+            const fors_pk = forsSignAndPk(md, sk_seed, pk_seed, &adrs, sig[offset .. offset + fors_sig_len]);
+            offset += fors_sig_len;
+
+            htSign(fors_pk, sk_seed, pk_seed, idx_tree, idx_leaf, sig[offset .. offset + ht_sig_len]);
+            return sig;
+        }
+    };
+
+    pub fn verify(pk: *const PublicKey, msg: []const u8, sig: *const Signature) bool {
+        const pk_seed = pk[0..n].*;
+        const pk_root = pk[n .. 2 * n].*;
+        const randomizer = sig[0..n].*;
+
+        const digest = hMsg(randomizer, pk_seed, pk_root, msg);
+        const md = digest[0..25];
+        const idx_tree: u64 = std.mem.readInt(u64, digest[25..33], .big) & ((@as(u64, 1) << 63) - 1);
+        const idx_leaf: u32 = @as(u32, digest[33]) & ((@as(u32, 1) << hp) - 1);
+
+        var adrs = Adrs{};
+        adrs.setTree(idx_tree);
+        adrs.setType(.fors_tree);
+        adrs.setKeyPair(idx_leaf);
+
+        const fors_sig = sig[n .. n + fors_sig_len];
+        const fors_pk = forsPkFromSig(fors_sig, md, pk_seed, &adrs);
+
+        const ht_sig = sig[n + fors_sig_len .. signature_len];
+        const computed_root = htVerifyRoot(fors_pk, ht_sig, pk_seed, idx_tree, idx_leaf);
+        return std.crypto.timing_safe.eql([n]u8, computed_root, pk_root);
+    }
+
+    // --- FIPS 205 Address (ADRS, 32 bytes) ---
+    const AdrsType = enum(u32) {
+        wots_hash = 0,
+        wots_pk = 1,
+        tree = 2,
+        fors_tree = 3,
+        fors_roots = 4,
+        wots_prf = 5,
+        fors_prf = 6,
+    };
+
+    const Adrs = struct {
+        bytes: [32]u8 = @splat(0),
+
+        fn setLayer(self: *Adrs, layer: u32) void {
+            std.mem.writeInt(u32, self.bytes[0..4], layer, .big);
+        }
+        fn setTree(self: *Adrs, tree: u64) void {
+            @memset(self.bytes[4..8], 0);
+            std.mem.writeInt(u64, self.bytes[8..16], tree, .big);
+        }
+        fn setType(self: *Adrs, ty: AdrsType) void {
+            std.mem.writeInt(u32, self.bytes[16..20], @intFromEnum(ty), .big);
+            @memset(self.bytes[20..32], 0);
+        }
+        fn setKeyPair(self: *Adrs, kp: u32) void {
+            std.mem.writeInt(u32, self.bytes[20..24], kp, .big);
+        }
+        fn getKeyPair(self: *const Adrs) u32 {
+            return std.mem.readInt(u32, self.bytes[20..24], .big);
+        }
+        fn setChain(self: *Adrs, chain: u32) void {
+            std.mem.writeInt(u32, self.bytes[24..28], chain, .big);
+        }
+        fn setHash(self: *Adrs, hash_idx: u32) void {
+            std.mem.writeInt(u32, self.bytes[28..32], hash_idx, .big);
+        }
+        fn setTreeHeight(self: *Adrs, height: u32) void {
+            std.mem.writeInt(u32, self.bytes[24..28], height, .big);
+        }
+        fn setTreeIndex(self: *Adrs, idx: u32) void {
+            std.mem.writeInt(u32, self.bytes[28..32], idx, .big);
+        }
+    };
+
+    // --- FIPS 205 SHAKE256 Tweakable Hash Functions ---
+    fn prf(pk_seed: [n]u8, sk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        var st = Shake256.init(.{});
+        st.update(&pk_seed);
+        st.update(&adrs.bytes);
+        st.update(&sk_seed);
+        var out: [n]u8 = undefined;
+        st.squeeze(&out);
+        return out;
+    }
+
+    fn prfMsg(sk_prf: [n]u8, opt_rand: [n]u8, msg: []const u8) [n]u8 {
+        var st = Shake256.init(.{});
+        st.update(&sk_prf);
+        st.update(&opt_rand);
+        st.update(msg);
+        var out: [n]u8 = undefined;
+        st.squeeze(&out);
+        return out;
+    }
+
+    fn hMsg(r: [n]u8, pk_seed: [n]u8, pk_root: [n]u8, msg: []const u8) [m_bytes]u8 {
+        var st = Shake256.init(.{});
+        st.update(&r);
+        st.update(&pk_seed);
+        st.update(&pk_root);
+        st.update(msg);
+        var out: [m_bytes]u8 = undefined;
+        st.squeeze(&out);
+        return out;
+    }
+
+    fn fHash(pk_seed: [n]u8, adrs: *const Adrs, m1: [n]u8) [n]u8 {
+        var st = Shake256.init(.{});
+        st.update(&pk_seed);
+        st.update(&adrs.bytes);
+        st.update(&m1);
+        var out: [n]u8 = undefined;
+        st.squeeze(&out);
+        return out;
+    }
+
+    fn hPair(pk_seed: [n]u8, adrs: *const Adrs, left: [n]u8, right: [n]u8) [n]u8 {
+        var st = Shake256.init(.{});
+        st.update(&pk_seed);
+        st.update(&adrs.bytes);
+        st.update(&left);
+        st.update(&right);
+        var out: [n]u8 = undefined;
+        st.squeeze(&out);
+        return out;
+    }
+
+    fn tLen(pk_seed: [n]u8, adrs: *const Adrs, inputs: []const [n]u8) [n]u8 {
+        var st = Shake256.init(.{});
+        st.update(&pk_seed);
+        st.update(&adrs.bytes);
+        for (inputs) |blk| st.update(&blk);
+        var out: [n]u8 = undefined;
+        st.squeeze(&out);
+        return out;
+    }
+
+    // --- WOTS+ (w = 16) ---
+    fn chainStep(x: [n]u8, start: u32, steps: u32, pk_seed: [n]u8, adrs: *Adrs) [n]u8 {
+        var tmp = x;
+        var i: u32 = start;
+        while (i < start + steps) : (i += 1) {
+            adrs.setHash(i);
+            tmp = fHash(pk_seed, adrs, tmp);
+        }
+        return tmp;
+    }
+
+    fn wotsMsgDigits(msg: [n]u8) [wots_len]u32 {
+        var digits: [wots_len]u32 = undefined;
+        var csum: u32 = 0;
+        for (0..n) |i| {
+            const hi: u32 = msg[i] >> 4;
+            const lo: u32 = msg[i] & 0x0f;
+            digits[2 * i] = hi;
+            digits[2 * i + 1] = lo;
+            csum += (w - 1 - hi) + (w - 1 - lo);
+        }
+        digits[len1] = (csum >> 8) & 0x0f;
+        digits[len1 + 1] = (csum >> 4) & 0x0f;
+        digits[len1 + 2] = csum & 0x0f;
+        return digits;
+    }
+
+    fn wotsPkGen(sk_seed: [n]u8, pk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        var sk_adrs = adrs.*;
+        sk_adrs.setType(.wots_prf);
+        sk_adrs.setKeyPair(adrs.getKeyPair());
+
+        var chain_adrs = adrs.*;
+        chain_adrs.setType(.wots_hash);
+        chain_adrs.setKeyPair(adrs.getKeyPair());
+
+        var tmp: [wots_len][n]u8 = undefined;
+        for (0..wots_len) |i| {
+            sk_adrs.setChain(@intCast(i));
+            const sk_i = prf(pk_seed, sk_seed, &sk_adrs);
+            chain_adrs.setChain(@intCast(i));
+            tmp[i] = chainStep(sk_i, 0, w - 1, pk_seed, &chain_adrs);
+        }
+        var pk_adrs = adrs.*;
+        pk_adrs.setType(.wots_pk);
+        pk_adrs.setKeyPair(adrs.getKeyPair());
+        return tLen(pk_seed, &pk_adrs, &tmp);
+    }
+
+    fn wotsSign(msg: [n]u8, sk_seed: [n]u8, pk_seed: [n]u8, adrs: *const Adrs, out_sig: []u8) void {
+        const digits = wotsMsgDigits(msg);
+        var sk_adrs = adrs.*;
+        sk_adrs.setType(.wots_prf);
+        sk_adrs.setKeyPair(adrs.getKeyPair());
+
+        var chain_adrs = adrs.*;
+        chain_adrs.setType(.wots_hash);
+        chain_adrs.setKeyPair(adrs.getKeyPair());
+
+        for (0..wots_len) |i| {
+            sk_adrs.setChain(@intCast(i));
+            const sk_i = prf(pk_seed, sk_seed, &sk_adrs);
+            chain_adrs.setChain(@intCast(i));
+            const sig_i = chainStep(sk_i, 0, digits[i], pk_seed, &chain_adrs);
+            out_sig[i * n ..][0..n].* = sig_i;
+        }
+    }
+
+    fn wotsPkFromSig(sig: []const u8, msg: [n]u8, pk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        const digits = wotsMsgDigits(msg);
+        var chain_adrs = adrs.*;
+        chain_adrs.setType(.wots_hash);
+        chain_adrs.setKeyPair(adrs.getKeyPair());
+
+        var tmp: [wots_len][n]u8 = undefined;
+        for (0..wots_len) |i| {
+            chain_adrs.setChain(@intCast(i));
+            const sig_i = sig[i * n ..][0..n].*;
+            tmp[i] = chainStep(sig_i, digits[i], (w - 1) - digits[i], pk_seed, &chain_adrs);
+        }
+        var pk_adrs = adrs.*;
+        pk_adrs.setType(.wots_pk);
+        pk_adrs.setKeyPair(adrs.getKeyPair());
+        return tLen(pk_seed, &pk_adrs, &tmp);
+    }
+
+    // --- XMSS (height hp = 3 -> 8 leaves) ---
+    fn xmssNode(sk_seed: [n]u8, idx: u32, height: u32, pk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        if (height == 0) {
+            var leaf_adrs = adrs.*;
+            leaf_adrs.setType(.wots_hash);
+            leaf_adrs.setKeyPair(idx);
+            return wotsPkGen(sk_seed, pk_seed, &leaf_adrs);
+        }
+        const left = xmssNode(sk_seed, 2 * idx, height - 1, pk_seed, adrs);
+        const right = xmssNode(sk_seed, 2 * idx + 1, height - 1, pk_seed, adrs);
+        var tree_adrs = adrs.*;
+        tree_adrs.setType(.tree);
+        tree_adrs.setTreeHeight(height);
+        tree_adrs.setTreeIndex(idx);
+        return hPair(pk_seed, &tree_adrs, left, right);
+    }
+
+    fn xmssSignAndRoot(msg: [n]u8, sk_seed: [n]u8, idx: u32, pk_seed: [n]u8, adrs: *const Adrs, out_sig: []u8) [n]u8 {
+        var wots_adrs = adrs.*;
+        wots_adrs.setType(.wots_hash);
+        wots_adrs.setKeyPair(idx);
+        wotsSign(msg, sk_seed, pk_seed, &wots_adrs, out_sig[0 .. wots_len * n]);
+
+        for (0..hp) |j| {
+            const sib: u32 = (idx >> @intCast(j)) ^ 1;
+            const node = xmssNode(sk_seed, sib, @intCast(j), pk_seed, adrs);
+            out_sig[wots_len * n + j * n ..][0..n].* = node;
+        }
+        return xmssPkFromSig(idx, out_sig, msg, pk_seed, adrs);
+    }
+
+    fn xmssPkFromSig(idx: u32, sig: []const u8, msg: [n]u8, pk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        var wots_adrs = adrs.*;
+        wots_adrs.setType(.wots_hash);
+        wots_adrs.setKeyPair(idx);
+        var node = wotsPkFromSig(sig[0 .. wots_len * n], msg, pk_seed, &wots_adrs);
+
+        var tree_adrs = adrs.*;
+        tree_adrs.setType(.tree);
+        var cur_idx = idx;
+        for (0..hp) |j| {
+            const auth = sig[wots_len * n + j * n ..][0..n].*;
+            tree_adrs.setTreeHeight(@intCast(j + 1));
+            const is_right = (cur_idx & 1) == 1;
+            cur_idx >>= 1;
+            tree_adrs.setTreeIndex(cur_idx);
+            node = if (is_right) hPair(pk_seed, &tree_adrs, auth, node) else hPair(pk_seed, &tree_adrs, node, auth);
+        }
+        return node;
+    }
+
+    // --- Hypertree (d = 22 layers) ---
+    fn htSign(msg: [n]u8, sk_seed: [n]u8, pk_seed: [n]u8, idx_tree_in: u64, idx_leaf_in: u32, out_sig: []u8) void {
+        var adrs = Adrs{};
+        var cur_msg = msg;
+        var cur_tree = idx_tree_in;
+        var cur_leaf = idx_leaf_in;
+        for (0..d) |layer| {
+            adrs.setLayer(@intCast(layer));
+            adrs.setTree(cur_tree);
+            cur_msg = xmssSignAndRoot(
+                cur_msg,
+                sk_seed,
+                cur_leaf,
+                pk_seed,
+                &adrs,
+                out_sig[layer * xmss_sig_len ..][0..xmss_sig_len],
+            );
+            cur_leaf = @intCast(cur_tree & ((@as(u64, 1) << hp) - 1));
+            cur_tree >>= hp;
+        }
+    }
+
+    fn htVerifyRoot(msg: [n]u8, sig: []const u8, pk_seed: [n]u8, idx_tree_in: u64, idx_leaf_in: u32) [n]u8 {
+        var adrs = Adrs{};
+        var cur_node = msg;
+        var cur_tree = idx_tree_in;
+        var cur_leaf = idx_leaf_in;
+        for (0..d) |layer| {
+            adrs.setLayer(@intCast(layer));
+            adrs.setTree(cur_tree);
+            cur_node = xmssPkFromSig(
+                cur_leaf,
+                sig[layer * xmss_sig_len ..][0..xmss_sig_len],
+                cur_node,
+                pk_seed,
+                &adrs,
+            );
+            cur_leaf = @intCast(cur_tree & ((@as(u64, 1) << hp) - 1));
+            cur_tree >>= hp;
+        }
+        return cur_node;
+    }
+
+    // --- FORS (k = 33 trees, height a = 6 -> 64 leaves per tree) ---
+    fn extractForsIndices(md: *const [25]u8) [k]u32 {
+        var indices: [k]u32 = undefined;
+        var bit_offset: usize = 0;
+        for (0..k) |i| {
+            var val: u32 = 0;
+            for (0..a) |_| {
+                const byte_idx = bit_offset >> 3;
+                const bit_in_byte: u3 = @intCast(7 - (bit_offset & 7));
+                const bit: u32 = (md[byte_idx] >> bit_in_byte) & 1;
+                val = (val << 1) | bit;
+                bit_offset += 1;
+            }
+            indices[i] = val;
+        }
+        return indices;
+    }
+
+    fn forsSkGen(sk_seed: [n]u8, pk_seed: [n]u8, adrs: *const Adrs, idx: u32) [n]u8 {
+        var sk_adrs = adrs.*;
+        sk_adrs.setType(.fors_prf);
+        sk_adrs.setKeyPair(adrs.getKeyPair());
+        sk_adrs.setTreeHeight(0);
+        sk_adrs.setTreeIndex(idx);
+        return prf(pk_seed, sk_seed, &sk_adrs);
+    }
+
+    fn forsNode(sk_seed: [n]u8, idx: u32, height: u32, pk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        if (height == 0) {
+            const sk = forsSkGen(sk_seed, pk_seed, adrs, idx);
+            var leaf_adrs = adrs.*;
+            leaf_adrs.setTreeHeight(0);
+            leaf_adrs.setTreeIndex(idx);
+            return fHash(pk_seed, &leaf_adrs, sk);
+        }
+        const left = forsNode(sk_seed, 2 * idx, height - 1, pk_seed, adrs);
+        const right = forsNode(sk_seed, 2 * idx + 1, height - 1, pk_seed, adrs);
+        var node_adrs = adrs.*;
+        node_adrs.setTreeHeight(height);
+        node_adrs.setTreeIndex(idx);
+        return hPair(pk_seed, &node_adrs, left, right);
+    }
+
+    fn forsSignAndPk(md: *const [25]u8, sk_seed: [n]u8, pk_seed: [n]u8, adrs: *const Adrs, out_sig: []u8) [n]u8 {
+        const indices = extractForsIndices(md);
+        const per_tree = (1 + a) * n;
+        for (0..k) |i| {
+            const tree_base: u32 = @intCast(i << a);
+            const sk = forsSkGen(sk_seed, pk_seed, adrs, tree_base + indices[i]);
+            const dst = out_sig[i * per_tree ..][0..per_tree];
+            dst[0..n].* = sk;
+            for (0..a) |j| {
+                const sib: u32 = (indices[i] >> @intCast(j)) ^ 1;
+                const base_at_j: u32 = @intCast(i << @intCast(a - j));
+                dst[(1 + j) * n ..][0..n].* = forsNode(sk_seed, base_at_j + sib, @intCast(j), pk_seed, adrs);
+            }
+        }
+        return forsPkFromSig(out_sig, md, pk_seed, adrs);
+    }
+
+    fn forsPkFromSig(sig: []const u8, md: *const [25]u8, pk_seed: [n]u8, adrs: *const Adrs) [n]u8 {
+        const indices = extractForsIndices(md);
+        const per_tree = (1 + a) * n;
+        var roots: [k][n]u8 = undefined;
+        var cur_adrs = adrs.*;
+
+        for (0..k) |i| {
+            const src = sig[i * per_tree ..][0..per_tree];
+            const sk = src[0..n].*;
+            var idx: u32 = @as(u32, @intCast(i << a)) + indices[i];
+            cur_adrs.setTreeHeight(0);
+            cur_adrs.setTreeIndex(idx);
+            var node = fHash(pk_seed, &cur_adrs, sk);
+
+            for (0..a) |j| {
+                const auth = src[(1 + j) * n ..][0..n].*;
+                const is_right = (idx & 1) == 1;
+                idx >>= 1;
+                cur_adrs.setTreeHeight(@intCast(j + 1));
+                cur_adrs.setTreeIndex(idx);
+                node = if (is_right) hPair(pk_seed, &cur_adrs, auth, node) else hPair(pk_seed, &cur_adrs, node, auth);
+            }
+            roots[i] = node;
+        }
+        var pk_adrs = adrs.*;
+        pk_adrs.setType(.fors_roots);
+        pk_adrs.setKeyPair(adrs.getKeyPair());
+        return tLen(pk_seed, &pk_adrs, &roots);
+    }
+};
+
+// ============================================================================
+// Composite Post-Quantum + Post-LLM Signature: ML-DSA-44 + SLH-DSA-SHAKE-128f
+// ============================================================================
+
+pub const HybridMlDsa44Slh128f = struct {
+    pub const mldsa_pk_len = mldsa.MLDSA44.PublicKey.encoded_length; // 1312
+    pub const mldsa_sig_len = mldsa.MLDSA44.Signature.encoded_length; // 2420
+    pub const slh_pk_len = SlhDsaShake128f.public_key_len; // 32
+    pub const slh_sig_len = SlhDsaShake128f.signature_len; // 17088
+
+    pub const public_key_len = mldsa_pk_len + slh_pk_len; // 1344 B
+    pub const signature_len = mldsa_sig_len + slh_sig_len; // 19508 B
+
+    pub const PublicKey = [public_key_len]u8;
+    pub const Signature = [signature_len]u8;
+
+    fn domainDigest(msg: []const u8) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Revolution/hybrid/mldsa44+slh128f/v1");
+        h.update(msg);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub const KeyPair = struct {
+        lattice: mldsa.MLDSA44.KeyPair,
+        hash_based: SlhDsaShake128f.KeyPair,
+
+        pub fn generate(io: std.Io) KeyPair {
+            return .{
+                .lattice = mldsa.MLDSA44.KeyPair.generate(io),
+                .hash_based = SlhDsaShake128f.KeyPair.generate(io),
+            };
+        }
+
+        pub fn publicKeyBytes(self: *const KeyPair) PublicKey {
+            var out: PublicKey = undefined;
+            out[0..mldsa_pk_len].* = self.lattice.public_key.toBytes();
+            out[mldsa_pk_len..public_key_len].* = self.hash_based.public_key;
+            return out;
+        }
+
+        pub fn sign(self: *const KeyPair, msg: []const u8) !Signature {
+            const d = domainDigest(msg);
+            const sig_lat = try self.lattice.sign(&d, null);
+            const sig_hash = self.hash_based.sign(&d, null);
+            var out: Signature = undefined;
+            out[0..mldsa_sig_len].* = sig_lat.toBytes();
+            out[mldsa_sig_len..signature_len].* = sig_hash;
+            return out;
+        }
+    };
+
+    pub fn verify(pk: *const PublicKey, msg: []const u8, sig: *const Signature) bool {
+        const d = domainDigest(msg);
+        const lat_pk = mldsa.MLDSA44.PublicKey.fromBytes(pk[0..mldsa_pk_len].*) catch return false;
+        const lat_sig = mldsa.MLDSA44.Signature.fromBytes(sig[0..mldsa_sig_len].*) catch return false;
+        lat_sig.verify(&d, lat_pk) catch return false;
+        return SlhDsaShake128f.verify(
+            pk[mldsa_pk_len..public_key_len],
+            &d,
+            sig[mldsa_sig_len..signature_len],
+        );
+    }
+};
+
+test "Revolution pq_crypto: ML-DSA-44, SLH-DSA-SHAKE-128f (FIPS 205), and Hybrid Post-LLM composite" {
+    const io = std.testing.io;
+    const msg = "Evolution post-quantum & post-LLM authorization message";
+
+    // 1. ML-DSA-44 (FIPS 204)
+    const lat_kp = mldsa.MLDSA44.KeyPair.generate(io);
+    const lat_pk = lat_kp.public_key.toBytes();
+    const lat_sig = (try lat_kp.sign(msg, null)).toBytes();
+    try std.testing.expect(verify(.ml_dsa_44_v1, &lat_pk, msg, &lat_sig));
+    var bad_lat = lat_sig;
+    bad_lat[0] ^= 0xff;
+    try std.testing.expect(!verify(.ml_dsa_44_v1, &lat_pk, msg, &bad_lat));
+
+    // 2. SLH-DSA-SHAKE-128f (FIPS 205 — pure hash-based, Post-LLM immune)
+    const slh_kp = SlhDsaShake128f.KeyPair.generate(io);
+    const slh_sig = slh_kp.sign(msg, null);
+    try std.testing.expect(verify(.slh_dsa_shake_128f_v1, &slh_kp.public_key, msg, &slh_sig));
+    var bad_slh = slh_sig;
+    bad_slh[100] ^= 1;
+    try std.testing.expect(!verify(.slh_dsa_shake_128f_v1, &slh_kp.public_key, msg, &bad_slh));
+
+    // 3. Composite Hybrid (ML-DSA-44 + SLH-DSA-SHAKE-128f) — both must pass!
+    const hyb_kp = HybridMlDsa44Slh128f.KeyPair.generate(io);
+    const hyb_pk = hyb_kp.publicKeyBytes();
+    const hyb_sig = try hyb_kp.sign(msg);
+    try std.testing.expect(verify(.hybrid_mldsa44_slh128f_v1, &hyb_pk, msg, &hyb_sig));
+
+    // Tampering with ONLY the lattice part OR ONLY the hash-based part rejects the signature.
+    var bad_hyb_lat = hyb_sig;
+    bad_hyb_lat[10] ^= 1;
+    try std.testing.expect(!verify(.hybrid_mldsa44_slh128f_v1, &hyb_pk, msg, &bad_hyb_lat));
+
+    var bad_hyb_slh = hyb_sig;
+    bad_hyb_slh[HybridMlDsa44Slh128f.mldsa_sig_len + 10] ^= 1;
+    try std.testing.expect(!verify(.hybrid_mldsa44_slh128f_v1, &hyb_pk, msg, &bad_hyb_slh));
+}

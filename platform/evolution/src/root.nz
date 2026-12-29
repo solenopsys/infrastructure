@@ -5,6 +5,7 @@ pub const identity = @import("identity.nz");
 pub const state = @import("state.nz");
 pub const dag_consensus = @import("dag_consensus.nz");
 pub const executor = @import("executor.nz");
+pub const tiering = @import("tiering.nz");
 pub const rutines = @import("rutines.nz");
 
 test {
@@ -133,6 +134,61 @@ pub const EvolutionNode = struct {
                 try self.state_store.putAccount(provider_acc);
                 try self.state_store.markReceiptApplied(su.receipt_id, su.epoch);
             },
+            .open_escrow => |oe| {
+                if (oe.amount == 0) return error.InvalidEscrowAmount;
+                if ((try self.state_store.getEscrow(oe.escrow_id)) != null) return error.EscrowAlreadyExists;
+                if ((try self.state_store.getAccount(oe.provider)) == null) return error.UnknownRecipient;
+                if (sender_acc.balance < oe.amount) return error.InsufficientBalance;
+                sender_acc.balance -= oe.amount;
+                try self.state_store.putEscrow(.{
+                    .escrow_id = oe.escrow_id,
+                    .consumer = tx.sender,
+                    .provider = oe.provider,
+                    .locked_amount = oe.amount,
+                    .expires_ms = oe.expires_ms,
+                    .settled = false,
+                });
+            },
+            .settle_escrow => |se| {
+                if (try self.state_store.hasReceipt(se.receipt_id)) return error.DuplicateReceipt;
+                var escrow = (try self.state_store.getEscrow(se.escrow_id)) orelse return error.UnknownEscrow;
+                if (escrow.settled) return error.EscrowAlreadySettled;
+                if (tx.sender != escrow.provider and tx.sender != escrow.consumer) return error.UnauthorizedSettlement;
+                if (se.actual_amount > escrow.locked_amount) return error.SettlementExceedsEscrow;
+
+                const refund = escrow.locked_amount - se.actual_amount;
+                if (escrow.provider == tx.sender) {
+                    sender_acc.balance = std.math.add(u128, sender_acc.balance, se.actual_amount) catch return error.BalanceOverflow;
+                    if (refund > 0) {
+                        var consumer_acc = (try self.state_store.getAccount(escrow.consumer)) orelse return error.UnknownAccount;
+                        consumer_acc.balance = std.math.add(u128, consumer_acc.balance, refund) catch return error.BalanceOverflow;
+                        try self.state_store.putAccount(consumer_acc);
+                    }
+                } else {
+                    // Consumer-initiated settlement.
+                    sender_acc.balance = std.math.add(u128, sender_acc.balance, refund) catch return error.BalanceOverflow;
+                    if (se.actual_amount > 0) {
+                        var provider_acc = (try self.state_store.getAccount(escrow.provider)) orelse return error.UnknownRecipient;
+                        provider_acc.balance = std.math.add(u128, provider_acc.balance, se.actual_amount) catch return error.BalanceOverflow;
+                        try self.state_store.putAccount(provider_acc);
+                    }
+                }
+                escrow.locked_amount = 0;
+                escrow.settled = true;
+                try self.state_store.putEscrow(escrow);
+                try self.state_store.markReceiptApplied(se.receipt_id, se.epoch);
+            },
+            .release_expired_escrow => |re| {
+                var escrow = (try self.state_store.getEscrow(re.escrow_id)) orelse return error.UnknownEscrow;
+                if (escrow.settled) return error.EscrowAlreadySettled;
+                if (re.now_ms < escrow.expires_ms) return error.EscrowNotExpired;
+                if (tx.sender != escrow.consumer) return error.UnauthorizedSettlement;
+
+                sender_acc.balance = std.math.add(u128, sender_acc.balance, escrow.locked_amount) catch return error.BalanceOverflow;
+                escrow.locked_amount = 0;
+                escrow.settled = true;
+                try self.state_store.putEscrow(escrow);
+            },
         }
 
         sender_acc.nonce += 1;
@@ -180,6 +236,54 @@ pub const EvolutionNode = struct {
             }
         }
         return results;
+    }
+
+    /// Offload a finalized batch from hot validator storage into lower-layer Expansion/Detonation
+    /// cold storage, keeping only a compact `ColdRef` pointer in Behemoth.
+    pub fn offloadFinalizedBatch(
+        self: *EvolutionNode,
+        committed: dag_consensus.CommittedBatch,
+        archive: tiering.ColdArchive,
+        keep_from_round: dag_consensus.Round,
+    ) !tiering.ColdRef {
+        if (!self.consensus.isCommitted(committed.vertex_hash)) return error.VertexNotFinalized;
+        const txs = self.consensus.getHotBatch(committed.batch_hash) orelse return error.UnknownBatch;
+
+        const digests = try self.allocator.alloc(state.Hash32, txs.len);
+        defer self.allocator.free(digests);
+        for (txs, 0..) |*tx, i| digests[i] = tx.digest();
+
+        const cold_block = tiering.ColdBlock{
+            .epoch = committed.epoch,
+            .round = committed.round,
+            .author = committed.author,
+            .vertex_hash = committed.vertex_hash,
+            .batch_hash = committed.batch_hash,
+            .detached_proofs_digest = committed.detached_proofs_digest,
+            .tx_digests = digests,
+        };
+        const ref = try archive.offloadBlock(self.allocator, &cold_block);
+        const encoded_ref = ref.encode();
+        try self.state_store.putColdRefBytes(committed.vertex_hash, &encoded_ref);
+        _ = self.consensus.offloadColdBefore(keep_from_round, &.{committed.batch_hash});
+        return ref;
+    }
+
+    /// Resolve a finalized historical block transparently via its Behemoth `ColdRef`
+    /// and the lower-layer `Expansion` cold archive (SHA-256 verified).
+    pub fn resolveColdBlock(
+        self: *const EvolutionNode,
+        allocator: std.mem.Allocator,
+        vertex_hash: dag_consensus.VertexHash,
+        archive: tiering.ColdArchive,
+    ) !?struct { block: tiering.ColdBlock, owned_digests: []state.Hash32 } {
+        const ref_bytes = (try self.state_store.getColdRefBytes(allocator, vertex_hash)) orelse return null;
+        defer allocator.free(ref_bytes);
+        const ref = try tiering.ColdRef.decode(ref_bytes);
+        const raw = (try archive.fetchVerifiedBlock(allocator, ref.block_hash)) orelse return null;
+        defer allocator.free(raw);
+        const decoded = try tiering.ColdBlock.decodeAlloc(allocator, raw);
+        return .{ .block = decoded.block, .owned_digests = decoded.owned_digests };
     }
 };
 
@@ -235,7 +339,7 @@ test "Evolution: crypto-agile key rotation & variable-length AuthProof preserve 
     const pk1 = kp1.public_key.toBytes();
     const pk2 = kp2.public_key.toBytes();
 
-    var policy = identity.AuthPolicy.fromPublicKey(42, .ed25519_v1, &pk1).withRecovery(.slh_dsa_128s_v1, "slh-recovery-key-commitment-material");
+    var policy = identity.AuthPolicy.fromPublicKey(42, .ed25519_v1, &pk1).withRecovery(.slh_dsa_shake_128f_v1, "slh-recovery-key-commitment-material");
 
     const msg: state.Hash32 = @splat(0x11);
     const sig1 = (try kp1.sign(&msg, null)).toBytes();
@@ -576,7 +680,8 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
     const root_after = node.state_store.stateRoot();
     try std.testing.expect(!std.mem.eql(u8, &root_before, &root_after));
 
-    // 7. Sign & finalize Checkpoint (3/4 quorum), then offload cold round-0 batch from hot validator storage.
+    // 7. Sign & finalize Checkpoint (3/4 quorum), then offload cold round-0 batch into Expansion
+    //    cold storage (regular Detonation nodes) and verify transparent SHA-256 resolution!
     for (0..2) |i| {
         const cp_sig = try dag_consensus.Checkpoint.sign(dag_consensus.default_domain, 1, 0, root_after, kps[i]);
         try std.testing.expect((try node.consensus.recordCheckpointVote(0, root_after, @intCast(i), cp_sig)) == null);
@@ -585,9 +690,26 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
     const cp = (try node.consensus.recordCheckpointVote(0, root_after, 2, cp_sig2)).?;
     try std.testing.expectEqual(@as(u16, 3), cp.signer_count);
 
-    const pruned = node.consensus.offloadColdBefore(1, &.{batch_hash});
-    try std.testing.expectEqual(@as(usize, 1), pruned);
+    const expansion = @import("expansion");
+    var orch = expansion.orchestrator.Orchestrator.init(gpa);
+    defer orch.deinit();
+    try orch.registerCluster(.{ .id = 10, .region = 1, .owner = 1, .total = .{ .disk_gib = 100 }, .free = .{ .disk_gib = 100 } });
+    try orch.registerCluster(.{ .id = 11, .region = 1, .owner = 2, .total = .{ .disk_gib = 100 }, .free = .{ .disk_gib = 100 } });
+
+    var cold_archive = tiering.ExpansionColdArchive.init(gpa, &orch, 10, 1, 1);
+    defer cold_archive.deinit();
+
+    const ref = try node.offloadFinalizedBatch(committed[0], cold_archive.archive(), 1);
     try std.testing.expect(node.consensus.getHotBatch(batch_hash) == null);
+    // Replicate cold block to second regular Detonation cluster via Expansion.
+    try cold_archive.replicateTo(ref.block_hash, 11);
+
+    // State root is unchanged by cold tiering, and historical block resolves verified by SHA-256.
+    try std.testing.expectEqualSlices(u8, &root_after, &node.state_store.stateRoot());
+    const resolved = (try node.resolveColdBlock(gpa, committed[0].vertex_hash, cold_archive.archive())).?;
+    defer gpa.free(resolved.owned_digests);
+    try std.testing.expectEqual(@as(usize, 1), resolved.block.tx_digests.len);
+    try std.testing.expectEqualSlices(u8, &body.digest(), &resolved.block.tx_digests[0]);
 }
 
 test "owner releases resource key only under active Access" {
@@ -643,4 +765,299 @@ test "transaction signature commits chain, permissions, epoch and write accounts
     acc.auth.rotatePrimaryKey(.ed25519_v1, &pk);
     try node.state_store.putAccount(acc);
     try t.expect(!node.validateSignedTx(&.{ .body = body, .proof = proof }));
+}
+
+test "Evolution Post-Quantum & Post-LLM: Hybrid ML-DSA-44+SLH-DSA-128f tx, SLH-DSA recovery, and >100x cold storage savings" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    makeTestCommittee(io, &kps, &members);
+
+    var node = try EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+
+    // 1. Account starts with Hybrid Post-Quantum + Post-LLM primary (ML-DSA-44 + SLH-DSA-SHAKE-128f)
+    //    and a pure hash-based Post-LLM recovery key (SLH-DSA-SHAKE-128f — zero algebraic assumptions!).
+    const hyb_kp = identity.pq.HybridMlDsa44Slh128f.KeyPair.generate(io);
+    const hyb_pk = hyb_kp.publicKeyBytes();
+    const slh_rec_kp = identity.pq.SlhDsaShake128f.KeyPair.generate(io);
+    const slh_next_kp = identity.pq.SlhDsaShake128f.KeyPair.generate(io);
+
+    const alice_id = identity.accountId("post-llm-alice");
+    const bob_id = identity.accountId("post-llm-bob");
+    const bob_pk: [32]u8 = @splat(0x33);
+
+    try node.state_store.putAccount(.{
+        .id = alice_id,
+        .endpoint = 20,
+        .balance = 50_000,
+        .auth = identity.AuthPolicy.fromPublicKey(alice_id, .hybrid_mldsa44_slh128f_v1, &hyb_pk)
+            .withRecovery(.slh_dsa_shake_128f_v1, &slh_rec_kp.public_key),
+    });
+    try node.state_store.putAccount(.{
+        .id = bob_id,
+        .endpoint = 21,
+        .balance = 0,
+        .auth = identity.AuthPolicy.fromPublicKey(bob_id, .ed25519_v1, &bob_pk),
+    });
+
+    // 2. Sign transfer with 19,508-byte Hybrid (ML-DSA-44 + SLH-DSA-SHAKE-128f) signature.
+    const tx_body = state.TxBody{
+        .sender = alice_id,
+        .nonce = 0,
+        .action = .{ .transfer = .{ .recipient = bob_id, .amount = 12_345 } },
+    };
+    const tx_digest = tx_body.digest();
+    const hyb_sig = try hyb_kp.sign(&tx_digest);
+    const signed_tx = state.SignedTx{
+        .body = tx_body,
+        .proof = .{
+            .algorithm = .hybrid_mldsa44_slh128f_v1,
+            .public_key = &hyb_pk,
+            .signature = &hyb_sig,
+        },
+    };
+
+    // Stage detached 20.8 KiB AuthProof into Behemoth Expiring KV.
+    try node.stageSignedTxProof(&signed_tx, 10_000);
+    const encoded_proof = try signed_tx.proof.encodeAlloc(gpa);
+    defer gpa.free(encoded_proof);
+    try std.testing.expectEqual(@as(usize, 10 + 1344 + 19508), encoded_proof.len);
+
+    // 3. Finalize through 4-cluster Expansion DAG BFT, execute in Behemoth, offload ColdBlock!
+    const leader0 = node.consensus.leaderForRound(0);
+    const tx_slice = [_]state.TxBody{tx_body};
+    const bh = try node.consensus.registerHotBatch(&tx_slice);
+    const empty_bh = try node.consensus.registerHotBatch(&.{});
+
+    var r0_hashes: [3]dag_consensus.VertexHash = undefined;
+    for (0..3) |i| {
+        const author: dag_consensus.MemberId = @intCast(i);
+        const v0 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
+            .round = 0,
+            .author = author,
+            .parents = &.{},
+            .batch_hash = if (author == leader0) bh else empty_bh,
+            .detached_proofs_digest = if (author == leader0) proofDigest(&.{signed_tx.proof}) else proofDigest(&.{}),
+        }, kps[i]);
+        const res = try node.consensus.submitVertex(v0);
+        defer res.deinit(gpa);
+        r0_hashes[i] = res.accepted;
+    }
+    for (0..3) |i| {
+        const v1 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
+            .round = 1,
+            .author = @intCast(i),
+            .parents = &r0_hashes,
+            .batch_hash = empty_bh,
+            .detached_proofs_digest = proofDigest(&.{}),
+        }, kps[i]);
+        const res = try node.consensus.submitVertex(v1);
+        defer res.deinit(gpa);
+    }
+
+    const committed = try node.consensus.drainCommitted(gpa);
+    defer gpa.free(committed);
+    try std.testing.expectEqual(@as(usize, 1), committed.len);
+
+    var exec_res = try node.applyCommittedBatch(committed[0], &.{signed_tx.proof});
+    defer {
+        for (exec_res.items) |*r| r.deinit(gpa);
+        exec_res.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(u128, 12_345), (try node.state_store.getAccount(bob_id)).?.balance);
+
+    // 4. Offload ColdBlock to Expansion and prune the 20.8 KiB detached AuthProof!
+    const expansion = @import("expansion");
+    var orch = expansion.orchestrator.Orchestrator.init(gpa);
+    defer orch.deinit();
+    try orch.registerCluster(.{ .id = 1, .region = 1, .owner = 1, .total = .{ .disk_gib = 100 }, .free = .{ .disk_gib = 100 } });
+    var cold = tiering.ExpansionColdArchive.init(gpa, &orch, 1, 1, 1);
+    defer cold.deinit();
+
+    const root_before_prune = node.state_store.stateRoot();
+    const ref = try node.offloadFinalizedBatch(committed[0], cold.archive(), 1);
+    try std.testing.expectEqual(@as(usize, 1), try node.state_store.purgeExpiredAuthProofs(15_000, 16));
+    try std.testing.expectEqualSlices(u8, &root_before_prune, &node.state_store.stateRoot());
+    // Permanent cold block is 155 bytes vs 20,862-byte detached hybrid Post-LLM proof (>130x savings!).
+    try std.testing.expect(ref.size_bytes * 100 < encoded_proof.len);
+
+    // 5. Emergency Post-LLM recovery: rotate account off lattices onto pure hash-based SLH-DSA-SHAKE-128f
+    //    using the independent SLH-DSA recovery key without changing AccountId!
+    const rec_tx = state.TxBody{
+        .sender = alice_id,
+        .nonce = 1,
+        .action = .{ .recover_account = .{
+            .new_alg = .slh_dsa_shake_128f_v1,
+            .new_key_commitment = identity.keyCommitment(.slh_dsa_shake_128f_v1, &slh_next_kp.public_key),
+        } },
+    };
+    const rec_digest = rec_tx.digest();
+    const rec_sig = slh_rec_kp.sign(&rec_digest, null);
+    try std.testing.expect(node.validateSignedTx(&.{
+        .body = rec_tx,
+        .proof = .{
+            .algorithm = .slh_dsa_shake_128f_v1,
+            .public_key = &slh_rec_kp.public_key,
+            .signature = &rec_sig,
+        },
+    }));
+    _ = try node.applyTxBody(&rec_tx);
+    const alice_post_llm = (try node.state_store.getAccount(alice_id)).?;
+    try std.testing.expectEqual(identity.SigAlgorithm.slh_dsa_shake_128f_v1, alice_post_llm.auth.primary_alg);
+    try std.testing.expectEqual(@as(u32, 2), alice_post_llm.auth.key_epoch);
+    try std.testing.expectEqual(alice_id, alice_post_llm.id);
+}
+
+test "Evolution <-> Expansion settlement contour: escrow reserve, TTL AccessLease, partial settle+refund, expiry release, and revocation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const expansion = @import("expansion");
+
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    makeTestCommittee(io, &kps, &members);
+
+    var evo = try EvolutionNode.init(gpa, 1, &members);
+    defer evo.deinit();
+
+    var orch = expansion.orchestrator.Orchestrator.init(gpa);
+    defer orch.deinit();
+    try orch.registerCluster(.{
+        .id = 1,
+        .region = 1,
+        .owner = 200,
+        .total = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 },
+        .free = .{ .cpu_millis = 8000, .ram_mib = 16384, .disk_gib = 500 },
+        .last_heartbeat_ms = 1_000,
+    });
+
+    const consumer_id: identity.AccountId = 100;
+    const provider_id: identity.AccountId = 200;
+    const pk1: [32]u8 = @splat(0x11);
+    const pk2: [32]u8 = @splat(0x22);
+
+    try evo.state_store.putAccount(.{
+        .id = consumer_id,
+        .endpoint = 1,
+        .balance = 2_000,
+        .auth = identity.AuthPolicy.fromPublicKey(consumer_id, .ed25519_v1, &pk1),
+    });
+    try evo.state_store.putAccount(.{
+        .id = provider_id,
+        .endpoint = 2,
+        .balance = 100,
+        .auth = identity.AuthPolicy.fromPublicKey(provider_id, .ed25519_v1, &pk2),
+    });
+
+    // 1. Consumer opens escrow (1,000 locked) + issues AccessGrant with TTL=10_000 ms in Evolution.
+    const escrow1: state.Hash32 = @splat(0xe1);
+    const grant1: state.Hash32 = @splat(0xa1);
+    _ = try evo.applyTxBody(&.{
+        .sender = consumer_id,
+        .nonce = 0,
+        .action = .{ .open_escrow = .{ .escrow_id = escrow1, .provider = provider_id, .amount = 1_000, .expires_ms = 10_000 } },
+    });
+    _ = try evo.applyTxBody(&.{
+        .sender = consumer_id,
+        .nonce = 1,
+        .action = .{ .grant_access = .{
+            .grant_id = grant1,
+            .issuer = consumer_id,
+            .subject = provider_id,
+            .resource = @splat(0x99),
+            .operation = 1,
+            .expires_ms = 10_000,
+        } },
+    });
+    try std.testing.expectEqual(@as(u128, 1_000), (try evo.state_store.getAccount(consumer_id)).?.balance);
+
+    // 2. Expansion caches the confirmed AccessLease and admits compute workload locally (0 ledger calls).
+    try orch.cacheAccessLease(.{
+        .grant_id = grant1,
+        .escrow_id = escrow1,
+        .consumer = 100,
+        .provider = 200,
+        .max_budget = 1_000,
+        .expires_ms = 10_000,
+    });
+    const placement = try orch.scheduleAuthorizedWorkload(.{
+        .id = 1,
+        .requester = 100,
+        .preferred_region = 1,
+        .resources = .{ .cpu_millis = 2000, .ram_mib = 1024, .disk_gib = 10 },
+    }, grant1, 500, 2_000);
+    try std.testing.expectEqual(@as(expansion.types.ClusterId, 1), placement.cluster_id);
+
+    // Over-budget or expired requests are rejected locally by Expansion.
+    try std.testing.expectError(error.InsufficientEscrowBudget, orch.authorizeLease(grant1, 100, 1_500, 2_000));
+    try std.testing.expectError(error.AccessLeaseExpired, orch.authorizeLease(grant1, 100, 100, 10_000));
+
+    // 3. Workload completes: Expansion emits UsageReceipt (actual cost = 350) -> Evolution settles escrow
+    //    (provider +350, consumer automatically refunded 650!).
+    const receipt1: state.Hash32 = @splat(0x71);
+    try orch.recordUsage(.{
+        .provider = 200,
+        .consumer = 100,
+        .cluster_id = 1,
+        .cpu_millis_sec = 3500,
+        .storage_gib_hours = 0,
+        .egress_mib = 10,
+        .epoch = 1,
+        .receipt_id = receipt1,
+        .escrow_id = escrow1,
+        .billed_amount = 350,
+    });
+    const batch = try orch.drainSettlementBatch(8);
+    defer gpa.free(batch);
+    try std.testing.expectEqual(@as(usize, 1), batch.len);
+
+    _ = try evo.applyTxBody(&.{
+        .sender = provider_id,
+        .nonce = 0,
+        .action = .{ .settle_escrow = .{
+            .escrow_id = batch[0].escrow_id,
+            .receipt_id = batch[0].receipt_id,
+            .actual_amount = batch[0].billed_amount,
+            .epoch = batch[0].epoch,
+        } },
+    });
+    try std.testing.expectEqual(@as(u128, 450), (try evo.state_store.getAccount(provider_id)).?.balance);
+    try std.testing.expectEqual(@as(u128, 1_650), (try evo.state_store.getAccount(consumer_id)).?.balance);
+    try std.testing.expect((try evo.state_store.getEscrow(escrow1)).?.settled);
+
+    // Duplicate settlement is rejected idempotently.
+    try std.testing.expectError(error.DuplicateReceipt, evo.applyTxBody(&.{
+        .sender = provider_id,
+        .nonce = 1,
+        .action = .{ .settle_escrow = .{ .escrow_id = escrow1, .receipt_id = receipt1, .actual_amount = 350, .epoch = 1 } },
+    }));
+
+    // 4. Revocation propagation: revoke in Evolution -> revokeLease in Expansion immediately blocks reuse.
+    _ = try evo.applyTxBody(&.{ .sender = consumer_id, .nonce = 2, .action = .{ .revoke_access = grant1 } });
+    try orch.revokeAccessLease(grant1);
+    try std.testing.expect(!(try evo.state_store.isGrantActive(grant1, 3_000)));
+    try std.testing.expectError(error.AccessRevoked, orch.authorizeLease(grant1, 100, 100, 3_000));
+
+    // 5. Failure / timeout dispute safety: expired unsettled escrow releases full reserve back to consumer.
+    const escrow2: state.Hash32 = @splat(0xe2);
+    _ = try evo.applyTxBody(&.{
+        .sender = consumer_id,
+        .nonce = 3,
+        .action = .{ .open_escrow = .{ .escrow_id = escrow2, .provider = provider_id, .amount = 500, .expires_ms = 5_000 } },
+    });
+    try std.testing.expectEqual(@as(u128, 1_150), (try evo.state_store.getAccount(consumer_id)).?.balance);
+    try std.testing.expectError(error.EscrowNotExpired, evo.applyTxBody(&.{
+        .sender = consumer_id,
+        .nonce = 4,
+        .action = .{ .release_expired_escrow = .{ .escrow_id = escrow2, .now_ms = 4_999 } },
+    }));
+    _ = try evo.applyTxBody(&.{
+        .sender = consumer_id,
+        .nonce = 4,
+        .action = .{ .release_expired_escrow = .{ .escrow_id = escrow2, .now_ms = 5_000 } },
+    });
+    try std.testing.expectEqual(@as(u128, 1_650), (try evo.state_store.getAccount(consumer_id)).?.balance);
 }

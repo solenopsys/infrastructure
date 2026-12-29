@@ -1,0 +1,222 @@
+//! Hot/Cold blockchain block tiering onto lower-layer `Expansion` / `Detonation` storage.
+//!
+//! Hot layer (Evolution validator cluster): active Behemoth state, recent DAG rounds,
+//! and temporary detached `AuthProof` records prior to finality.
+//! Cold layer (regular Detonation storage nodes orchestrated by Expansion): finalized
+//! historical blocks offloaded after a quorum `Checkpoint`, referenced from the validator
+//! only by compact SHA-256 `ColdRef` pointers in Behemoth.
+const std = @import("std");
+const expansion = @import("expansion");
+const sec = @import("rutineset").security;
+const state = @import("state.nz");
+
+pub const Hash32 = state.Hash32;
+pub const magic = "EVOB1";
+
+pub const ColdRef = struct {
+    vertex_hash: Hash32,
+    batch_hash: Hash32,
+    block_hash: Hash32,
+    round: u64,
+    size_bytes: u64,
+
+    pub const encoded_size = 32 + 32 + 32 + 8 + 8; // 112 bytes
+
+    pub fn encode(self: *const ColdRef) [encoded_size]u8 {
+        var buf: [encoded_size]u8 = undefined;
+        buf[0..32].* = self.vertex_hash;
+        buf[32..64].* = self.batch_hash;
+        buf[64..96].* = self.block_hash;
+        std.mem.writeInt(u64, buf[96..104], self.round, .big);
+        std.mem.writeInt(u64, buf[104..112], self.size_bytes, .big);
+        return buf;
+    }
+
+    pub fn decode(raw: []const u8) !ColdRef {
+        if (raw.len != encoded_size) return error.CorruptColdRef;
+        return .{
+            .vertex_hash = raw[0..32].*,
+            .batch_hash = raw[32..64].*,
+            .block_hash = raw[64..96].*,
+            .round = std.mem.readInt(u64, raw[96..104], .big),
+            .size_bytes = std.mem.readInt(u64, raw[104..112], .big),
+        };
+    }
+};
+
+/// Canonical cold archive representation of a finalized Evolution DAG vertex/batch.
+/// Contains operational commitments and tx digests WITHOUT individual user signatures.
+pub const ColdBlock = struct {
+    epoch: u64,
+    round: u64,
+    author: u16,
+    vertex_hash: Hash32,
+    batch_hash: Hash32,
+    detached_proofs_digest: Hash32,
+    tx_digests: []const Hash32,
+
+    const header_size = 5 + 8 + 8 + 2 + 32 + 32 + 32 + 4; // 123 bytes
+
+    pub fn encodeAlloc(self: *const ColdBlock, allocator: std.mem.Allocator) ![]u8 {
+        const total = header_size + self.tx_digests.len * 32;
+        const buf = try allocator.alloc(u8, total);
+        @memcpy(buf[0..5], magic);
+        std.mem.writeInt(u64, buf[5..13], self.epoch, .big);
+        std.mem.writeInt(u64, buf[13..21], self.round, .big);
+        std.mem.writeInt(u16, buf[21..23], self.author, .big);
+        buf[23..55].* = self.vertex_hash;
+        buf[55..87].* = self.batch_hash;
+        buf[87..119].* = self.detached_proofs_digest;
+        std.mem.writeInt(u32, buf[119..123], @intCast(self.tx_digests.len), .big);
+        for (self.tx_digests, 0..) |d, i| {
+            buf[header_size + i * 32 ..][0..32].* = d;
+        }
+        return buf;
+    }
+
+    pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) !struct { block: ColdBlock, owned_digests: []Hash32 } {
+        if (raw.len < header_size or !std.mem.eql(u8, raw[0..5], magic)) return error.InvalidColdBlock;
+        const tx_count = std.mem.readInt(u32, raw[119..123], .big);
+        if (header_size + @as(usize, tx_count) * 32 != raw.len) return error.InvalidColdBlock;
+        const digests = try allocator.alloc(Hash32, tx_count);
+        for (0..tx_count) |i| {
+            digests[i] = raw[header_size + i * 32 ..][0..32].*;
+        }
+        return .{
+            .block = .{
+                .epoch = std.mem.readInt(u64, raw[5..13], .big),
+                .round = std.mem.readInt(u64, raw[13..21], .big),
+                .author = std.mem.readInt(u16, raw[21..23], .big),
+                .vertex_hash = raw[23..55].*,
+                .batch_hash = raw[55..87].*,
+                .detached_proofs_digest = raw[87..119].*,
+                .tx_digests = digests,
+            },
+            .owned_digests = digests,
+        };
+    }
+
+    pub fn computeHash(raw: []const u8) Hash32 {
+        return sec.hash(raw);
+    }
+};
+
+/// Abstract cold archive boundary (encapsulates lower-layer storage & routing).
+pub const ColdArchive = struct {
+    ctx: *anyopaque,
+    putFn: *const fn (ctx: *anyopaque, block_hash: Hash32, bytes: []const u8) anyerror!void,
+    getFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, block_hash: Hash32) anyerror!?[]u8,
+
+    pub fn offloadBlock(self: ColdArchive, allocator: std.mem.Allocator, block: *const ColdBlock) !ColdRef {
+        const raw = try block.encodeAlloc(allocator);
+        defer allocator.free(raw);
+        const block_hash = ColdBlock.computeHash(raw);
+        try self.putFn(self.ctx, block_hash, raw);
+        return .{
+            .vertex_hash = block.vertex_hash,
+            .batch_hash = block.batch_hash,
+            .block_hash = block_hash,
+            .round = block.round,
+            .size_bytes = raw.len,
+        };
+    }
+
+    pub fn fetchVerifiedBlock(self: ColdArchive, allocator: std.mem.Allocator, block_hash: Hash32) !?[]u8 {
+        const raw = (try self.getFn(self.ctx, allocator, block_hash)) orelse return null;
+        errdefer allocator.free(raw);
+        const actual = ColdBlock.computeHash(raw);
+        if (!std.mem.eql(u8, &actual, &block_hash)) return error.ColdBlockCorrupted;
+        return raw;
+    }
+};
+
+/// Concrete ColdArchive backed by `expansion.orchestrator.Orchestrator` (`BlockDirectory`)
+/// and per-cluster Detonation storage nodes.
+pub const ExpansionColdArchive = struct {
+    allocator: std.mem.Allocator,
+    orchestrator: *expansion.orchestrator.Orchestrator,
+    target_cluster: expansion.types.ClusterId,
+    origin_region: expansion.types.RegionId,
+    owner: expansion.types.AccountId,
+    min_replicas: u16 = 2,
+    /// Simulated per-cluster Detonation BuddyBlocks storage (cluster_id -> (hash -> bytes)).
+    cluster_blobs: std.AutoHashMapUnmanaged(BlobKey, []u8) = .empty,
+
+    const BlobKey = struct {
+        cluster_id: expansion.types.ClusterId,
+        hash: Hash32,
+    };
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        orchestrator: *expansion.orchestrator.Orchestrator,
+        target_cluster: expansion.types.ClusterId,
+        origin_region: expansion.types.RegionId,
+        owner: expansion.types.AccountId,
+    ) ExpansionColdArchive {
+        return .{
+            .allocator = allocator,
+            .orchestrator = orchestrator,
+            .target_cluster = target_cluster,
+            .origin_region = origin_region,
+            .owner = owner,
+        };
+    }
+
+    pub fn deinit(self: *ExpansionColdArchive) void {
+        var it = self.cluster_blobs.valueIterator();
+        while (it.next()) |bytes| self.allocator.free(bytes.*);
+        self.cluster_blobs.deinit(self.allocator);
+    }
+
+    pub fn archive(self: *ExpansionColdArchive) ColdArchive {
+        return .{
+            .ctx = self,
+            .putFn = putImpl,
+            .getFn = getImpl,
+        };
+    }
+
+    /// Replicate an offloaded cold block onto another regular Detonation cluster and confirm in Expansion.
+    pub fn replicateTo(self: *ExpansionColdArchive, block_hash: Hash32, dest_cluster: expansion.types.ClusterId) !void {
+        const src_bytes = self.cluster_blobs.get(.{ .cluster_id = self.target_cluster, .hash = block_hash }) orelse return error.BlockNotFound;
+        const copy = try self.allocator.dupe(u8, src_bytes);
+        errdefer self.allocator.free(copy);
+        try self.cluster_blobs.put(self.allocator, .{ .cluster_id = dest_cluster, .hash = block_hash }, copy);
+        try self.orchestrator.directory.confirmReplica(block_hash, dest_cluster);
+    }
+
+    fn putImpl(ctx: *anyopaque, block_hash: Hash32, bytes: []const u8) anyerror!void {
+        const self: *ExpansionColdArchive = @ptrCast(@alignCast(ctx));
+        const key = BlobKey{ .cluster_id = self.target_cluster, .hash = block_hash };
+        if (!self.cluster_blobs.contains(key)) {
+            const copy = try self.allocator.dupe(u8, bytes);
+            errdefer self.allocator.free(copy);
+            try self.cluster_blobs.put(self.allocator, key, copy);
+        }
+        try self.orchestrator.directory.registerBlock(
+            block_hash,
+            bytes.len,
+            self.owner,
+            self.origin_region,
+            self.target_cluster,
+            .public_global,
+            self.min_replicas,
+        );
+    }
+
+    fn getImpl(ctx: *anyopaque, allocator: std.mem.Allocator, block_hash: Hash32) anyerror!?[]u8 {
+        const self: *ExpansionColdArchive = @ptrCast(@alignCast(ctx));
+        var sources: std.ArrayList(expansion.storage.BlockSource) = .empty;
+        defer sources.deinit(self.allocator);
+        try self.orchestrator.directory.locateSources(block_hash, self.origin_region, &self.orchestrator.clusters, &sources);
+        for (sources.items) |src| {
+            if (self.cluster_blobs.get(.{ .cluster_id = src.cluster_id, .hash = block_hash })) |bytes| {
+                const copy = try allocator.dupe(u8, bytes);
+                try self.orchestrator.directory.recordServeOutcome(block_hash, src.cluster_id, true, &self.orchestrator.clusters);
+                return copy;
+            }
+        }
+        return null;
+    }
+};

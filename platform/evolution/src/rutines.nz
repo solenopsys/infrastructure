@@ -1,33 +1,89 @@
+//! Evolution validator pipeline running as native Revolution `RutineSet`s inside `rt.Runtime`.
+//!
+//! Endpoints 60..63 avoid any collision with Detonation system services (20..27) or
+//! Ptah acceptance workers (40..41). Each stage operates on the real `EvolutionNode`
+//! (Behemoth state, Expansion DAG BFT consensus, and Expansion Hot/Cold tiering).
 const std = @import("std");
 const rt = @import("rutineset");
+const expansion = @import("expansion");
+const root = @import("root.nz");
+const identity = @import("identity.nz");
+const state = @import("state.nz");
+const dag_consensus = @import("dag_consensus.nz");
+const tiering = @import("tiering.nz");
 
 pub const isolation: rt.Isolation = .trusted;
 
 /// Evolution blockchain pipeline stages running as Revolution RutineSets.
 pub const Service = enum(rt.Endpoint) {
-    auth_verifier = 40,
-    dag_consensus = 41,
-    state_executor = 42,
+    auth_verifier = 60,
+    dag_consensus = 61,
+    state_executor = 62,
+    cold_archiver = 63,
 };
 
 pub const Command = enum(u16) {
     submit_tx = 0x700,
     tx_verified,
-    vote_vertex,
-    vertex_finalized,
+    submit_vertex,
+    batch_committed,
+    offload_cold,
     exec_complete,
 };
 
 pub const Result = enum(u32) { ok, rejected };
 
-/// Baremetal-friendly state shared by Evolution RutineSets on a validator node.
-pub const State = extern struct {
-    quorum: u16 = 3,
+/// Live validator pipeline state wired directly to `EvolutionNode` and `ColdArchive`.
+pub const PipelineState = struct {
+    allocator: std.mem.Allocator,
+    node: *root.EvolutionNode,
+    cold_archive: ?tiering.ColdArchive = null,
+    now_ms: u64 = 1_000,
+    proof_ttl_ms: u64 = 5_000,
+
+    // Pending slots transferred across Revolution IPC stages by index (`message.aux`).
+    pending_txs: std.ArrayList(state.SignedTx) = .empty,
+    pending_vertices: std.ArrayList(dag_consensus.SignedVertex) = .empty,
+    pending_commits: std.ArrayList(CommittedSlot) = .empty,
+
+    // Observability counters.
     verified_txs: u32 = 0,
-    pending_vertex_id: u32 = 0,
-    vote_mask: u32 = 0,
-    finalized_vertices: u32 = 0,
-    executed_txs: u32 = 0,
+    rejected_txs: u32 = 0,
+    accepted_vertices: u32 = 0,
+    executed_batches: u32 = 0,
+    offloaded_blocks: u32 = 0,
+    last_completed_round: u64 = 0,
+
+    pub const CommittedSlot = struct {
+        committed: dag_consensus.CommittedBatch,
+        proofs: []const identity.AuthProof,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, node: *root.EvolutionNode, cold_archive: ?tiering.ColdArchive) PipelineState {
+        return .{
+            .allocator = allocator,
+            .node = node,
+            .cold_archive = cold_archive,
+        };
+    }
+
+    pub fn deinit(self: *PipelineState) void {
+        self.pending_txs.deinit(self.allocator);
+        self.pending_vertices.deinit(self.allocator);
+        self.pending_commits.deinit(self.allocator);
+    }
+
+    pub fn enqueueTx(self: *PipelineState, tx: state.SignedTx) !u32 {
+        const idx: u32 = @intCast(self.pending_txs.items.len);
+        try self.pending_txs.append(self.allocator, tx);
+        return idx;
+    }
+
+    pub fn enqueueVertex(self: *PipelineState, vertex: dag_consensus.SignedVertex) !u32 {
+        const idx: u32 = @intCast(self.pending_vertices.items.len);
+        try self.pending_vertices.append(self.allocator, vertex);
+        return idx;
+    }
 };
 
 fn one(comptime service: Service, comptime handler: anytype) rt.RutineSet {
@@ -45,45 +101,86 @@ pub const services = [_]rt.RutineSet{
     one(.auth_verifier, handleAuthVerifier),
     one(.dag_consensus, handleDagConsensus),
     one(.state_executor, handleStateExecutor),
+    one(.cold_archiver, handleColdArchiver),
 };
 
-/// Stage 1: Verify detached user authorization proof, then forward operational tx to DAG consensus.
+/// Stage 1: Verify detached user `AuthProof` and stage it into Behemoth `Expiring` KV.
 fn handleAuthVerifier(context: rt.Context, message: rt.Message) rt.Error!void {
     if (message.kind != @backingInt(Command.submit_tx)) return;
-    const st = context.data(State);
-    if (message.aux == 0) return; // invalid/empty tx id
+    const st = context.data(PipelineState);
+    if (message.aux >= st.pending_txs.items.len) return;
+    const tx = &st.pending_txs.items[message.aux];
+
+    st.node.stageSignedTxProof(tx, st.now_ms + st.proof_ttl_ms) catch {
+        st.rejected_txs += 1;
+        if (message.source != 0) {
+            try context.send(.{
+                .target = message.source,
+                .kind = @backingInt(Command.exec_complete),
+                .request_id = message.request_id,
+                .status = @backingInt(Result.rejected),
+                .aux = message.aux,
+            });
+        }
+        return;
+    };
+
     st.verified_txs += 1;
     try context.send(.{
         .target = @backingInt(Service.dag_consensus),
         .kind = @backingInt(Command.tx_verified),
         .request_id = message.request_id,
         .aux = message.aux,
-        .connection_id = message.source, // preserve original client endpoint for receipt
+        .connection_id = message.source,
     });
 }
 
-/// Stage 2: Assemble DAG vertex from verified operational txs and collect >= quorum BFT votes.
+/// Stage 2: Submit signed inter-cluster vertices to `expansion.consensus.Engine` and
+/// forward newly committed batches to `state_executor`.
 fn handleDagConsensus(context: rt.Context, message: rt.Message) rt.Error!void {
-    const st = context.data(State);
+    const st = context.data(PipelineState);
     switch (message.kind) {
         @backingInt(Command.tx_verified) => {
-            st.pending_vertex_id = message.aux;
-            st.vote_mask = 0;
+            // Operational TxBody is already verified and ready for inclusion in the next round vertex.
         },
-        @backingInt(Command.vote_vertex) => {
-            if (message.aux != st.pending_vertex_id or message.aux == 0) return;
-            const validator_id: u5 = @truncate(message.flags);
-            st.vote_mask |= (@as(u32, 1) << validator_id);
-            if (@popCount(st.vote_mask) >= st.quorum) {
-                st.finalized_vertices += 1;
-                const finalized_id = st.pending_vertex_id;
-                st.pending_vertex_id = 0;
-                st.vote_mask = 0;
+        @backingInt(Command.submit_vertex) => {
+            if (message.aux >= st.pending_vertices.items.len) return;
+            const vertex = st.pending_vertices.items[message.aux];
+            const res = st.node.consensus.submitVertex(vertex) catch return;
+            defer res.deinit(st.allocator);
+            if (res == .accepted) st.accepted_vertices += 1;
+
+            const committed = st.node.consensus.drainCommitted(st.allocator) catch return;
+            defer st.allocator.free(committed);
+            for (committed) |cb| {
+                const txs = st.node.consensus.getHotBatch(cb.batch_hash) orelse continue;
+                // Reconstruct detached proof slice from verified pending txs matching this batch.
+                const proofs = st.allocator.alloc(identity.AuthProof, txs.len) catch return;
+                var matched: usize = 0;
+                for (txs) |*body| {
+                    const target_digest = body.digest();
+                    for (st.pending_txs.items) |*ptx| {
+                        if (std.mem.eql(u8, &ptx.body.digest(), &target_digest)) {
+                            proofs[matched] = ptx.proof;
+                            matched += 1;
+                            break;
+                        }
+                    }
+                }
+                if (matched != txs.len) {
+                    st.allocator.free(proofs);
+                    continue;
+                }
+                const slot_idx: u32 = @intCast(st.pending_commits.items.len);
+                st.pending_commits.append(st.allocator, .{ .committed = cb, .proofs = proofs }) catch {
+                    st.allocator.free(proofs);
+                    return;
+                };
                 try context.send(.{
                     .target = @backingInt(Service.state_executor),
-                    .kind = @backingInt(Command.vertex_finalized),
+                    .kind = @backingInt(Command.batch_committed),
                     .request_id = message.request_id,
-                    .aux = finalized_id,
+                    .aux = slot_idx,
                     .connection_id = message.connection_id,
                 });
             }
@@ -92,68 +189,186 @@ fn handleDagConsensus(context: rt.Context, message: rt.Message) rt.Error!void {
     }
 }
 
-/// Stage 3: Execute finalized vertex transactions (dispatching to Fujin MCB1 routines) and reply.
+/// Stage 3: Execute committed batch deterministically via wave-parallel STF in Behemoth,
+/// then trigger `cold_archiver`.
 fn handleStateExecutor(context: rt.Context, message: rt.Message) rt.Error!void {
-    if (message.kind != @backingInt(Command.vertex_finalized)) return;
-    const st = context.data(State);
-    st.executed_txs += 1;
+    if (message.kind != @backingInt(Command.batch_committed)) return;
+    const st = context.data(PipelineState);
+    if (message.aux >= st.pending_commits.items.len) return;
+    const slot = &st.pending_commits.items[message.aux];
+
+    var exec_results = st.node.applyCommittedBatch(slot.committed, slot.proofs) catch return;
+    defer {
+        for (exec_results.items) |*r| r.deinit(st.allocator);
+        exec_results.deinit(st.allocator);
+    }
+    st.allocator.free(slot.proofs);
+    slot.proofs = &.{};
+
+    st.executed_batches += 1;
+    st.last_completed_round = slot.committed.round;
+
+    try context.send(.{
+        .target = @backingInt(Service.cold_archiver),
+        .kind = @backingInt(Command.offload_cold),
+        .request_id = message.request_id,
+        .aux = message.aux,
+        .connection_id = message.connection_id,
+    });
+}
+
+/// Stage 4: Offload finalized cold block into Expansion lower-layer storage, prune hot state,
+/// and notify client.
+fn handleColdArchiver(context: rt.Context, message: rt.Message) rt.Error!void {
+    if (message.kind != @backingInt(Command.offload_cold)) return;
+    const st = context.data(PipelineState);
+    if (message.aux >= st.pending_commits.items.len) return;
+    const slot = st.pending_commits.items[message.aux];
+
+    if (st.cold_archive) |archive| {
+        _ = st.node.offloadFinalizedBatch(slot.committed, archive, slot.committed.round + 1) catch return;
+        st.offloaded_blocks += 1;
+    }
+
     if (message.connection_id != 0) {
         try context.send(.{
             .target = @truncate(message.connection_id),
             .kind = @backingInt(Command.exec_complete),
             .request_id = message.request_id,
             .status = @backingInt(Result.ok),
-            .aux = message.aux,
+            .aux = @intCast(slot.committed.round),
         });
     }
 }
 
-test "Evolution pipeline executes as Revolution RutineSets inside rt.Runtime" {
+test "Evolution live pipeline executes real auth -> Expansion DAG BFT -> Behemoth STF -> ColdArchive inside rt.Runtime" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
     const client_ep: rt.Endpoint = 1;
-    const TestState = extern struct {
-        evo: State = .{},
-        completed_vertex: u32 = 0,
-    };
 
-    const S = struct {
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    for (0..4) |i| {
+        kps[i] = dag_consensus.KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+
+    // Seed Alice & Bob in Behemoth.
+    const alice_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const alice_pk = alice_kp.public_key.toBytes();
+    const bob_pk: [32]u8 = @splat(0x22);
+    const alice_id = identity.accountId("pipe-alice");
+    const bob_id = identity.accountId("pipe-bob");
+
+    try node.state_store.putAccount(.{
+        .id = alice_id,
+        .endpoint = 10,
+        .balance = 5_000,
+        .auth = identity.AuthPolicy.fromPublicKey(alice_id, .ed25519_v1, &alice_pk),
+    });
+    try node.state_store.putAccount(.{
+        .id = bob_id,
+        .endpoint = 11,
+        .balance = 1_000,
+        .auth = identity.AuthPolicy.fromPublicKey(bob_id, .ed25519_v1, &bob_pk),
+    });
+
+    // Lower-layer Expansion orchestrator & cold storage cluster.
+    var orch = expansion.orchestrator.Orchestrator.init(gpa);
+    defer orch.deinit();
+    try orch.registerCluster(.{ .id = 1, .region = 1, .owner = 1, .total = .{ .disk_gib = 100 }, .free = .{ .disk_gib = 100 } });
+    var cold_archive = tiering.ExpansionColdArchive.init(gpa, &orch, 1, 1, 1);
+    defer cold_archive.deinit();
+
+    const ClientBox = struct {
+        pipe: PipelineState,
+        completed_count: u32 = 0,
+
         fn handleClient(ctx: rt.Context, msg: rt.Message) rt.Error!void {
             if (msg.kind == @backingInt(Command.exec_complete) and msg.status == @backingInt(Result.ok)) {
-                ctx.data(TestState).completed_vertex = msg.aux;
+                ctx.data(@This()).completed_count += 1;
             }
         }
     };
 
+    var box = ClientBox{
+        .pipe = PipelineState.init(gpa, &node, cold_archive.archive()),
+    };
+    defer box.pipe.deinit();
+
     const sets = services ++ [_]rt.RutineSet{
-        .{ .id = client_ep, .autostart = true, .routines = &.{.{ .endpoint = client_ep, .handle = S.handleClient }} },
+        .{ .id = client_ep, .autostart = true, .routines = &.{.{ .endpoint = client_ep, .handle = ClientBox.handleClient }} },
     };
 
     var runtime: rt.Runtime = .{};
-    var ts: TestState = .{};
-    try runtime.init(&sets, isolation, &ts);
-
+    try runtime.init(&sets, isolation, &box);
     const client_routine = runtime.findRoutine(client_ep).?;
     const ctx: rt.Context = .{ .runtime = &runtime, .routine = client_routine };
 
-    // 1. Submit signed tx (id=42) to auth_verifier -> forwards to dag_consensus.
-    try ctx.send(.{ .target = @backingInt(Service.auth_verifier), .kind = @backingInt(Command.submit_tx), .request_id = 1, .aux = 42 });
-    for (0..8) |_| try runtime.tick();
-    try std.testing.expectEqual(@as(u32, 1), ts.evo.verified_txs);
-    try std.testing.expectEqual(@as(u32, 42), ts.evo.pending_vertex_id);
+    // 1. Submit real signed transfer (Alice -> Bob, 750) to auth_verifier (60).
+    const body = state.TxBody{
+        .sender = alice_id,
+        .nonce = 0,
+        .action = .{ .transfer = .{ .recipient = bob_id, .amount = 750 } },
+    };
+    const sig = (try alice_kp.sign(&body.digest(), null)).toBytes();
+    const signed_tx = state.SignedTx{
+        .body = body,
+        .proof = .{ .algorithm = .ed25519_v1, .public_key = &alice_pk, .signature = &sig },
+    };
+    const tx_slot = try box.pipe.enqueueTx(signed_tx);
+    try ctx.send(.{ .target = @backingInt(Service.auth_verifier), .kind = @backingInt(Command.submit_tx), .request_id = 1, .aux = tx_slot });
+    _ = try runtime.tickBatch(rt.Runtime.default_batch_budget);
+    try std.testing.expectEqual(@as(u32, 1), box.pipe.verified_txs);
 
-    // 2. 3 of 4 validators vote for vertex 42 -> finalizes -> executes -> notifies client.
-    for ([_]u16{ 0, 1, 2 }) |vid| {
-        try ctx.send(.{
-            .target = @backingInt(Service.dag_consensus),
-            .kind = @backingInt(Command.vote_vertex),
-            .request_id = 1,
-            .flags = vid,
-            .aux = 42,
-            .connection_id = client_ep,
-        });
+    // 2. Submit round-0 + round-1 signed inter-cluster vertices via dag_consensus (61).
+    const leader0 = node.consensus.leaderForRound(0);
+    const tx_slice = [_]state.TxBody{body};
+    const bh = try node.consensus.registerHotBatch(&tx_slice);
+    const empty_bh = try node.consensus.registerHotBatch(&.{});
+
+    var r0_hashes: [3]dag_consensus.VertexHash = undefined;
+    for (0..3) |i| {
+        const author: dag_consensus.MemberId = @intCast(i);
+        const v0 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
+            .round = 0,
+            .author = author,
+            .parents = &.{},
+            .batch_hash = if (author == leader0) bh else empty_bh,
+            .detached_proofs_digest = if (author == leader0) root.proofDigest(&.{signed_tx.proof}) else root.proofDigest(&.{}),
+        }, kps[i]);
+        r0_hashes[i] = v0.digest(dag_consensus.default_domain);
+        const vslot = try box.pipe.enqueueVertex(v0);
+        try ctx.send(.{ .target = @backingInt(Service.dag_consensus), .kind = @backingInt(Command.submit_vertex), .request_id = 2, .aux = vslot, .connection_id = client_ep });
     }
-    for (0..8) |_| try runtime.tick();
+    _ = try runtime.tickBatch(rt.Runtime.default_batch_budget);
 
-    try std.testing.expectEqual(@as(u32, 1), ts.evo.finalized_vertices);
-    try std.testing.expectEqual(@as(u32, 1), ts.evo.executed_txs);
-    try std.testing.expectEqual(@as(u32, 42), ts.completed_vertex);
+    for (0..3) |i| {
+        const v1 = try dag_consensus.SignedVertex.sign(dag_consensus.default_domain, 1, .{
+            .round = 1,
+            .author = @intCast(i),
+            .parents = &r0_hashes,
+            .batch_hash = empty_bh,
+            .detached_proofs_digest = root.proofDigest(&.{}),
+        }, kps[i]);
+        const vslot = try box.pipe.enqueueVertex(v1);
+        try ctx.send(.{ .target = @backingInt(Service.dag_consensus), .kind = @backingInt(Command.submit_vertex), .request_id = 3, .aux = vslot, .connection_id = client_ep });
+    }
+    _ = try runtime.tickBatch(rt.Runtime.default_batch_budget);
+
+    // 3. Verify full pipeline execution: Behemoth balances updated, cold block offloaded to Expansion, client notified!
+    try std.testing.expectEqual(@as(u32, 6), box.pipe.accepted_vertices);
+    try std.testing.expectEqual(@as(u32, 1), box.pipe.executed_batches);
+    try std.testing.expectEqual(@as(u32, 1), box.pipe.offloaded_blocks);
+    try std.testing.expectEqual(@as(u32, 1), box.completed_count);
+    try std.testing.expectEqual(@as(u128, 4_250), (try node.state_store.getAccount(alice_id)).?.balance);
+    try std.testing.expectEqual(@as(u128, 1_750), (try node.state_store.getAccount(bob_id)).?.balance);
+    // Hot batch was released and can be fetched verified from Expansion cold archive!
+    try std.testing.expect(node.consensus.getHotBatch(bh) == null);
+    const resolved = (try node.resolveColdBlock(gpa, r0_hashes[leader0], cold_archive.archive())).?;
+    defer gpa.free(resolved.owned_digests);
+    try std.testing.expectEqual(@as(usize, 1), resolved.block.tx_digests.len);
 }

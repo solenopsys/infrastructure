@@ -2,6 +2,7 @@
 //! Entropy comes from the host or the platform CSPRNG, never from the clock.
 const std = @import("std");
 pub const driver = @import("hal/crypto.nz");
+pub const pq = @import("pq_crypto.nz");
 pub const Algorithm = driver.Algorithm;
 const crypto = std.crypto;
 const AE = crypto.aead.aes_gcm_siv.Aes256GcmSiv;

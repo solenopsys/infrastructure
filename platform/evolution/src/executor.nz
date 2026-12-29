@@ -1,7 +1,14 @@
+//! Revolution-backed native MCB1 smart-contract executor.
+//!
+//! Contracts are mapped ONCE at deploy time using strict W^X (`PROT_READ | PROT_WRITE`
+//! during load, then `mprotect` to `PROT_READ | PROT_EXEC`) and installed as real
+//! `Revolution` `RutineSet`s inside `rt.Runtime`. All invocation and emitted replies
+//! travel across Revolution's `ipc.RouterBus` via `rt.Context.send` + `rt.Runtime.tickBatch`.
 const std = @import("std");
 const builtin = @import("builtin");
 const compiler = @import("compiler");
 const abi = @import("revolution-abi");
+const rt = @import("rutineset");
 const state = @import("state.nz");
 
 pub const EmittedMessage = struct {
@@ -20,126 +27,328 @@ pub const ExecutionResult = struct {
     }
 };
 
-/// Native Revolution MCB1 routine executor for Fujin smart contracts.
+const collector_ep: rt.Endpoint = 65000;
+const input_block_id: u32 = 1;
+const reply_block_base: u32 = 100;
+const max_emits_per_call: usize = 8;
+
+/// W^X mapped executable MCB1 image owned by `ContractRegistry`.
+const MappedImage = struct {
+    mem: []align(4096) u8,
+    entry: abi.rutine.LegacyEntry,
+    mcb_hash: state.Hash32,
+
+    fn loadWx(mcb: *const compiler.CompileMcbResult) !MappedImage {
+        if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) {
+            return error.UnsupportedHostArch;
+        }
+        const page_size: usize = 4096;
+        const alloc_len = std.mem.alignForward(usize, mcb.header.memory_size, page_size);
+
+        // Step 1: Map RW only (never RWX).
+        const mem = try std.posix.mmap(
+            null,
+            alloc_len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        errdefer std.posix.munmap(mem);
+
+        const image = mcb.mcb_bytes[mcb.header.header_size..];
+        @memcpy(mem[0..image.len], image);
+        if (alloc_len > image.len) @memset(mem[image.len..alloc_len], 0);
+
+        // Step 2: Seal W^X -> RX only.
+        const rc = std.os.linux.mprotect(mem.ptr, mem.len, .{ .READ = true, .EXEC = true });
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.MprotectFailed;
+
+        return .{
+            .mem = mem,
+            .entry = @ptrFromInt(@intFromPtr(mem.ptr) + mcb.header.entry_offset),
+            .mcb_hash = rt.security.hash(mcb.mcb_bytes),
+        };
+    }
+
+    fn deinit(self: *MappedImage) void {
+        std.posix.munmap(self.mem);
+        self.* = undefined;
+    }
+};
+
+const ActiveCall = struct {
+    allocator: std.mem.Allocator,
+    sender_ep: u16,
+    handled: bool = false,
+    emitted: std.ArrayList(EmittedMessage) = .empty,
+    /// Stable heap buffers backing Revolution IPC reply blocks (survive stack unwind of MCB1).
+    reply_bufs: [max_emits_per_call]?[]u8 = @splat(null),
+    reply_count: usize = 0,
+    /// Records the intended logical target for each forwarded reply block.
+    reply_targets: [max_emits_per_call]u16 = @splat(0),
+
+    fn releaseReplyBuffers(self: *ActiveCall) void {
+        for (&self.reply_bufs) |*slot| {
+            if (slot.*) |buf| {
+                self.allocator.free(buf);
+                slot.* = null;
+            }
+        }
+        self.reply_count = 0;
+    }
+};
+
+const RuntimeState = struct {
+    registry: *ContractRegistry,
+    active: ?*ActiveCall = null,
+};
+
+/// Encapsulated Revolution-backed MCB1 smart-contract registry & executor.
 pub const ContractRegistry = struct {
     allocator: std.mem.Allocator,
-    contracts: std.AutoHashMapUnmanaged(state.ContractId, compiler.CompileMcbResult) = .empty,
+    images: std.AutoHashMapUnmanaged(state.ContractId, MappedImage) = .empty,
+    raw_mcbs: std.AutoHashMapUnmanaged(state.ContractId, compiler.CompileMcbResult) = .empty,
+    runtime: rt.Runtime = .{},
+    rt_state: ?*RuntimeState = null,
+    initialized: bool = false,
+    next_req_id: u32 = 1,
 
     pub fn init(allocator: std.mem.Allocator) ContractRegistry {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *ContractRegistry) void {
-        var it = self.contracts.valueIterator();
-        while (it.next()) |mcb| mcb.deinit(self.allocator);
-        self.contracts.deinit(self.allocator);
+        var img_it = self.images.valueIterator();
+        while (img_it.next()) |img| img.deinit();
+        self.images.deinit(self.allocator);
+
+        var mcb_it = self.raw_mcbs.valueIterator();
+        while (mcb_it.next()) |mcb| mcb.deinit(self.allocator);
+        self.raw_mcbs.deinit(self.allocator);
+
+        if (self.rt_state) |rs| self.allocator.destroy(rs);
+        self.rt_state = null;
     }
 
+    fn ensureRuntime(self: *ContractRegistry) !void {
+        if (self.initialized) return;
+        const rs = try self.allocator.create(RuntimeState);
+        rs.* = .{ .registry = self, .active = null };
+        self.rt_state = rs;
+
+        const collector_set = [_]rt.RutineSet{.{
+            .id = collector_ep,
+            .autostart = true,
+            .routines = &.{.{
+                .endpoint = collector_ep,
+                .handle = handleCollector,
+            }},
+        }};
+        try self.runtime.init(&collector_set, .trusted, rs);
+        self.initialized = true;
+    }
+
+    /// Map `mcb` once with W^X and install it as a live Revolution `RutineSet`.
     pub fn deployMcb(self: *ContractRegistry, id: state.ContractId, mcb: compiler.CompileMcbResult) !void {
-        try self.contracts.put(self.allocator, id, mcb);
+        try self.ensureRuntime();
+        if (self.images.contains(id)) return error.ContractAlreadyDeployed;
+
+        var mapped = try MappedImage.loadWx(&mcb);
+        errdefer mapped.deinit();
+
+        const set = [_]rt.RutineSet{.{
+            .id = id,
+            .autostart = true,
+            .routines = &.{.{
+                .endpoint = id,
+                .handle = handleContractRoutine,
+            }},
+        }};
+        try self.runtime.install(&set);
+        try self.images.put(self.allocator, id, mapped);
+        try self.raw_mcbs.put(self.allocator, id, mcb);
     }
 
+    pub fn contractMcbHash(self: *const ContractRegistry, id: state.ContractId) ?state.Hash32 {
+        const img = self.images.get(id) orelse return null;
+        return img.mcb_hash;
+    }
+
+    /// Dispatch a contract call over Revolution's `rt.Runtime` IPC bus.
     pub fn executeX86_64(
-        self: *const ContractRegistry,
+        self: *ContractRegistry,
         allocator: std.mem.Allocator,
         contract_id: state.ContractId,
         sender_ep: u16,
         input_payload: []const u8,
     ) !ExecutionResult {
-        if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) {
-            return error.UnsupportedHostArch;
-        }
-        const mcb = self.contracts.get(contract_id) orelse return error.UnknownContract;
+        if (!self.images.contains(contract_id)) return error.UnknownContract;
+        try self.ensureRuntime();
+        const rs = self.rt_state.?;
+        rs.registry = self;
 
-        const page_size: usize = 4096;
-        const alloc_len = std.mem.alignForward(usize, mcb.header.memory_size, page_size);
-        const mem = try std.posix.mmap(
-            null,
-            alloc_len,
-            .{ .READ = true, .WRITE = true, .EXEC = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
-        defer std.posix.munmap(mem);
-
-        const image = mcb.mcb_bytes[mcb.header.header_size..];
-        @memcpy(mem[0..image.len], image);
-        if (alloc_len > image.len) @memset(mem[image.len..alloc_len], 0);
-
-        const entry: abi.rutine.LegacyEntry = @ptrFromInt(@intFromPtr(mem.ptr) + mcb.header.entry_offset);
-
-        var ctx = CallbackCtx{
+        var active = ActiveCall{
             .allocator = allocator,
-            .in_payload = input_payload,
+            .sender_ep = sender_ep,
         };
-        defer ctx.blocks.deinit(allocator);
+        defer active.releaseReplyBuffers();
         errdefer {
-            for (ctx.emitted.items) |m| allocator.free(m.payload);
-            ctx.emitted.deinit(allocator);
+            for (active.emitted.items) |m| allocator.free(m.payload);
+            active.emitted.deinit(allocator);
         }
 
-        const ops = abi.rutine.Operations{
-            .send = CallbackCtx.send,
-            .lifecycle = CallbackCtx.lifecycle,
-            .is_running = CallbackCtx.isRunning,
-            .register_block = CallbackCtx.registerBlock,
-            .block = CallbackCtx.block,
-            .state = CallbackCtx.stateFn,
-        };
+        rs.active = &active;
+        defer rs.active = null;
 
-        var call = abi.rutine.Call{
-            .endpoint = contract_id,
-            .token = &ctx,
-            .operations = &ops,
-            .message = .{
-                .source = sender_ep,
-                .target = contract_id,
-                .kind = 0x6000,
-                .request_id = 1,
-                .block_id = 1,
-                .offset = 0,
-                .length = @intCast(input_payload.len),
-            },
-        };
+        const collector_routine = self.runtime.findRoutine(collector_ep) orelse return error.InvalidConfiguration;
+        const ctx: rt.Context = .{ .runtime = &self.runtime, .routine = collector_routine };
 
-        const ret = entry(@ptrCast(&call), @sizeOf(abi.rutine.Call));
+        // Copy input into a mutable buffer for Revolution shared IPC block registration.
+        const in_buf = try allocator.dupe(u8, input_payload);
+        defer allocator.free(in_buf);
+
+        const req_id = self.next_req_id;
+        self.next_req_id +%= 1;
+
+        if (in_buf.len > 0) {
+            try ctx.registerBlock(input_block_id, in_buf);
+        }
+        defer {
+            if (in_buf.len > 0) {
+                // Clean up block regardless of which endpoint currently owns it.
+                for (&self.runtime.bus.blocks) |*blk| {
+                    if (blk.registered) blk.* = .{};
+                }
+            }
+        }
+
+        try ctx.send(.{
+            .target = contract_id,
+            .kind = 0x6000,
+            .request_id = req_id,
+            .block_id = if (in_buf.len > 0) input_block_id else 0,
+            .offset = 0,
+            .length = @intCast(in_buf.len),
+        });
+
+        _ = try self.runtime.tickBatch(rt.Runtime.default_batch_budget);
+
         return .{
-            .handled = ret == 1,
-            .emitted = ctx.emitted,
+            .handled = active.handled,
+            .emitted = active.emitted,
         };
     }
 };
 
-const CallbackCtx = struct {
-    allocator: std.mem.Allocator,
+/// Revolution RutineSet handler for an installed MCB1 contract.
+/// Bridges the contract's `abi.rutine.Call` onto Revolution's IPC bus.
+fn handleContractRoutine(context: rt.Context, message: rt.Message) rt.Error!void {
+    const rs = context.data(RuntimeState);
+    const active = rs.active orelse return error.InvalidConfiguration;
+    const contract_id: state.ContractId = context.routine.endpoint;
+    const img = rs.registry.images.get(contract_id) orelse return error.InvalidConfiguration;
+
+    const in_slice = if (message.length > 0)
+        (context.block(message) orelse return error.InvalidConfiguration)
+    else
+        &.{};
+
+    var bridge = NativeBridge{
+        .rt_ctx = context,
+        .active = active,
+        .in_payload = in_slice,
+    };
+    defer bridge.local_blocks.deinit(active.allocator);
+
+    const ops = abi.rutine.Operations{
+        .send = NativeBridge.send,
+        .lifecycle = NativeBridge.lifecycle,
+        .is_running = NativeBridge.isRunning,
+        .register_block = NativeBridge.registerBlock,
+        .block = NativeBridge.block,
+        .state = NativeBridge.stateFn,
+    };
+
+    var call = abi.rutine.Call{
+        .endpoint = contract_id,
+        .token = &bridge,
+        .operations = &ops,
+        .message = .{
+            .source = active.sender_ep,
+            .target = contract_id,
+            .kind = message.kind,
+            .request_id = message.request_id,
+            .block_id = message.block_id,
+            .offset = 0,
+            .length = @intCast(in_slice.len),
+        },
+    };
+
+    const ret = img.entry(@ptrCast(&call), @sizeOf(abi.rutine.Call));
+    active.handled = (ret == 1);
+}
+
+/// Revolution RutineSet handler receiving emitted contract replies over `ipc.RouterBus`.
+fn handleCollector(context: rt.Context, message: rt.Message) rt.Error!void {
+    const rs = context.data(RuntimeState);
+    const active = rs.active orelse return;
+    const blk = context.block(message) orelse return error.InvalidConfiguration;
+    const copy = active.allocator.dupe(u8, blk) catch return error.QueueFull;
+    const slot_idx: usize = @intCast(message.aux);
+    const logical_target = if (slot_idx < max_emits_per_call) active.reply_targets[slot_idx] else message.target;
+    active.emitted.append(active.allocator, .{
+        .target = logical_target,
+        .kind = message.kind,
+        .payload = copy,
+    }) catch {
+        active.allocator.free(copy);
+        return error.QueueFull;
+    };
+    context.unregisterBlock(message.block_id) catch {};
+}
+
+const NativeBridge = struct {
+    rt_ctx: rt.Context,
+    active: *ActiveCall,
     in_payload: []const u8,
-    blocks: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
-    emitted: std.ArrayList(EmittedMessage) = .empty,
+    local_blocks: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
 
     fn block(token: *anyopaque, _: *const abi.ipc.Message) callconv(.c) ?[*]u8 {
-        const self: *CallbackCtx = @ptrCast(@alignCast(token));
+        const self: *NativeBridge = @ptrCast(@alignCast(token));
         return @constCast(self.in_payload.ptr);
     }
 
     fn registerBlock(token: *anyopaque, id: abi.ipc.BlockId, ptr: [*]u8, len: u32) callconv(.c) abi.Status {
-        const self: *CallbackCtx = @ptrCast(@alignCast(token));
-        self.blocks.put(self.allocator, id, ptr[0..len]) catch return .invalid_configuration;
+        const self: *NativeBridge = @ptrCast(@alignCast(token));
+        self.local_blocks.put(self.active.allocator, id, ptr[0..len]) catch return .invalid_configuration;
         return .ok;
     }
 
     fn send(token: *anyopaque, msg: *const abi.ipc.Message) callconv(.c) abi.Status {
-        const self: *CallbackCtx = @ptrCast(@alignCast(token));
-        const blk = self.blocks.get(msg.block_id) orelse return .invalid_configuration;
-        const copy = self.allocator.dupe(u8, blk[msg.offset .. msg.offset + msg.length]) catch return .queue_full;
-        self.emitted.append(self.allocator, .{
-            .target = msg.target,
-            .kind = msg.kind,
-            .payload = copy,
-        }) catch {
-            self.allocator.free(copy);
-            return .queue_full;
+        const self: *NativeBridge = @ptrCast(@alignCast(token));
+        const src_blk = self.local_blocks.get(msg.block_id) orelse return .invalid_configuration;
+        if (self.active.reply_count >= max_emits_per_call) return .queue_full;
+        const slot = self.active.reply_count;
+        const stable = self.active.allocator.dupe(u8, src_blk[msg.offset .. msg.offset + msg.length]) catch return .queue_full;
+        const ipc_blk_id: u32 = reply_block_base + @as(u32, @intCast(slot));
+        self.rt_ctx.registerBlock(ipc_blk_id, stable) catch {
+            self.active.allocator.free(stable);
+            return .invalid_configuration;
         };
+        self.active.reply_bufs[slot] = stable;
+        self.active.reply_targets[slot] = msg.target;
+        self.active.reply_count += 1;
+
+        self.rt_ctx.send(.{
+            .target = collector_ep,
+            .kind = msg.kind,
+            .request_id = msg.request_id,
+            .block_id = ipc_blk_id,
+            .offset = 0,
+            .length = @intCast(stable.len),
+            .aux = @intCast(slot),
+        }) catch return .queue_full;
         return .ok;
     }
 

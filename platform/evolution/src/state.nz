@@ -52,6 +52,34 @@ pub const UsageSettlement = struct {
     epoch: u64,
 };
 
+pub const OpenEscrowAction = struct {
+    escrow_id: Hash32,
+    provider: identity.AccountId,
+    amount: u128,
+    expires_ms: u64,
+};
+
+pub const SettleEscrowAction = struct {
+    escrow_id: Hash32,
+    receipt_id: Hash32,
+    actual_amount: u128,
+    epoch: u64,
+};
+
+pub const ReleaseEscrowAction = struct {
+    escrow_id: Hash32,
+    now_ms: u64,
+};
+
+pub const EscrowRecord = struct {
+    escrow_id: Hash32,
+    consumer: identity.AccountId,
+    provider: identity.AccountId,
+    locked_amount: u128,
+    expires_ms: u64,
+    settled: bool = false,
+};
+
 pub const ContractMeta = struct {
     id: ContractId,
     owner: identity.AccountId,
@@ -68,6 +96,9 @@ pub const Action = union(enum) {
     grant_access: AccessGrant,
     revoke_access: Hash32,
     settle_usage: UsageSettlement,
+    open_escrow: OpenEscrowAction,
+    settle_escrow: SettleEscrowAction,
+    release_expired_escrow: ReleaseEscrowAction,
 };
 
 fn be128(n: u128) [16]u8 {
@@ -136,6 +167,22 @@ pub const TxBody = struct {
                 h.update(&be128(su.amount));
                 h.update(&sec.be(su.epoch));
             },
+            .open_escrow => |oe| {
+                h.update(&oe.escrow_id);
+                h.update(&identity.encode(oe.provider));
+                h.update(&be128(oe.amount));
+                h.update(&sec.be(oe.expires_ms));
+            },
+            .settle_escrow => |se| {
+                h.update(&se.escrow_id);
+                h.update(&se.receipt_id);
+                h.update(&be128(se.actual_amount));
+                h.update(&sec.be(se.epoch));
+            },
+            .release_expired_escrow => |re| {
+                h.update(&re.escrow_id);
+                h.update(&sec.be(re.now_ms));
+            },
         }
         var out: Hash32 = undefined;
         h.final(&out);
@@ -173,8 +220,10 @@ pub const StateStore = struct {
         inner.grants_kv = try behemoth.KV.create(&inner.store, .{});
         inner.contracts_kv = try behemoth.KV.create(&inner.store, .{});
         inner.receipts_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.escrows_kv = try behemoth.KV.create(&inner.store, .{});
         inner.auth_proofs_kv = try behemoth.KV.create(&inner.store, .{});
         inner.endpoints_kv = try behemoth.KV.create(&inner.store, .{});
+        inner.cold_index_kv = try behemoth.KV.create(&inner.store, .{});
         return .{ .inner = inner };
     }
 
@@ -251,6 +300,17 @@ pub const StateStore = struct {
         try self.inner.receipts_kv.put(&receipt_id, &buf);
     }
 
+    pub fn putEscrow(self: *StateStore, escrow: EscrowRecord) !void {
+        const encoded = encodeEscrow(&escrow);
+        try self.inner.escrows_kv.put(&escrow.escrow_id, &encoded);
+    }
+
+    pub fn getEscrow(self: *const StateStore, escrow_id: Hash32) !?EscrowRecord {
+        const raw = (try self.inner.escrows_kv.get(self.inner.allocator, &escrow_id)) orelse return null;
+        defer self.inner.allocator.free(raw);
+        return try decodeEscrow(raw);
+    }
+
     /// Store a detached `AuthProof` in Behemoth `Expiring` KV with a deterministic deadline (ms).
     pub fn putAuthProof(self: *StateStore, tx_digest: Hash32, proof: *const identity.AuthProof, expires_at_ms: u64) !void {
         const encoded = try proof.encodeAlloc(self.inner.allocator);
@@ -268,15 +328,26 @@ pub const StateStore = struct {
         return behemoth.Expiring.purge(&self.inner.auth_proofs_kv, .all, now_ms, max_deletes);
     }
 
+    /// Record a compact cold-block pointer in Behemoth (does not alter `stateRoot()`).
+    pub fn putColdRefBytes(self: *StateStore, vertex_hash: Hash32, ref_bytes: []const u8) !void {
+        try self.inner.cold_index_kv.put(&vertex_hash, ref_bytes);
+    }
+
+    /// Lookup an offloaded cold-block pointer by finalized `vertex_hash`.
+    pub fn getColdRefBytes(self: *const StateStore, allocator: std.mem.Allocator, vertex_hash: Hash32) !?[]u8 {
+        return self.inner.cold_index_kv.get(allocator, &vertex_hash);
+    }
+
     /// O(1) canonical SHA-256 state root combining Behemoth CoW KV snapshot hashes.
     /// Intentionally excludes `auth_proofs_kv` so pruning expired proofs never alters stateRoot().
     pub fn stateRoot(self: *const StateStore) Hash32 {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update("Evolution/state-root/v2");
+        h.update("Evolution/state-root/v3");
         h.update(&self.inner.accounts_kv.snapshot);
         h.update(&self.inner.grants_kv.snapshot);
         h.update(&self.inner.contracts_kv.snapshot);
         h.update(&self.inner.receipts_kv.snapshot);
+        h.update(&self.inner.escrows_kv.snapshot);
         var out: Hash32 = undefined;
         h.final(&out);
         return out;
@@ -294,8 +365,10 @@ const Inner = struct {
     grants_kv: behemoth.KV,
     contracts_kv: behemoth.KV,
     receipts_kv: behemoth.KV,
+    escrows_kv: behemoth.KV,
     auth_proofs_kv: behemoth.KV,
     endpoints_kv: behemoth.KV,
+    cold_index_kv: behemoth.KV,
 };
 
 const account_encoded_size = 32 + 32 + 32 + 2 + 2 + 2 + 2 + 8 + 16 + 4; // 132 bytes
@@ -386,6 +459,31 @@ fn decodeContractMeta(raw: []const u8) !ContractMeta {
     };
 }
 
+const escrow_encoded_size = 32 + 32 + 32 + 16 + 8 + 1; // 121 bytes
+
+fn encodeEscrow(e: *const EscrowRecord) [escrow_encoded_size]u8 {
+    var buf: [escrow_encoded_size]u8 = undefined;
+    buf[0..32].* = e.escrow_id;
+    buf[32..64].* = identity.encode(e.consumer);
+    buf[64..96].* = identity.encode(e.provider);
+    std.mem.writeInt(u128, buf[96..112], e.locked_amount, .big);
+    std.mem.writeInt(u64, buf[112..120], e.expires_ms, .big);
+    buf[120] = if (e.settled) 1 else 0;
+    return buf;
+}
+
+fn decodeEscrow(raw: []const u8) !EscrowRecord {
+    if (raw.len != escrow_encoded_size) return error.CorruptEscrowState;
+    return .{
+        .escrow_id = raw[0..32].*,
+        .consumer = identity.decode(raw[32..64]),
+        .provider = identity.decode(raw[64..96]),
+        .locked_amount = std.mem.readInt(u128, raw[96..112], .big),
+        .expires_ms = std.mem.readInt(u64, raw[112..120], .big),
+        .settled = raw[120] != 0,
+    };
+}
+
 // ============================================================================
 // Optimistic parallel conflict wave partitioning
 // ============================================================================
@@ -433,6 +531,7 @@ fn implicitTargetAccount(tx: *const TxBody) ?identity.AccountId {
         .transfer => |tr| tr.recipient,
         .create_account => |ca| ca.account,
         .settle_usage => |su| su.provider,
+        .open_escrow => |oe| oe.provider,
         else => null,
     };
 }

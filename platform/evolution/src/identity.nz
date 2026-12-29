@@ -23,13 +23,9 @@ pub fn decode(bytes: *const [32]u8) AccountId {
     return std.mem.readInt(u256, bytes, .big);
 }
 
-/// Versioned cryptographic signature schemes (Crypto-Agility per `evolution/postquantum.md`).
-pub const SigAlgorithm = enum(u16) {
-    ed25519_v1 = 1,
-    ml_dsa_44_v1 = 2, // FIPS 204 (slot for native Revolution routine)
-    ml_dsa_87_v1 = 3, // FIPS 204
-    slh_dsa_128s_v1 = 4, // FIPS 205 (hash-based)
-};
+/// Versioned cryptographic signature schemes owned by `Revolution` (`security.pq`).
+pub const pq = sec.pq;
+pub const SigAlgorithm = pq.SigAlgorithm;
 
 /// Compute the canonical 32-byte commitment to a versioned public key of arbitrary length.
 pub fn keyCommitment(alg: SigAlgorithm, public_key: []const u8) Hash32 {
@@ -114,17 +110,7 @@ pub const AuthProof = struct {
 };
 
 fn verifyAlgorithm(alg: SigAlgorithm, public_key: []const u8, message_digest: Hash32, signature: []const u8) bool {
-    return switch (alg) {
-        .ed25519_v1 => blk: {
-            if (public_key.len != 32 or signature.len != 64) break :blk false;
-            const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(public_key[0..32].*) catch break :blk false;
-            const sig = std.crypto.sign.Ed25519.Signature.fromBytes(signature[0..64].*);
-            sig.verify(&message_digest, pk) catch break :blk false;
-            break :blk true;
-        },
-        // Placeholder verification slots for FIPS 204/205 native Revolution routines.
-        .ml_dsa_44_v1, .ml_dsa_87_v1, .slh_dsa_128s_v1 => false,
-    };
+    return pq.verify(alg, public_key, &message_digest, signature);
 }
 
 pub fn verifyProof(policy: *const AuthPolicy, message_digest: Hash32, proof: *const AuthProof) bool {
