@@ -137,6 +137,74 @@ pub const IndexedTable = struct {
         return self.mutate(Change, edits, ids);
     }
 
+    /// Reusable prepared read handle caching decoded `State`, `schema.Layout`,
+    /// and opened primary `KV` for one immutable snapshot. Eliminates per-lookup
+    /// snapshot parsing and schema HashMap rebuilds on hot point-read paths.
+    pub const Prepared = struct {
+        table: IndexedTable,
+        state: State,
+        layout: schema.Layout,
+        primary: ?KV,
+        arena: std.heap.ArenaAllocator,
+
+        pub fn deinit(self: *Prepared) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+
+        pub fn lookupId(self: *const Prepared, key: []const Value) Error!?u64 {
+            var file = self.table.store.fileSession();
+            defer if (file) |*session| session.deinit();
+            const storage = if (file) |*session| session else self.table.store;
+            var scratch = std.heap.ArenaAllocator.init(storage.allocator);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const id = (try resolveId(self.state, self.layout, temp, storage, self.primary, key)) orelse return null;
+            if (self.primary == null and !try self.state.rows.readRow(storage, temp, self.layout, id, &.{}, &.{})) return null;
+            return id;
+        }
+
+        pub fn get(self: *const Prepared, allocator: Allocator, key: RowKey, projection: ?[]const u32) Error!?Row {
+            var file = self.table.store.fileSession();
+            defer if (file) |*session| session.deinit();
+            const storage = if (file) |*session| session else self.table.store;
+            var scratch = std.heap.ArenaAllocator.init(storage.allocator);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const id = (try resolveRowKey(self.state, self.layout, temp, storage, self.primary, key, self.state.next_id)) orelse return null;
+            const selected = try schema.selectFields(temp, self.layout, projection);
+            var out_arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer out_arena.deinit();
+            const out_alloc = out_arena.allocator();
+            const values = try out_alloc.alloc(Value, selected.len);
+            if (!try self.state.rows.readRow(storage, temp, self.layout, id, selected, values)) {
+                out_arena.deinit();
+                return null;
+            }
+            for (values) |*v| v.* = try schema.copyValue(out_alloc, v.*);
+            return .{ .values = values, .arena = out_arena };
+        }
+    };
+
+    pub fn prepare(self: IndexedTable, allocator: Allocator) Error!Prepared {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var file = self.store.fileSession();
+        defer if (file) |*session| session.deinit();
+        const storage = if (file) |*session| session else self.store;
+        const state = try self.load(storage, a);
+        const layout = try schema.load(storage, a, state.rows.state.definition);
+        const primary = if (state.primary()) |idx| try KV.open(self.store, idx.root) else null;
+        return .{
+            .table = self,
+            .state = state,
+            .layout = layout,
+            .primary = primary,
+            .arena = arena,
+        };
+    }
+
     pub fn lookupId(self: IndexedTable, key: []const Value) Error!?u64 {
         var file = self.store.fileSession();
         defer if (file) |*session| session.deinit();
@@ -386,7 +454,9 @@ pub const IndexedTable = struct {
                     const encoded = (try state.indexes[index].key(temp, layout, input.values, 0)) orelse break :blk null;
                     if (!encoded.unique) break :blk null;
                     if (lookups[index] == null) lookups[index] = try KV.open(self.store, state.indexes[index].root);
-                    if (try idForKey(lookups[index].?, storage, temp, encoded.bytes)) |id| break :blk id;
+                    if (lookups[index].?.state.root != null) {
+                        if (try idForKey(lookups[index].?, storage, temp, encoded.bytes)) |id| break :blk id;
+                    }
                     if (fresh[index].get(encoded.bytes)) |id| {
                         if (input.on_conflict == .ignore) break :blk id;
                         return error.DuplicateKey;
@@ -448,7 +518,11 @@ pub const IndexedTable = struct {
             try changes.append(temp, .{ .id = id, .values = values });
         }
         if (changes.items.len != 0) {
-            for (state.indexes) |*idx| try updateIndex(self.store, storage, idx, layout, changes.items, before[0..changes.items.len]);
+            for (state.indexes, 0..) |*idx, idx_pos| {
+                // Primary index uniqueness was already verified during row resolution above.
+                const skip_unique_probe = (idx_pos == 0 and primary_index != null);
+                try updateIndex(self.store, storage, idx, layout, changes.items, before[0..changes.items.len], skip_unique_probe);
+            }
             try state.rows.applyBatch(changes.items);
             self.snapshot = try state.save(storage, temp);
         }
@@ -540,7 +614,7 @@ fn idForKey(kv: KV, storage: *Store, temp: Allocator, key: []const u8) Error!?u6
 
 const IndexEdit = struct { removed: bool = false, id: ?u64 = null, unique: bool = false };
 
-fn updateIndex(store: *Store, storage: *Store, idx: *indexing.Index, layout: schema.Layout, changes: []const Table.Change, before: []const ?[]Value) Error!void {
+fn updateIndex(store: *Store, storage: *Store, idx: *indexing.Index, layout: schema.Layout, changes: []const Table.Change, before: []const ?[]Value, skip_unique_probe: bool) Error!void {
     var arena = std.heap.ArenaAllocator.init(storage.allocator);
     defer arena.deinit();
     const temp = arena.allocator();
@@ -564,6 +638,7 @@ fn updateIndex(store: *Store, storage: *Store, idx: *indexing.Index, layout: sch
     }
     if (edits.count() == 0) return;
     var kv = try KV.open(store, idx.root);
+    const kv_nonempty = kv.state.root != null;
     const writes = try temp.alloc(KV.Change, edits.count());
     const ids = try temp.alloc([8]u8, writes.len);
     var iterator = edits.iterator();
@@ -571,7 +646,7 @@ fn updateIndex(store: *Store, storage: *Store, idx: *indexing.Index, layout: sch
         const entry = iterator.next().?;
         const edit = entry.value_ptr.*;
         if (edit.id) |id| {
-            if (edit.unique and !edit.removed and (try idForKey(kv, storage, temp, entry.key_ptr.*)) != null) return error.UniqueViolation;
+            if (!skip_unique_probe and kv_nonempty and edit.unique and !edit.removed and (try idForKey(kv, storage, temp, entry.key_ptr.*)) != null) return error.UniqueViolation;
             format.write(u64, id_bytes, id);
         }
         write.* = .{ .key = entry.key_ptr.*, .value = if (edit.id != null) id_bytes else null };

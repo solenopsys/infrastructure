@@ -302,11 +302,15 @@ pub fn descendants(
 }
 
 /// Climb from `node_id` up through `parent_field` to the root using primary-key point lookups.
+/// Uses a cached `IndexedTable.Prepared` handle so snapshot/schema/primary KV are decoded once.
 /// Returns nodes ordered from `node_id` (depth 0) up to root (depth k).
 pub fn ancestors(table: IndexedTable, allocator: Allocator, spec: HierarchySpec, node_id: Value) Error!VisitResult {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
+
+    var prepared = try table.prepare(a);
+    defer prepared.deinit();
 
     var visited: std.StringHashMapUnmanaged(void) = .empty;
     var out: std.ArrayList(NodeVisit) = .empty;
@@ -326,7 +330,7 @@ pub fn ancestors(table: IndexedTable, allocator: Allocator, spec: HierarchySpec,
             cycle_detected = true;
             break;
         }
-        const found = (try table.get(a, .{ .primary = &.{cur} }, &.{ spec.id_field, spec.parent_field })) orelse break;
+        const found = (try prepared.get(a, .{ .primary = &.{cur} }, &.{ spec.id_field, spec.parent_field })) orelse break;
         var row = found;
         defer row.deinit();
         const id_copy = try schema.copyValue(a, row.values[0]);

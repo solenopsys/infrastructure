@@ -1,0 +1,499 @@
+//! Buddy-aligned WriteSession (Dirty Page Pool + Bottom-Up Parallel Seal) for Behemoth.
+//!
+//! Bridges `lmdbx-zig`'s DPL (in-place dirty page mutation within a transaction) with
+//! Solenopsys's strict Buddy RAM <-> Disk symmetry (power-of-two classes 0..8: 4 KiB .. 1 MiB,
+//! 4096-byte DMA alignment) and Behemoth's immutable SHA-256 Merkle-DAG:
+//!
+//! - All dirty drafts live in a contiguous `BuddyRamPool` (zero per-block heap malloc/free).
+//! - Repeated updates to the same draft mutate in-place (promoting Buddy class on growth and
+//!   immediately coalescing the old segment).
+//! - `rollback()` releases every dirty Buddy segment in O(dirty_blocks) with zero Store garbage.
+//! - `seal(store, workers)` seals the draft DAG bottom-up (leaves -> branches -> root),
+//!   hashing independent blocks at each level in parallel and publishing once via `putPrehashed`.
+const std = @import("std");
+const blocks = @import("blocks.nz");
+const format = @import("format.nz");
+const memory_cache = @import("memory_cache.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const BuddyRamPool = memory_cache.BuddyRamPool;
+pub const Hash = blocks.Hash;
+pub const Kind = blocks.Kind;
+pub const DraftId = u32;
+
+const header_size: usize = 12;
+
+pub const BuddyHandle = struct {
+    offset: usize,
+    class: u4,
+
+    pub fn byteSize(self: BuddyHandle) usize {
+        return BuddyRamPool.classSize(self.class);
+    }
+};
+
+/// Quota-aware Buddy block allocator for dirty drafts and delta buffers.
+/// Every allocation is 4096-byte aligned and power-of-two sized (`4 KiB .. 1 MiB`),
+/// matching disk sector/extent classes 1:1.
+pub const BuddyBlockPool = struct {
+    pool: BuddyRamPool,
+    high_watermark_bytes: usize,
+    allocations: u64 = 0,
+    promotions: u64 = 0,
+    releases: u64 = 0,
+
+    pub fn init(allocator: Allocator, capacity_bytes: usize, watermark_pct: u8) Error!BuddyBlockPool {
+        const pool = try BuddyRamPool.init(allocator, capacity_bytes);
+        const pct: usize = @min(@as(usize, watermark_pct), 100);
+        return .{
+            .pool = pool,
+            .high_watermark_bytes = (pool.capacity() * pct) / 100,
+        };
+    }
+
+    pub fn deinit(self: *BuddyBlockPool) void {
+        self.pool.deinit();
+        self.* = undefined;
+    }
+
+    pub fn capacity(self: *const BuddyBlockPool) usize {
+        return self.pool.capacity();
+    }
+
+    pub fn allocatedBytes(self: *const BuddyBlockPool) usize {
+        return self.pool.allocated_bytes;
+    }
+
+    pub fn highWatermarkReached(self: *const BuddyBlockPool) bool {
+        return self.pool.allocated_bytes >= self.high_watermark_bytes;
+    }
+
+    pub fn allocForLen(self: *BuddyBlockPool, needed_bytes: usize) Error!BuddyHandle {
+        const class = try BuddyRamPool.classForLen(needed_bytes);
+        const offset = (try self.pool.allocate(class)) orelse return error.OutOfMemory;
+        self.allocations += 1;
+        return .{ .offset = offset, .class = class };
+    }
+
+    /// Promote a Buddy segment to a larger power-of-two class, copying only `live_len` bytes
+    /// and immediately releasing + coalescing the old segment.
+    pub fn promote(self: *BuddyBlockPool, old: BuddyHandle, needed_bytes: usize, live_len: usize) Error!BuddyHandle {
+        const new_class = try BuddyRamPool.classForLen(needed_bytes);
+        if (new_class <= old.class) return old;
+        const new_offset = (try self.pool.allocate(new_class)) orelse return error.OutOfMemory;
+        if (live_len > 0) {
+            @memcpy(self.pool.sliceMut(new_offset, live_len), self.pool.slice(old.offset, live_len));
+        }
+        try self.pool.release(old.offset, old.class);
+        self.promotions += 1;
+        return .{ .offset = new_offset, .class = new_class };
+    }
+
+    pub fn release(self: *BuddyBlockPool, handle: BuddyHandle) Error!void {
+        try self.pool.release(handle.offset, handle.class);
+        self.releases += 1;
+    }
+
+    pub fn slice(self: *const BuddyBlockPool, handle: BuddyHandle) []const u8 {
+        return self.pool.slice(handle.offset, handle.byteSize());
+    }
+
+    pub fn sliceMut(self: *BuddyBlockPool, handle: BuddyHandle) []u8 {
+        return self.pool.sliceMut(handle.offset, handle.byteSize());
+    }
+};
+
+const Dependency = struct {
+    child: DraftId,
+    /// Byte offset inside the parent's *payload* (after the 12-byte BHM1 header) where the 32-byte Hash goes.
+    payload_offset: usize,
+};
+
+const Draft = struct {
+    kind: Kind,
+    handle: BuddyHandle,
+    payload_len: usize,
+    deps: std.ArrayList(Dependency) = .empty,
+    sealed_hash: ?Hash = null,
+    level: u16 = 0,
+};
+
+pub const SealStats = struct {
+    blocks_sealed: usize,
+    bytes_sealed: usize,
+    levels: usize,
+    workers_used: usize,
+};
+
+/// Transactional dirty-block session backed by `BuddyBlockPool`.
+/// Allows repeated in-place edits of blocks before a single bottom-up parallel `seal()`.
+pub const WriteSession = struct {
+    allocator: Allocator,
+    pool: *BuddyBlockPool,
+    drafts: std.ArrayList(Draft) = .empty,
+    in_place_updates: u64 = 0,
+    closed: bool = false,
+
+    pub fn init(allocator: Allocator, pool: *BuddyBlockPool) WriteSession {
+        return .{ .allocator = allocator, .pool = pool };
+    }
+
+    pub fn deinit(self: *WriteSession) void {
+        self.rollback();
+        self.drafts.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Release all live dirty Buddy handles back to `BuddyBlockPool` (zero Store pollution).
+    pub fn rollback(self: *WriteSession) void {
+        if (self.closed) return;
+        for (self.drafts.items) |*d| {
+            self.pool.release(d.handle) catch {};
+            d.deps.deinit(self.allocator);
+        }
+        self.drafts.clearRetainingCapacity();
+        self.closed = true;
+    }
+
+    /// Allocate a new Buddy-aligned dirty block draft. Does NOT hash yet.
+    pub fn createDraft(self: *WriteSession, kind: Kind, payload: []const u8) Error!DraftId {
+        if (self.closed) return error.TransactionClosed;
+        const total = std.math.add(usize, header_size, payload.len) catch return error.BlockTooLarge;
+        if (total > blocks.max_size) return error.BlockTooLarge;
+
+        const handle = try self.pool.allocForLen(total);
+        errdefer self.pool.release(handle) catch {};
+
+        writeHeaderAndPayload(self.pool.sliceMut(handle), kind, payload);
+        const id: DraftId = @intCast(self.drafts.items.len);
+        try self.drafts.append(self.allocator, .{
+            .kind = kind,
+            .handle = handle,
+            .payload_len = payload.len,
+        });
+        return id;
+    }
+
+    /// Mutate an existing draft in-place inside its Buddy segment (promoting class only if needed).
+    /// Zero SHA-256 work, zero CoW garbage.
+    pub fn updateDraft(self: *WriteSession, id: DraftId, payload: []const u8) Error!void {
+        if (self.closed) return error.TransactionClosed;
+        if (id >= self.drafts.items.len) return error.InvalidValue;
+        const total = std.math.add(usize, header_size, payload.len) catch return error.BlockTooLarge;
+        if (total > blocks.max_size) return error.BlockTooLarge;
+
+        const d = &self.drafts.items[id];
+        if (total > d.handle.byteSize()) {
+            d.handle = try self.pool.promote(d.handle, total, header_size);
+        }
+        writeHeaderAndPayload(self.pool.sliceMut(d.handle), d.kind, payload);
+        d.payload_len = payload.len;
+        d.deps.clearRetainingCapacity();
+        self.in_place_updates += 1;
+    }
+
+    /// Read current draft payload slice directly from Buddy RAM.
+    pub fn draftPayload(self: *const WriteSession, id: DraftId) Error![]const u8 {
+        if (id >= self.drafts.items.len) return error.InvalidValue;
+        const d = &self.drafts.items[id];
+        return self.pool.slice(d.handle)[header_size .. header_size + d.payload_len];
+    }
+
+    /// Declare that `parent` embeds `child`'s 32-byte `Hash` at `payload_offset` once sealed.
+    pub fn addDependency(self: *WriteSession, parent: DraftId, child: DraftId, payload_offset: usize) Error!void {
+        if (self.closed) return error.TransactionClosed;
+        if (parent >= self.drafts.items.len or child >= self.drafts.items.len or parent == child) return error.InvalidValue;
+        const p = &self.drafts.items[parent];
+        if (payload_offset + 32 > p.payload_len) return error.InvalidValue;
+        try p.deps.append(self.allocator, .{ .child = child, .payload_offset = payload_offset });
+    }
+
+    /// Bottom-up seal of the entire dirty draft DAG:
+    /// 1. Topologically assigns levels (0 = leaves, k = parents of level k-1), rejecting cycles.
+    /// 2. Level by level, patches child hashes into parents, zeroes only padding tails,
+    ///    and computes SHA-256 across independent blocks (in parallel when `workers > 1`).
+    /// 3. Publishes sealed blocks into `store` via `putPrehashed` (no double hashing!) and
+    ///    optionally seeds `cache` via `putVerifiedIn` (zero re-hash).
+    /// 4. Returns an owned slice `out_hashes` indexed by `DraftId` (caller frees `out_hashes`)
+    ///    and releases all Buddy draft handles back to `BuddyBlockPool`.
+    pub fn seal(
+        self: *WriteSession,
+        store: *blocks.Store,
+        cache: ?*memory_cache.MemoryCache,
+        workers: usize,
+        out_hashes: *[]Hash,
+    ) Error!SealStats {
+        if (self.closed) return error.TransactionClosed;
+        const n = self.drafts.items.len;
+        if (n == 0) {
+            out_hashes.* = try self.allocator.alloc(Hash, 0);
+            self.closed = true;
+            return .{ .blocks_sealed = 0, .bytes_sealed = 0, .levels = 0, .workers_used = 0 };
+        }
+
+        // 1. Compute topological depth (bottom-up: leaves = level 0). Detect cycles cleanly.
+        const state = try self.allocator.alloc(u8, n); // 0=unvisited, 1=visiting, 2=done
+        defer self.allocator.free(state);
+        @memset(state, 0);
+
+        var max_level: u16 = 0;
+        for (0..n) |i| {
+            const lvl = try computeLevel(self.drafts.items, state, @intCast(i));
+            if (lvl > max_level) max_level = lvl;
+        }
+
+        const hashes = try self.allocator.alloc(Hash, n);
+        errdefer self.allocator.free(hashes);
+
+        const level_count: usize = @as(usize, max_level) + 1;
+        var level_ids: std.ArrayList(DraftId) = .empty;
+        defer level_ids.deinit(self.allocator);
+
+        var total_bytes: usize = 0;
+        var max_workers_used: usize = 1;
+
+        // 2. Seal level by level: every block within one level is 100% independent!
+        for (0..level_count) |lvl| {
+            level_ids.clearRetainingCapacity();
+            for (self.drafts.items, 0..) |*d, i| {
+                if (d.level != lvl) continue;
+                // Patch finalized child hashes into parent payload before hashing.
+                const buf = self.pool.sliceMut(d.handle);
+                for (d.deps.items) |dep| {
+                    const ch = self.drafts.items[dep.child].sealed_hash orelse return error.InvalidQuery;
+                    @memcpy(buf[header_size + dep.payload_offset ..][0..32], &ch);
+                }
+                // Zero only the trailing alignment padding once right before sealing.
+                const used = header_size + d.payload_len;
+                if (used < buf.len) @memset(buf[used..], 0);
+                try level_ids.append(self.allocator, @intCast(i));
+            }
+
+            const count = level_ids.items.len;
+            if (count == 0) continue;
+
+            const use_workers = @min(workers, @max(@as(usize, 1), count / 8));
+            if (use_workers > 1 and count >= 16) {
+                try hashLevelParallel(self.pool, self.drafts.items, level_ids.items, hashes, use_workers);
+                if (use_workers > max_workers_used) max_workers_used = use_workers;
+            } else {
+                for (level_ids.items) |did| {
+                    const d = &self.drafts.items[did];
+                    const raw = self.pool.slice(d.handle);
+                    var digest: Hash = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+                    hashes[did] = digest;
+                    d.sealed_hash = digest;
+                }
+            }
+
+            // Publish sealed blocks into Store via single-hash `putPrehashed` + optional cache seed.
+            for (level_ids.items) |did| {
+                const d = &self.drafts.items[did];
+                const raw = self.pool.slice(d.handle);
+                const digest = hashes[did];
+                try store.putPrehashed(raw, digest);
+                if (cache) |mc| {
+                    mc.putVerifiedIn(.behemoth, digest, raw, 0, 0) catch {};
+                }
+                total_bytes += raw.len;
+            }
+        }
+
+        // 3. Release all dirty Buddy handles back to pool (automatic coalescing!).
+        for (self.drafts.items) |*d| {
+            try self.pool.release(d.handle);
+            d.deps.deinit(self.allocator);
+        }
+        self.drafts.clearRetainingCapacity();
+        self.closed = true;
+
+        out_hashes.* = hashes;
+        return .{
+            .blocks_sealed = n,
+            .bytes_sealed = total_bytes,
+            .levels = level_count,
+            .workers_used = max_workers_used,
+        };
+    }
+};
+
+fn writeHeaderAndPayload(buf: []u8, kind: Kind, payload: []const u8) void {
+    @memcpy(buf[0..4], "BHM1");
+    buf[4] = @backingInt(kind);
+    buf[5] = 0;
+    buf[6] = 0;
+    buf[7] = 0;
+    format.write(u32, buf[8..12], @intCast(payload.len));
+    if (payload.len > 0) @memcpy(buf[header_size..][0..payload.len], payload);
+}
+
+fn computeLevel(drafts: []Draft, state: []u8, id: DraftId) Error!u16 {
+    if (state[id] == 2) return drafts[id].level;
+    if (state[id] == 1) return error.InvalidQuery; // cycle in draft DAG!
+    state[id] = 1;
+    var max_child: u16 = 0;
+    var has_child = false;
+    for (drafts[id].deps.items) |dep| {
+        const cl = try computeLevel(drafts, state, dep.child);
+        if (!has_child or cl > max_child) max_child = cl;
+        has_child = true;
+    }
+    drafts[id].level = if (has_child) max_child + 1 else 0;
+    state[id] = 2;
+    return drafts[id].level;
+}
+
+fn hashLevelParallel(
+    pool: *const BuddyBlockPool,
+    drafts: []Draft,
+    ids: []const DraftId,
+    hashes: []Hash,
+    worker_count: usize,
+) Error!void {
+    const Task = struct {
+        pool: *const BuddyBlockPool,
+        drafts: []Draft,
+        ids: []const DraftId,
+        hashes: []Hash,
+
+        fn run(self: @This()) void {
+            for (self.ids) |did| {
+                const d = &self.drafts[did];
+                const raw = self.pool.slice(d.handle);
+                var digest: Hash = undefined;
+                std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+                self.hashes[did] = digest;
+                d.sealed_hash = digest;
+            }
+        }
+    };
+
+    const actual = @min(worker_count, 8);
+    var threads: [8]?std.Thread = @splat(null);
+    const chunk = (ids.len + actual - 1) / actual;
+
+    var spawned: usize = 0;
+    var t_idx: usize = 1;
+    while (t_idx < actual) : (t_idx += 1) {
+        const start = t_idx * chunk;
+        if (start >= ids.len) break;
+        const end = @min(ids.len, start + chunk);
+        threads[spawned] = std.Thread.spawn(.{}, Task.run, .{Task{
+            .pool = pool,
+            .drafts = drafts,
+            .ids = ids[start..end],
+            .hashes = hashes,
+        }}) catch null;
+        if (threads[spawned] == null) {
+            // Fallback inline if thread spawn fails.
+            (Task{ .pool = pool, .drafts = drafts, .ids = ids[start..end], .hashes = hashes }).run();
+        } else {
+            spawned += 1;
+        }
+    }
+
+    // Main thread hashes slice 0.
+    const first_end = @min(ids.len, chunk);
+    (Task{ .pool = pool, .drafts = drafts, .ids = ids[0..first_end], .hashes = hashes }).run();
+
+    for (threads[0..spawned]) |maybe_t| {
+        if (maybe_t) |th| th.join();
+    }
+}
+
+test "BuddyBlockPool split, promote, coalesce, watermark and rollback leak zero memory" {
+    var pool = try BuddyBlockPool.init(std.testing.allocator, 64 * 1024, 75);
+    defer pool.deinit();
+
+    var ws = WriteSession.init(std.testing.allocator, &pool);
+    defer ws.deinit();
+
+    const d0 = try ws.createDraft(.leaf, "initial small payload");
+    try std.testing.expectEqual(@as(usize, 4096), pool.allocatedBytes());
+
+    // In-place update inside class 0 (no new allocation).
+    try ws.updateDraft(d0, "updated in place within 4KiB");
+    try std.testing.expectEqual(@as(usize, 4096), pool.allocatedBytes());
+    try std.testing.expectEqual(@as(u64, 1), ws.in_place_updates);
+
+    // Promote from class 0 (4 KiB) to class 1 (8 KiB) when payload exceeds 4084 bytes.
+    const big = try std.testing.allocator.alloc(u8, 5000);
+    defer std.testing.allocator.free(big);
+    @memset(big, 0xAB);
+    try ws.updateDraft(d0, big);
+    try std.testing.expectEqual(@as(usize, 8192), pool.allocatedBytes());
+    try std.testing.expectEqual(@as(u64, 1), pool.promotions);
+
+    // Rollback coalesces all Buddy segments back to 0 allocated bytes!
+    ws.rollback();
+    try std.testing.expectEqual(@as(usize, 0), pool.allocatedBytes());
+}
+
+test "WriteSession bottom-up parallel seal produces bit-for-bit identical Merkle root to serial seal" {
+    var store_serial = blocks.Store.init(std.testing.allocator);
+    defer store_serial.deinit();
+    var store_parallel = blocks.Store.init(std.testing.allocator);
+    defer store_parallel.deinit();
+    var cache = try memory_cache.MemoryCache.init(std.testing.allocator, 512 * 1024);
+    defer cache.deinit();
+
+    var pool = try BuddyBlockPool.init(std.testing.allocator, 512 * 1024, 80);
+    defer pool.deinit();
+
+    const leaf_count: usize = 32;
+    var root_serial: Hash = undefined;
+    var root_parallel: Hash = undefined;
+
+    for ([_]usize{ 1, 4 }) |workers| {
+        var ws = WriteSession.init(std.testing.allocator, &pool);
+        defer ws.deinit();
+
+        var leaf_ids: [leaf_count]DraftId = undefined;
+        for (0..leaf_count) |i| {
+            var payload: [64]u8 = @splat(@intCast(i));
+            leaf_ids[i] = try ws.createDraft(.leaf, &payload);
+            // Mutate in-place twice to confirm only final state is hashed once.
+            payload[0] = @intCast((i * 7) & 0xFF);
+            try ws.updateDraft(leaf_ids[i], &payload);
+        }
+
+        // Branch block referencing all 32 leaf hashes (32 * 32 = 1024 bytes).
+        const branch_payload = try std.testing.allocator.alloc(u8, leaf_count * 32);
+        defer std.testing.allocator.free(branch_payload);
+        @memset(branch_payload, 0);
+        const root_draft = try ws.createDraft(.branch, branch_payload);
+        for (leaf_ids, 0..) |lid, i| {
+            try ws.addDependency(root_draft, lid, i * 32);
+        }
+
+        var sealed_hashes: []Hash = &.{};
+        const target_store = if (workers == 1) &store_serial else &store_parallel;
+        const target_cache: ?*memory_cache.MemoryCache = if (workers == 4) &cache else null;
+        const stats = try ws.seal(target_store, target_cache, workers, &sealed_hashes);
+        defer std.testing.allocator.free(sealed_hashes);
+
+        try std.testing.expectEqual(@as(usize, leaf_count + 1), stats.blocks_sealed);
+        try std.testing.expectEqual(@as(usize, 2), stats.levels);
+        try std.testing.expectEqual(@as(usize, 0), pool.allocatedBytes());
+
+        if (workers == 1) {
+            root_serial = sealed_hashes[root_draft];
+        } else {
+            root_parallel = sealed_hashes[root_draft];
+            // Verify every leaf hash embedded inside the sealed branch matches Store!
+            const branch_view = try store_parallel.view(root_parallel);
+            try std.testing.expectEqual(Kind.branch, branch_view.kind);
+            for (leaf_ids, 0..) |lid, i| {
+                try std.testing.expectEqualSlices(u8, &sealed_hashes[lid], branch_view.payload[i * 32 ..][0..32]);
+                const lv = try store_parallel.view(sealed_hashes[lid]);
+                try std.testing.expectEqual(@as(u8, @intCast((i * 7) & 0xFF)), lv.payload[0]);
+            }
+            // Verify MemoryCache was seeded with zero extra hashing.
+            try std.testing.expect(cache.getIn(.behemoth, root_parallel, 0) != null);
+        }
+    }
+
+    try std.testing.expectEqualSlices(u8, &root_serial, &root_parallel);
+}

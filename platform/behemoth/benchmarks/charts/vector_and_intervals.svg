@@ -35,17 +35,17 @@
 <text class="tick" x="810.0" y="260" text-anchor="middle">70 ms</text>
 <line class="axis" x1="240" y1="86" x2="240" y2="244" />
 <text class="label" x="228" y="128.0" text-anchor="end">B6: 100 Top-10 Vector Search (5k x 64d)</text>
-<rect x="240" y="92" width="259.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — Behemoth (Z): 31.8 ms</title></rect>
-<text class="val" x="506.1" y="105">31.8 ms</text>
-<rect x="240" y="115" width="441.0" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — SQLite 3.54.1 (C): 54.2 ms</title></rect>
-<text class="val" x="688.0" y="128">54.2 ms</text>
-<rect x="240" y="138" width="236.8" height="18" rx="4" fill="#34d399" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — SQL-Monster (Col/Vec): 29.1 ms</title></rect>
-<text class="val" x="483.8" y="151">29.1 ms</text>
+<rect x="240" y="92" width="251.2" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — Behemoth (Z): 30.9 ms</title></rect>
+<text class="val" x="498.2" y="105">30.9 ms</text>
+<rect x="240" y="115" width="439.1" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — SQLite 3.54.1 (C): 53.9 ms</title></rect>
+<text class="val" x="686.1" y="128">53.9 ms</text>
+<rect x="240" y="138" width="240.3" height="18" rx="4" fill="#34d399" opacity="0.92"><title>B6: 100 Top-10 Vector Search (5k x 64d) — SQL-Monster (Col/Vec): 29.5 ms</title></rect>
+<text class="val" x="487.3" y="151">29.5 ms</text>
 <text class="label" x="228" y="210.0" text-anchor="end">B3: 1k Booking Conflict Checks (50k slots)</text>
-<rect x="240" y="174" width="314.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — Behemoth (Z): 38.6 ms</title></rect>
-<text class="val" x="561.1" y="187">38.6 ms</text>
-<rect x="240" y="197" width="251.8" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — SQLite 3.54.1 (C): 30.9 ms</title></rect>
-<text class="val" x="498.8" y="210">30.9 ms</text>
-<rect x="240" y="220" width="23.5" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — libmdbx (C): 2.88 ms</title></rect>
-<text class="val" x="270.5" y="233">2.88 ms</text>
+<rect x="240" y="174" width="258.5" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — Behemoth (Z): 31.8 ms</title></rect>
+<text class="val" x="505.5" y="187">31.8 ms</text>
+<rect x="240" y="197" width="268.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — SQLite 3.54.1 (C): 32.9 ms</title></rect>
+<text class="val" x="515.3" y="210">32.9 ms</text>
+<rect x="240" y="220" width="24.0" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 1k Booking Conflict Checks (50k slots) — libmdbx (C): 2.95 ms</title></rect>
+<text class="val" x="271.0" y="233">2.95 ms</text>
 </svg>

@@ -31,45 +31,45 @@
 <text class="tick" x="810.0" y="588" text-anchor="middle">1000 ms</text>
 <line class="axis" x1="240" y1="86" x2="240" y2="572" />
 <text class="label" x="228" y="128.0" text-anchor="end">B1: 5k Point Lookups</text>
-<rect x="240" y="92" width="440.7" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 5k Point Lookups — Behemoth (Z): 123.8 ms</title></rect>
-<text class="val" x="687.7" y="105">123.8 ms</text>
-<rect x="240" y="115" width="177.6" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 5k Point Lookups — SQLite 3.54.1 (C): 1.76 ms</title></rect>
-<text class="val" x="424.6" y="128">1.76 ms</text>
-<rect x="240" y="138" width="183.8" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B1: 5k Point Lookups — libmdbx (C): 1.95 ms</title></rect>
-<text class="val" x="430.8" y="151">1.95 ms</text>
+<rect x="240" y="92" width="410.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 5k Point Lookups — Behemoth (Z): 76.5 ms</title></rect>
+<text class="val" x="657.9" y="105">76.5 ms</text>
+<rect x="240" y="115" width="194.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 5k Point Lookups — SQLite 3.54.1 (C): 2.31 ms</title></rect>
+<text class="val" x="441.3" y="128">2.31 ms</text>
+<rect x="240" y="138" width="189.2" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B1: 5k Point Lookups — libmdbx (C): 2.13 ms</title></rect>
+<text class="val" x="436.2" y="151">2.13 ms</text>
 <text class="label" x="228" y="210.0" text-anchor="end">B1: 200 Range Scans</text>
-<rect x="240" y="174" width="516.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 200 Range Scans — Behemoth (Z): 418.5 ms</title></rect>
-<text class="val" x="763.1" y="187">418.5 ms</text>
-<rect x="240" y="197" width="190.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 200 Range Scans — SQLite 3.54.1 (C): 2.16 ms</title></rect>
-<text class="val" x="437.3" y="210">2.16 ms</text>
+<rect x="240" y="174" width="509.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 200 Range Scans — Behemoth (Z): 373.7 ms</title></rect>
+<text class="val" x="756.1" y="187">373.7 ms</text>
+<rect x="240" y="197" width="187.7" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 200 Range Scans — SQLite 3.54.1 (C): 2.08 ms</title></rect>
+<text class="val" x="434.7" y="210">2.08 ms</text>
 <rect x="240" y="220" width="111.1" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B1: 200 Range Scans — libmdbx (C): 0.60 ms</title></rect>
 <text class="val" x="358.1" y="233">0.60 ms</text>
 <text class="label" x="228" y="292.0" text-anchor="end">B2: 500 Ancestor Climbs</text>
-<rect x="240" y="256" width="398.7" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 500 Ancestor Climbs — Behemoth (Z): 62.8 ms</title></rect>
-<text class="val" x="645.7" y="269">62.8 ms</text>
-<rect x="240" y="279" width="159.0" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 500 Ancestor Climbs — SQLite 3.54.1 (C): 1.31 ms</title></rect>
-<text class="val" x="406.0" y="292">1.31 ms</text>
-<rect x="240" y="302" width="94.3" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 500 Ancestor Climbs — libmdbx (C): 0.46 ms</title></rect>
-<text class="val" x="341.3" y="315">0.46 ms</text>
+<rect x="240" y="256" width="376.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 500 Ancestor Climbs — Behemoth (Z): 44.1 ms</title></rect>
+<text class="val" x="623.9" y="269">44.1 ms</text>
+<rect x="240" y="279" width="157.2" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 500 Ancestor Climbs — SQLite 3.54.1 (C): 1.27 ms</title></rect>
+<text class="val" x="404.2" y="292">1.27 ms</text>
+<rect x="240" y="302" width="91.7" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 500 Ancestor Climbs — libmdbx (C): 0.44 ms</title></rect>
+<text class="val" x="338.7" y="315">0.44 ms</text>
 <text class="label" x="228" y="374.0" text-anchor="end">B2: 50 Subtree BFS</text>
-<rect x="240" y="338" width="554.5" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 50 Subtree BFS — Behemoth (Z): 778.0 ms</title></rect>
-<text class="val" x="801.5" y="351">778.0 ms</text>
-<rect x="240" y="361" width="296.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 50 Subtree BFS — SQLite 3.54.1 (C): 12.0 ms</title></rect>
-<text class="val" x="543.3" y="374">12.0 ms</text>
-<rect x="240" y="384" width="166.9" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 50 Subtree BFS — libmdbx (C): 1.48 ms</title></rect>
-<text class="val" x="413.9" y="397">1.48 ms</text>
+<rect x="240" y="338" width="552.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 50 Subtree BFS — Behemoth (Z): 758.3 ms</title></rect>
+<text class="val" x="799.9" y="351">758.3 ms</text>
+<rect x="240" y="361" width="300.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 50 Subtree BFS — SQLite 3.54.1 (C): 12.8 ms</title></rect>
+<text class="val" x="547.3" y="374">12.8 ms</text>
+<rect x="240" y="384" width="165.7" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 50 Subtree BFS — libmdbx (C): 1.45 ms</title></rect>
+<text class="val" x="412.7" y="397">1.45 ms</text>
 <text class="label" x="228" y="456.0" text-anchor="end">B3: 1k Booking Conflicts</text>
-<rect x="240" y="420" width="368.5" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 1k Booking Conflicts — Behemoth (Z): 38.6 ms</title></rect>
-<text class="val" x="615.5" y="433">38.6 ms</text>
-<rect x="240" y="443" width="354.9" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 1k Booking Conflicts — SQLite 3.54.1 (C): 30.9 ms</title></rect>
-<text class="val" x="601.9" y="456">30.9 ms</text>
-<rect x="240" y="466" width="208.0" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 1k Booking Conflicts — libmdbx (C): 2.88 ms</title></rect>
-<text class="val" x="455.0" y="479">2.88 ms</text>
+<rect x="240" y="420" width="356.5" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 1k Booking Conflicts — Behemoth (Z): 31.8 ms</title></rect>
+<text class="val" x="603.5" y="433">31.8 ms</text>
+<rect x="240" y="443" width="358.8" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 1k Booking Conflicts — SQLite 3.54.1 (C): 32.9 ms</title></rect>
+<text class="val" x="605.8" y="456">32.9 ms</text>
+<rect x="240" y="466" width="209.4" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 1k Booking Conflicts — libmdbx (C): 2.95 ms</title></rect>
+<text class="val" x="456.4" y="479">2.95 ms</text>
 <text class="label" x="228" y="538.0" text-anchor="end">B3: 100 Free-Gap Sweep-Lines</text>
-<rect x="240" y="502" width="422.8" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 100 Free-Gap Sweep-Lines — Behemoth (Z): 92.7 ms</title></rect>
-<text class="val" x="669.8" y="515">92.7 ms</text>
-<rect x="240" y="525" width="211.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 100 Free-Gap Sweep-Lines — SQLite 3.54.1 (C): 3.04 ms</title></rect>
-<text class="val" x="458.3" y="538">3.04 ms</text>
-<rect x="240" y="548" width="10.8" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 100 Free-Gap Sweep-Lines — libmdbx (C): 0.12 ms</title></rect>
-<text class="val" x="257.8" y="561">0.12 ms</text>
+<rect x="240" y="502" width="422.2" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 100 Free-Gap Sweep-Lines — Behemoth (Z): 91.7 ms</title></rect>
+<text class="val" x="669.2" y="515">91.7 ms</text>
+<rect x="240" y="525" width="217.7" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 100 Free-Gap Sweep-Lines — SQLite 3.54.1 (C): 3.37 ms</title></rect>
+<text class="val" x="464.7" y="538">3.37 ms</text>
+<rect x="240" y="548" width="36.7" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 100 Free-Gap Sweep-Lines — libmdbx (C): 0.18 ms</title></rect>
+<text class="val" x="283.7" y="561">0.18 ms</text>
 </svg>

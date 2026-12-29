@@ -113,11 +113,15 @@ pub const Store = struct {
         const size = std.math.ceilPowerOfTwoAssert(usize, @max(min_size, header_size + contents.len));
         const block = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(block);
-        @memset(block, 0);
         @memcpy(block[0..4], "BHM1");
         block[4] = @backingInt(kind);
+        block[5] = 0;
+        block[6] = 0;
+        block[7] = 0;
         format.write(u32, block[8..12], @intCast(contents.len));
-        @memcpy(block[header_size..][0..contents.len], contents);
+        if (contents.len > 0) @memcpy(block[header_size..][0..contents.len], contents);
+        const used = header_size + contents.len;
+        if (used < size) @memset(block[used..], 0);
 
         var address: Hash = undefined;
         std.crypto.hash.sha2.Sha256.hash(block, &address, .{});
@@ -132,6 +136,45 @@ pub const Store = struct {
             if (self.backing != null) self.pending.appendAssumeCapacity(address);
         }
         return address;
+    }
+
+    /// Insert an already-framed, power-of-two padded block whose SHA-256 `address`
+    /// has already been computed (e.g. by `WriteSession.seal()`), avoiding duplicate hashing.
+    pub fn putPrehashed(self: *Store, framed_block: []const u8, address: Hash) Error!void {
+        if (self.borrowed) return error.StorageFailure;
+        if (framed_block.len < min_size or framed_block.len > max_size or !std.math.isPowerOfTwo(framed_block.len)) {
+            return error.BadFormat;
+        }
+        if (self.backing != null) try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        const result = try self.blocks.getOrPut(self.allocator, address);
+        if (result.found_existing) {
+            if (!std.mem.eql(u8, result.value_ptr.*, framed_block)) return error.HashCollision;
+            return;
+        }
+        const copy = try self.allocator.dupe(u8, framed_block);
+        result.value_ptr.* = copy;
+        self.bytes += copy.len;
+        if (self.backing != null) self.pending.appendAssumeCapacity(address);
+    }
+
+    /// Same as `putPrehashed`, taking ownership of `framed_block` (allocated with `self.allocator`)
+    /// so zero extra copies are made. Frees `framed_block` on dedup hit or error.
+    pub fn putPrehashedOwned(self: *Store, framed_block: []u8, address: Hash) Error!void {
+        errdefer self.allocator.free(framed_block);
+        if (self.borrowed) return error.StorageFailure;
+        if (framed_block.len < min_size or framed_block.len > max_size or !std.math.isPowerOfTwo(framed_block.len)) {
+            return error.BadFormat;
+        }
+        if (self.backing != null) try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        const result = try self.blocks.getOrPut(self.allocator, address);
+        if (result.found_existing) {
+            if (!std.mem.eql(u8, result.value_ptr.*, framed_block)) return error.HashCollision;
+            self.allocator.free(framed_block);
+            return;
+        }
+        result.value_ptr.* = framed_block;
+        self.bytes += framed_block.len;
+        if (self.backing != null) self.pending.appendAssumeCapacity(address);
     }
 
     pub fn flush(self: *Store) Error!void {

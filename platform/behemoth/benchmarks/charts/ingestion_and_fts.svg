@@ -35,45 +35,45 @@
 <text class="tick" x="810.0" y="588" text-anchor="middle">10000 ms</text>
 <line class="axis" x1="240" y1="86" x2="240" y2="572" />
 <text class="label" x="228" y="128.0" text-anchor="end">B1: 50k Relational Load</text>
-<rect x="240" y="92" width="472.1" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 50k Relational Load — Behemoth (Z): 1383 ms</title></rect>
-<text class="val" x="719.1" y="105">1383 ms</text>
-<rect x="240" y="115" width="290.4" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 50k Relational Load — SQLite 3.54.1 (C): 35.3 ms</title></rect>
-<text class="val" x="537.4" y="128">35.3 ms</text>
-<rect x="240" y="138" width="285.3" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B1: 50k Relational Load — libmdbx (C): 31.8 ms</title></rect>
-<text class="val" x="532.3" y="151">31.8 ms</text>
+<rect x="240" y="92" width="465.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B1: 50k Relational Load — Behemoth (Z): 1222 ms</title></rect>
+<text class="val" x="712.9" y="105">1222 ms</text>
+<rect x="240" y="115" width="289.4" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B1: 50k Relational Load — SQLite 3.54.1 (C): 34.6 ms</title></rect>
+<text class="val" x="536.4" y="128">34.6 ms</text>
+<rect x="240" y="138" width="282.9" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B1: 50k Relational Load — libmdbx (C): 30.3 ms</title></rect>
+<text class="val" x="529.9" y="151">30.3 ms</text>
 <text class="label" x="228" y="210.0" text-anchor="end">B2: 20k Tree Load</text>
-<rect x="240" y="174" width="383.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 20k Tree Load — Behemoth (Z): 233.3 ms</title></rect>
-<text class="val" x="630.9" y="187">233.3 ms</text>
-<rect x="240" y="197" width="210.4" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 20k Tree Load — SQLite 3.54.1 (C): 7.01 ms</title></rect>
-<text class="val" x="457.4" y="210">7.01 ms</text>
-<rect x="240" y="220" width="204.1" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 20k Tree Load — libmdbx (C): 6.17 ms</title></rect>
-<text class="val" x="451.1" y="233">6.17 ms</text>
+<rect x="240" y="174" width="377.8" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B2: 20k Tree Load — Behemoth (Z): 206.2 ms</title></rect>
+<text class="val" x="624.8" y="187">206.2 ms</text>
+<rect x="240" y="197" width="210.9" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B2: 20k Tree Load — SQLite 3.54.1 (C): 7.08 ms</title></rect>
+<text class="val" x="457.9" y="210">7.08 ms</text>
+<rect x="240" y="220" width="206.9" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B2: 20k Tree Load — libmdbx (C): 6.54 ms</title></rect>
+<text class="val" x="453.9" y="233">6.54 ms</text>
 <text class="label" x="228" y="292.0" text-anchor="end">B3: 50k Schedule Load</text>
-<rect x="240" y="256" width="439.6" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 50k Schedule Load — Behemoth (Z): 717.8 ms</title></rect>
-<text class="val" x="686.6" y="269">717.8 ms</text>
-<rect x="240" y="279" width="274.9" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 50k Schedule Load — SQLite 3.54.1 (C): 25.8 ms</title></rect>
-<text class="val" x="521.9" y="292">25.8 ms</text>
-<rect x="240" y="302" width="239.8" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 50k Schedule Load — libmdbx (C): 12.7 ms</title></rect>
-<text class="val" x="486.8" y="315">12.7 ms</text>
+<rect x="240" y="256" width="430.6" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B3: 50k Schedule Load — Behemoth (Z): 599.2 ms</title></rect>
+<text class="val" x="677.6" y="269">599.2 ms</text>
+<rect x="240" y="279" width="278.2" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B3: 50k Schedule Load — SQLite 3.54.1 (C): 27.6 ms</title></rect>
+<text class="val" x="525.2" y="292">27.6 ms</text>
+<rect x="240" y="302" width="241.6" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B3: 50k Schedule Load — libmdbx (C): 13.2 ms</title></rect>
+<text class="val" x="488.6" y="315">13.2 ms</text>
 <text class="label" x="228" y="374.0" text-anchor="end">B4: 100k Telemetry Load</text>
-<rect x="240" y="338" width="501.3" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B4: 100k Telemetry Load — Behemoth (Z): 2495 ms</title></rect>
-<text class="val" x="748.3" y="351">2495 ms</text>
-<rect x="240" y="361" width="306.7" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B4: 100k Telemetry Load — SQLite 3.54.1 (C): 49.0 ms</title></rect>
-<text class="val" x="553.7" y="374">49.0 ms</text>
-<rect x="240" y="384" width="346.2" height="18" rx="4" fill="#34d399" opacity="0.92"><title>B4: 100k Telemetry Load — SQL-Monster (Col/Vec): 108.8 ms</title></rect>
-<text class="val" x="593.2" y="397">108.8 ms</text>
+<rect x="240" y="338" width="485.7" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B4: 100k Telemetry Load — Behemoth (Z): 1822 ms</title></rect>
+<text class="val" x="732.7" y="351">1822 ms</text>
+<rect x="240" y="361" width="310.0" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B4: 100k Telemetry Load — SQLite 3.54.1 (C): 52.4 ms</title></rect>
+<text class="val" x="557.0" y="374">52.4 ms</text>
+<rect x="240" y="384" width="346.5" height="18" rx="4" fill="#34d399" opacity="0.92"><title>B4: 100k Telemetry Load — SQL-Monster (Col/Vec): 109.5 ms</title></rect>
+<text class="val" x="593.5" y="397">109.5 ms</text>
 <text class="label" x="228" y="456.0" text-anchor="end">B5: 10k FTS Index Build</text>
-<rect x="240" y="420" width="409.0" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B5: 10k FTS Index Build — Behemoth (Z): 386.9 ms</title></rect>
-<text class="val" x="656.0" y="433">386.9 ms</text>
-<rect x="240" y="443" width="257.2" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B5: 10k FTS Index Build — SQLite 3.54.1 (C): 18.1 ms</title></rect>
-<text class="val" x="504.2" y="456">18.1 ms</text>
-<rect x="240" y="466" width="253.2" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B5: 10k FTS Index Build — libmdbx (C): 16.6 ms</title></rect>
-<text class="val" x="500.2" y="479">16.6 ms</text>
+<rect x="240" y="420" width="370.9" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B5: 10k FTS Index Build — Behemoth (Z): 179.2 ms</title></rect>
+<text class="val" x="617.9" y="433">179.2 ms</text>
+<rect x="240" y="443" width="257.5" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B5: 10k FTS Index Build — SQLite 3.54.1 (C): 18.1 ms</title></rect>
+<text class="val" x="504.5" y="456">18.1 ms</text>
+<rect x="240" y="466" width="258.5" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B5: 10k FTS Index Build — libmdbx (C): 18.5 ms</title></rect>
+<text class="val" x="505.5" y="479">18.5 ms</text>
 <text class="label" x="228" y="538.0" text-anchor="end">B5: 200 FTS BM25 AND Queries</text>
-<rect x="240" y="502" width="478.0" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — Behemoth (Z): 1560 ms</title></rect>
-<text class="val" x="725.0" y="515">1560 ms</text>
-<rect x="240" y="525" width="286.3" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — SQLite 3.54.1 (C): 32.5 ms</title></rect>
-<text class="val" x="533.3" y="538">32.5 ms</text>
-<rect x="240" y="548" width="234.0" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — libmdbx (C): 11.3 ms</title></rect>
-<text class="val" x="481.0" y="561">11.3 ms</text>
+<rect x="240" y="502" width="285.7" height="18" rx="4" fill="#38bdf8" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — Behemoth (Z): 32.1 ms</title></rect>
+<text class="val" x="532.7" y="515">32.1 ms</text>
+<rect x="240" y="525" width="285.8" height="18" rx="4" fill="#a78bfa" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — SQLite 3.54.1 (C): 32.1 ms</title></rect>
+<text class="val" x="532.8" y="538">32.1 ms</text>
+<rect x="240" y="548" width="236.3" height="18" rx="4" fill="#fbbf24" opacity="0.92"><title>B5: 200 FTS BM25 AND Queries — libmdbx (C): 11.8 ms</title></rect>
+<text class="val" x="483.3" y="561">11.8 ms</text>
 </svg>

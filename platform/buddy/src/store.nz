@@ -338,6 +338,26 @@ pub const Store = struct {
         }
     }
 
+    /// Trusted local fast-path for callers (such as Behemoth `WriteSession`) that have already
+    /// computed exact SHA-256 digests of every block, avoiding redundant double-hashing.
+    pub fn putPrehashed(self: *Store, payloads: []const []const u8, digests: []const [32]u8) !void {
+        if (payloads.len != digests.len) return error.LengthMismatch;
+        if (!has_file_io or self.device != null) {
+            var pos: usize = 0;
+            while (pos < payloads.len) : (pos += group_limit) {
+                const end = @min(pos + group_limit, payloads.len);
+                try self.putVerifiedGroup(payloads[pos..end], digests[pos..end]);
+            }
+            return;
+        }
+        const actual = try self.allocator.alloc([32]u8, payloads.len);
+        defer self.allocator.free(actual);
+        try self.putMany(payloads, actual);
+        for (actual, digests) |a, expected| {
+            if (!std.mem.eql(u8, &a, &expected)) return error.BadFormat;
+        }
+    }
+
     pub fn get(self: *Store, digest: [32]u8) !?[]u8 {
         if (self.needs_reopen) return error.NeedsReopen;
         const ref = self.index.get(digest) orelse return null;

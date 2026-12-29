@@ -1,0 +1,441 @@
+//! Buddy-backed universal Delta Layer (`DeltaKV`) for Behemoth.
+//!
+//! Absorbs high-frequency micro-writes (point puts, overwrites, deletes) inside bounded
+//! `BuddyBlockPool` RAM segments (`4 KiB .. 1 MiB` power-of-two blocks) with zero per-op
+//! SHA-256 or B-tree copy-on-write overhead, while serving strictly consistent `Base ⊕ Delta`
+//! point reads and byte-ordered range scans.
+//!
+//! When either the Buddy RAM high-watermark or the operation threshold is reached (or when
+//! the caller explicitly calls `checkpoint()`), all staged changes are flushed into a single
+//! immutable `KV` snapshot and 100% of Buddy RAM segments are immediately released & coalesced.
+const std = @import("std");
+const blocks = @import("../storage/blocks.nz");
+const tree = @import("../storage/tree.nz");
+const KV = @import("../kv/kv.nz").KV;
+const ws = @import("../storage/write_session.nz");
+const Error = @import("../errors.nz").Error;
+const Allocator = std.mem.Allocator;
+
+pub const BuddyBlockPool = ws.BuddyBlockPool;
+pub const BuddyHandle = ws.BuddyHandle;
+pub const Hash = blocks.Hash;
+
+pub const Config = struct {
+    /// Soft operation budget before `needsCheckpoint()` signals true.
+    max_ops: usize = 4096,
+    /// When true, `put()`/`delete()` automatically checkpoint when `needsCheckpoint()` triggers.
+    auto_checkpoint: bool = false,
+};
+
+pub const CheckpointStats = struct {
+    ops_flushed: usize,
+    segments_released: usize,
+    bytes_released: usize,
+    snapshot: Hash,
+};
+
+const Segment = struct {
+    handle: BuddyHandle,
+    used: usize = 0,
+};
+
+const DeltaEntry = struct {
+    /// Stored inside one of `segments` (null represents a tombstone deleting a base key).
+    value: ?[]const u8,
+};
+
+/// Bounded, Buddy-backed mutable delta overlay over an immutable `KV` snapshot.
+pub const DeltaKV = struct {
+    allocator: Allocator,
+    base: KV,
+    pool: *BuddyBlockPool,
+    config: Config,
+    segments: std.ArrayList(Segment) = .empty,
+    /// Maps Buddy-resident key slice -> latest Buddy-resident value slice (or null tombstone).
+    pending: std.StringHashMapUnmanaged(DeltaEntry) = .empty,
+    total_writes: u64 = 0,
+    checkpoints: u64 = 0,
+
+    pub fn init(allocator: Allocator, base: KV, pool: *BuddyBlockPool, config: Config) DeltaKV {
+        return .{
+            .allocator = allocator,
+            .base = base,
+            .pool = pool,
+            .config = config,
+        };
+    }
+
+    pub fn deinit(self: *DeltaKV) void {
+        self.releaseSegments();
+        self.segments.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn pendingCount(self: *const DeltaKV) usize {
+        return self.pending.count();
+    }
+
+    pub fn baseSnapshot(self: *const DeltaKV) Hash {
+        return self.base.snapshot;
+    }
+
+    pub fn needsCheckpoint(self: *const DeltaKV) bool {
+        return self.pending.count() >= self.config.max_ops or self.pool.highWatermarkReached();
+    }
+
+    /// Stage an upsert in Buddy RAM. O(1) amortized, zero SHA-256 or B-tree CoW until checkpoint.
+    pub fn put(self: *DeltaKV, key: []const u8, value: []const u8) Error!void {
+        if (self.config.auto_checkpoint and self.pending.count() > 0 and self.needsCheckpoint()) {
+            _ = try self.checkpoint();
+        }
+        const val_copy = self.allocInBuddy(value) catch |err| switch (err) {
+            error.OutOfMemory => if (self.config.auto_checkpoint and self.pending.count() > 0) blk: {
+                _ = try self.checkpoint();
+                break :blk try self.allocInBuddy(value);
+            } else return error.OutOfMemory,
+            else => return err,
+        };
+        if (self.pending.getPtr(key)) |existing| {
+            existing.value = val_copy;
+        } else {
+            const key_copy = self.allocInBuddy(key) catch |err| switch (err) {
+                error.OutOfMemory => if (self.config.auto_checkpoint and self.pending.count() > 0) {
+                    _ = try self.checkpoint();
+                    // After checkpoint, re-stage both key and value cleanly.
+                    const k2 = try self.allocInBuddy(key);
+                    const v2 = try self.allocInBuddy(value);
+                    try self.pending.put(self.allocator, k2, .{ .value = v2 });
+                    self.total_writes += 1;
+                    return;
+                } else return error.OutOfMemory,
+                else => return err,
+            };
+            try self.pending.put(self.allocator, key_copy, .{ .value = val_copy });
+        }
+        self.total_writes += 1;
+    }
+
+    /// Stage a tombstone in Buddy RAM. Transparently masks any matching key in `base`.
+    pub fn delete(self: *DeltaKV, key: []const u8) Error!void {
+        if (self.config.auto_checkpoint and self.pending.count() > 0 and self.needsCheckpoint()) {
+            _ = try self.checkpoint();
+        }
+        if (self.pending.getPtr(key)) |existing| {
+            existing.value = null;
+        } else {
+            const key_copy = self.allocInBuddy(key) catch |err| switch (err) {
+                error.OutOfMemory => if (self.config.auto_checkpoint and self.pending.count() > 0) blk: {
+                    _ = try self.checkpoint();
+                    break :blk try self.allocInBuddy(key);
+                } else return error.OutOfMemory,
+                else => return err,
+            };
+            try self.pending.put(self.allocator, key_copy, .{ .value = null });
+        }
+        self.total_writes += 1;
+    }
+
+    /// Read through `Delta -> Base` overlay. Returned slice is owned by `allocator`.
+    pub fn get(self: *const DeltaKV, allocator: Allocator, key: []const u8) Error!?[]u8 {
+        if (self.pending.get(key)) |entry| {
+            if (entry.value) |v| return try allocator.dupe(u8, v);
+            return null; // Tombstone masks base.
+        }
+        return self.base.get(allocator, key);
+    }
+
+    /// Deterministic byte-ordered range scan merging `Base ⊕ Delta` (delta overwrites and
+    /// tombstones cleanly override base entries).
+    pub fn scan(
+        self: *const DeltaKV,
+        allocator: Allocator,
+        range: KV.Range,
+        context: ?*anyopaque,
+        visitor: KV.Visitor,
+    ) Error!usize {
+        if (self.pending.count() == 0) {
+            const stats = try self.base.scan(.{ .keys = .{ .range = range } }, context, visitor);
+            return stats.keys;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const Pair = struct { key: []const u8, value: ?[]const u8 };
+        var delta_list: std.ArrayList(Pair) = .empty;
+        var it = self.pending.iterator();
+        while (it.next()) |kv| {
+            if (inRange(kv.key_ptr.*, range)) {
+                try delta_list.append(a, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.value });
+            }
+        }
+        std.mem.sortUnstable(Pair, delta_list.items, {}, struct {
+            fn less(_: void, x: Pair, y: Pair) bool {
+                return std.mem.order(u8, x.key, y.key) == .lt;
+            }
+        }.less);
+
+        const MergeCtx = struct {
+            base: KV,
+            delta: []const Pair,
+            idx: usize = 0,
+            emitted: usize = 0,
+            stopped: bool = false,
+            user_ctx: ?*anyopaque,
+            user_visitor: KV.Visitor,
+
+            fn emitDelta(m: *@This(), p: Pair) Error!bool {
+                if (p.value) |v| {
+                    m.emitted += 1;
+                    if (!try m.user_visitor(m.user_ctx, m.base.route(p.key), p.key, v)) {
+                        m.stopped = true;
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            fn visitBase(raw: ?*anyopaque, route: KV.Route, key: []const u8, value: []const u8) Error!bool {
+                const m: *@This() = @ptrCast(@alignCast(raw.?));
+                while (m.idx < m.delta.len) {
+                    const ord = std.mem.order(u8, m.delta[m.idx].key, key);
+                    if (ord == .lt) {
+                        const p = m.delta[m.idx];
+                        m.idx += 1;
+                        if (!try m.emitDelta(p)) return false;
+                    } else if (ord == .eq) {
+                        const p = m.delta[m.idx];
+                        m.idx += 1;
+                        // Delta wins (either replacement or tombstone).
+                        return try m.emitDelta(p);
+                    } else {
+                        break;
+                    }
+                }
+                m.emitted += 1;
+                if (!try m.user_visitor(m.user_ctx, route, key, value)) {
+                    m.stopped = true;
+                    return false;
+                }
+                return true;
+            }
+        };
+
+        var ctx: MergeCtx = .{
+            .base = self.base,
+            .delta = delta_list.items,
+            .user_ctx = context,
+            .user_visitor = visitor,
+        };
+        _ = try self.base.scan(.{ .keys = .{ .range = range } }, &ctx, MergeCtx.visitBase);
+
+        while (!ctx.stopped and ctx.idx < delta_list.items.len) : (ctx.idx += 1) {
+            if (!try ctx.emitDelta(delta_list.items[ctx.idx])) break;
+        }
+        return ctx.emitted;
+    }
+
+    /// Discard all staged changes and immediately coalesce all Buddy RAM segments back to `pool`.
+    pub fn rollback(self: *DeltaKV) void {
+        self.releaseSegments();
+        self.pending.clearRetainingCapacity();
+    }
+
+    /// Flush all staged puts & tombstones into a single new immutable `KV` snapshot
+    /// and release 100% of Buddy RAM segments back to `pool`.
+    pub fn checkpoint(self: *DeltaKV) Error!CheckpointStats {
+        const count = self.pending.count();
+        if (count == 0) {
+            return .{
+                .ops_flushed = 0,
+                .segments_released = 0,
+                .bytes_released = 0,
+                .snapshot = self.base.snapshot,
+            };
+        }
+
+        const changes = try self.allocator.alloc(KV.Change, count);
+        defer self.allocator.free(changes);
+
+        var i: usize = 0;
+        var it = self.pending.iterator();
+        while (it.next()) |kv| : (i += 1) {
+            changes[i] = .{ .key = kv.key_ptr.*, .value = kv.value_ptr.value };
+        }
+
+        try self.base.applyBatch(changes);
+
+        const seg_count = self.segments.items.len;
+        var released_bytes: usize = 0;
+        for (self.segments.items) |seg| released_bytes += seg.handle.byteSize();
+
+        self.releaseSegments();
+        self.pending.clearRetainingCapacity();
+        self.checkpoints += 1;
+
+        return .{
+            .ops_flushed = count,
+            .segments_released = seg_count,
+            .bytes_released = released_bytes,
+            .snapshot = self.base.snapshot,
+        };
+    }
+
+    fn allocInBuddy(self: *DeltaKV, bytes: []const u8) Error![]const u8 {
+        if (bytes.len == 0) return "";
+        if (bytes.len > blocks.max_size) return error.BlockTooLarge;
+
+        // Try current active tail segment first.
+        if (self.segments.items.len > 0) {
+            const tail = &self.segments.items[self.segments.items.len - 1];
+            const cap = tail.handle.byteSize();
+            if (cap - tail.used >= bytes.len) {
+                const dst = self.pool.sliceMut(tail.handle)[tail.used .. tail.used + bytes.len];
+                @memcpy(dst, bytes);
+                tail.used += bytes.len;
+                return dst;
+            }
+        }
+
+        // Allocate a new Buddy segment sized to at least 4 KiB (or power-of-two >= bytes.len).
+        const alloc_len = @max(@as(usize, 4096), bytes.len);
+        const handle = try self.pool.allocForLen(alloc_len);
+        errdefer self.pool.release(handle) catch {};
+
+        const dst = self.pool.sliceMut(handle)[0..bytes.len];
+        @memcpy(dst, bytes);
+        try self.segments.append(self.allocator, .{ .handle = handle, .used = bytes.len });
+        return dst;
+    }
+
+    fn releaseSegments(self: *DeltaKV) void {
+        for (self.segments.items) |seg| {
+            self.pool.release(seg.handle) catch {};
+        }
+        self.segments.clearRetainingCapacity();
+    }
+};
+
+fn inRange(key: []const u8, range: KV.Range) bool {
+    if (range.start) |s| {
+        if (std.mem.order(u8, key, s) == .lt) return false;
+    }
+    if (range.end) |e| {
+        if (std.mem.order(u8, key, e) != .lt) return false;
+    }
+    return true;
+}
+
+test "DeltaKV absorbs micro-writes, merges Base+Delta scans with tombstones, and checkpoints cleanly" {
+    var store = blocks.Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var base = try KV.create(&store, .{});
+    try base.putBatch(&.{
+        .{ .key = "k01", .value = "base-1" },
+        .{ .key = "k02", .value = "base-2" },
+        .{ .key = "k04", .value = "base-4" },
+        .{ .key = "k06", .value = "base-6" },
+    });
+
+    var pool = try BuddyBlockPool.init(std.testing.allocator, 64 * 1024, 75);
+    defer pool.deinit();
+
+    var delta = DeltaKV.init(std.testing.allocator, base, &pool, .{ .max_ops = 100 });
+    defer delta.deinit();
+
+    // Stage overwrites, inserts, and a tombstone masking base key "k02".
+    try delta.put("k02", "temp-before-delete");
+    try delta.delete("k02");
+    try delta.put("k03", "delta-3");
+    try delta.put("k04", "delta-4-override");
+    try delta.put("k05", "delta-5");
+    try std.testing.expect(pool.allocatedBytes() >= 4096);
+
+    // Point reads see Base ⊕ Delta transparently.
+    const v1 = (try delta.get(std.testing.allocator, "k01")).?;
+    defer std.testing.allocator.free(v1);
+    try std.testing.expectEqualStrings("base-1", v1);
+    try std.testing.expect((try delta.get(std.testing.allocator, "k02")) == null);
+    const v4 = (try delta.get(std.testing.allocator, "k04")).?;
+    defer std.testing.allocator.free(v4);
+    try std.testing.expectEqualStrings("delta-4-override", v4);
+
+    // Sorted merged range scan sees exact ordered keys: k01, k03, k04(override), k05, k06.
+    const Collector = struct {
+        alloc: Allocator,
+        keys: std.ArrayList([]u8) = .empty,
+        vals: std.ArrayList([]u8) = .empty,
+
+        fn visit(raw: ?*anyopaque, _: KV.Route, k: []const u8, v: []const u8) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.keys.append(self.alloc, try self.alloc.dupe(u8, k));
+            try self.vals.append(self.alloc, try self.alloc.dupe(u8, v));
+            return true;
+        }
+    };
+    var col = Collector{ .alloc = std.testing.allocator };
+    defer {
+        for (col.keys.items) |k| std.testing.allocator.free(k);
+        for (col.vals.items) |v| std.testing.allocator.free(v);
+        col.keys.deinit(std.testing.allocator);
+        col.vals.deinit(std.testing.allocator);
+    }
+    const emitted = try delta.scan(std.testing.allocator, .{}, &col, Collector.visit);
+    try std.testing.expectEqual(@as(usize, 5), emitted);
+    try std.testing.expectEqualStrings("k01", col.keys.items[0]);
+    try std.testing.expectEqualStrings("k03", col.keys.items[1]);
+    try std.testing.expectEqualStrings("k04", col.keys.items[2]);
+    try std.testing.expectEqualStrings("delta-4-override", col.vals.items[2]);
+    try std.testing.expectEqualStrings("k05", col.keys.items[3]);
+    try std.testing.expectEqualStrings("k06", col.keys.items[4]);
+
+    // Checkpoint flushes to immutable KV snapshot and coalesces 100% of Buddy pool!
+    const stats = try delta.checkpoint();
+    try std.testing.expectEqual(@as(usize, 4), stats.ops_flushed);
+    try std.testing.expectEqual(@as(usize, 0), pool.allocatedBytes());
+    try std.testing.expectEqual(@as(usize, 0), delta.pendingCount());
+
+    // Reopen fresh immutable KV directly from the committed snapshot hash.
+    const reopened = try KV.open(&store, stats.snapshot);
+    try std.testing.expect((try reopened.get(std.testing.allocator, "k02")) == null);
+    const rv4 = (try reopened.get(std.testing.allocator, "k04")).?;
+    defer std.testing.allocator.free(rv4);
+    try std.testing.expectEqualStrings("delta-4-override", rv4);
+}
+
+test "DeltaKV auto-checkpoints on Buddy high watermark and rollback frees all Buddy RAM" {
+    var store = blocks.Store.init(std.testing.allocator);
+    defer store.deinit();
+    const base = try KV.create(&store, .{});
+
+    // Small 16 KiB Buddy pool with 50% high watermark (8 KiB).
+    var pool = try BuddyBlockPool.init(std.testing.allocator, 16 * 1024, 50);
+    defer pool.deinit();
+
+    var delta = DeltaKV.init(std.testing.allocator, base, &pool, .{ .max_ops = 500, .auto_checkpoint = true });
+    defer delta.deinit();
+
+    var payload: [256]u8 = @splat('X');
+    for (0..120) |i| {
+        var kbuf: [16]u8 = undefined;
+        const k = std.fmt.bufPrint(&kbuf, "key-{d:0>4}", .{i}) catch unreachable;
+        payload[0] = @intCast(i & 0xFF);
+        try delta.put(k, &payload);
+    }
+    try std.testing.expect(delta.checkpoints >= 2);
+
+    // Stage one uncommitted write, then rollback -> pool returns to 0 bytes!
+    try delta.put("uncommitted", "should-vanish");
+    try std.testing.expect(pool.allocatedBytes() > 0);
+    delta.rollback();
+    try std.testing.expectEqual(@as(usize, 0), pool.allocatedBytes());
+    try std.testing.expect((try delta.get(std.testing.allocator, "uncommitted")) == null);
+
+    // Earlier auto-checkpointed keys remain durable!
+    const kept = (try delta.get(std.testing.allocator, "key-0005")).?;
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqual(@as(u8, 5), kept[0]);
+}

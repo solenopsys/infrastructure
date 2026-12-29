@@ -163,3 +163,31 @@ test "column queries open projection blocks only for matching rows" {
     try testing.expectEqual(@as(usize, 0), selected.rows_returned);
     try testing.expectError(error.MissingBlock, table.scan(.{ .select = &.{2} }, null, Visit.discard));
 }
+
+test "IndexedTable.Prepared caches snapshot metadata and matches get/lookupId" {
+    var store = db.Store.init(allocator);
+    defer store.deinit();
+    var table = try db.IndexedTable.create(&store, .{
+        .table = .{ .layout = .row, .partition_width = 64 },
+        .primary_key = &.{.{ .field = 1 }},
+    }, &.{
+        .{ .id = 1, .name = "id", .kind = .int },
+        .{ .id = 2, .name = "name", .kind = .text },
+    });
+    try table.putBatch(&.{
+        .{ .values = &.{ .{ .int = 10 }, .{ .text = "alpha" } } },
+        .{ .values = &.{ .{ .int = 20 }, .{ .text = "beta" } } },
+    });
+
+    var prepared = try table.prepare(allocator);
+    defer prepared.deinit();
+
+    const id10 = (try prepared.lookupId(&.{.{ .int = 10 }})).?;
+    try testing.expectEqual(id10, (try table.lookupId(&.{.{ .int = 10 }})).?);
+    try testing.expect((try prepared.lookupId(&.{.{ .int = 99 }})) == null);
+
+    var row = (try prepared.get(allocator, .{ .primary = &.{.{ .int = 20 }} }, &.{ 1, 2 })).?;
+    defer row.deinit();
+    try testing.expectEqual(@as(i64, 20), row.values[0].int);
+    try testing.expectEqualStrings("beta", row.values[1].text);
+}

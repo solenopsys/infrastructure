@@ -7,6 +7,9 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Volume = struct {
     const magic = "DTVK0001";
+    const batch_magic = "DTBM0001";
+    const max_batch_entries: usize = 100; // 48 + 100 * 40 = 4048 <= 4096 bytes
+    const coalesce_extent_limit: usize = 256 * 1024;
     const Entry = struct { offset: u64, size: u32 };
     const Head = struct {
         generation: u64 = 0,
@@ -72,12 +75,42 @@ pub const Volume = struct {
         while (offset < self.head.tail) {
             var header: [page]u8 = undefined;
             try self.device.read(self.device.context, self.base + offset, &header);
-            const size = std.mem.readInt(u32, header[32..36], .little);
-            if (size < page or size > 1024 * 1024 or !std.math.isPowerOfTwo(size) or
-                self.head.tail - offset < page + size) return error.CorruptKVBlock;
-            if (self.entries.contains(header[0..32].*)) return error.CorruptKVBlock;
-            try self.entries.putNoClobber(self.allocator, header[0..32].*, .{ .offset = offset + page, .size = size });
-            offset += page + size;
+            if (std.mem.eql(u8, header[0..8], batch_magic)) {
+                const count = std.mem.readInt(u32, header[8..12], .little);
+                const total_data = std.mem.readInt(u32, header[12..16], .little);
+                if (count == 0 or count > max_batch_entries or total_data == 0 or total_data % page != 0 or
+                    self.head.tail - offset < page + total_data) return error.CorruptKVBlock;
+                var digest: db.Hash = undefined;
+                var hasher = Sha256.init(.{});
+                hasher.update(header[0..16]);
+                hasher.update(header[48 .. 48 + @as(usize, count) * 40]);
+                hasher.final(&digest);
+                if (!std.mem.eql(u8, &digest, header[16..48])) return error.CorruptKVBlock;
+
+                var expected_rel: u32 = 0;
+                for (0..count) |i| {
+                    const entry_off = 48 + i * 40;
+                    const h: db.Hash = header[entry_off..][0..32].*;
+                    const rel = std.mem.readInt(u32, header[entry_off + 32 ..][0..4], .little);
+                    const sz = std.mem.readInt(u32, header[entry_off + 36 ..][0..4], .little);
+                    if (rel != expected_rel or sz < page or sz > 1024 * 1024 or !std.math.isPowerOfTwo(sz)) {
+                        return error.CorruptKVBlock;
+                    }
+                    if (self.entries.contains(h)) return error.CorruptKVBlock;
+                    try self.entries.putNoClobber(self.allocator, h, .{ .offset = offset + page + rel, .size = sz });
+                    expected_rel = std.math.add(u32, expected_rel, sz) catch return error.CorruptKVBlock;
+                }
+                if (expected_rel != total_data) return error.CorruptKVBlock;
+                offset += page + total_data;
+            } else {
+                // Backwards-compatible legacy single-block header ([hash:32B][size:4B]).
+                const size = std.mem.readInt(u32, header[32..36], .little);
+                if (size < page or size > 1024 * 1024 or !std.math.isPowerOfTwo(size) or
+                    self.head.tail - offset < page + size) return error.CorruptKVBlock;
+                if (self.entries.contains(header[0..32].*)) return error.CorruptKVBlock;
+                try self.entries.putNoClobber(self.allocator, header[0..32].*, .{ .offset = offset + page, .size = size });
+                offset += page + size;
+            }
         }
         self.tail = self.head.tail;
     }
@@ -140,20 +173,97 @@ pub const Volume = struct {
 
     fn write(context: *anyopaque, blocks: []const []const u8, hashes: []const db.Hash) db.Error!void {
         const self: *Volume = @ptrCast(@alignCast(context));
-        for (blocks, hashes) |bytes, hash| {
-            if (self.entries.contains(hash)) continue;
-            if (self.size - self.tail < page + bytes.len) return error.StorageFailure;
-            var header: [page]u8 = @splat(0);
-            @memcpy(header[0..32], &hash);
-            std.mem.writeInt(u32, header[32..36], @intCast(bytes.len), .little);
-            const ops = [_]abi.storage.WriteOp{
-                .{ .offset = self.base + self.tail + page, .bytes = bytes },
-                .{ .offset = self.base + self.tail, .bytes = &header },
-            };
-            self.device.writeMany(&ops) catch return error.StorageFailure;
-            try self.entries.putNoClobber(self.allocator, hash, .{ .offset = self.tail + page, .size = @intCast(bytes.len) });
-            if (self.cache) |cache| cache.putVerifiedIn(.behemoth, hash, bytes, 0, 0) catch {};
-            self.tail += page + bytes.len;
+        if (blocks.len == 0) return;
+
+        var cursor: usize = 0;
+        var batch_blocks: [max_batch_entries][]const u8 = undefined;
+        var batch_hashes: [max_batch_entries]db.Hash = undefined;
+        var batch_rels: [max_batch_entries]u32 = undefined;
+        var ops: [max_batch_entries + 1]abi.storage.WriteOp = undefined;
+
+        while (cursor < blocks.len) {
+            var count: usize = 0;
+            var total_data: u32 = 0;
+
+            // Pack up to `max_batch_entries` deduplicated Buddy-aligned blocks into one BatchManifest.
+            while (cursor < blocks.len and count < max_batch_entries) : (cursor += 1) {
+                const bytes = blocks[cursor];
+                const hash = hashes[cursor];
+                if (self.entries.contains(hash)) continue;
+                var dup_in_batch = false;
+                for (batch_hashes[0..count]) |bh| {
+                    if (std.mem.eql(u8, &bh, &hash)) {
+                        dup_in_batch = true;
+                        break;
+                    }
+                }
+                if (dup_in_batch) continue;
+                if (bytes.len < page or bytes.len > 1024 * 1024 or !std.math.isPowerOfTwo(bytes.len)) {
+                    return error.BadFormat;
+                }
+                const next_total = std.math.add(u32, total_data, @intCast(bytes.len)) catch break;
+                if (count > 0 and self.device.write_batch == null and page + next_total > coalesce_extent_limit) break;
+                if (self.size - self.tail < page + @as(u64, next_total)) return error.StorageFailure;
+
+                batch_blocks[count] = bytes;
+                batch_hashes[count] = hash;
+                batch_rels[count] = total_data;
+                total_data = next_total;
+                count += 1;
+            }
+            if (count == 0) continue;
+
+            // Build 4 KiB checksummed BatchManifest (`DTBM0001`).
+            var manifest: [page]u8 = @splat(0);
+            @memcpy(manifest[0..8], batch_magic);
+            std.mem.writeInt(u32, manifest[8..12], @intCast(count), .little);
+            std.mem.writeInt(u32, manifest[12..16], total_data, .little);
+            for (0..count) |i| {
+                const off = 48 + i * 40;
+                @memcpy(manifest[off..][0..32], &batch_hashes[i]);
+                std.mem.writeInt(u32, manifest[off + 32 ..][0..4], batch_rels[i], .little);
+                std.mem.writeInt(u32, manifest[off + 36 ..][0..4], @intCast(batch_blocks[i].len), .little);
+            }
+            var hasher = Sha256.init(.{});
+            hasher.update(manifest[0..16]);
+            hasher.update(manifest[48 .. 48 + count * 40]);
+            hasher.final(manifest[16..48]);
+
+            const manifest_off = self.base + self.tail;
+            const extent_bytes: usize = page + @as(usize, total_data);
+
+            // On DMA batch devices, submit zero-copy scatter ops in a single doorbell kick.
+            // On scalar devices, coalesce [manifest || block_0 || ... || block_{k-1}] into ONE sequential write!
+            if (self.device.write_batch != null or count == 1) {
+                for (0..count) |i| {
+                    ops[i] = .{ .offset = manifest_off + page + batch_rels[i], .bytes = batch_blocks[i] };
+                }
+                ops[count] = .{ .offset = manifest_off, .bytes = &manifest };
+                self.device.writeMany(ops[0 .. count + 1]) catch return error.StorageFailure;
+            } else if (self.allocator.alloc(u8, extent_bytes)) |coalesced| {
+                defer self.allocator.free(coalesced);
+                @memcpy(coalesced[0..page], &manifest);
+                for (0..count) |i| {
+                    @memcpy(coalesced[page + batch_rels[i] ..][0..batch_blocks[i].len], batch_blocks[i]);
+                }
+                self.device.write(self.device.context, manifest_off, coalesced) catch return error.StorageFailure;
+            } else |_| {
+                for (0..count) |i| {
+                    ops[i] = .{ .offset = manifest_off + page + batch_rels[i], .bytes = batch_blocks[i] };
+                }
+                ops[count] = .{ .offset = manifest_off, .bytes = &manifest };
+                self.device.writeMany(ops[0 .. count + 1]) catch return error.StorageFailure;
+            }
+
+            try self.entries.ensureUnusedCapacity(self.allocator, @intCast(count));
+            for (0..count) |i| {
+                self.entries.putAssumeCapacityNoClobber(batch_hashes[i], .{
+                    .offset = self.tail + page + batch_rels[i],
+                    .size = @intCast(batch_blocks[i].len),
+                });
+                if (self.cache) |cache| cache.putVerifiedIn(.behemoth, batch_hashes[i], batch_blocks[i], 0, 0) catch {};
+            }
+            self.tail += extent_bytes;
         }
     }
 
@@ -181,6 +291,7 @@ test "volume accepts only checksummed heads with an aligned tail" {
 const TestDisk = struct {
     data: []u8,
     dirty: bool = false,
+    write_calls: usize = 0,
     fault: enum { none, before, torn, after } = .none,
 
     fn read(ptr: *anyopaque, at: u64, out: []u8) !void {
@@ -189,6 +300,7 @@ const TestDisk = struct {
     }
     fn write(ptr: *anyopaque, at: u64, bytes: []const u8) !void {
         const self: *TestDisk = @ptrCast(@alignCast(ptr));
+        self.write_calls += 1;
         if (at < 2 * page) {
             if (self.dirty) return error.OutOfOrder;
             if (self.fault == .torn) {
@@ -297,4 +409,52 @@ test "one node cache serves verified volume pages privately and falls back after
     try t.expectEqual(1, ram.stats().evictions);
     bytes[3 * page] ^= 1;
     try t.expectError(error.BadFormat, Volume.read(&volume, t.allocator, hash));
+}
+
+test "BatchManifest coalesces 40 Buddy blocks into a single sequential write and recovers bit-for-bit" {
+    const t = std.testing;
+    const raw_disk = try t.allocator.alloc(u8, 1024 * 1024);
+    defer t.allocator.free(raw_disk);
+    @memset(raw_disk, 0);
+
+    var disk = TestDisk{ .data = raw_disk };
+    var vol = disk.volume();
+    defer vol.deinit();
+    try vol.recover();
+
+    const n = 40;
+    var block_bufs: [n][page]u8 = undefined;
+    var slices: [n][]const u8 = undefined;
+    var hashes: [n]db.Hash = undefined;
+    for (0..n) |i| {
+        @memset(&block_bufs[i], @intCast(i + 1));
+        slices[i] = &block_bufs[i];
+        hashes[i] = db.MemoryCache.computeHash(&block_bufs[i]);
+    }
+
+    try Volume.write(&vol, &slices, &hashes);
+    // All 40 blocks + 1 manifest page (164 KiB <= 256 KiB) coalesced into ONE single device.write call!
+    try t.expectEqual(@as(usize, 1), disk.write_calls);
+    // Disk overhead is only 1 manifest sector (4 KiB) instead of 40 header sectors (160 KiB)!
+    try t.expectEqual(@as(u64, 2 * page + (1 + n) * page), vol.tail);
+
+    try Volume.flush(&vol);
+    try vol.publish(hashes[n - 1], 1);
+
+    // Recover from disk and verify every single block + detect manifest corruption.
+    var recovered = disk.volume();
+    defer recovered.deinit();
+    try recovered.recover();
+    try t.expectEqual(@as(usize, n), recovered.entries.count());
+    for (0..n) |i| {
+        const got = (try Volume.read(&recovered, t.allocator, hashes[i])).?;
+        defer t.allocator.free(got);
+        try t.expectEqualSlices(u8, &block_bufs[i], got);
+    }
+
+    // Flip 1 bit in the BatchManifest checksum -> recovery MUST reject with CorruptKVBlock.
+    raw_disk[2 * page + 20] ^= 0xFF;
+    var bad = disk.volume();
+    defer bad.deinit();
+    try t.expectError(error.CorruptKVBlock, bad.recover());
 }
