@@ -1,0 +1,159 @@
+//! Content-addressed AI model package format (`AIMD1`) over `BuddyBlocks`
+//! (`ai_model_package_format`).
+//!
+//! Each model package is represented by a deterministic binary manifest block (`AIMD1`)
+//! referencing ordered SHA-256 weight chunks stored in BuddyBlocks / Expansion.
+const std = @import("std");
+
+pub const magic = "AIMD1";
+pub const Hash32 = [32]u8;
+
+pub const Quantization = enum(u8) {
+    fp32 = 1,
+    fp16 = 2,
+    bf16 = 3,
+    int8 = 4,
+    q4_k = 5,
+};
+
+pub const ModelManifest = struct {
+    version: u16 = 1,
+    quantization: Quantization,
+    param_count: u64,
+    total_weight_bytes: u64,
+    chunk_size_bytes: u32,
+    name: []const u8,
+    architecture: []const u8,
+    tokenizer_hash: Hash32,
+    weight_chunks: []const Hash32,
+
+    pub fn encodeAlloc(self: *const ModelManifest, allocator: std.mem.Allocator) ![]u8 {
+        if (self.name.len == 0 or self.name.len > 255) return error.InvalidModelName;
+        if (self.architecture.len == 0 or self.architecture.len > 255) return error.InvalidArchitecture;
+        if (self.chunk_size_bytes < 4096 or self.chunk_size_bytes > 1024 * 1024 or !std.math.isPowerOfTwo(self.chunk_size_bytes)) {
+            return error.InvalidChunkSize;
+        }
+        const fixed_header: usize = 5 + 2 + 1 + 8 + 8 + 4 + 32 + 2 + 2 + 4; // 68 bytes
+        const total = fixed_header + self.name.len + self.architecture.len + self.weight_chunks.len * 32;
+        const buf = try allocator.alloc(u8, total);
+        @memcpy(buf[0..5], magic);
+        std.mem.writeInt(u16, buf[5..7], self.version, .big);
+        buf[7] = @intFromEnum(self.quantization);
+        std.mem.writeInt(u64, buf[8..16], self.param_count, .big);
+        std.mem.writeInt(u64, buf[16..24], self.total_weight_bytes, .big);
+        std.mem.writeInt(u32, buf[24..28], self.chunk_size_bytes, .big);
+        buf[28..60].* = self.tokenizer_hash;
+        std.mem.writeInt(u16, buf[60..62], @intCast(self.name.len), .big);
+        std.mem.writeInt(u16, buf[62..64], @intCast(self.architecture.len), .big);
+        std.mem.writeInt(u32, buf[64..68], @intCast(self.weight_chunks.len), .big);
+
+        var pos: usize = fixed_header;
+        @memcpy(buf[pos .. pos + self.name.len], self.name);
+        pos += self.name.len;
+        @memcpy(buf[pos .. pos + self.architecture.len], self.architecture);
+        pos += self.architecture.len;
+        for (self.weight_chunks) |ch| {
+            buf[pos..][0..32].* = ch;
+            pos += 32;
+        }
+        return buf;
+    }
+
+    pub const Decoded = struct {
+        manifest: ModelManifest,
+        owned_chunks: []Hash32,
+
+        pub fn deinit(self: *Decoded, allocator: std.mem.Allocator) void {
+            allocator.free(self.owned_chunks);
+            self.* = undefined;
+        }
+    };
+
+    /// Decode manifest from `raw` (borrows `name` and `architecture` slices from `raw`).
+    pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) !Decoded {
+        const fixed_header: usize = 68;
+        if (raw.len < fixed_header or !std.mem.eql(u8, raw[0..5], magic)) return error.InvalidModelManifest;
+        const version = std.mem.readInt(u16, raw[5..7], .big);
+        const quant = std.enums.fromInt(Quantization, raw[7]) orelse return error.InvalidModelManifest;
+        const param_count = std.mem.readInt(u64, raw[8..16], .big);
+        const total_weight_bytes = std.mem.readInt(u64, raw[16..24], .big);
+        const chunk_size_bytes = std.mem.readInt(u32, raw[24..28], .big);
+        const tokenizer_hash = raw[28..60].*;
+        const name_len = std.mem.readInt(u16, raw[60..62], .big);
+        const arch_len = std.mem.readInt(u16, raw[62..64], .big);
+        const chunk_count = std.mem.readInt(u32, raw[64..68], .big);
+
+        const expected_len = fixed_header + @as(usize, name_len) + @as(usize, arch_len) + @as(usize, chunk_count) * 32;
+        if (raw.len != expected_len or name_len == 0 or arch_len == 0) return error.InvalidModelManifest;
+
+        var pos: usize = fixed_header;
+        const name = raw[pos .. pos + name_len];
+        pos += name_len;
+        const arch = raw[pos .. pos + arch_len];
+        pos += arch_len;
+
+        const chunks = try allocator.alloc(Hash32, chunk_count);
+        for (0..chunk_count) |i| {
+            chunks[i] = raw[pos + i * 32 ..][0..32].*;
+        }
+
+        return .{
+            .manifest = .{
+                .version = version,
+                .quantization = quant,
+                .param_count = param_count,
+                .total_weight_bytes = total_weight_bytes,
+                .chunk_size_bytes = chunk_size_bytes,
+                .name = name,
+                .architecture = arch,
+                .tokenizer_hash = tokenizer_hash,
+                .weight_chunks = chunks,
+            },
+            .owned_chunks = chunks,
+        };
+    }
+
+    pub fn computeHash(raw: []const u8) Hash32 {
+        var out: Hash32 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw, &out, .{});
+        return out;
+    }
+
+    pub fn verifyChunk(expected_hash: Hash32, chunk_bytes: []const u8) bool {
+        const actual = computeHash(chunk_bytes);
+        return std.mem.eql(u8, &actual, &expected_hash);
+    }
+};
+
+test "AIMD1 model package manifest round-trips deterministically and verifies Buddy weight chunks" {
+    const gpa = std.testing.allocator;
+    const chunk0 = "weights-layer-0-tensor-data";
+    const chunk1 = "weights-layer-1-tensor-data";
+    const h0 = ModelManifest.computeHash(chunk0);
+    const h1 = ModelManifest.computeHash(chunk1);
+
+    const manifest = ModelManifest{
+        .quantization = .q4_k,
+        .param_count = 97_000_000,
+        .total_weight_bytes = chunk0.len + chunk1.len,
+        .chunk_size_bytes = 65536,
+        .name = "granite-97m-case",
+        .architecture = "transformer-decoder",
+        .tokenizer_hash = @splat(0xab),
+        .weight_chunks = &.{ h0, h1 },
+    };
+
+    const raw = try manifest.encodeAlloc(gpa);
+    defer gpa.free(raw);
+
+    var dec = try ModelManifest.decodeAlloc(gpa, raw);
+    defer dec.deinit(gpa);
+
+    try std.testing.expectEqual(Quantization.q4_k, dec.manifest.quantization);
+    try std.testing.expectEqual(@as(u64, 97_000_000), dec.manifest.param_count);
+    try std.testing.expectEqualStrings("granite-97m-case", dec.manifest.name);
+    try std.testing.expectEqualStrings("transformer-decoder", dec.manifest.architecture);
+    try std.testing.expectEqual(@as(usize, 2), dec.manifest.weight_chunks.len);
+    try std.testing.expect(ModelManifest.verifyChunk(dec.manifest.weight_chunks[0], chunk0));
+    try std.testing.expect(!ModelManifest.verifyChunk(dec.manifest.weight_chunks[0], chunk1));
+}

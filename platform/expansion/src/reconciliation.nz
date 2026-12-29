@@ -1,0 +1,140 @@
+//! Cross-cluster replica anti-entropy reconciliation and copy planning
+//! (`buddyblocks_cross_cluster_copies` + `expansion_replica_reconciliation`).
+const std = @import("std");
+const sec = @import("rutineset").security;
+const t = @import("types.nz");
+const storage = @import("storage.nz");
+
+pub const InventoryDigest = [32]u8;
+
+/// Compute a canonical order-independent SHA-256 anti-entropy digest over a set of block hashes.
+pub fn computeInventoryDigest(allocator: std.mem.Allocator, hashes: []const t.BlockHash) !InventoryDigest {
+    const sorted = try allocator.dupe(t.BlockHash, hashes);
+    defer allocator.free(sorted);
+    std.mem.sort(t.BlockHash, sorted, {}, struct {
+        fn lessThan(_: void, a: t.BlockHash, b: t.BlockHash) bool {
+            return std.mem.order(u8, &a, &b) == .lt;
+        }
+    }.lessThan);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("Expansion/inventory-digest/v1");
+    h.update(&sec.be(@as(u64, sorted.len)));
+    for (sorted) |bh| h.update(&bh);
+    var out: InventoryDigest = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Inspect global `BlockDirectory` and plan cross-cluster `CopyCommand`s for every under-replicated
+/// block that is allowed by `VisibilityPolicy` to be copied onto `target_cluster`.
+pub fn planReconciliationForCluster(
+    allocator: std.mem.Allocator,
+    dir: *const storage.BlockDirectory,
+    clusters: *const std.AutoHashMapUnmanaged(t.ClusterId, t.ClusterNode),
+    target_cluster: t.ClusterId,
+    out_cmds: *std.ArrayList(t.CopyCommand),
+) !usize {
+    const target = clusters.get(target_cluster) orelse return error.UnknownCluster;
+    if (target.status != .online) return error.TargetOffline;
+
+    var planned: usize = 0;
+    var it = dir.blocks.valueIterator();
+    while (it.next()) |rec| {
+        if (rec.hasReplicaOn(target_cluster)) continue;
+
+        // Enforce VisibilityPolicy strictly before planning any cross-cluster copy.
+        const allowed = switch (rec.visibility) {
+            .public_global => true,
+            .regional_only => target.region == rec.origin_region,
+            .private_owner => target.owner == rec.owner,
+        };
+        if (!allowed) continue;
+
+        // Count live online replicas.
+        var live_replicas: u16 = 0;
+        var best_donor: ?t.ClusterNode = null;
+        for (rec.replicas.items) |rep| {
+            const node = clusters.get(rep.cluster_id) orelse continue;
+            if (node.status != .online) continue;
+            live_replicas += 1;
+            if (best_donor == null or node.reputation > best_donor.?.reputation) {
+                best_donor = node;
+            }
+        }
+
+        if (live_replicas >= rec.min_replicas) continue;
+        const donor = best_donor orelse continue;
+
+        try out_cmds.append(allocator, .{
+            .block = rec.hash,
+            .from_cluster = donor.id,
+            .donor_endpoint = donor.endpoint,
+            .to_cluster = target_cluster,
+            .epoch = rec.epoch,
+        });
+        planned += 1;
+    }
+    return planned;
+}
+
+/// Verify received cross-cluster block payload against SHA-256 and confirm replica in `BlockDirectory`.
+pub fn applyVerifiedCopy(
+    dir: *storage.BlockDirectory,
+    cmd: t.CopyCommand,
+    payload: []const u8,
+) !void {
+    const actual = sec.hash(payload);
+    if (!std.mem.eql(u8, &actual, &cmd.block)) return error.CorruptBlock;
+    try dir.confirmReplica(cmd.block, cmd.to_cluster);
+}
+
+test "Expansion cross-cluster reconciliation enforces VisibilityPolicy, verifies SHA-256, and converges digests" {
+    const gpa = std.testing.allocator;
+    var dir = storage.BlockDirectory.init(gpa);
+    defer dir.deinit();
+
+    var clusters: std.AutoHashMapUnmanaged(t.ClusterId, t.ClusterNode) = .empty;
+    defer clusters.deinit(gpa);
+
+    // Cluster 1 (region 1, owner 10), Cluster 2 (region 2, owner 20), Cluster 3 (region 1, owner 20).
+    try clusters.put(gpa, 1, .{ .id = 1, .region = 1, .owner = 10, .reputation = 900, .total = .{}, .free = .{} });
+    try clusters.put(gpa, 2, .{ .id = 2, .region = 2, .owner = 20, .reputation = 800, .total = .{}, .free = .{} });
+    try clusters.put(gpa, 3, .{ .id = 3, .region = 1, .owner = 20, .reputation = 850, .total = .{}, .free = .{} });
+
+    const pub_payload = "public-global-buddy-block-payload";
+    const reg_payload = "regional-only-buddy-block-payload";
+    const priv_payload = "private-owner-buddy-block-payload";
+
+    const pub_hash = sec.hash(pub_payload);
+    const reg_hash = sec.hash(reg_payload);
+    const priv_hash = sec.hash(priv_payload);
+
+    try dir.registerBlock(pub_hash, pub_payload.len, 10, 1, 1, .public_global, 2);
+    try dir.registerBlock(reg_hash, reg_payload.len, 10, 1, 1, .regional_only, 2);
+    try dir.registerBlock(priv_hash, priv_payload.len, 10, 1, 1, .private_owner, 2);
+
+    // Cluster 2 (different region & different owner) may ONLY receive public_global block.
+    var cmds: std.ArrayList(t.CopyCommand) = .empty;
+    defer cmds.deinit(gpa);
+    const n2 = try planReconciliationForCluster(gpa, &dir, &clusters, 2, &cmds);
+    try std.testing.expectEqual(@as(usize, 1), n2);
+    try std.testing.expectEqualSlices(u8, &pub_hash, &cmds.items[0].block);
+
+    // Corrupted payload is rejected; valid payload confirms replica on cluster 2.
+    try std.testing.expectError(error.CorruptBlock, applyVerifiedCopy(&dir, cmds.items[0], "corrupted"));
+    try applyVerifiedCopy(&dir, cmds.items[0], pub_payload);
+    try std.testing.expect(dir.blocks.get(pub_hash).?.hasReplicaOn(2));
+
+    // Cluster 3 (same region 1, different owner) receives regional_only (public_global already has 2 replicas).
+    cmds.clearRetainingCapacity();
+    const n3 = try planReconciliationForCluster(gpa, &dir, &clusters, 3, &cmds);
+    try std.testing.expectEqual(@as(usize, 1), n3);
+    try std.testing.expectEqualSlices(u8, &reg_hash, &cmds.items[0].block);
+    try applyVerifiedCopy(&dir, cmds.items[0], reg_payload);
+
+    // Anti-entropy inventory digest is order-independent.
+    const d1 = try computeInventoryDigest(gpa, &.{ pub_hash, reg_hash });
+    const d2 = try computeInventoryDigest(gpa, &.{ reg_hash, pub_hash });
+    try std.testing.expectEqualSlices(u8, &d1, &d2);
+}

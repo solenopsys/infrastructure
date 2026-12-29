@@ -39,6 +39,59 @@ pub const State = extern struct {
     block_count: u32 = 0,
 };
 
+/// Dynamic service registry for `HostRouter` / `Owner` routing (publish, lookup, revoke).
+pub const RouteTable = struct {
+    pub const Entry = struct {
+        name: [32]u8 = @splat(0),
+        name_len: u8 = 0,
+        endpoint: rt.Endpoint = 0,
+        active: bool = false,
+    };
+    entries: [32]Entry = @splat(.{}),
+
+    pub fn publish(self: *RouteTable, name: []const u8, endpoint: rt.Endpoint) !void {
+        if (name.len == 0 or name.len > 32 or endpoint == 0) return error.InvalidRoute;
+        for (&self.entries) |*e| {
+            if (e.active and e.name_len == name.len and std.mem.eql(u8, e.name[0..e.name_len], name)) {
+                e.endpoint = endpoint;
+                return;
+            }
+        }
+        for (&self.entries) |*e| {
+            if (!e.active) {
+                @memset(&e.name, 0);
+                @memcpy(e.name[0..name.len], name);
+                e.name_len = @intCast(name.len);
+                e.endpoint = endpoint;
+                e.active = true;
+                return;
+            }
+        }
+        return error.RouteTableFull;
+    }
+
+    pub fn lookup(self: *const RouteTable, name: []const u8) ?rt.Endpoint {
+        for (self.entries) |e| {
+            if (e.active and e.name_len == name.len and std.mem.eql(u8, e.name[0..e.name_len], name)) {
+                return e.endpoint;
+            }
+        }
+        return null;
+    }
+
+    pub fn revoke(self: *RouteTable, name: []const u8) bool {
+        for (&self.entries) |*e| {
+            if (e.active and e.name_len == name.len and std.mem.eql(u8, e.name[0..e.name_len], name)) {
+                e.active = false;
+                e.endpoint = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+const std = @import("std");
+
 fn one(comptime service: Service, comptime handler: anytype) rt.RutineSet {
     return .{
         .id = @backingInt(service),
@@ -170,4 +223,16 @@ pub fn verifyBootImages(cpu_count: u8, images: []const rt.NativeImage) !void {
 
 test "bootstrap, deployment, external routing and local block lookup on one node" {
     try @import("runtime/scenario.nz").check(4);
+}
+
+test "RouteTable publishes, updates, resolves and revokes arbitrary native service endpoints" {
+    var table = RouteTable{};
+    try table.publish("evolution.auth", 60);
+    try table.publish("evolution.dag", 61);
+    try std.testing.expectEqual(@as(?rt.Endpoint, 60), table.lookup("evolution.auth"));
+    try std.testing.expectEqual(@as(?rt.Endpoint, 61), table.lookup("evolution.dag"));
+    try table.publish("evolution.auth", 70);
+    try std.testing.expectEqual(@as(?rt.Endpoint, 70), table.lookup("evolution.auth"));
+    try std.testing.expect(table.revoke("evolution.auth"));
+    try std.testing.expect(table.lookup("evolution.auth") == null);
 }

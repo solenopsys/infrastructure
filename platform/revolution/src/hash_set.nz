@@ -82,3 +82,115 @@ pub const Executor = struct {
         return result;
     }
 };
+
+/// Dynamic Owner-authorized installer that resolves a content-addressed `RST1` manifest
+/// from `Buddy` (`Store`), verifies every member's SHA-256 digest, allocates an Owner
+/// domain grant in `domains.Tree`, and installs the resolved `RutineSet` on a live `rt.Runtime`.
+pub const DynamicInstaller = struct {
+    pub const NativeResolver = *const fn (code_page: *const Page, endpoint: rt.Endpoint) anyerror!rt.Routine;
+
+    pub fn installByHash(
+        owner: *rt.Runtime,
+        tree: *rt.domains.Tree,
+        parent_domain: rt.domains.Id,
+        grant: rt.domains.Grant,
+        store: Store,
+        set_id: rt.SetId,
+        manifest_hash: Hash,
+        base_endpoint: rt.Endpoint,
+        autostart: bool,
+        resolve: NativeResolver,
+    ) !rt.domains.Id {
+        if (set_id == 0 or base_endpoint == 0) return error.InvalidConfiguration;
+        var root_page: Page = undefined;
+        try read(store, manifest_hash, &root_page);
+        const manifest: *const Manifest = @ptrCast(&root_page);
+        const n = manifest.count;
+        if (!std.mem.eql(u8, &manifest.magic, "RST1") or n == 0 or n > 8 or
+            !std.mem.allEqual(u8, &manifest.reserved, 0) or
+            !std.mem.allEqual(u8, root_page[8 + @as(usize, n) * 64 ..], 0))
+            return error.InvalidManifest;
+
+        var routines: [8]rt.Routine = undefined;
+        var code_page: Page = undefined;
+        for (manifest.members[0..n], 0..) |*m, i| {
+            try read(store, m.code, &code_page);
+            const ep: rt.Endpoint = base_endpoint + @as(rt.Endpoint, @intCast(i));
+            routines[i] = try resolve(&code_page, ep);
+            routines[i].endpoint = ep;
+        }
+
+        const child_domain = try tree.create(parent_domain, grant);
+        errdefer tree.destroy(parent_domain, child_domain) catch {};
+
+        try owner.install(&.{.{
+            .id = set_id,
+            .routines = routines[0..n],
+            .autostart = autostart,
+        }});
+        return child_domain;
+    }
+};
+
+test "DynamicInstaller installs arbitrary RutineSet by Buddy hash under Owner domain grant" {
+    const t = std.testing;
+    const MemStore = struct {
+        pages: [3]Page = @splat(@splat(0)),
+        fn get(ctx: *anyopaque, h: Hash, out: *Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (&self.pages) |*p| {
+                if (std.mem.eql(u8, &digest(p), &h)) {
+                    out.* = p.*;
+                    return;
+                }
+            }
+            return error.NotFound;
+        }
+        fn put(_: *anyopaque, _: Hash, _: *const Page) !void {}
+    };
+    const Handlers = struct {
+        fn ping(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+            const hits = ctx.data(u32);
+            hits.* += msg.aux;
+        }
+        fn resolve(code: *const Page, ep: rt.Endpoint) !rt.Routine {
+            if (!std.mem.eql(u8, code[0..4], "EVO1")) return error.UnknownCode;
+            return .{ .endpoint = ep, .handle = ping };
+        }
+    };
+
+    var ms = MemStore{};
+    ms.pages[1][0..4].* = "EVO1".*;
+    ms.pages[2][0..4].* = "CFG1".*;
+    ms.pages[0][0..4].* = "RST1".*;
+    ms.pages[0][4] = 1;
+    ms.pages[0][8..40].* = digest(&ms.pages[1]);
+    ms.pages[0][40..72].* = digest(&ms.pages[2]);
+    const manifest_hash = digest(&ms.pages[0]);
+
+    const store: Store = .{ .context = &ms, .get = MemStore.get, .put = MemStore.put };
+    var hits: u32 = 0;
+    var runtime: rt.Runtime = .{};
+    try runtime.init(&.{.{ .id = 1, .autostart = true, .routines = &.{.{ .endpoint = 1, .handle = Handlers.ping }} }}, .trusted, &hits);
+
+    var tree = try rt.domains.Tree.init(.{ .cpus = 0b1111, .first_page = 1, .pages = 64, .rights = rt.domains.Grant.spawn });
+    const dom = try DynamicInstaller.installByHash(
+        &runtime,
+        &tree,
+        rt.domains.root,
+        .{ .cpus = 0b0001, .first_page = 1, .pages = 8 },
+        store,
+        60,
+        manifest_hash,
+        60,
+        true,
+        Handlers.resolve,
+    );
+    try t.expect(runtime.isRunning(60));
+    const caller: rt.Context = .{ .runtime = &runtime, .routine = runtime.findRoutine(1).? };
+    try caller.send(.{ .target = 60, .aux = 7 });
+    _ = try runtime.tickBatch(8);
+    try t.expectEqual(@as(u32, 7), hits);
+    try runtime.stop(60);
+    try tree.destroy(rt.domains.root, dom);
+}

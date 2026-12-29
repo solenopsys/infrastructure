@@ -22,6 +22,61 @@ pub const Membership = struct {
     }
 };
 
+/// Dynamic epoch-versioned cluster membership supporting VSR-agreed join/leave
+/// transitions up to 7 members with quorum preservation.
+pub const DynamicMembership = struct {
+    pub const max_members: u8 = 7;
+
+    epoch: u64 = 1,
+    active_mask: u8,
+    local_index: u8,
+
+    pub fn init(initial_count: u8, local_index: u8) !DynamicMembership {
+        if (initial_count == 0 or initial_count > max_members or local_index >= initial_count)
+            return error.InvalidClusterMembership;
+        return .{
+            .epoch = 1,
+            .active_mask = (@as(u8, 1) << @intCast(initial_count)) - 1,
+            .local_index = local_index,
+        };
+    }
+
+    pub fn activeCount(self: DynamicMembership) u8 {
+        return @popCount(self.active_mask);
+    }
+
+    pub fn quorum(self: DynamicMembership) u8 {
+        return self.activeCount() / 2 + 1;
+    }
+
+    pub fn isMember(self: DynamicMembership, member_id: u8) bool {
+        if (member_id >= max_members) return false;
+        return (self.active_mask & (@as(u8, 1) << @intCast(member_id))) != 0;
+    }
+
+    pub fn hasQuorum(self: DynamicMembership, votes: u8) bool {
+        return (votes & ~self.active_mask) == 0 and @popCount(votes) >= self.quorum();
+    }
+
+    /// Join a new cluster member once a quorum of the current epoch approves it.
+    pub fn applyJoin(self: *DynamicMembership, new_member: u8, approval_votes: u8) !void {
+        if (new_member >= max_members) return error.InvalidClusterMembership;
+        if (self.isMember(new_member)) return error.MemberAlreadyPresent;
+        if (!self.hasQuorum(approval_votes)) return error.InsufficientQuorum;
+        self.active_mask |= (@as(u8, 1) << @intCast(new_member));
+        self.epoch += 1;
+    }
+
+    /// Remove a member once a quorum of the current epoch approves it, preserving >= 1 live node.
+    pub fn applyLeave(self: *DynamicMembership, member_id: u8, approval_votes: u8) !void {
+        if (!self.isMember(member_id)) return error.UnknownMember;
+        if (self.activeCount() <= 1) return error.CannotRemoveLastMember;
+        if (!self.hasQuorum(approval_votes)) return error.InsufficientQuorum;
+        self.active_mask &= ~(@as(u8, 1) << @intCast(member_id));
+        self.epoch += 1;
+    }
+};
+
 test "fixed membership counts distinct votes and rejects nonmembers" {
     const cluster = try Membership.init(3, 0);
     try std.testing.expect(!cluster.hasQuorum(0b001));
@@ -32,4 +87,29 @@ test "fixed membership counts distinct votes and rejects nonmembers" {
     try std.testing.expect(single.hasQuorum(1));
     try std.testing.expectError(error.InvalidClusterMembership, Membership.init(2, 0));
     try std.testing.expectError(error.InvalidClusterMembership, Membership.init(3, 3));
+}
+
+test "dynamic membership supports quorum-approved join and leave across epochs" {
+    var dyn = try DynamicMembership.init(3, 0); // active: 0,1,2 (quorum=2)
+    try std.testing.expectEqual(@as(u64, 1), dyn.epoch);
+    try std.testing.expectEqual(@as(u8, 2), dyn.quorum());
+
+    // Single vote cannot admit member 3.
+    try std.testing.expectError(error.InsufficientQuorum, dyn.applyJoin(3, 0b0001));
+    // 2 of 3 approve join -> epoch 2, active: 0,1,2,3 (quorum=3).
+    try dyn.applyJoin(3, 0b0011);
+    try std.testing.expectEqual(@as(u64, 2), dyn.epoch);
+    try std.testing.expect(dyn.isMember(3));
+    try std.testing.expectEqual(@as(u8, 3), dyn.quorum());
+    try std.testing.expect(!dyn.hasQuorum(0b0011));
+    try std.testing.expect(dyn.hasQuorum(0b1011));
+
+    // Remove member 1 with 3 votes -> epoch 3, active: 0,2,3 (quorum=2).
+    try dyn.applyLeave(1, 0b1101);
+    try std.testing.expectEqual(@as(u64, 3), dyn.epoch);
+    try std.testing.expect(!dyn.isMember(1));
+    try std.testing.expectEqual(@as(u8, 2), dyn.quorum());
+    // Removed member's vote is now rejected.
+    try std.testing.expect(!dyn.hasQuorum(0b0011));
+    try std.testing.expect(dyn.hasQuorum(0b1001));
 }

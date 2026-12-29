@@ -38,9 +38,16 @@ pub const Store = struct {
         apply_fn: *const fn (*anyopaque, u64, []const u8) anyerror!void,
         send_fn: *const fn (*anyopaque, u8, consensus.Message) void,
     ) !Store {
+        const journal = if (format) blk: {
+            if (wal.Journal.open(device, size)) |existing| {
+                if (existing.isFormatted()) return error.ReplicaAlreadyFormatted;
+            } else |_| {}
+            break :blk try wal.Journal.format(device, size);
+        } else try wal.Journal.open(device, size);
+
         var self: Store = .{
             .allocator = allocator,
-            .journal = if (format) try wal.Journal.format(device, size) else try wal.Journal.open(device, size),
+            .journal = journal,
             .requests = std.AutoHashMap(u128, u64).init(allocator),
             .context = context,
             .apply_fn = apply_fn,

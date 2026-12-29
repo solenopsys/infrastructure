@@ -1,0 +1,233 @@
+//! Formal smart-contract call graph (`evolution_contract_graph`) and static
+//! validator (`evolution_graph_validation`) for `Evolution`.
+//!
+//! Guarantees before deployment/execution:
+//! - Every edge references registered `ContractId` nodes.
+//! - Strict acyclicity (DAG — prevents unbounded reentrancy / infinite cascades).
+//! - Bounded cascade depth and bounded worst-case gas along every path.
+//! - Deterministic topological ordering and canonical SHA-256 `graphHash()`.
+const std = @import("std");
+const sec = @import("rutineset").security;
+const state = @import("state.nz");
+
+pub const ContractId = state.ContractId;
+pub const Hash32 = state.Hash32;
+
+pub const ContractNode = struct {
+    id: ContractId,
+    mcb_hash: Hash32,
+    max_gas: u64 = 100_000,
+    max_emits: u8 = 8,
+};
+
+pub const CallEdge = struct {
+    from: ContractId,
+    to: ContractId,
+    msg_kind: u16 = 0x6001,
+    gas_weight: u64 = 1_000,
+};
+
+pub const Limits = struct {
+    max_depth: u16 = 8,
+    max_total_gas: u64 = 1_000_000,
+};
+
+pub const ValidationSummary = struct {
+    topo_order: []ContractId,
+    max_observed_depth: u16,
+    worst_case_gas: u64,
+    graph_hash: Hash32,
+
+    pub fn deinit(self: *ValidationSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.topo_order);
+        self.* = undefined;
+    }
+};
+
+pub const ValidationError = error{
+    EmptyGraph,
+    DuplicateContractId,
+    UnknownContractEndpoint,
+    SelfLoopNotAllowed,
+    CycleDetected,
+    MaxCascadeDepthExceeded,
+    GasBudgetExceeded,
+    OutOfMemory,
+};
+
+/// Encapsulated static contract-graph container and validator.
+pub const ContractGraph = struct {
+    allocator: std.mem.Allocator,
+    nodes: std.ArrayList(ContractNode) = .empty,
+    edges: std.ArrayList(CallEdge) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) ContractGraph {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ContractGraph) void {
+        self.nodes.deinit(self.allocator);
+        self.edges.deinit(self.allocator);
+    }
+
+    pub fn addNode(self: *ContractGraph, node: ContractNode) ValidationError!void {
+        for (self.nodes.items) |existing| {
+            if (existing.id == node.id) return error.DuplicateContractId;
+        }
+        try self.nodes.append(self.allocator, node);
+    }
+
+    pub fn addEdge(self: *ContractGraph, edge: CallEdge) ValidationError!void {
+        if (edge.from == edge.to) return error.SelfLoopNotAllowed;
+        try self.edges.append(self.allocator, edge);
+    }
+
+    fn findNodeIdx(self: *const ContractGraph, id: ContractId) ?usize {
+        for (self.nodes.items, 0..) |n, i| {
+            if (n.id == id) return i;
+        }
+        return null;
+    }
+
+    /// Validate acyclicity, endpoints, cascade depth, and worst-case gas budget.
+    /// Returns a deterministic topological ordering and canonical SHA-256 `graph_hash`.
+    pub fn validate(self: *const ContractGraph, allocator: std.mem.Allocator, limits: Limits) ValidationError!ValidationSummary {
+        const n = self.nodes.items.len;
+        if (n == 0) return error.EmptyGraph;
+
+        // Verify all edge endpoints exist and compute in-degrees.
+        const in_degree = try allocator.alloc(usize, n);
+        defer allocator.free(in_degree);
+        @memset(in_degree, 0);
+
+        for (self.edges.items) |e| {
+            _ = self.findNodeIdx(e.from) orelse return error.UnknownContractEndpoint;
+            const to_idx = self.findNodeIdx(e.to) orelse return error.UnknownContractEndpoint;
+            in_degree[to_idx] += 1;
+        }
+
+        // Kahn's algorithm with deterministic min-ContractId tie-breaking.
+        const visited = try allocator.alloc(bool, n);
+        defer allocator.free(visited);
+        @memset(visited, false);
+
+        const topo_indices = try allocator.alloc(usize, n);
+        defer allocator.free(topo_indices);
+        var placed: usize = 0;
+
+        while (placed < n) {
+            var best_idx: ?usize = null;
+            for (0..n) |i| {
+                if (visited[i] or in_degree[i] != 0) continue;
+                if (best_idx == null or self.nodes.items[i].id < self.nodes.items[best_idx.?].id) {
+                    best_idx = i;
+                }
+            }
+            const pick = best_idx orelse return error.CycleDetected;
+            visited[pick] = true;
+            topo_indices[placed] = pick;
+            placed += 1;
+
+            const pick_id = self.nodes.items[pick].id;
+            for (self.edges.items) |e| {
+                if (e.from == pick_id) {
+                    const to_idx = self.findNodeIdx(e.to).?;
+                    in_degree[to_idx] -= 1;
+                }
+            }
+        }
+
+        // Dynamic programming over topological order for max depth & worst-case path gas.
+        const depth = try allocator.alloc(u16, n);
+        defer allocator.free(depth);
+        @memset(depth, 0);
+
+        const gas_dp = try allocator.alloc(u64, n);
+        defer allocator.free(gas_dp);
+        for (self.nodes.items, 0..) |node, i| gas_dp[i] = node.max_gas;
+
+        var max_depth: u16 = 0;
+        var worst_gas: u64 = 0;
+
+        for (topo_indices) |u| {
+            const u_id = self.nodes.items[u].id;
+            if (depth[u] > max_depth) max_depth = depth[u];
+            if (gas_dp[u] > worst_gas) worst_gas = gas_dp[u];
+
+            for (self.edges.items) |e| {
+                if (e.from != u_id) continue;
+                const v = self.findNodeIdx(e.to).?;
+                const cand_depth = depth[u] + 1;
+                if (cand_depth > depth[v]) depth[v] = cand_depth;
+                const cand_gas = gas_dp[u] +| e.gas_weight +| self.nodes.items[v].max_gas;
+                if (cand_gas > gas_dp[v]) gas_dp[v] = cand_gas;
+            }
+        }
+
+        if (max_depth > limits.max_depth) return error.MaxCascadeDepthExceeded;
+        if (worst_gas > limits.max_total_gas) return error.GasBudgetExceeded;
+
+        // Canonical SHA-256 commitment over sorted nodes and edges.
+        const topo_ids = try allocator.alloc(ContractId, n);
+        errdefer allocator.free(topo_ids);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Evolution/contract-graph/v1");
+        h.update(&sec.be(@as(u64, n)));
+        for (topo_indices, 0..) |idx, pos| {
+            const node = self.nodes.items[idx];
+            topo_ids[pos] = node.id;
+            h.update(&sec.be(node.id));
+            h.update(&node.mcb_hash);
+            h.update(&sec.be(node.max_gas));
+            h.update(&sec.be(node.max_emits));
+        }
+        h.update(&sec.be(@as(u64, self.edges.items.len)));
+        for (self.edges.items) |e| {
+            h.update(&sec.be(e.from));
+            h.update(&sec.be(e.to));
+            h.update(&sec.be(e.msg_kind));
+            h.update(&sec.be(e.gas_weight));
+        }
+        var digest: Hash32 = undefined;
+        h.final(&digest);
+
+        return .{
+            .topo_order = topo_ids,
+            .max_observed_depth = max_depth,
+            .worst_case_gas = worst_gas,
+            .graph_hash = digest,
+        };
+    }
+};
+
+test "ContractGraph validates DAG, computes deterministic topo order, and rejects cycles and budget overflows" {
+    const gpa = std.testing.allocator;
+
+    var g = ContractGraph.init(gpa);
+    defer g.deinit();
+
+    // Diamond DAG: 10 -> {20, 30} -> 40
+    try g.addNode(.{ .id = 10, .mcb_hash = @splat(0x10), .max_gas = 50_000 });
+    try g.addNode(.{ .id = 20, .mcb_hash = @splat(0x20), .max_gas = 40_000 });
+    try g.addNode(.{ .id = 30, .mcb_hash = @splat(0x30), .max_gas = 60_000 });
+    try g.addNode(.{ .id = 40, .mcb_hash = @splat(0x40), .max_gas = 30_000 });
+    try g.addEdge(.{ .from = 10, .to = 20, .gas_weight = 2_000 });
+    try g.addEdge(.{ .from = 10, .to = 30, .gas_weight = 5_000 });
+    try g.addEdge(.{ .from = 20, .to = 40, .gas_weight = 1_000 });
+    try g.addEdge(.{ .from = 30, .to = 40, .gas_weight = 1_000 });
+
+    var summary = try g.validate(gpa, .{ .max_depth = 4, .max_total_gas = 200_000 });
+    defer summary.deinit(gpa);
+    try std.testing.expectEqualSlices(ContractId, &.{ 10, 20, 30, 40 }, summary.topo_order);
+    try std.testing.expectEqual(@as(u16, 2), summary.max_observed_depth);
+    // Worst path: 10(50k) + 5k + 30(60k) + 1k + 40(30k) = 146k
+    try std.testing.expectEqual(@as(u64, 146_000), summary.worst_case_gas);
+
+    // Reject tight depth / gas limits.
+    try std.testing.expectError(error.MaxCascadeDepthExceeded, g.validate(gpa, .{ .max_depth = 1, .max_total_gas = 200_000 }));
+    try std.testing.expectError(error.GasBudgetExceeded, g.validate(gpa, .{ .max_depth = 4, .max_total_gas = 100_000 }));
+
+    // Adding back-edge 40 -> 10 introduces a cycle and is rejected.
+    try g.addEdge(.{ .from = 40, .to = 10, .gas_weight = 1_000 });
+    try std.testing.expectError(error.CycleDetected, g.validate(gpa, .{}));
+}

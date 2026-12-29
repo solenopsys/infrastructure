@@ -1,0 +1,31 @@
+{
+  "name": "console",
+  "version": "0.1.0",
+  "description": "Minimal Converged Web console: token auth, cluster status, and SHA-256 block inspector",
+  "services": [
+    {
+      "name": "console",
+      "runtime": "zrun",
+      "source": "service/console.sz"
+    }
+  ],
+  "static_spa": {
+    "dir": "web/dist",
+    "index": "index.html",
+    "storage": "buddyblocks",
+    "compression": "lz4"
+  },
+  "routes": [
+    { "method": "GET", "path": "/api/cluster", "kind": "cluster_info" },
+    {
+      "method": "GET",
+      "path": "/api/ping",
+      "kind": "script",
+      "service": "console",
+      "script_method": "ping",
+      "args": [
+        { "query": "token", "default": "" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+pub const package = {
+    name: "ai-package",
+    version: "0.1.0",
+    paths: ["build.sz", "src"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const mod = b.module("ai-package", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+    })
+
+    const tests = b.test("ai-package-tests", { root_module: mod })
+    b.step("test", "Run AI model package format (AIMD1) tests").dependOn(tests)
+}

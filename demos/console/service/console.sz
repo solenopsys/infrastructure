@@ -1,0 +1,23 @@
+// Minimal Converged Console zRun service: token-gated health & cluster metadata echo.
+const input = JSON.parse(__host(""));
+
+fn send(value: any) void {
+  print(JSON.stringify(value));
+}
+
+if (input.phase == "result") {
+  send({ reply: input.result });
+} else {
+  const method = input.method or "";
+  const args = input.args or [];
+  if (method == "ping") {
+    const token = String(args[0] or "");
+    if (token.length < 8) {
+      send({ reply: { ok: false, error: "token_required" } });
+    } else {
+      send({ reply: { ok: true, service: "console", authorized: true, time: input.time or "" } });
+    }
+  } else {
+    send({ error: "unknown_method" });
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "schema": "converged/design-system-guidelines/v1",
+  "grid": {
+    "base_unit_px": 4,
+    "scale_px": [4, 8, 12, 16, 24, 32, 48]
+  },
+  "radii_px": {
+    "sm": 4,
+    "md": 6,
+    "lg": 10,
+    "pill": 999
+  },
+  "typography": {
+    "font_sans": "system-ui, -apple-system, sans-serif",
+    "font_mono": "ui-monospace, SFMono-Regular, monospace",
+    "sizes_px": {
+      "xs": 12,
+      "sm": 14,
+      "md": 16,
+      "lg": 20,
+      "xl": 24
+    },
+    "line_heights": {
+      "tight": 1.25,
+      "normal": 1.5
+    }
+  },
+  "themes": {
+    "dark": {
+      "bg": "#0e1116",
+      "panel": "#161b22",
+      "border": "#2b3240",
+      "text": "#e6edf3",
+      "muted": "#8b949e",
+      "accent": "#38bdf8",
+      "accent_fg": "#082f49",
+      "ok": "#22c55e",
+      "warn": "#f59e0b",
+      "danger": "#ef4444"
+    }
+  },
+  "states": ["default", "hover", "active", "focus", "disabled"],
+  "accessibility": {
+    "min_contrast_normal": 4.5,
+    "min_contrast_large": 3.0,
+    "focus_ring_px": 2
+  },
+  "native_profile_alignment": "platform/converged/native"
+}

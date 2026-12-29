@@ -6,10 +6,12 @@ pub const state = @import("state.nz");
 pub const dag_consensus = @import("dag_consensus.nz");
 pub const executor = @import("executor.nz");
 pub const tiering = @import("tiering.nz");
+pub const contract_graph = @import("contract_graph.nz");
 pub const rutines = @import("rutines.nz");
 
 test {
     _ = rutines;
+    _ = contract_graph;
 }
 
 /// Minimal Evolution node integrating crypto-agile auth, shared Expansion DAG BFT

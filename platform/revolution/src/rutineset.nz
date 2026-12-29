@@ -4,6 +4,7 @@ test {
     _ = security;
     _ = security.pq;
     _ = buddy_crypto;
+    _ = hash_set;
 }
 pub const hash_set = @import("hash_set.nz");
 pub const domains = @import("domains.nz");
