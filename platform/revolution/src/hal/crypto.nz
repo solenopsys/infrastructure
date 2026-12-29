@@ -1,8 +1,10 @@
-//! CPU capabilities select an implementation, never the wire algorithm.
-//! Specialized objects are compiled separately from the baseline kernel.
+//! CPU capabilities select a hardware implementation, never the wire algorithm.
+//! Runtime CPUID detects x86-64 hardware extensions (SHA-NI, AES-NI, AVX2, BMI2, ADX)
+//! uniformly on BOTH bare-metal Revolution kernels and Linux hosts.
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root");
+const sha_accel = @import("sha_accel.nz");
 const linked = @hasDecl(root, "crypto_acceleration") and root.crypto_acceleration;
 const AES = std.crypto.aead.aes_gcm_siv.Aes256GcmSiv;
 const ChaCha = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
@@ -12,16 +14,75 @@ pub const Algorithm = enum(u8) {
     chacha20_poly1305 = 2,
 };
 
-pub const Features = struct { aes: bool = false, sha256: bool = false };
-// Set once by the boot CPU before secondary CPUs and the scheduler start.
+pub const Features = struct {
+    aes: bool = false,
+    sha256: bool = false,
+    avx2: bool = false,
+    bmi2: bool = false,
+    adx: bool = false,
+};
+
+// Cached once via runtime CPUID (thread-safe idempotent init on x86-64).
 var selected: Features = .{};
+var probed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
+    if (comptime builtin.cpu.arch != .x86_64) return .{ 0, 0, 0, 0 };
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [leaf] "{eax}" (leaf),
+          [subleaf] "{ecx}" (subleaf),
+    );
+    return .{ eax, ebx, ecx, edx };
+}
+
+fn detectHostX86() Features {
+    if (comptime builtin.cpu.arch != .x86_64) return .{};
+    const max = cpuid(0, 0)[0];
+    if (max < 1) return .{};
+    const ecx1 = cpuid(1, 0)[2];
+    const has_ssse3_sse41 = (ecx1 & ((1 << 9) | (1 << 19))) == ((1 << 9) | (1 << 19));
+    const has_aes = (ecx1 & ((1 << 25) | (1 << 1))) == ((1 << 25) | (1 << 1));
+    const has_osxsave = (ecx1 & ((1 << 26) | (1 << 27) | (1 << 28))) == ((1 << 26) | (1 << 27) | (1 << 28));
+    var ymm_ok = false;
+    if (has_osxsave) {
+        const xcr0 = asm volatile ("xgetbv"
+            : [lo] "={eax}" (-> u32),
+            : [index] "{ecx}" (@as(u32, 0)),
+            : .{ .edx = true });
+        ymm_ok = (xcr0 & 6) == 6;
+    }
+    const ebx7 = if (max >= 7) cpuid(7, 0)[1] else 0;
+    return .{
+        .aes = has_aes and ymm_ok,
+        .sha256 = has_ssse3_sse41 and ((ebx7 & (1 << 29)) != 0),
+        .avx2 = ymm_ok and ((ebx7 & (1 << 5)) != 0),
+        .bmi2 = (ebx7 & (1 << 8)) != 0,
+        .adx = (ebx7 & (1 << 19)) != 0,
+    };
+}
 
 pub fn init() void {
-    if (linked) selected = root.cryptoFeatures();
+    if (linked) {
+        selected = root.cryptoFeatures();
+    } else if (comptime builtin.cpu.arch == .x86_64 and builtin.os.tag != .freestanding) {
+        selected = detectHostX86();
+    }
+    probed.store(true, .release);
 }
 
 pub fn capabilities() Features {
-    if (linked) return selected;
+    if (!probed.load(.acquire)) init();
+    if (linked or (comptime builtin.cpu.arch == .x86_64 and builtin.os.tag != .freestanding)) {
+        return selected;
+    }
     return .{
         .aes = std.crypto.core.aes.has_hardware_support,
         .sha256 = builtin.zig_backend != .stage2_c and switch (builtin.cpu.arch) {
@@ -41,8 +102,12 @@ extern fn rev_aes_seal([*]u8, usize, *[16]u8, [*]const u8, usize, *const [12]u8,
 extern fn rev_aes_open([*]u8, usize, *const [16]u8, [*]const u8, usize, *const [12]u8, *const [32]u8) bool;
 
 pub fn hash(bytes: []const u8) [32]u8 {
+    const caps = capabilities();
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (caps.sha256) return sha_accel.hashShaNi(bytes);
+    }
     var out: [32]u8 = undefined;
-    if (linked and selected.sha256) rev_sha256(bytes.ptr, bytes.len, &out) else std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    if (linked and caps.sha256) rev_sha256(bytes.ptr, bytes.len, &out) else std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
     return out;
 }
 
@@ -55,8 +120,9 @@ fn chaChaKey(key: *const [32]u8) [32]u8 {
 }
 
 pub fn encrypt(algorithm: Algorithm, bytes: []u8, tag: *[16]u8, aad: []const u8, nonce: [12]u8, key: *const [32]u8) void {
+    const caps = capabilities();
     switch (algorithm) {
-        .aes256_gcm_siv => if (linked and selected.aes)
+        .aes256_gcm_siv => if (linked and caps.aes)
             rev_aes_seal(bytes.ptr, bytes.len, tag, aad.ptr, aad.len, &nonce, key)
         else
             AES.encrypt(bytes, tag, bytes, aad, nonce, key.*),
@@ -70,8 +136,9 @@ pub fn encrypt(algorithm: Algorithm, bytes: []u8, tag: *[16]u8, aad: []const u8,
 
 pub fn decrypt(algorithm: Algorithm, bytes: []u8, tag: [16]u8, aad: []const u8, nonce: [12]u8, key: *const [32]u8) !void {
     errdefer std.crypto.secureZero(u8, bytes);
+    const caps = capabilities();
     switch (algorithm) {
-        .aes256_gcm_siv => if (linked and selected.aes) {
+        .aes256_gcm_siv => if (linked and caps.aes) {
             if (!rev_aes_open(bytes.ptr, bytes.len, &tag, aad.ptr, aad.len, &nonce, key)) return error.AuthenticationFailed;
         } else try AES.decrypt(bytes, bytes, tag, aad, nonce, key.*),
         .chacha20_poly1305 => {

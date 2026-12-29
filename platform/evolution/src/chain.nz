@@ -145,6 +145,56 @@ pub const BlockMetrics = struct {
     offloaded: bool = false,
 };
 
+/// Verify a contiguous range of transactions using Revolution hardware-accelerated
+/// Ed25519 Pippenger batch verification (chunks of 64) + crypto-agile PQ fallback.
+fn verifyRange(
+    txs: []const state.TxBody,
+    proofs: []const identity.AuthProof,
+    policies: []const identity.AuthPolicy,
+    start: usize,
+    end: usize,
+) bool {
+    const chunk_cap = 64;
+    var digests: [chunk_cap]state.Hash32 = undefined;
+    var batch: [chunk_cap]identity.pq.Ed25519BatchItem = undefined;
+    var b_len: usize = 0;
+
+    for (start..end) |i| {
+        const body = &txs[i];
+        const proof = &proofs[i];
+        const pol = &policies[i];
+        const digest = body.digest();
+
+        if (body.action != .recover_account and proof.algorithm == .ed25519_v1 and
+            pol.primary_alg == .ed25519_v1 and proof.public_key.len == 32 and proof.signature.len == 64)
+        {
+            const commit = identity.keyCommitment(.ed25519_v1, proof.public_key);
+            if (!std.mem.eql(u8, &commit, &pol.primary_key_commitment)) return false;
+            digests[b_len] = digest;
+            batch[b_len] = .{
+                .public_key = proof.public_key[0..32],
+                .msg = &digests[b_len],
+                .signature = proof.signature[0..64],
+            };
+            b_len += 1;
+            if (b_len == chunk_cap) {
+                if (!identity.pq.verifyBatchEd25519(batch[0..b_len])) return false;
+                b_len = 0;
+            }
+        } else {
+            const ok = switch (body.action) {
+                .recover_account => identity.verifyRecoveryProof(pol, digest, proof),
+                else => identity.verifyProof(pol, digest, proof),
+            };
+            if (!ok) return false;
+        }
+    }
+    if (b_len > 0) {
+        if (!identity.pq.verifyBatchEd25519(batch[0..b_len])) return false;
+    }
+    return true;
+}
+
 /// Parallel pre-consensus signature verifier for detached `AuthProof`s (Ed25519 / ML-DSA / SLH-DSA / Hybrid).
 pub fn verifyProofsParallel(
     allocator: std.mem.Allocator,
@@ -162,14 +212,7 @@ pub fn verifyProofsParallel(
         @max(@as(usize, 1), @min(worker_count, txs.len));
 
     if (n_workers == 1) {
-        for (txs, proofs, policies) |*body, *proof, *pol| {
-            const ok = switch (body.action) {
-                .recover_account => identity.verifyRecoveryProof(pol, body.digest(), proof),
-                else => identity.verifyProof(pol, body.digest(), proof),
-            };
-            if (!ok) return false;
-        }
-        return true;
+        return verifyRange(txs, proofs, policies, 0, txs.len);
     }
 
     const Ctx = struct {
@@ -181,17 +224,7 @@ pub fn verifyProofsParallel(
         ok: bool = true,
 
         fn run(c: *@This()) void {
-            for (c.start..c.end) |i| {
-                const body = &c.txs[i];
-                const valid = switch (body.action) {
-                    .recover_account => identity.verifyRecoveryProof(&c.policies[i], body.digest(), &c.proofs[i]),
-                    else => identity.verifyProof(&c.policies[i], body.digest(), &c.proofs[i]),
-                };
-                if (!valid) {
-                    c.ok = false;
-                    return;
-                }
-            }
+            c.ok = verifyRange(c.txs, c.proofs, c.policies, c.start, c.end);
         }
     };
 

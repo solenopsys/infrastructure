@@ -276,5 +276,11 @@ pub fn cryptoFeatures(comptime Features: type) Features {
     const ebx = if (max >= 7) cpuid(7, 0)[1] else 0;
     const aes = (1 << 25) | (1 << 1);
     const sha = (1 << 29) | (1 << 5);
-    return .{ .aes = ecx & aes == aes, .sha256 = ebx & sha == sha };
+    return .{
+        .aes = ecx & aes == aes,
+        .sha256 = ebx & sha == sha,
+        .avx2 = (ebx & (1 << 5)) != 0,
+        .bmi2 = (ebx & (1 << 8)) != 0,
+        .adx = (ebx & (1 << 19)) != 0,
+    };
 }

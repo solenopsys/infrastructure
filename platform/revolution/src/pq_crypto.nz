@@ -10,9 +10,17 @@
 //! - `hybrid_mldsa44_slh128f_v1`: Composite Post-Quantum + Post-LLM signature requiring BOTH
 //!   ML-DSA-44 AND SLH-DSA-SHAKE-128f to verify independently.
 const std = @import("std");
+const builtin = @import("builtin");
 const Shake256 = std.crypto.hash.sha3.Shake256;
 const Ed25519 = std.crypto.sign.Ed25519;
 const mldsa = std.crypto.sign.mldsa;
+pub const hal_crypto = @import("hal/crypto.nz");
+pub const ed25519_accel = @import("hal/ed25519_accel.nz");
+pub const Ed25519BatchItem = ed25519_accel.BatchItem;
+
+test {
+    _ = ed25519_accel;
+}
 
 pub const SigAlgorithm = enum(u16) {
     ed25519_v1 = 1,
@@ -47,6 +55,12 @@ pub fn verify(alg: SigAlgorithm, public_key: []const u8, msg: []const u8, signat
     if (public_key.len != alg.publicKeyLen() or signature.len != alg.signatureLen()) return false;
     return switch (alg) {
         .ed25519_v1 => blk: {
+            if (comptime builtin.cpu.arch == .x86_64) {
+                const caps = hal_crypto.capabilities();
+                if (caps.bmi2 and caps.adx) {
+                    break :blk ed25519_accel.verifySingle(public_key[0..32], msg, signature[0..64]);
+                }
+            }
             const pk = Ed25519.PublicKey.fromBytes(public_key[0..32].*) catch break :blk false;
             const sig = Ed25519.Signature.fromBytes(signature[0..64].*);
             sig.verify(msg, pk) catch break :blk false;
@@ -75,6 +89,21 @@ pub fn verify(alg: SigAlgorithm, public_key: []const u8, msg: []const u8, signat
             signature[0..HybridMlDsa44Slh128f.signature_len],
         ),
     };
+}
+
+/// Hardware-accelerated Ed25519 batch verification (BMI2/ADX Pippenger on x86-64,
+/// transparent software fallback on architectures without BMI2/ADX).
+pub fn verifyBatchEd25519(items: []const Ed25519BatchItem) bool {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const caps = hal_crypto.capabilities();
+        if (caps.bmi2 and caps.adx) {
+            return ed25519_accel.verifyBatch(items);
+        }
+    }
+    for (items) |it| {
+        if (!verify(.ed25519_v1, it.public_key, it.msg, it.signature)) return false;
+    }
+    return true;
 }
 
 // ============================================================================

@@ -21,9 +21,7 @@ pub fn be(n: u64) [8]u8 {
     return out;
 }
 pub fn verify(pk: PublicKey, msg: []const u8, signature: Signature) bool {
-    const key = Ed.PublicKey.fromBytes(pk) catch return false;
-    Ed.Signature.fromBytes(signature).verify(msg, key) catch return false;
-    return true;
+    return pq.verify(.ed25519_v1, &pk, msg, &signature);
 }
 
 pub const Mode = enum(u8) { cluster = 1, private = 2 };

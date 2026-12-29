@@ -59,7 +59,11 @@ pub fn main() !void {
     const io = threaded_io.io();
 
     const cpus = std.Thread.getCpuCount() catch 4;
+    const hw = pq.hal_crypto.capabilities();
     print("=== EVOLUTION SMART-CONTRACT LOAD BENCHMARK (CPUs={d}) ===\n", .{cpus});
+    print("[Revolution HAL HW Crypto] SHA-NI={} | AES-NI={} | AVX2={} | BMI2={} | ADX={}\n", .{
+        hw.sha256, hw.aes, hw.avx2, hw.bmi2, hw.adx,
+    });
 
     // Compile real Contract Z contracts via Fujin (-O2 native x86-64 MCB1)
     const t_comp = nowNs();
@@ -392,8 +396,24 @@ pub fn main() !void {
             if (!evo.identity.verifyProof(&ed_pol, ed_msg, &ed_proof)) return error.VerifyFailed;
         }
         const dt = nowNs() -| t0;
-        print("  Ed25519 (1T)               : {d:>8.0} verify/s | proof={d} B | cold_tx=32 B ({d:.1}x cold saving)\n", .{
+        print("  Ed25519 HW Single (1T)     : {d:>8.0} verify/s | proof={d} B | cold_tx=32 B ({d:.1}x cold saving)\n", .{
             tps(ed_n, dt),
+            user_pks[0].len + ed_sig.len,
+            @as(f64, @floatFromInt(user_pks[0].len + ed_sig.len + 32)) / 32.0,
+        });
+    }
+    {
+        const batch_items = try alloc.alloc(pq.Ed25519BatchItem, 64);
+        defer alloc.free(batch_items);
+        for (0..64) |i| batch_items[i] = .{ .public_key = &user_pks[0], .msg = &ed_msg, .signature = &ed_sig };
+        const rounds: usize = 200; // 12,800 sigs
+        const t0 = nowNs();
+        for (0..rounds) |_| {
+            if (!pq.verifyBatchEd25519(batch_items)) return error.VerifyFailed;
+        }
+        const dt = nowNs() -| t0;
+        print("  Ed25519 HW Batch-64 (1T)   : {d:>8.0} verify/s | proof={d} B | cold_tx=32 B ({d:.1}x cold saving)\n", .{
+            tps(rounds * 64, dt),
             user_pks[0].len + ed_sig.len,
             @as(f64, @floatFromInt(user_pks[0].len + ed_sig.len + 32)) / 32.0,
         });

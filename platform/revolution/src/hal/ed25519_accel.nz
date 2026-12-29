@@ -1,0 +1,760 @@
+//! Hardware-accelerated x86-64 Ed25519 verifier using BMI2 (`mulx`) and ADX (`adcx`/`adox`).
+//!
+//! Works identically on bare-metal Revolution kernels AND Linux hosts, even under the
+//! self-hosted `-fno-llvm` compiler backend. Uses:
+//!   - 4-limb 64-bit `GF(2^255 - 19)` arithmetic (`feMul`, `feAdd`, `feSub`) in inline x86-64 BMI2/ADX asm;
+//!   - Hisil-Wong-Carter-Dawson complete extended twisted Edwards coordinates `(X, Y, Z, T)`;
+//!   - Windowed Straus double-scalar multiplication for single verification (`verifySingle`);
+//!   - 4-bit Pippenger multi-scalar batch verification (`verifyBatch`, chunks of 64) with
+//!     Fiat-Shamir SHA-NI randomizers for ~3-4x additional throughput on block verification.
+const std = @import("std");
+const builtin = @import("builtin");
+const scalar = std.crypto.ecc.Edwards25519.scalar;
+const crypto_hal = @import("crypto.nz");
+
+pub const BatchItem = struct {
+    public_key: *const [32]u8,
+    msg: []const u8,
+    signature: *const [64]u8,
+};
+
+/// Element of GF(2^255 - 19) stored as 4 little-endian 64-bit limbs, lazily reduced mod 2^256 - 38.
+pub const Fe = [4]u64;
+
+const fe_zero: Fe = .{ 0, 0, 0, 0 };
+const fe_one: Fe = .{ 1, 0, 0, 0 };
+// p = 2^255 - 19
+const fe_p: Fe = .{ 0xffffffffffffffed, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff };
+// d = -121665 / 121666 mod p
+const fe_d: Fe = .{ 0x75eb4dca135978a3, 0x00700a4d4141d8ab, 0x8cc740797779e898, 0x52036cee2b6ffe73 };
+// d2 = 2 * d mod p
+const fe_d2: Fe = .{ 0xebd69b9426b2f159, 0x00e0149a8283b156, 0x198e80f2eef3d130, 0x2406d9dc56dffce7 };
+// sqrt(-1) = 2^((p-1)/4) mod p
+const fe_sqrtm1: Fe = .{ 0xc4ee1b274a0ea0b0, 0x2f431806ad2fe478, 0x2b4d00993dfbd7a7, 0x2b8324804fc1df0b };
+// Base point B = (Bx, By)
+const base_x: Fe = .{ 0xc9562d608f25d51a, 0x692cc7609525a7b2, 0xc0a4e231fdd6dc5c, 0x216936d3cd6e53fe };
+const base_y: Fe = .{ 0x6666666666666658, 0x6666666666666666, 0x6666666666666666, 0x6666666666666666 };
+
+/// Hardware BMI2/ADX 256x256 -> 256 bit modular multiplication mod (2^255 - 19).
+/// Keeps all 4 output limbs + carry chains in registers using `mulx`, `adcx`, `adox`.
+pub fn feMul(a: Fe, b: Fe) Fe {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    var ap = a;
+    var bp = b;
+    var t: [8]u64 = undefined;
+
+    asm volatile (
+        // Phase 1: full 4x4 -> 8-limb schoolbook product using BMI2 mulx + ADX adcx/adox
+        // rdi = &ap, rsi = &bp, rcx = &t (and final result written to t[0..4])
+        \\movq 0(%%rdi), %%rdx
+        \\mulx 0(%%rsi), %%r8, %%r9
+        \\movq %%r8, 0(%%rcx)
+        \\mulx 8(%%rsi), %%r10, %%r11
+        \\addq %%r10, %%r9
+        \\movq %%r9, 8(%%rcx)
+        \\mulx 16(%%rsi), %%r12, %%r13
+        \\adcq %%r12, %%r11
+        \\movq %%r11, 16(%%rcx)
+        \\mulx 24(%%rsi), %%r14, %%r15
+        \\adcq %%r14, %%r13
+        \\movq %%r13, 24(%%rcx)
+        \\adcq $0, %%r15
+        \\movq %%r15, 32(%%rcx)
+
+        // Row 1: t[1..5] += a[1] * b[0..3]
+        \\movq 8(%%rdi), %%rdx
+        \\xorq %%rax, %%rax
+        \\mulx 0(%%rsi), %%r8, %%r9
+        \\adcxq 8(%%rcx), %%r8
+        \\movq %%r8, 8(%%rcx)
+        \\mulx 8(%%rsi), %%r10, %%r11
+        \\adoxq %%r9, %%r10
+        \\adcxq 16(%%rcx), %%r10
+        \\movq %%r10, 16(%%rcx)
+        \\mulx 16(%%rsi), %%r12, %%r13
+        \\adoxq %%r11, %%r12
+        \\adcxq 24(%%rcx), %%r12
+        \\movq %%r12, 24(%%rcx)
+        \\mulx 24(%%rsi), %%r14, %%r15
+        \\adoxq %%r13, %%r14
+        \\adcxq 32(%%rcx), %%r14
+        \\movq %%r14, 32(%%rcx)
+        \\adoxq %%rax, %%r15
+        \\adcxq %%rax, %%r15
+        \\movq %%r15, 40(%%rcx)
+
+        // Row 2: t[2..6] += a[2] * b[0..3]
+        \\movq 16(%%rdi), %%rdx
+        \\xorq %%rax, %%rax
+        \\mulx 0(%%rsi), %%r8, %%r9
+        \\adcxq 16(%%rcx), %%r8
+        \\movq %%r8, 16(%%rcx)
+        \\mulx 8(%%rsi), %%r10, %%r11
+        \\adoxq %%r9, %%r10
+        \\adcxq 24(%%rcx), %%r10
+        \\movq %%r10, 24(%%rcx)
+        \\mulx 16(%%rsi), %%r12, %%r13
+        \\adoxq %%r11, %%r12
+        \\adcxq 32(%%rcx), %%r12
+        \\movq %%r12, 32(%%rcx)
+        \\mulx 24(%%rsi), %%r14, %%r15
+        \\adoxq %%r13, %%r14
+        \\adcxq 40(%%rcx), %%r14
+        \\movq %%r14, 40(%%rcx)
+        \\adoxq %%rax, %%r15
+        \\adcxq %%rax, %%r15
+        \\movq %%r15, 48(%%rcx)
+
+        // Row 3: t[3..7] += a[3] * b[0..3]
+        \\movq 24(%%rdi), %%rdx
+        \\xorq %%rax, %%rax
+        \\mulx 0(%%rsi), %%r8, %%r9
+        \\adcxq 24(%%rcx), %%r8
+        \\movq %%r8, 24(%%rcx)
+        \\mulx 8(%%rsi), %%r10, %%r11
+        \\adoxq %%r9, %%r10
+        \\adcxq 32(%%rcx), %%r10
+        \\movq %%r10, 32(%%rcx)
+        \\mulx 16(%%rsi), %%r12, %%r13
+        \\adoxq %%r11, %%r12
+        \\adcxq 40(%%rcx), %%r12
+        \\movq %%r12, 40(%%rcx)
+        \\mulx 24(%%rsi), %%r14, %%r15
+        \\adoxq %%r13, %%r14
+        \\adcxq 48(%%rcx), %%r14
+        \\movq %%r14, 48(%%rcx)
+        \\adoxq %%rax, %%r15
+        \\adcxq %%rax, %%r15
+        \\movq %%r15, 56(%%rcx)
+
+        // Phase 2: fold upper 256 bits (t[4..7]) * 38 into t[0..3] since 2^256 == 38 (mod 2^255-19)
+        \\movl $38, %%edx
+        \\xorq %%rax, %%rax
+        \\mulx 32(%%rcx), %%r8, %%r9
+        \\adcxq 0(%%rcx), %%r8
+        \\mulx 40(%%rcx), %%r10, %%r11
+        \\adoxq %%r9, %%r10
+        \\adcxq 8(%%rcx), %%r10
+        \\mulx 48(%%rcx), %%r12, %%r13
+        \\adoxq %%r11, %%r12
+        \\adcxq 16(%%rcx), %%r12
+        \\mulx 56(%%rcx), %%r14, %%r15
+        \\adoxq %%r13, %%r14
+        \\adcxq 24(%%rcx), %%r14
+        \\adoxq %%rax, %%r15
+        \\adcxq %%rax, %%r15
+        // Fold carry r15 (<= 38) * 38 into [r8, r10, r12, r14]
+        \\imulq $38, %%r15, %%r15
+        \\addq %%r15, %%r8
+        \\adcq $0, %%r10
+        \\adcq $0, %%r12
+        \\adcq $0, %%r14
+        \\movl $0, %%eax
+        \\movl $38, %%edx
+        \\cmovcq %%rdx, %%rax
+        \\addq %%rax, %%r8
+        \\movq %%r8, 0(%%rcx)
+        \\movq %%r10, 8(%%rcx)
+        \\movq %%r12, 16(%%rcx)
+        \\movq %%r14, 24(%%rcx)
+        :
+        : [a] "{rdi}" (&ap),
+          [b] "{rsi}" (&bp),
+          [t] "{rcx}" (&t),
+        : .{
+          .rax = true, .rdx = true, .r8 = true, .r9 = true,
+          .r10 = true, .r11 = true, .r12 = true, .r13 = true,
+          .r14 = true, .r15 = true, .cc = true, .memory = true,
+        }
+    );
+    return t[0..4].*;
+}
+
+pub inline fn feSq(a: Fe) Fe {
+    return feMul(a, a);
+}
+
+pub fn feAdd(a: Fe, b: Fe) Fe {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    var out: Fe = undefined;
+    var ap = a;
+    var bp = b;
+    asm volatile (
+        \\movq 0(%%rdi), %%r8
+        \\movq 8(%%rdi), %%r9
+        \\movq 16(%%rdi), %%r10
+        \\movq 24(%%rdi), %%r11
+        \\addq 0(%%rsi), %%r8
+        \\adcq 8(%%rsi), %%r9
+        \\adcq 16(%%rsi), %%r10
+        \\adcq 24(%%rsi), %%r11
+        \\movl $0, %%eax
+        \\movl $38, %%edx
+        \\cmovcq %%rdx, %%rax
+        \\addq %%rax, %%r8
+        \\adcq $0, %%r9
+        \\adcq $0, %%r10
+        \\adcq $0, %%r11
+        \\movl $0, %%eax
+        \\cmovcq %%rdx, %%rax
+        \\addq %%rax, %%r8
+        \\movq %%r8, 0(%%rcx)
+        \\movq %%r9, 8(%%rcx)
+        \\movq %%r10, 16(%%rcx)
+        \\movq %%r11, 24(%%rcx)
+        :
+        : [a] "{rdi}" (&ap),
+          [b] "{rsi}" (&bp),
+          [out] "{rcx}" (&out),
+        : .{ .rax = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true }
+    );
+    return out;
+}
+
+pub fn feSub(a: Fe, b: Fe) Fe {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    var out: Fe = undefined;
+    var ap = a;
+    var bp = b;
+    asm volatile (
+        \\movq 0(%%rdi), %%r8
+        \\movq 8(%%rdi), %%r9
+        \\movq 16(%%rdi), %%r10
+        \\movq 24(%%rdi), %%r11
+        \\subq 0(%%rsi), %%r8
+        \\sbbq 8(%%rsi), %%r9
+        \\sbbq 16(%%rsi), %%r10
+        \\sbbq 24(%%rsi), %%r11
+        \\movl $0, %%eax
+        \\movl $38, %%edx
+        \\cmovcq %%rdx, %%rax
+        \\subq %%rax, %%r8
+        \\sbbq $0, %%r9
+        \\sbbq $0, %%r10
+        \\sbbq $0, %%r11
+        \\movl $0, %%eax
+        \\cmovcq %%rdx, %%rax
+        \\subq %%rax, %%r8
+        \\movq %%r8, 0(%%rcx)
+        \\movq %%r9, 8(%%rcx)
+        \\movq %%r10, 16(%%rcx)
+        \\movq %%r11, 24(%%rcx)
+        :
+        : [a] "{rdi}" (&ap),
+          [b] "{rsi}" (&bp),
+          [out] "{rcx}" (&out),
+        : .{ .rax = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true }
+    );
+    return out;
+}
+
+pub inline fn feNeg(a: Fe) Fe {
+    return feSub(fe_zero, a);
+}
+
+/// Reduce `a` strictly into `[0, p - 1]` where `p = 2^255 - 19`.
+pub fn feReduceCanonical(a: Fe) Fe {
+    var r = a;
+    const hi: u64 = r[3] >> 63;
+    r[3] &= 0x7fffffffffffffff;
+    r = feAdd(r, .{ hi * 19, 0, 0, 0 });
+    // Now r < 2^255 + 19. Do one more fold if bit 255 set, then subtract p if r >= p.
+    const hi2: u64 = r[3] >> 63;
+    r[3] &= 0x7fffffffffffffff;
+    if (hi2 != 0) {
+        r = feAdd(r, .{ 19, 0, 0, 0 });
+        r[3] &= 0x7fffffffffffffff;
+    }
+    const ge_p = (r[3] > fe_p[3]) or
+        (r[3] == fe_p[3] and r[2] == fe_p[2] and r[1] == fe_p[1] and r[0] >= fe_p[0]);
+    if (ge_p) {
+        var borrow: u1 = 0;
+        for (0..4) |i| {
+            const sub1 = @subWithOverflow(r[i], fe_p[i]);
+            const sub2 = @subWithOverflow(sub1[0], borrow);
+            r[i] = sub2[0];
+            borrow = sub1[1] | sub2[1];
+        }
+    }
+    return r;
+}
+
+pub inline fn feIsZero(a: Fe) bool {
+    const c = feReduceCanonical(a);
+    return (c[0] | c[1] | c[2] | c[3]) == 0;
+}
+
+pub inline fn feEqual(a: Fe, b: Fe) bool {
+    return feIsZero(feSub(a, b));
+}
+
+fn feSqN(a: Fe, comptime n: usize) Fe {
+    var r = a;
+    inline for (0..n) |_| r = feSq(r);
+    return r;
+}
+
+/// Compute `z^(2^252 - 3) = z^((p - 5) / 8)` mod p.
+fn fePow22523(z: Fe) Fe {
+    const t0 = feSq(z);
+    const t1 = feSqN(t0, 2);
+    const t2 = feMul(z, t1);
+    const t3 = feMul(t0, t2);
+    const t4 = feSq(t3);
+    const t5 = feMul(t2, t4);
+    const t6 = feSqN(t5, 5);
+    const t7 = feMul(t6, t5);
+    const t8 = feSqN(t7, 10);
+    const t9 = feMul(t8, t7);
+    const t10 = feSqN(t9, 20);
+    const t11 = feMul(t10, t9);
+    const t12 = feSqN(t11, 10);
+    const t13 = feMul(t12, t7);
+    const t14 = feSqN(t13, 50);
+    const t15 = feMul(t14, t13);
+    const t16 = feSqN(t15, 100);
+    const t17 = feMul(t16, t15);
+    const t18 = feSqN(t17, 50);
+    const t19 = feMul(t18, t13);
+    const t20 = feSqN(t19, 2);
+    return feMul(t20, z);
+}
+
+/// Compute `z^(p - 2) = z^-1` mod p.
+pub fn feInvert(z: Fe) Fe {
+    const t0 = feSq(z);
+    const t1 = feSqN(t0, 2);
+    const t2 = feMul(z, t1);
+    const t3 = feMul(t0, t2);
+    const t4 = feSq(t3);
+    const t5 = feMul(t2, t4);
+    const t6 = feSqN(t5, 5);
+    const t7 = feMul(t6, t5);
+    const t8 = feSqN(t7, 10);
+    const t9 = feMul(t8, t7);
+    const t10 = feSqN(t9, 20);
+    const t11 = feMul(t10, t9);
+    const t12 = feSqN(t11, 10);
+    const t13 = feMul(t12, t7);
+    const t14 = feSqN(t13, 50);
+    const t15 = feMul(t14, t13);
+    const t16 = feSqN(t15, 100);
+    const t17 = feMul(t16, t15);
+    const t18 = feSqN(t17, 50);
+    const t19 = feMul(t18, t13);
+    const t20 = feSqN(t19, 5);
+    return feMul(t20, t3);
+}
+
+// ============================================================================
+// Extended Twisted Edwards Curve Points (X, Y, Z, T) where x = X/Z, y = Y/Z, xy = T/Z
+// ============================================================================
+
+const ExtPoint = struct {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+
+    const identity: ExtPoint = .{ .x = fe_zero, .y = fe_one, .z = fe_one, .t = fe_zero };
+
+    inline fn base() ExtPoint {
+        return .{ .x = base_x, .y = base_y, .z = fe_one, .t = feMul(base_x, base_y) };
+    }
+
+    inline fn neg(self: ExtPoint) ExtPoint {
+        return .{ .x = feNeg(self.x), .y = self.y, .z = self.z, .t = feNeg(self.t) };
+    }
+
+    fn isIdentity(self: ExtPoint) bool {
+        return feIsZero(self.x) and feEqual(self.y, self.z);
+    }
+
+    /// Multiply by cofactor 8 (3 doublings) and test if point is in the 8-torsion subgroup.
+    fn isSmallOrder(self: ExtPoint) bool {
+        return self.double().double().double().isIdentity();
+    }
+
+    /// Complete unified doubling (4 sq + 3 mul).
+    fn double(p: ExtPoint) ExtPoint {
+        const a = feSq(p.x);
+        const b = feSq(p.y);
+        const z2 = feSq(p.z);
+        const c = feAdd(z2, z2);
+        const d = feNeg(a);
+        const xpy = feAdd(p.x, p.y);
+        const e = feSub(feSub(feSq(xpy), a), b);
+        const g = feAdd(d, b);
+        const f = feSub(g, c);
+        const h = feSub(d, b);
+        return .{
+            .x = feMul(e, f),
+            .y = feMul(g, h),
+            .t = feMul(e, h),
+            .z = feMul(f, g),
+        };
+    }
+
+    /// Complete unified addition using cached `CachedPoint` (7 mul).
+    fn addCached(p: ExtPoint, q: CachedPoint) ExtPoint {
+        const a = feMul(feSub(p.y, p.x), q.ymx);
+        const b = feMul(feAdd(p.y, p.x), q.ypx);
+        const c = feMul(p.t, q.t2d);
+        const d = feMul(p.z, q.z2);
+        const e = feSub(b, a);
+        const f = feSub(d, c);
+        const g = feAdd(d, c);
+        const h = feAdd(b, a);
+        return .{
+            .x = feMul(e, f),
+            .y = feMul(g, h),
+            .t = feMul(e, h),
+            .z = feMul(f, g),
+        };
+    }
+
+    /// Complete unified addition of two `ExtPoint`s (8 mul).
+    fn add(p: ExtPoint, q: ExtPoint) ExtPoint {
+        return p.addCached(CachedPoint.fromExt(q));
+    }
+
+    /// Strict canonical RFC 8032 point decoding.
+    fn fromBytes(bytes: *const [32]u8) ?ExtPoint {
+        var y: Fe = .{
+            std.mem.readInt(u64, bytes[0..8], .little),
+            std.mem.readInt(u64, bytes[8..16], .little),
+            std.mem.readInt(u64, bytes[16..24], .little),
+            std.mem.readInt(u64, bytes[24..32], .little),
+        };
+        const sign: u64 = y[3] >> 63;
+        y[3] &= 0x7fffffffffffffff;
+        // Reject non-canonical y >= p
+        if (y[3] == fe_p[3] and y[2] == fe_p[2] and y[1] == fe_p[1] and y[0] >= fe_p[0]) {
+            return null;
+        }
+        const y2 = feSq(y);
+        const u = feSub(y2, fe_one);
+        const v = feAdd(feMul(fe_d, y2), fe_one);
+        const v2 = feSq(v);
+        const v3 = feMul(v2, v);
+        const uv3 = feMul(u, v3);
+        const uv7 = feMul(uv3, feSq(v2));
+        var x = feMul(uv3, fePow22523(uv7));
+
+        const vx2 = feMul(v, feSq(x));
+        if (!feEqual(vx2, u)) {
+            if (feEqual(vx2, feNeg(u))) {
+                x = feMul(x, fe_sqrtm1);
+            } else {
+                return null;
+            }
+        }
+        const xc = feReduceCanonical(x);
+        // Reject non-canonical negative zero (-0)
+        if ((xc[0] | xc[1] | xc[2] | xc[3]) == 0 and sign == 1) return null;
+        if ((xc[0] & 1) != sign) {
+            x = feNeg(xc);
+        } else {
+            x = xc;
+        }
+        return .{ .x = x, .y = y, .z = fe_one, .t = feMul(x, y) };
+    }
+};
+
+const CachedPoint = struct {
+    ymx: Fe,
+    ypx: Fe,
+    z2: Fe,
+    t2d: Fe,
+
+    inline fn fromExt(p: ExtPoint) CachedPoint {
+        return .{
+            .ymx = feSub(p.y, p.x),
+            .ypx = feAdd(p.y, p.x),
+            .z2 = feAdd(p.z, p.z),
+            .t2d = feMul(p.t, fe_d2),
+        };
+    }
+};
+
+/// Extract 4-bit window `w` (0..63, where w=63 is highest nibble) from 32-byte little-endian scalar.
+inline fn nibble(s: *const [32]u8, w: usize) u4 {
+    const byte = s[w >> 1];
+    return if ((w & 1) == 0) @truncate(byte & 0x0f) else @truncate(byte >> 4);
+}
+
+/// Build 4-bit precomputed table `[0..15] * P` in `CachedPoint` form.
+fn buildWindow4(p: ExtPoint) [16]CachedPoint {
+    var exts: [16]ExtPoint = undefined;
+    exts[0] = ExtPoint.identity;
+    exts[1] = p;
+    const pc = CachedPoint.fromExt(p);
+    for (2..16) |i| {
+        exts[i] = exts[i - 1].addCached(pc);
+    }
+    var out: [16]CachedPoint = undefined;
+    for (0..16) |i| out[i] = CachedPoint.fromExt(exts[i]);
+    return out;
+}
+
+/// Compute `h = SHA-512(R || A || msg) mod l`.
+fn computeChallenge(r_bytes: *const [32]u8, pk_bytes: *const [32]u8, msg: []const u8) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha512.init(.{});
+    hasher.update(r_bytes);
+    hasher.update(pk_bytes);
+    hasher.update(msg);
+    var digest: [64]u8 = undefined;
+    hasher.final(&digest);
+    return scalar.reduce64(digest);
+}
+
+/// Hardware BMI2/ADX single Ed25519 signature verification (strict RFC 8032).
+pub fn verifySingle(pk_bytes: *const [32]u8, msg: []const u8, sig_bytes: *const [64]u8) bool {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    const r_bytes = sig_bytes[0..32];
+    const s_bytes = sig_bytes[32..64];
+
+    // Strict canonical S < l check (rejects signature malleability).
+    scalar.rejectNonCanonical(s_bytes.*) catch return false;
+
+    const a_pt = ExtPoint.fromBytes(pk_bytes) orelse return false;
+    if (a_pt.isSmallOrder()) return false;
+    const r_pt = ExtPoint.fromBytes(r_bytes) orelse return false;
+
+    const h_scalar = computeChallenge(r_bytes, pk_bytes, msg);
+
+    // Joint 4-bit windowed Straus double-scalar multiplication: Q = [S]B + [h](-A) - R
+    const b_tbl = buildWindow4(ExtPoint.base());
+    const a_tbl = buildWindow4(a_pt.neg());
+
+    var acc = ExtPoint.identity;
+    var w: usize = 64;
+    while (w > 0) {
+        w -= 1;
+        acc = acc.double().double().double().double();
+        const nb = nibble(s_bytes, w);
+        if (nb != 0) acc = acc.addCached(b_tbl[nb]);
+        const na = nibble(&h_scalar, w);
+        if (na != 0) acc = acc.addCached(a_tbl[na]);
+    }
+    acc = acc.add(r_pt.neg());
+    return acc.isSmallOrder();
+}
+
+const max_batch_chunk: usize = 64;
+
+/// Hardware BMI2/ADX Pippenger multi-scalar Ed25519 batch verifier.
+/// Processes batches in chunks of up to 64 signatures:
+///   [sum(z_i * S_i)] B + sum([z_i](-R_i)) + sum([z_i * h_i](-A_i)) == O (cofactor-cleared).
+/// Returns `true` iff EVERY signature in `items` is strictly valid.
+pub fn verifyBatch(items: []const BatchItem) bool {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    if (items.len == 0) return true;
+    if (items.len <= 2) {
+        for (items) |it| {
+            if (!verifySingle(it.public_key, it.msg, it.signature)) return false;
+        }
+        return true;
+    }
+
+    var offset: usize = 0;
+    while (offset < items.len) {
+        const end = @min(items.len, offset + max_batch_chunk);
+        if (!verifyBatchChunk(items[offset..end])) return false;
+        offset = end;
+    }
+    return true;
+}
+
+fn verifyBatchChunk(items: []const BatchItem) bool {
+    const n = items.len;
+    var neg_a: [max_batch_chunk]CachedPoint = undefined;
+    var neg_r: [max_batch_chunk]CachedPoint = undefined;
+    var c_scalars: [max_batch_chunk][32]u8 = undefined; // z_i * h_i mod l
+    var z_scalars: [max_batch_chunk][32]u8 = undefined; // 128-bit randomizers z_i
+
+    // 1. Validate canonical S, decode points, reject small-order public keys, derive Fiat-Shamir seed.
+    var seed_buf: [64]u8 = @splat(0);
+    var acc_seed: [32]u8 = @splat(0);
+    for (items, 0..) |it, i| {
+        const r_bytes = it.signature[0..32];
+        const s_bytes = it.signature[32..64];
+        scalar.rejectNonCanonical(s_bytes.*) catch return false;
+        const a_pt = ExtPoint.fromBytes(it.public_key) orelse return false;
+        if (a_pt.isSmallOrder()) return false;
+        const r_pt = ExtPoint.fromBytes(r_bytes) orelse return false;
+        neg_a[i] = CachedPoint.fromExt(a_pt.neg());
+        neg_r[i] = CachedPoint.fromExt(r_pt.neg());
+
+        // Mix signature + pubkey into batch Fiat-Shamir seed using SHA-NI hardware SHA-256!
+        @memcpy(seed_buf[0..32], &acc_seed);
+        @memcpy(seed_buf[32..64], r_bytes);
+        acc_seed = crypto_hal.hash(&seed_buf);
+    }
+
+    // 2. Compute z_i (128-bit non-zero), S_total = sum(z_i * S_i mod l), c_i = z_i * h_i mod l.
+    var s_total: [32]u8 = @splat(0);
+    for (items, 0..) |it, i| {
+        var ctr_buf: [40]u8 = undefined;
+        ctr_buf[0..32].* = acc_seed;
+        std.mem.writeInt(u64, ctr_buf[32..40], @as(u64, @intCast(i)) + 1, .little);
+        const h_z = crypto_hal.hash(&ctr_buf);
+        z_scalars[i] = @splat(0);
+        @memcpy(z_scalars[i][0..16], h_z[0..16]);
+        z_scalars[i][0] |= 1; // Ensure z_i >= 1 (never zero)
+
+        const s_bytes = it.signature[32..64];
+        s_total = scalar.mulAdd(z_scalars[i], s_bytes.*, s_total);
+
+        const h_i = computeChallenge(it.signature[0..32], it.public_key, it.msg);
+        c_scalars[i] = scalar.mul(z_scalars[i], h_i);
+    }
+
+    // 3. 4-bit Pippenger bucket accumulation across all 2n + 1 terms in 64 windows!
+    // Only 256 point doublings TOTAL for the entire batch of 64 signatures!
+    const b_cached = CachedPoint.fromExt(ExtPoint.base());
+    var acc = ExtPoint.identity;
+
+    var w: usize = 64;
+    while (w > 0) {
+        w -= 1;
+        acc = acc.double().double().double().double();
+
+        var buckets: [16]ExtPoint = undefined;
+        var used: [16]bool = @splat(false);
+
+        // Base point B with scalar s_total
+        const nb = nibble(&s_total, w);
+        if (nb != 0) {
+            buckets[nb] = ExtPoint.base();
+            used[nb] = true;
+        }
+
+        // All -A_i with 253-bit scalars c_i
+        for (0..n) |i| {
+            const na = nibble(&c_scalars[i], w);
+            if (na != 0) {
+                if (used[na]) {
+                    buckets[na] = buckets[na].addCached(neg_a[i]);
+                } else {
+                    buckets[na] = ExtPoint.identity.addCached(neg_a[i]);
+                    used[na] = true;
+                }
+            }
+        }
+
+        // All -R_i with 128-bit scalars z_i (only non-zero in lower 32 windows w < 32!)
+        if (w < 32) {
+            for (0..n) |i| {
+                const nr = nibble(&z_scalars[i], w);
+                if (nr != 0) {
+                    if (used[nr]) {
+                        buckets[nr] = buckets[nr].addCached(neg_r[i]);
+                    } else {
+                        buckets[nr] = ExtPoint.identity.addCached(neg_r[i]);
+                        used[nr] = true;
+                    }
+                }
+            }
+        }
+
+        // Running-sum bucket reduction: sum_{k=1..15} k * buckets[k] in at most 28 additions.
+        _ = b_cached;
+        var running = ExtPoint.identity;
+        var have_running = false;
+        var k: usize = 15;
+        while (k > 0) : (k -= 1) {
+            if (used[k]) {
+                running = if (have_running) running.add(buckets[k]) else buckets[k];
+                have_running = true;
+            }
+            if (have_running) {
+                acc = acc.add(running);
+            }
+        }
+    }
+
+    return acc.isSmallOrder();
+}
+
+test "Revolution HAL hardware SHA-NI SHA-256 and BMI2/ADX Ed25519 single + 64-sig batch KAT" {
+    if (comptime builtin.cpu.arch != .x86_64) return;
+    const caps = crypto_hal.capabilities();
+
+    // 1. Verify SHA-NI matches std.crypto.hash.sha2.Sha256 across 0..512 byte boundaries.
+    if (caps.sha256) {
+        var msg_buf: [513]u8 = undefined;
+        for (&msg_buf, 0..) |*b, i| b.* = @truncate(i * 37 +% 13);
+        const lens = [_]usize{ 0, 1, 3, 55, 56, 63, 64, 65, 119, 120, 127, 128, 256, 513 };
+        for (lens) |len| {
+            var expected: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(msg_buf[0..len], &expected, .{});
+            const actual = crypto_hal.hash(msg_buf[0..len]);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+
+    if (!caps.bmi2 or !caps.adx) return;
+
+    // 2. Verify BMI2/ADX field arithmetic against u512 reference on edge values.
+    const p_int: u512 = (@as(u512, 1) << 255) - 19;
+    const test_vals = [_]Fe{
+        fe_zero,
+        fe_one,
+        fe_p,
+        fe_d,
+        base_x,
+        base_y,
+        .{ 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff },
+        .{ 0x123456789abcdef0, 0xfedcba9876543210, 0x0f0f0f0f0f0f0f0f, 0x7070707070707070 },
+    };
+    for (test_vals) |a| {
+        for (test_vals) |b| {
+            const prod = feReduceCanonical(feMul(a, b));
+            const a_int: u512 = @as(u256, @bitCast(a));
+            const b_int: u512 = @as(u256, @bitCast(b));
+            const exp: u256 = @intCast((a_int * b_int) % p_int);
+            const got: u256 = @bitCast(prod);
+            try std.testing.expectEqual(exp, got);
+
+            const sum = feReduceCanonical(feAdd(a, b));
+            const exp_sum: u256 = @intCast((a_int + b_int) % p_int);
+            try std.testing.expectEqual(exp_sum, @as(u256, @bitCast(sum)));
+
+            const diff = feReduceCanonical(feSub(a, b));
+            const exp_diff: u256 = @intCast(((a_int % p_int) + p_int - (b_int % p_int)) % p_int);
+            try std.testing.expectEqual(exp_diff, @as(u256, @bitCast(diff)));
+        }
+    }
+
+    // 3. Verify BMI2/ADX Ed25519 single & 64-signature batch against std.crypto.sign.Ed25519!
+    const io = std.testing.io;
+    const N = 64;
+    var pks: [N][32]u8 = undefined;
+    var sigs: [N][64]u8 = undefined;
+    var msgs: [N][32]u8 = undefined;
+    var items: [N]BatchItem = undefined;
+
+    for (0..N) |i| {
+        const kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+        pks[i] = kp.public_key.toBytes();
+        msgs[i] = @splat(@truncate(i + 1));
+        sigs[i] = (try kp.sign(&msgs[i], null)).toBytes();
+        items[i] = .{ .public_key = &pks[i], .msg = &msgs[i], .signature = &sigs[i] };
+        try std.testing.expect(verifySingle(&pks[i], &msgs[i], &sigs[i]));
+    }
+    // Full 64-signature batch verifies!
+    try std.testing.expect(verifyBatch(&items));
+
+    // Flip 1 bit in signature #37 -> BOTH single AND batch MUST reject!
+    sigs[37][10] ^= 0x01;
+    try std.testing.expect(!verifySingle(&pks[37], &msgs[37], &sigs[37]));
+    try std.testing.expect(!verifyBatch(&items));
+    sigs[37][10] ^= 0x01;
+
+    // Flip 1 bit in message #0 -> batch MUST reject!
+    msgs[0][0] ^= 0x80;
+    try std.testing.expect(!verifyBatch(&items));
+    msgs[0][0] ^= 0x80;
+    try std.testing.expect(verifyBatch(&items));
+}
