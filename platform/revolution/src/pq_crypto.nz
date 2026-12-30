@@ -61,6 +61,11 @@ pub fn verify(alg: SigAlgorithm, public_key: []const u8, msg: []const u8, signat
                     break :blk ed25519_accel.verifySingle(public_key[0..32], msg, signature[0..64]);
                 }
             }
+            // Match accelerated strict rules identically on all CPUs (prevent hardware-dependent forks):
+            // canonical S < l and reject all small-order public keys A.
+            std.crypto.ecc.Edwards25519.scalar.rejectNonCanonical(signature[32..64].*) catch break :blk false;
+            const a_pt = std.crypto.ecc.Edwards25519.fromBytes(public_key[0..32].*) catch break :blk false;
+            a_pt.rejectLowOrder() catch break :blk false;
             const pk = Ed25519.PublicKey.fromBytes(public_key[0..32].*) catch break :blk false;
             const sig = Ed25519.Signature.fromBytes(signature[0..64].*);
             sig.verify(msg, pk) catch break :blk false;

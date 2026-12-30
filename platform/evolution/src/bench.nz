@@ -230,8 +230,8 @@ pub fn main() !void {
 
         const qm = try evo.compiler.compileFileToMcb(alloc, io, "../../lang/fujin/examples/04_quote.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
         const cm = try evo.compiler.compileFileToMcb(alloc, io, "../../lang/fujin/examples/12_contract_z.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
-        try node.contracts.deployMcb(10, qm);
-        try node.contracts.deployMcb(12, cm);
+        try node.deployVerifiedContract(1, 10, qm);
+        try node.deployVerifiedContract(1, 12, cm);
 
         const init_accounts = try alloc.alloc(evo.state.AccountState, block_txs);
         defer alloc.free(init_accounts);
@@ -320,7 +320,7 @@ pub fn main() !void {
         var node = try evo.EvolutionNode.init(alloc, 1, &members);
         defer node.deinit();
         const qm = try evo.compiler.compileFileToMcb(alloc, io, "../../lang/fujin/examples/04_quote.cz", .x86_64, .O2, .{}, .{ .revolution_dir = "../revolution" });
-        try node.contracts.deployMcb(10, qm);
+        try node.deployVerifiedContract(1, 10, qm);
 
         const init_accounts = try alloc.alloc(evo.state.AccountState, block_txs);
         defer alloc.free(init_accounts);

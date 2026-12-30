@@ -36,11 +36,83 @@ pub fn batchDigest(txs: []const state.TxBody) BatchHash {
     return out;
 }
 
+/// Deep-owned copy of a registered hot batch so caller-owned buffers can be freed
+/// immediately without causing use-after-free in `hot_batches`.
+const OwnedBatch = struct {
+    txs: []state.TxBody,
+
+    fn clone(allocator: std.mem.Allocator, src: []const state.TxBody) !OwnedBatch {
+        const dst = try allocator.alloc(state.TxBody, src.len);
+        var cloned: usize = 0;
+        errdefer {
+            for (dst[0..cloned]) |*tx| freeTxOwned(allocator, tx);
+            allocator.free(dst);
+        }
+        for (src, 0..) |tx, i| {
+            var copy = tx;
+            copy.write_accounts = if (tx.write_accounts.len > 0)
+                try allocator.dupe(@import("identity.nz").AccountId, tx.write_accounts)
+            else
+                &.{};
+            errdefer if (copy.write_accounts.len > 0) allocator.free(copy.write_accounts);
+            switch (tx.action) {
+                .call_contract => |p| {
+                    copy.action = .{ .call_contract = if (p.len > 0) try allocator.dupe(u8, p) else &.{} };
+                },
+                .contract_store => |cs| {
+                    var cs_copy = cs;
+                    cs_copy.value = if (cs.value.len > 0) try allocator.dupe(u8, cs.value) else &.{};
+                    copy.action = .{ .contract_store = cs_copy };
+                },
+                .settle_escrow => |se| {
+                    var se_copy = se;
+                    if (se.counterparty_proof) |cp| {
+                        const pk_copy = if (cp.public_key.len > 0) try allocator.dupe(u8, cp.public_key) else &.{};
+                        errdefer if (pk_copy.len > 0) allocator.free(pk_copy);
+                        const sig_copy = if (cp.signature.len > 0) try allocator.dupe(u8, cp.signature) else &.{};
+                        se_copy.counterparty_proof = .{
+                            .algorithm = cp.algorithm,
+                            .public_key = pk_copy,
+                            .signature = sig_copy,
+                        };
+                    }
+                    copy.action = .{ .settle_escrow = se_copy };
+                },
+                else => {},
+            }
+            dst[i] = copy;
+            cloned += 1;
+        }
+        return .{ .txs = dst };
+    }
+
+    fn freeTxOwned(allocator: std.mem.Allocator, tx: *const state.TxBody) void {
+        if (tx.write_accounts.len > 0) allocator.free(tx.write_accounts);
+        switch (tx.action) {
+            .call_contract => |p| if (p.len > 0) allocator.free(p),
+            .contract_store => |cs| if (cs.value.len > 0) allocator.free(cs.value),
+            .settle_escrow => |se| {
+                if (se.counterparty_proof) |cp| {
+                    if (cp.public_key.len > 0) allocator.free(cp.public_key);
+                    if (cp.signature.len > 0) allocator.free(cp.signature);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn deinit(self: *OwnedBatch, allocator: std.mem.Allocator) void {
+        for (self.txs) |*tx| freeTxOwned(allocator, tx);
+        allocator.free(self.txs);
+        self.txs = &.{};
+    }
+};
+
 /// Encapsulated adapter coupling `expansion.consensus.Engine` with hot `TxBody` batch storage.
 pub const ChainConsensus = struct {
     allocator: std.mem.Allocator,
     engine: consensus.Engine,
-    hot_batches: std.AutoHashMapUnmanaged(BatchHash, []const state.TxBody) = .empty,
+    hot_batches: std.AutoHashMapUnmanaged(BatchHash, OwnedBatch) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, epoch: Epoch, members: []const Member) !ChainConsensus {
         return .{
@@ -54,6 +126,8 @@ pub const ChainConsensus = struct {
     }
 
     pub fn deinit(self: *ChainConsensus) void {
+        var it = self.hot_batches.valueIterator();
+        while (it.next()) |ob| ob.deinit(self.allocator);
         self.hot_batches.deinit(self.allocator);
         self.engine.deinit();
     }
@@ -72,12 +146,16 @@ pub const ChainConsensus = struct {
 
     pub fn registerHotBatch(self: *ChainConsensus, txs: []const state.TxBody) !BatchHash {
         const bh = batchDigest(txs);
-        try self.hot_batches.put(self.allocator, bh, txs);
+        if (self.hot_batches.contains(bh)) return bh;
+        var owned = try OwnedBatch.clone(self.allocator, txs);
+        errdefer owned.deinit(self.allocator);
+        try self.hot_batches.put(self.allocator, bh, owned);
         return bh;
     }
 
     pub fn getHotBatch(self: *const ChainConsensus, bh: BatchHash) ?[]const state.TxBody {
-        return self.hot_batches.get(bh);
+        const ob = self.hot_batches.get(bh) orelse return null;
+        return ob.txs;
     }
 
     pub fn submitVertex(self: *ChainConsensus, vertex: SignedVertex) !SubmitResult {
@@ -106,7 +184,10 @@ pub const ChainConsensus = struct {
     /// once offloaded to cold storage via Expansion.
     pub fn offloadColdBefore(self: *ChainConsensus, keep_from_round: Round, cold_batches: []const BatchHash) usize {
         for (cold_batches) |bh| {
-            _ = self.hot_batches.remove(bh);
+            if (self.hot_batches.fetchRemove(bh)) |kv| {
+                var ob = kv.value;
+                ob.deinit(self.allocator);
+            }
         }
         return self.engine.pruneBefore(keep_from_round);
     }

@@ -1,0 +1,407 @@
+//! Security regression test suite covering every PoC and high/medium finding
+//! from `evolution_security_audit.md` (POC-1 .. POC-7, #8, #9, #11, and Mediums).
+const std = @import("std");
+const builtin = @import("builtin");
+const root = @import("root.nz");
+const identity = root.identity;
+const state = root.state;
+const dag_consensus = root.dag_consensus;
+const chain = root.chain;
+const executor = root.executor;
+
+fn committee(io: std.Io, kps: *[4]dag_consensus.KeyPair, members: *[4]dag_consensus.Member) void {
+    for (0..4) |i| {
+        kps[i] = dag_consensus.KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 100 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+}
+
+const User = struct {
+    kp: std.crypto.sign.Ed25519.KeyPair,
+    pk: [32]u8,
+};
+
+fn mkUser(io: std.Io) User {
+    const kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    return .{ .kp = kp, .pk = kp.public_key.toBytes() };
+}
+
+fn seed(node: *root.EvolutionNode, id: identity.AccountId, ep: u16, bal: u128, pk: []const u8) !void {
+    try node.state_store.putAccount(.{
+        .id = id,
+        .endpoint = ep,
+        .balance = bal,
+        .auth = identity.AuthPolicy.fromPublicKey(id, .ed25519_v1, pk),
+    });
+}
+
+test "SEC-1 (POC-1): release_expired_escrow uses consensus block_timestamp_ms, never user input" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const usr1 = mkUser(io);
+    const usr2 = mkUser(io);
+    try seed(&node, 1, 1, 1_000, &usr1.pk);
+    try seed(&node, 2, 2, 0, &usr2.pk);
+
+    const eid: state.Hash32 = @splat(0xe1);
+    _ = try node.applyTxBodyAt(&.{
+        .sender = 1,
+        .nonce = 0,
+        .action = .{ .open_escrow = .{ .escrow_id = eid, .provider = 2, .amount = 1_000, .expires_ms = 1_000_000 } },
+    }, 100);
+
+    // Before consensus time reaches expires_ms, release MUST fail.
+    try std.testing.expectError(error.EscrowNotExpired, node.applyTxBodyAt(&.{
+        .sender = 1,
+        .nonce = 1,
+        .action = .{ .release_expired_escrow = .{ .escrow_id = eid } },
+    }, 999_999));
+    try std.testing.expectEqual(@as(u128, 0), (try node.state_store.getAccount(1)).?.balance);
+    try std.testing.expect(!(try node.state_store.getEscrow(eid)).?.settled);
+
+    // Once consensus block timestamp reaches expires_ms, consumer reclaims funds cleanly.
+    _ = try node.applyTxBodyAt(&.{
+        .sender = 1,
+        .nonce = 1,
+        .action = .{ .release_expired_escrow = .{ .escrow_id = eid } },
+    }, 1_000_000);
+    try std.testing.expectEqual(@as(u128, 1_000), (try node.state_store.getAccount(1)).?.balance);
+    try std.testing.expect((try node.state_store.getEscrow(eid)).?.settled);
+}
+
+test "SEC-2 (POC-2): settle_escrow requires counterparty cryptographic approval" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const consumer = mkUser(io);
+    const provider = mkUser(io);
+    try seed(&node, 1, 1, 1_000, &consumer.pk);
+    try seed(&node, 2, 2, 0, &provider.pk);
+
+    const eid: state.Hash32 = @splat(0xe2);
+    const rid: state.Hash32 = @splat(0x77);
+    _ = try node.applyTxBody(&.{
+        .sender = 1,
+        .nonce = 0,
+        .action = .{ .open_escrow = .{ .escrow_id = eid, .provider = 2, .amount = 1_000, .expires_ms = 10_000 } },
+    });
+
+    // Consumer cannot unilaterally settle for 0 without provider's signed approval.
+    try std.testing.expectError(error.MissingCounterpartyApproval, node.applyTxBody(&.{
+        .sender = 1,
+        .nonce = 1,
+        .action = .{ .settle_escrow = .{ .escrow_id = eid, .receipt_id = rid, .actual_amount = 0, .epoch = 1 } },
+    }));
+    // Provider cannot unilaterally drain 1_000 without consumer's signed approval.
+    try std.testing.expectError(error.MissingCounterpartyApproval, node.applyTxBody(&.{
+        .sender = 2,
+        .nonce = 0,
+        .action = .{ .settle_escrow = .{ .escrow_id = eid, .receipt_id = rid, .actual_amount = 1_000, .epoch = 1 } },
+    }));
+
+    // With valid consumer approval over exact amount=600, settlement succeeds cleanly.
+    const digest = state.SettleEscrowAction.settlementDigest(eid, rid, 600, 1);
+    const c_sig = (try consumer.kp.sign(&digest, null)).toBytes();
+    _ = try node.applyTxBody(&.{
+        .sender = 2,
+        .nonce = 0,
+        .action = .{ .settle_escrow = .{
+            .escrow_id = eid,
+            .receipt_id = rid,
+            .actual_amount = 600,
+            .epoch = 1,
+            .counterparty_proof = .{ .algorithm = .ed25519_v1, .public_key = &consumer.pk, .signature = &c_sig },
+        } },
+    });
+    try std.testing.expectEqual(@as(u128, 400), (try node.state_store.getAccount(1)).?.balance);
+    try std.testing.expectEqual(@as(u128, 600), (try node.state_store.getAccount(2)).?.balance);
+}
+
+test "SEC-3 (POC-3): contract deploy and storage writes enforce owner authorization" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const owner = mkUser(io);
+    const attacker = mkUser(io);
+    try seed(&node, 1, 1, 0, &owner.pk);
+    try seed(&node, 666, 2, 0, &attacker.pk);
+
+    _ = try node.applyTxBody(&.{
+        .sender = 1,
+        .nonce = 0,
+        .action = .{ .deploy_contract = .{ .contract_id = 10, .mcb_hash = @splat(0xaa) } },
+    });
+    _ = try node.applyTxBody(&.{
+        .sender = 1,
+        .nonce = 1,
+        .action = .{ .contract_store = .{ .contract_id = 10, .key = @splat(0x01), .value = "owner-balance=100" } },
+    });
+
+    // Attacker CANNOT hijack ContractId 10 or write its storage.
+    try std.testing.expectError(error.UnauthorizedContract, node.applyTxBody(&.{
+        .sender = 666,
+        .nonce = 0,
+        .action = .{ .deploy_contract = .{ .contract_id = 10, .mcb_hash = @splat(0xbb) } },
+    }));
+    try std.testing.expectError(error.UnauthorizedContract, node.applyTxBody(&.{
+        .sender = 666,
+        .nonce = 0,
+        .action = .{ .contract_store = .{ .contract_id = 10, .key = @splat(0x01), .value = "pwned" } },
+    }));
+
+    const meta = (try node.state_store.getContractMeta(10)).?;
+    try std.testing.expectEqual(@as(identity.AccountId, 1), meta.owner);
+    const v = (try node.state_store.getContractStorage(gpa, 10, @splat(0x01))).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("owner-balance=100", v);
+}
+
+test "SEC-4 (POC-4): revoked grant_id cannot be overwritten or revived" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const alice = mkUser(io);
+    const mallory = mkUser(io);
+    try seed(&node, 1, 1, 0, &alice.pk);
+    try seed(&node, 666, 2, 0, &mallory.pk);
+
+    const gid: state.Hash32 = @splat(0x9a);
+    _ = try node.applyTxBody(&.{ .sender = 1, .nonce = 0, .action = .{ .grant_access = .{ .grant_id = gid, .issuer = 1, .subject = 666, .resource = @splat(0xbb), .operation = 2, .expires_ms = 100_000 } } });
+    _ = try node.applyTxBody(&.{ .sender = 1, .nonce = 1, .action = .{ .revoke_access = gid } });
+    try std.testing.expect(!(try node.state_store.isGrantActive(gid, 10)));
+
+    // Mallory CANNOT revive the revoked grant_id.
+    try std.testing.expectError(error.GrantAlreadyExists, node.applyTxBody(&.{
+        .sender = 666,
+        .nonce = 0,
+        .action = .{ .grant_access = .{ .grant_id = gid, .issuer = 666, .subject = 666, .resource = @splat(0xbb), .operation = 2, .expires_ms = 100_000 } },
+    }));
+    try std.testing.expect(!(try node.state_store.isGrantActive(gid, 10)));
+}
+
+test "SEC-5 (POC-5): unified BlockOverlay prevents lost updates and strictly conserves supply" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const a = mkUser(io);
+    const b = mkUser(io);
+    const c = mkUser(io);
+    try seed(&node, 1, 1, 10_000, &a.pk);
+    try seed(&node, 2, 2, 1_000, &b.pk);
+    try seed(&node, 3, 3, 0, &c.pk);
+
+    const txs = [_]state.TxBody{
+        .{ .sender = 1, .nonce = 0, .action = .{ .settle_usage = .{ .receipt_id = @splat(0x55), .provider = 2, .amount = 500, .epoch = 1 } } },
+        .{ .sender = 2, .nonce = 0, .action = .{ .transfer = .{ .recipient = 3, .amount = 100 } } },
+    };
+    const s0 = (try a.kp.sign(&txs[0].digest(), null)).toBytes();
+    const s1 = (try b.kp.sign(&txs[1].digest(), null)).toBytes();
+    const proofs = [_]identity.AuthProof{
+        .{ .algorithm = .ed25519_v1, .public_key = &a.pk, .signature = &s0 },
+        .{ .algorithm = .ed25519_v1, .public_key = &b.pk, .signature = &s1 },
+    };
+    var prod = chain.BlockProducer.init(gpa, &node, &kps, 1, null);
+    defer prod.deinit();
+    const metrics = try prod.produceBlock(&txs, &proofs, 1, 1_000);
+    try std.testing.expectEqual(@as(u32, 0), metrics.reverted_count);
+
+    const bal_a = (try node.state_store.getAccount(1)).?.balance;
+    const bal_b = (try node.state_store.getAccount(2)).?.balance;
+    const bal_c = (try node.state_store.getAccount(3)).?.balance;
+    try std.testing.expectEqual(@as(u128, 9_500), bal_a);
+    try std.testing.expectEqual(@as(u128, 1_400), bal_b);
+    try std.testing.expectEqual(@as(u128, 100), bal_c);
+    try std.testing.expectEqual(@as(u128, 11_000), bal_a + bal_b + bal_c);
+}
+
+test "SEC-6 (POC-6): failing tx is marked reverted without aborting block or corrupting state" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const a = mkUser(io);
+    const b = mkUser(io);
+    try seed(&node, 1, 1, 10_000, &a.pk);
+    try seed(&node, 2, 2, 10, &b.pk);
+    const gid: state.Hash32 = @splat(0x61);
+    const txs = [_]state.TxBody{
+        .{ .sender = 1, .nonce = 0, .action = .{ .grant_access = .{ .grant_id = gid, .issuer = 1, .subject = 2, .resource = @splat(1), .operation = 2, .expires_ms = 1_000_000 } } },
+        .{ .sender = 2, .nonce = 0, .action = .{ .transfer = .{ .recipient = 1, .amount = 1_000_000 } } }, // insufficient balance
+    };
+    const s0 = (try a.kp.sign(&txs[0].digest(), null)).toBytes();
+    const s1 = (try b.kp.sign(&txs[1].digest(), null)).toBytes();
+    const proofs = [_]identity.AuthProof{
+        .{ .algorithm = .ed25519_v1, .public_key = &a.pk, .signature = &s0 },
+        .{ .algorithm = .ed25519_v1, .public_key = &b.pk, .signature = &s1 },
+    };
+    var prod = chain.BlockProducer.init(gpa, &node, &kps, 1, null);
+    defer prod.deinit();
+    const metrics = try prod.produceBlock(&txs, &proofs, 1, 1_000);
+    // Block succeeded cleanly; tx[0] applied, tx[1] marked reverted!
+    try std.testing.expectEqual(@as(u64, 1), prod.head_height);
+    try std.testing.expectEqual(@as(u32, 1), metrics.reverted_count);
+    try std.testing.expect((try node.state_store.getGrant(gid)) != null);
+    try std.testing.expectEqual(@as(u128, 10), (try node.state_store.getAccount(2)).?.balance);
+    try std.testing.expectEqual(@as(u64, 1), (try node.state_store.getAccount(2)).?.nonce);
+
+    const raw_r0 = (try node.state_store.getTxReceiptBytes(gpa, txs[0].digest())).?;
+    defer gpa.free(raw_r0);
+    const raw_r1 = (try node.state_store.getTxReceiptBytes(gpa, txs[1].digest())).?;
+    defer gpa.free(raw_r1);
+    try std.testing.expectEqual(chain.TxStatus.ok, (try chain.TxReceipt.decode(raw_r0)).status);
+    try std.testing.expectEqual(chain.TxStatus.reverted, (try chain.TxReceipt.decode(raw_r1)).status);
+    _ = try chain.verifyChainWithQuorum(gpa, &node.state_store, 1, 3);
+}
+
+test "SEC-7 (POC-7): Ed25519 batch verifier rejects S-shifting tampering identically to single verify" {
+    const io = std.testing.io;
+    const pq = identity.pq;
+    const sc = std.crypto.ecc.Edwards25519.scalar;
+    var users: [3]User = undefined;
+    var msgs: [3][32]u8 = undefined;
+    var sigs: [3][64]u8 = undefined;
+    for (0..3) |i| {
+        users[i] = mkUser(io);
+        msgs[i] = @splat(@intCast(0x40 + i));
+        sigs[i] = (try users[i].kp.sign(&msgs[i], null)).toBytes();
+    }
+    var acc_seed: [32]u8 = @splat(0);
+    for (0..3) |i| {
+        var buf: [64]u8 = undefined;
+        buf[0..32].* = acc_seed;
+        buf[32..64].* = sigs[i][0..32].*;
+        std.crypto.hash.sha2.Sha256.hash(&buf, &acc_seed, .{});
+    }
+    var z: [3][32]u8 = undefined;
+    for (0..3) |i| {
+        var ctr: [40]u8 = undefined;
+        ctr[0..32].* = acc_seed;
+        std.mem.writeInt(u64, ctr[32..40], @as(u64, @intCast(i)) + 1, .little);
+        var hz: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&ctr, &hz, .{});
+        z[i] = @splat(0);
+        @memcpy(z[i][0..16], hz[0..16]);
+        z[i][0] |= 1;
+    }
+    var d: [32]u8 = @splat(0);
+    d[0] = 7;
+    const z1_inv = sc.Scalar.fromBytes(z[1]).invert().toBytes();
+    const delta1 = sc.mul(sc.mul(z[0], d), z1_inv);
+    sigs[0][32..64].* = sc.add(sigs[0][32..64].*, d);
+    sigs[1][32..64].* = sc.sub(sigs[1][32..64].*, delta1);
+
+    var items: [3]pq.Ed25519BatchItem = undefined;
+    for (0..3) |i| items[i] = .{ .public_key = &users[i].pk, .msg = &msgs[i], .signature = &sigs[i] };
+    try std.testing.expect(!pq.verify(.ed25519_v1, &users[0].pk, &msgs[0], &sigs[0]));
+    try std.testing.expect(!pq.verify(.ed25519_v1, &users[1].pk, &msgs[1], &sigs[1]));
+    try std.testing.expect(!pq.verifyBatchEd25519(&items));
+}
+
+test "SEC-8 (#11 & Medium): checked slice overflow, MCB header validation, hot_batches ownership, intra-block key rotation, fees & mempool" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Checked slice range rejects u32 overflow (0xFFFF_FFF0 + 32 would wrap in u32!).
+    try std.testing.expect(executor.checkedSliceRange(0xFFFF_FFF0, 32, 64, 512) == null);
+    try std.testing.expect(executor.checkedSliceRange(40, 30, 64, 512) == null);
+    const ok_range = executor.checkedSliceRange(10, 20, 64, 512).?;
+    try std.testing.expectEqual(@as(usize, 10), ok_range.start);
+    try std.testing.expectEqual(@as(usize, 30), ok_range.end);
+
+    // 2. Reserved endpoints cannot be squatted via create_account.
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    const usr1 = mkUser(io);
+    const usr2 = mkUser(io);
+    const usr1_new = mkUser(io);
+    try seed(&node, 1, 1, 100_000, &usr1.pk);
+    try seed(&node, 2, 2, 0, &usr2.pk);
+
+    try std.testing.expectError(error.ReservedEndpoint, node.applyTxBody(&.{
+        .sender = 1,
+        .nonce = 0,
+        .action = .{ .create_account = .{
+            .account = 999,
+            .endpoint = 65000, // collector_ep!
+            .primary_alg = .ed25519_v1,
+            .primary_key_commitment = identity.keyCommitment(.ed25519_v1, &usr2.pk),
+        } },
+    }));
+
+    // 3. Hot batch deep-clones caller slices (freeing caller memory does NOT cause UAF).
+    const dyn_payload = try gpa.dupe(u8, "owned-payload-bytes");
+    const dyn_txs = try gpa.alloc(state.TxBody, 1);
+    dyn_txs[0] = .{ .sender = 1, .nonce = 0, .contract = 10, .action = .{ .call_contract = dyn_payload } };
+    const bh = try node.consensus.registerHotBatch(dyn_txs);
+    gpa.free(dyn_payload);
+    gpa.free(dyn_txs);
+    const stored = node.consensus.getHotBatch(bh).?;
+    try std.testing.expectEqualStrings("owned-payload-bytes", stored[0].action.call_contract);
+
+    // 4. Mempool garbage proof cannot front-run/censor a legitimate user's tx with same body!
+    var pool = chain.Mempool.init(gpa, 64);
+    defer pool.deinit();
+    const t_body = state.TxBody{ .sender = 1, .nonce = 0, .action = .{ .transfer = .{ .recipient = 2, .amount = 500 } } };
+    const bad_sig: [64]u8 = @splat(0xde);
+    const good_sig = (try usr1.kp.sign(&t_body.digest(), null)).toBytes();
+    try std.testing.expectError(error.InvalidProof, pool.submitVerified(&node, .{
+        .body = t_body,
+        .proof = .{ .algorithm = .ed25519_v1, .public_key = &usr1.pk, .signature = &bad_sig },
+    }));
+    try std.testing.expect(try pool.submitVerified(&node, .{
+        .body = t_body,
+        .proof = .{ .algorithm = .ed25519_v1, .public_key = &usr1.pk, .signature = &good_sig },
+    }));
+
+    // 5. Intra-block key rotation immediately invalidates subsequent tx with stale key_epoch,
+    //    AND gas_price > 0 deducts real gas fees!
+    const txs_rot = [_]state.TxBody{
+        .{ .sender = 1, .nonce = 0, .key_epoch = 1, .action = .{ .rotate_key = .{
+            .new_alg = .ed25519_v1,
+            .new_key_commitment = identity.keyCommitment(.ed25519_v1, &usr1_new.pk),
+        } } },
+        .{ .sender = 1, .nonce = 1, .key_epoch = 1, .action = .{ .transfer = .{ .recipient = 2, .amount = 50_000 } } },
+    };
+    const sr0 = (try usr1.kp.sign(&txs_rot[0].digest(), null)).toBytes();
+    const sr1 = (try usr1.kp.sign(&txs_rot[1].digest(), null)).toBytes();
+    const proofs_rot = [_]identity.AuthProof{
+        .{ .algorithm = .ed25519_v1, .public_key = &usr1.pk, .signature = &sr0 },
+        .{ .algorithm = .ed25519_v1, .public_key = &usr1.pk, .signature = &sr1 },
+    };
+    var prod = chain.BlockProducer.init(gpa, &node, &kps, 1, null);
+    defer prod.deinit();
+    prod.gas_price = 2; // 2 units per gas!
+    const m_rot = try prod.produceBlock(&txs_rot, &proofs_rot, 1, 5_000);
+    // tx[0] rotated key to epoch=2 (charged 2500*2 = 5000 fee), tx[1] with stale key_epoch=1 MUST revert!
+    try std.testing.expectEqual(@as(u32, 1), m_rot.reverted_count);
+    try std.testing.expectEqual(@as(u128, 0), (try node.state_store.getAccount(2)).?.balance);
+    try std.testing.expectEqual(@as(u128, 95_000), (try node.state_store.getAccount(1)).?.balance);
+    try std.testing.expectEqual(@as(u32, 2), (try node.state_store.getAccount(1)).?.auth.key_epoch);
+}

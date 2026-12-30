@@ -31,6 +31,35 @@ const collector_ep: rt.Endpoint = 65000;
 const input_block_id: u32 = 1;
 const reply_block_base: u32 = 100;
 const max_emits_per_call: usize = 8;
+const max_mcb_memory_size: usize = 16 * 1024 * 1024; // 16 MiB upper bound per contract image
+const max_emit_payload_bytes: u32 = 64 * 1024;
+const max_registered_local_blocks: usize = 16;
+
+/// Validate an MCB1 binary header before mapping executable memory.
+pub fn validateMcbHeader(mcb: *const compiler.CompileMcbResult) !void {
+    if (mcb.mcb_bytes.len < 4 or !std.mem.eql(u8, mcb.mcb_bytes[0..4], "MCB1")) {
+        return error.CorruptMcbHeader;
+    }
+    if (mcb.header.header_size < 4 or mcb.header.header_size > mcb.mcb_bytes.len) {
+        return error.CorruptMcbHeader;
+    }
+    const image_len = mcb.mcb_bytes.len - mcb.header.header_size;
+    if (image_len == 0) return error.CorruptMcbHeader;
+    if (mcb.header.memory_size < image_len or mcb.header.memory_size > max_mcb_memory_size) {
+        return error.CorruptMcbHeader;
+    }
+    if (mcb.header.entry_offset >= image_len) {
+        return error.CorruptMcbHeader;
+    }
+}
+
+/// Safe checked slice bounds check (`offset + length <= buf_len`) preventing u32 overflow OOB reads.
+pub fn checkedSliceRange(offset: u32, length: u32, buf_len: usize, max_len: u32) ?struct { start: usize, end: usize } {
+    if (length > max_len) return null;
+    const end_u64 = @as(u64, offset) + @as(u64, length);
+    if (end_u64 > buf_len) return null;
+    return .{ .start = @intCast(offset), .end = @intCast(end_u64) };
+}
 
 /// W^X mapped executable MCB1 image owned by `ContractRegistry`.
 const MappedImage = struct {
@@ -42,6 +71,7 @@ const MappedImage = struct {
         if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) {
             return error.UnsupportedHostArch;
         }
+        try validateMcbHeader(mcb);
         const page_size: usize = 4096;
         const alloc_len = std.mem.alignForward(usize, mcb.header.memory_size, page_size);
 
@@ -151,8 +181,10 @@ pub const ContractRegistry = struct {
 
     /// Map `mcb` once with W^X and install it as a live Revolution `RutineSet`.
     pub fn deployMcb(self: *ContractRegistry, id: state.ContractId, mcb: compiler.CompileMcbResult) !void {
+        if (id == 0 or state.isReservedEndpoint(id)) return error.ReservedEndpoint;
         try self.ensureRuntime();
         if (self.images.contains(id)) return error.ContractAlreadyDeployed;
+        if (self.images.count() >= max_worker_contracts) return error.TooManyContracts;
 
         var mapped = try MappedImage.loadWx(&mcb);
         errdefer mapped.deinit();
@@ -403,6 +435,10 @@ const NativeBridge = struct {
 
     fn registerBlock(token: *anyopaque, id: abi.ipc.BlockId, ptr: [*]u8, len: u32) callconv(.c) abi.Status {
         const self: *NativeBridge = @ptrCast(@alignCast(token));
+        if (len > max_emit_payload_bytes) return .invalid_configuration;
+        if (!self.local_blocks.contains(id) and self.local_blocks.count() >= max_registered_local_blocks) {
+            return .queue_full;
+        }
         self.local_blocks.put(self.active.allocator, id, ptr[0..len]) catch return .invalid_configuration;
         return .ok;
     }
@@ -411,8 +447,10 @@ const NativeBridge = struct {
         const self: *NativeBridge = @ptrCast(@alignCast(token));
         const src_blk = self.local_blocks.get(msg.block_id) orelse return .invalid_configuration;
         if (self.active.reply_count >= max_emits_per_call) return .queue_full;
+        const range = checkedSliceRange(msg.offset, msg.length, src_blk.len, max_emit_payload_bytes) orelse
+            return .invalid_configuration;
         const slot = self.active.reply_count;
-        const stable = self.active.allocator.dupe(u8, src_blk[msg.offset .. msg.offset + msg.length]) catch return .queue_full;
+        const stable = self.active.allocator.dupe(u8, src_blk[range.start..range.end]) catch return .queue_full;
         const ipc_blk_id: u32 = reply_block_base + @as(u32, @intCast(slot));
         self.rt_ctx.registerBlock(ipc_blk_id, stable) catch {
             self.active.allocator.free(stable);
@@ -471,7 +509,7 @@ pub const CompactResult = struct {
     }
 };
 
-pub const max_worker_contracts: usize = 16;
+pub const max_worker_contracts: usize = 64;
 
 /// Thread-local Revolution `rt.Runtime` session executing shared immutable W^X `RX`
 /// MCB1 contracts with zero locks and zero per-call heap allocations.
@@ -511,10 +549,11 @@ pub const WorkerSession = struct {
                 if (s.used and s.id == msg.block_id) break s.ptr[0..s.len];
             } else return .invalid_configuration;
             if (self.session.reply_count >= max_emits_per_call) return .queue_full;
-            if (msg.offset + msg.length > src.len or msg.length > 512) return .invalid_configuration;
+            const range = checkedSliceRange(msg.offset, msg.length, src.len, 512) orelse
+                return .invalid_configuration;
             const slot = self.session.reply_count;
             const dst = self.session.reply_scratch[slot][0..msg.length];
-            @memcpy(dst, src[msg.offset .. msg.offset + msg.length]);
+            @memcpy(dst, src[range.start..range.end]);
             const ipc_blk_id: u32 = reply_block_base + @as(u32, @intCast(slot));
             self.rt_ctx.registerBlock(ipc_blk_id, dst) catch return .invalid_configuration;
             self.session.reply_targets[slot] = msg.target;
@@ -562,12 +601,20 @@ pub const WorkerSession = struct {
         self.sets_buf[0] = .{ .id = collector_ep, .autostart = true, .routines = self.routines_buf[0..1] };
         self.set_count = 1;
 
+        var ids_buf: [max_worker_contracts]state.ContractId = undefined;
+        var id_count: usize = 0;
         var it = registry.images.keyIterator();
         while (it.next()) |id_ptr| {
-            if (self.set_count >= max_worker_contracts + 1) break;
+            if (id_count >= max_worker_contracts) return error.TooManyContracts;
+            ids_buf[id_count] = id_ptr.*;
+            id_count += 1;
+        }
+        // Deterministic registration order independent of HashMap bucket layout.
+        std.mem.sort(state.ContractId, ids_buf[0..id_count], {}, std.sort.asc(state.ContractId));
+        for (ids_buf[0..id_count]) |cid| {
             const idx = self.set_count;
-            self.routines_buf[idx] = .{ .endpoint = id_ptr.*, .handle = handleWorkerContract };
-            self.sets_buf[idx] = .{ .id = id_ptr.*, .autostart = true, .routines = self.routines_buf[idx .. idx + 1] };
+            self.routines_buf[idx] = .{ .endpoint = cid, .handle = handleWorkerContract };
+            self.sets_buf[idx] = .{ .id = cid, .autostart = true, .routines = self.routines_buf[idx .. idx + 1] };
             self.set_count += 1;
         }
         return self;

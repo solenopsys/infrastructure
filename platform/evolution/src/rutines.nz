@@ -43,6 +43,9 @@ pub const PipelineState = struct {
 
     // Pending slots transferred across Revolution IPC stages by index (`message.aux`).
     pending_txs: std.ArrayList(state.SignedTx) = .empty,
+    /// Only verified transactions are indexed here (by tx digest -> proof), preventing
+    /// rejected/forged pending txs from censoring legitimate batches.
+    verified_proofs: std.AutoHashMapUnmanaged(state.Hash32, identity.AuthProof) = .empty,
     pending_vertices: std.ArrayList(dag_consensus.SignedVertex) = .empty,
     pending_commits: std.ArrayList(CommittedSlot) = .empty,
 
@@ -69,7 +72,11 @@ pub const PipelineState = struct {
 
     pub fn deinit(self: *PipelineState) void {
         self.pending_txs.deinit(self.allocator);
+        self.verified_proofs.deinit(self.allocator);
         self.pending_vertices.deinit(self.allocator);
+        for (self.pending_commits.items) |slot| {
+            if (slot.proofs.len > 0) self.allocator.free(slot.proofs);
+        }
         self.pending_commits.deinit(self.allocator);
     }
 
@@ -125,6 +132,7 @@ fn handleAuthVerifier(context: rt.Context, message: rt.Message) rt.Error!void {
         return;
     };
 
+    st.verified_proofs.put(st.allocator, tx.body.digest(), tx.proof) catch return error.QueueFull;
     st.verified_txs += 1;
     try context.send(.{
         .target = @backingInt(Service.dag_consensus),
@@ -154,34 +162,33 @@ fn handleDagConsensus(context: rt.Context, message: rt.Message) rt.Error!void {
             defer st.allocator.free(committed);
             for (committed) |cb| {
                 const txs = st.node.consensus.getHotBatch(cb.batch_hash) orelse continue;
-                // Reconstruct detached proof slice from verified pending txs matching this batch.
+                // Reconstruct detached proof slice strictly from verified proofs (never rejected txs).
                 const proofs = st.allocator.alloc(identity.AuthProof, txs.len) catch return;
                 var matched: usize = 0;
                 for (txs) |*body| {
                     const target_digest = body.digest();
-                    for (st.pending_txs.items) |*ptx| {
-                        if (std.mem.eql(u8, &ptx.body.digest(), &target_digest)) {
-                            proofs[matched] = ptx.proof;
-                            matched += 1;
-                            break;
-                        }
+                    if (st.verified_proofs.get(target_digest)) |vp| {
+                        proofs[matched] = vp;
+                        matched += 1;
                     }
                 }
                 if (matched != txs.len) {
                     st.allocator.free(proofs);
                     continue;
                 }
+                for (txs) |*body| _ = st.verified_proofs.remove(body.digest());
                 const slot_idx: u32 = @intCast(st.pending_commits.items.len);
                 st.pending_commits.append(st.allocator, .{ .committed = cb, .proofs = proofs }) catch {
                     st.allocator.free(proofs);
                     return;
                 };
+                // Notify verified IPC caller (`message.source`), never untrusted `connection_id`.
                 try context.send(.{
                     .target = @backingInt(Service.state_executor),
                     .kind = @backingInt(Command.batch_committed),
                     .request_id = message.request_id,
                     .aux = slot_idx,
-                    .connection_id = message.connection_id,
+                    .connection_id = message.source,
                 });
             }
         },

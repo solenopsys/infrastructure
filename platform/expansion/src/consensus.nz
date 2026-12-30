@@ -172,6 +172,7 @@ pub const Error = error{
     DuplicateParent,
     InvalidParentRound,
     DuplicateParentAuthor,
+    StaleRound,
     OutOfMemory,
 };
 
@@ -343,6 +344,7 @@ const Inner = struct {
     commit_queue: std.ArrayList(CommittedBatch) = .empty,
     last_committed_round: Round = 0,
     has_committed_any: bool = false,
+    pruned_before_round: Round = 0,
 
     checkpoint_votes: std.AutoHashMapUnmanaged(CheckpointKey, u64) = .empty,
     checkpoints: std.AutoHashMapUnmanaged(CheckpointKey, Checkpoint) = .empty,
@@ -373,8 +375,12 @@ const Inner = struct {
         }
 
         const vh = vertex.digest(self.domain);
-        if (self.vertices.contains(vh)) {
+        if (self.vertices.contains(vh) or self.committed_set.contains(vh)) {
             return .{ .duplicate = vh };
+        }
+        // Reject vertices for rounds already pruned so equivocation cannot replay after pruning.
+        if (vertex.round < self.pruned_before_round) {
+            return error.StaleRound;
         }
 
         // Anti-equivocation check: at most one vertex per (round, author).
@@ -465,11 +471,54 @@ const Inner = struct {
         return .{ .accepted = vh };
     }
 
-    /// Deterministically commit `leader_hash` and its entire uncommitted causal history.
+    /// Deterministically commit `leader_hash` using Bullshark/Mysticeti ordered-leader
+    /// subdag commitment: any uncommitted earlier leader causally reachable from `leader_hash`
+    /// is committed first in strictly ascending round order, guaranteeing identical vertex
+    /// ordering regardless of whether a node observed an earlier direct quorum or indirect path.
     fn commitLeader(self: *Inner, leader_hash: VertexHash) Error!void {
         if (self.committed_set.contains(leader_hash)) return;
 
-        // Collect all uncommitted ancestors via DFS.
+        // 1. Discover all uncommitted causal ancestors and collect every uncommitted leader among them.
+        var stack: std.ArrayList(VertexHash) = .empty;
+        defer stack.deinit(self.allocator);
+        var visited: std.AutoHashMapUnmanaged(VertexHash, void) = .empty;
+        defer visited.deinit(self.allocator);
+        var leader_chain: std.ArrayList(StoredVertex) = .empty;
+        defer leader_chain.deinit(self.allocator);
+
+        try stack.append(self.allocator, leader_hash);
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            if (self.committed_set.contains(cur) or visited.contains(cur)) continue;
+            try visited.put(self.allocator, cur, {});
+            const sv = self.vertices.get(cur) orelse continue;
+            if (sv.author == self.leaderForRound(sv.round)) {
+                try leader_chain.append(self.allocator, sv);
+            }
+            for (sv.parents) |ph| {
+                if (!self.committed_set.contains(ph) and !visited.contains(ph)) {
+                    try stack.append(self.allocator, ph);
+                }
+            }
+        }
+
+        // Order reachable uncommitted leaders strictly by round ascending (tie-break by hash).
+        std.mem.sort(StoredVertex, leader_chain.items, {}, struct {
+            fn lessThan(_: void, a: StoredVertex, b: StoredVertex) bool {
+                if (a.round != b.round) return a.round < b.round;
+                return std.mem.order(u8, &a.hash, &b.hash) == .lt;
+            }
+        }.lessThan);
+
+        // 2. Commit each leader's uncommitted causal subdag in ascending round order.
+        for (leader_chain.items) |ldr| {
+            try self.commitSingleLeaderSubdag(ldr.hash);
+        }
+    }
+
+    fn commitSingleLeaderSubdag(self: *Inner, leader_hash: VertexHash) Error!void {
+        if (self.committed_set.contains(leader_hash)) return;
+
         var stack: std.ArrayList(VertexHash) = .empty;
         defer stack.deinit(self.allocator);
         var visited: std.AutoHashMapUnmanaged(VertexHash, void) = .empty;
@@ -491,7 +540,7 @@ const Inner = struct {
             }
         }
 
-        // Canonical deterministic ordering: (round asc, author asc, hash asc).
+        // Canonical deterministic ordering within one leader's subdag: (round asc, author asc, hash asc).
         std.mem.sort(StoredVertex, subdag.items, {}, struct {
             fn lessThan(_: void, a: StoredVertex, b: StoredVertex) bool {
                 if (a.round != b.round) return a.round < b.round;
@@ -551,6 +600,9 @@ const Inner = struct {
     }
 
     fn pruneBefore(self: *Inner, keep_from_round: Round) usize {
+        if (keep_from_round > self.pruned_before_round) {
+            self.pruned_before_round = keep_from_round;
+        }
         var to_remove: std.ArrayList(VertexHash) = .empty;
         defer to_remove.deinit(self.allocator);
 
@@ -764,4 +816,109 @@ test "inter-cluster DAG BFT: detects Byzantine equivocation and missing parents"
     // 3. Cross-domain replay is rejected (vertex signed for expansion/registry/v1 fails in evolution/chain/v1).
     const wrong_domain = try SignedVertex.sign("expansion/registry/v1", cfg.epoch, .{ .round = 0, .author = 2, .parents = &.{}, .batch_hash = @splat(0xdd) }, kps[2]);
     try std.testing.expectError(error.InvalidSignature, engine.submitVertex(wrong_domain));
+}
+
+test "inter-cluster DAG BFT security (#10): indirect leader commit order matches direct commit & pruning blocks stale round replay" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var kps: [4]KeyPair = undefined;
+    var members: [4]Member = undefined;
+    for (0..4) |i| {
+        kps[i] = KeyPair.generate(io);
+        members[i] = .{ .id = @intCast(i), .cluster_id = 200 + i, .public_key = kps[i].public_key.toBytes() };
+    }
+    const cfg = CommitteeConfig{ .domain = "expansion/sec10/v1", .epoch = 1, .members = &members };
+
+    var node_direct = try Engine.init(gpa, cfg);
+    defer node_direct.deinit();
+    var node_indirect = try Engine.init(gpa, cfg);
+    defer node_indirect.deinit();
+
+    // Round 0: all 4 authors create vertices. Leader for round 0 (epoch=1) is author 1.
+    var r0_v: [4]SignedVertex = undefined;
+    var r0_h: [4]VertexHash = undefined;
+    for (0..4) |i| {
+        r0_v[i] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+            .round = 0,
+            .author = @intCast(i),
+            .parents = &.{},
+            .batch_hash = @splat(@intCast(0x10 + i)),
+        }, kps[i]);
+        r0_h[i] = r0_v[i].digest(cfg.domain);
+        const ra = try node_direct.submitVertex(r0_v[i]);
+        defer ra.deinit(gpa);
+        const rb = try node_indirect.submitVertex(r0_v[i]);
+        defer rb.deinit(gpa);
+    }
+
+    // Round 1: authors 0, 1, 2 reference r0[0..3] (includes leader0=1 -> direct quorum of 3),
+    // while author 3 references r0[0,2,3] (skips leader0=1).
+    var r1_v: [4]SignedVertex = undefined;
+    var r1_h: [4]VertexHash = undefined;
+    const r0_with_l0 = [_]VertexHash{ r0_h[0], r0_h[1], r0_h[2] };
+    const r0_no_l0 = [_]VertexHash{ r0_h[0], r0_h[2], r0_h[3] };
+    for (0..3) |i| {
+        r1_v[i] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+            .round = 1,
+            .author = @intCast(i),
+            .parents = &r0_with_l0,
+            .batch_hash = @splat(@intCast(0x20 + i)),
+        }, kps[i]);
+        r1_h[i] = r1_v[i].digest(cfg.domain);
+    }
+    r1_v[3] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+        .round = 1,
+        .author = 3,
+        .parents = &r0_no_l0,
+        .batch_hash = @splat(0x23),
+    }, kps[3]);
+    r1_h[3] = r1_v[3].digest(cfg.domain);
+
+    // node_direct sees ALL 3 votes for leader0 (r1[0,1,2]) -> commits L0 immediately!
+    for (0..4) |i| {
+        const ra = try node_direct.submitVertex(r1_v[i]);
+        defer ra.deinit(gpa);
+    }
+    // node_indirect sees only 2 votes for leader0 (r1[1,2]) plus r1[3] -> L0 NOT directly committed yet!
+    for ([_]usize{ 1, 2, 3 }) |i| {
+        const rb = try node_indirect.submitVertex(r1_v[i]);
+        defer rb.deinit(gpa);
+    }
+    // Round 2: authors 1, 2, 3 reference r1[1,2,3] (includes leader1=2, which references L0=r0[1]!).
+    const r1_sub = [_]VertexHash{ r1_h[1], r1_h[2], r1_h[3] };
+    var r2_v: [3]SignedVertex = undefined;
+    for ([_]usize{ 1, 2, 3 }, 0..) |auth, idx| {
+        r2_v[idx] = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+            .round = 2,
+            .author = @intCast(auth),
+            .parents = &r1_sub,
+            .batch_hash = @splat(@intCast(0x30 + auth)),
+        }, kps[auth]);
+        const ra = try node_direct.submitVertex(r2_v[idx]);
+        defer ra.deinit(gpa);
+        const rb = try node_indirect.submitVertex(r2_v[idx]);
+        defer rb.deinit(gpa);
+    }
+
+    const comm_direct = try node_direct.drainCommitted(gpa);
+    defer gpa.free(comm_direct);
+    const comm_indirect = try node_indirect.drainCommitted(gpa);
+    defer gpa.free(comm_indirect);
+
+    // Both nodes MUST produce the EXACT same commit sequence (ordered-leader subdag rule)!
+    try std.testing.expectEqual(comm_direct.len, comm_indirect.len);
+    for (comm_direct, comm_indirect) |a, b| {
+        try std.testing.expectEqualSlices(u8, &a.vertex_hash, &b.vertex_hash);
+    }
+
+    // Pruning before round 1 MUST reject any new/equivocating round-0 vertex as StaleRound.
+    _ = node_direct.pruneBefore(1);
+    const late_equiv = try SignedVertex.sign(cfg.domain, cfg.epoch, .{
+        .round = 0,
+        .author = 0,
+        .parents = &.{},
+        .batch_hash = @splat(0xfe),
+    }, kps[0]);
+    try std.testing.expectError(error.StaleRound, node_direct.submitVertex(late_equiv));
 }

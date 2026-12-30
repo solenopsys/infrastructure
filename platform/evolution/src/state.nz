@@ -64,12 +64,63 @@ pub const SettleEscrowAction = struct {
     receipt_id: Hash32,
     actual_amount: u128,
     epoch: u64,
+    /// Detached signature from the counterparty (consumer when provider settles `actual_amount > 0`,
+    /// or provider when consumer claims a refund `actual_amount < locked_amount`) over
+    /// `settlementDigest(escrow_id, receipt_id, actual_amount, epoch)`.
+    counterparty_proof: ?identity.AuthProof = null,
+
+    pub fn settlementDigest(escrow_id: Hash32, receipt_id: Hash32, actual_amount: u128, epoch: u64) Hash32 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Evolution/escrow-settlement/v1");
+        h.update(&escrow_id);
+        h.update(&receipt_id);
+        h.update(&be128(actual_amount));
+        h.update(&sec.be(epoch));
+        var out: Hash32 = undefined;
+        h.final(&out);
+        return out;
+    }
 };
 
+/// Domain-separated receipt key bound to `(escrow_id, receipt_id)` so third parties cannot
+/// pre-burn another escrow's `receipt_id`.
+pub fn escrowReceiptKey(escrow_id: Hash32, receipt_id: Hash32) Hash32 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("Evolution/escrow-receipt-key/v1");
+    h.update(&escrow_id);
+    h.update(&receipt_id);
+    var out: Hash32 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Domain-separated usage receipt key bound to `(sender, provider, receipt_id)`.
+pub fn usageReceiptKey(sender: identity.AccountId, provider: identity.AccountId, receipt_id: Hash32) Hash32 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("Evolution/usage-receipt-key/v1");
+    h.update(&identity.encode(sender));
+    h.update(&identity.encode(provider));
+    h.update(&receipt_id);
+    var out: Hash32 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Expired escrow release; wall-clock time is supplied strictly by consensus (`block_timestamp_ms`),
+/// NEVER by the transaction sender.
 pub const ReleaseEscrowAction = struct {
     escrow_id: Hash32,
-    now_ms: u64,
 };
+
+/// Returns true if `endpoint` belongs to reserved system ranges (0, Detonation 20..27,
+/// Ptah 40..41, Evolution pipeline 60..63, or Executor collector 65000).
+pub fn isReservedEndpoint(ep: u16) bool {
+    if (ep == 0 or ep == 65000) return true;
+    if (ep >= 20 and ep <= 27) return true;
+    if (ep >= 40 and ep <= 41) return true;
+    if (ep >= 60 and ep <= 63) return true;
+    return false;
+}
 
 pub const EscrowRecord = struct {
     escrow_id: Hash32,
@@ -201,10 +252,19 @@ pub const TxBody = struct {
                 h.update(&se.receipt_id);
                 h.update(&be128(se.actual_amount));
                 h.update(&sec.be(se.epoch));
+                if (se.counterparty_proof) |cp| {
+                    h.update(&[_]u8{1});
+                    h.update(&sec.be(@backingInt(cp.algorithm)));
+                    h.update(&sec.be(@as(u64, cp.public_key.len)));
+                    h.update(cp.public_key);
+                    h.update(&sec.be(@as(u64, cp.signature.len)));
+                    h.update(cp.signature);
+                } else {
+                    h.update(&[_]u8{0});
+                }
             },
             .release_expired_escrow => |re| {
                 h.update(&re.escrow_id);
-                h.update(&sec.be(re.now_ms));
             },
         }
         var out: Hash32 = undefined;
@@ -295,6 +355,17 @@ pub const StateStore = struct {
             inputs[i] = .{ .key = &keys[i], .value = &vals[i] };
         }
         try self.inner.accounts_kv.putBatch(inputs);
+
+        // Keep `endpoints_kv` synchronized with accounts committed via batch path.
+        const ep_keys = try alloc.alloc([2]u8, accounts.len);
+        defer alloc.free(ep_keys);
+        const ep_inputs = try alloc.alloc(behemoth.KV.Input, accounts.len);
+        defer alloc.free(ep_inputs);
+        for (accounts, 0..) |*acc, i| {
+            std.mem.writeInt(u16, &ep_keys[i], acc.endpoint, .big);
+            ep_inputs[i] = .{ .key = &ep_keys[i], .value = &keys[i] };
+        }
+        try self.inner.endpoints_kv.putBatch(ep_inputs);
     }
 
     /// Persistent per-contract key-value storage inside Behemoth (included in `stateRoot()`).
@@ -389,9 +460,22 @@ pub const StateStore = struct {
         return try decodeGrant(raw);
     }
 
+    pub fn hasEndpoint(self: *const StateStore, endpoint: u16) !bool {
+        var ep_key: [2]u8 = undefined;
+        std.mem.writeInt(u16, &ep_key, endpoint, .big);
+        const existing = (try self.inner.endpoints_kv.get(self.inner.allocator, &ep_key)) orelse return false;
+        self.inner.allocator.free(existing);
+        return true;
+    }
+
     pub fn isGrantActive(self: *const StateStore, grant_id: Hash32, now_ms: u64) !bool {
         const grant = (try self.getGrant(grant_id)) orelse return false;
         return !grant.revoked and grant.expires_ms > now_ms;
+    }
+
+    pub fn isGrantActiveFor(self: *const StateStore, grant_id: Hash32, expected_issuer: identity.AccountId, now_ms: u64) !bool {
+        const grant = (try self.getGrant(grant_id)) orelse return false;
+        return grant.issuer == expected_issuer and !grant.revoked and grant.expires_ms > now_ms;
     }
 
     pub fn putContractMeta(self: *StateStore, meta: ContractMeta) !void {
@@ -461,10 +545,12 @@ pub const StateStore = struct {
 
     /// O(1) canonical SHA-256 state root combining Behemoth CoW KV snapshot hashes.
     /// Intentionally excludes `auth_proofs_kv` so pruning expired proofs never alters stateRoot().
+    /// Includes `endpoints_kv` and `contracts_kv` (code hashes + active flags) for full consensus coverage.
     pub fn stateRoot(self: *const StateStore) Hash32 {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update("Evolution/state-root/v3");
+        h.update("Evolution/state-root/v4");
         h.update(&self.inner.accounts_kv.snapshot);
+        h.update(&self.inner.endpoints_kv.snapshot);
         h.update(&self.inner.grants_kv.snapshot);
         h.update(&self.inner.contracts_kv.snapshot);
         h.update(&self.inner.contract_storage_kv.snapshot);
@@ -614,8 +700,8 @@ fn decodeEscrow(raw: []const u8) !EscrowRecord {
 // ============================================================================
 
 /// O(N) conflict-serializable wave partitioning for parallel execution.
-/// Preserves strict program order for any two transactions whose touched accounts
-/// (sender, implicit action target, or `write_accounts`) overlap.
+/// Preserves strict program order for any two transactions whose touched accounts,
+/// contracts, or escrow/admin barriers overlap.
 pub fn partitionParallelWaves(
     allocator: std.mem.Allocator,
     txs: []const TxBody,
@@ -629,14 +715,23 @@ pub fn partitionParallelWaves(
     defer last_wave.deinit(allocator);
     try last_wave.ensureTotalCapacity(allocator, @intCast(txs.len * 2 + 1));
 
+    var barrier_wave: ?usize = null;
+
     for (txs, 0..) |*tx, tx_idx| {
         var target_wave: usize = 0;
+        if (barrier_wave) |bw| target_wave = @max(target_wave, bw + 1);
         if (last_wave.get(tx.sender)) |w| target_wave = @max(target_wave, w + 1);
         if (implicitTargetAccount(tx)) |imp| {
             if (last_wave.get(imp)) |w| target_wave = @max(target_wave, w + 1);
         }
         for (tx.write_accounts) |wa| {
             if (last_wave.get(wa)) |w| target_wave = @max(target_wave, w + 1);
+        }
+        // Admin operations whose targets depend on dynamic state (escrow settle/release,
+        // contract deploy/store) act as deterministic serialization barriers so reordering
+        // can never cause cross-account races or divergent outcomes.
+        if (isBarrierAction(tx.action)) {
+            if (waves.items.len > 0) target_wave = @max(target_wave, waves.items.len);
         }
         while (waves.items.len <= target_wave) {
             try waves.append(allocator, .empty);
@@ -646,8 +741,16 @@ pub fn partitionParallelWaves(
         try last_wave.put(allocator, tx.sender, target_wave);
         if (implicitTargetAccount(tx)) |imp| try last_wave.put(allocator, imp, target_wave);
         for (tx.write_accounts) |wa| try last_wave.put(allocator, wa, target_wave);
+        if (isBarrierAction(tx.action)) barrier_wave = target_wave;
     }
     return waves;
+}
+
+fn isBarrierAction(action: Action) bool {
+    return switch (action) {
+        .settle_escrow, .release_expired_escrow, .deploy_contract, .contract_store, .rotate_key, .recover_account => true,
+        else => false,
+    };
 }
 
 fn implicitTargetAccount(tx: *const TxBody) ?identity.AccountId {

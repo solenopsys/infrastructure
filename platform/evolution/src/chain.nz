@@ -76,8 +76,9 @@ pub const FinalizedBlock = struct {
     gas_used: u64,
     timestamp_ms: u64,
     quorum_signers: u16,
+    quorum_mask: u64 = 0,
 
-    pub const encoded_size = 8 + 32 + 8 + 8 + 2 + 32 * 5 + 4 + 4 + 8 + 8 + 2; // 244 bytes
+    pub const encoded_size = 8 + 32 + 8 + 8 + 2 + 32 * 5 + 4 + 4 + 8 + 8 + 2 + 8; // 252 bytes
 
     pub fn encode(self: *const FinalizedBlock) [encoded_size]u8 {
         var buf: [encoded_size]u8 = undefined;
@@ -96,6 +97,7 @@ pub const FinalizedBlock = struct {
         std.mem.writeInt(u64, buf[226..234], self.gas_used, .big);
         std.mem.writeInt(u64, buf[234..242], self.timestamp_ms, .big);
         std.mem.writeInt(u16, buf[242..244], self.quorum_signers, .big);
+        std.mem.writeInt(u64, buf[244..252], self.quorum_mask, .big);
         return buf;
     }
 
@@ -117,13 +119,14 @@ pub const FinalizedBlock = struct {
             .gas_used = std.mem.readInt(u64, raw[226..234], .big),
             .timestamp_ms = std.mem.readInt(u64, raw[234..242], .big),
             .quorum_signers = std.mem.readInt(u16, raw[242..244], .big),
+            .quorum_mask = std.mem.readInt(u64, raw[244..252], .big),
         };
     }
 
     pub fn blockHash(self: *const FinalizedBlock) Hash32 {
         const enc = self.encode();
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update("Evolution/block/v1");
+        h.update("Evolution/block/v2");
         h.update(&enc);
         var out: Hash32 = undefined;
         h.final(&out);
@@ -142,6 +145,7 @@ pub const BlockMetrics = struct {
     cold_ns: u64 = 0,
     total_ns: u64 = 0,
     contract_calls: usize = 0,
+    reverted_count: u32 = 0,
     offloaded: bool = false,
 };
 
@@ -274,11 +278,30 @@ pub const Mempool = struct {
         return self.queue.items.len;
     }
 
+    fn signedTxKey(tx: *const state.SignedTx) Hash32 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("Evolution/mempool-key/v1");
+        const bd = tx.body.digest();
+        const pd = root.proofDigest(&.{tx.proof});
+        h.update(&bd);
+        h.update(&pd);
+        var out: Hash32 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    /// Submit a signed tx after validating its detached AuthProof against `node`
+    /// so garbage proofs can never front-run or censor a legitimate user's tx.
+    pub fn submitVerified(self: *Mempool, node: *const root.EvolutionNode, tx: state.SignedTx) !bool {
+        if (!node.validateSignedTx(&tx)) return error.InvalidProof;
+        return self.submit(tx);
+    }
+
     pub fn submit(self: *Mempool, tx: state.SignedTx) !bool {
         if (self.queue.items.len >= self.max_capacity) return error.MempoolFull;
-        const digest = tx.body.digest();
-        if (self.seen.contains(digest)) return false;
-        try self.seen.put(self.allocator, digest, {});
+        const key = signedTxKey(&tx);
+        if (self.seen.contains(key)) return false;
+        try self.seen.put(self.allocator, key, {});
         try self.queue.append(self.allocator, tx);
         return true;
     }
@@ -295,9 +318,10 @@ pub const Mempool = struct {
         errdefer allocator.free(proofs);
 
         for (0..take) |i| {
+            const key = signedTxKey(&self.queue.items[i]);
             bodies[i] = self.queue.items[i].body;
             proofs[i] = self.queue.items[i].proof;
-            _ = self.seen.remove(bodies[i].digest());
+            _ = self.seen.remove(key);
         }
         const rem = self.queue.items.len - take;
         if (rem > 0) {
@@ -314,9 +338,153 @@ fn monotonicNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+/// Unified read-through / write-back block state overlay.
+/// ALL transactions in a block read & write strictly through this overlay (zero direct writes
+/// to `StateStore` during execution), eliminating lost updates and ensuring atomic block commit.
+const BlockOverlay = struct {
+    allocator: std.mem.Allocator,
+    store: *state.StateStore,
+    accounts: std.AutoHashMapUnmanaged(identity.AccountId, state.AccountState) = .empty,
+    dirty_accounts: std.AutoHashMapUnmanaged(identity.AccountId, void) = .empty,
+    new_endpoints: std.AutoHashMapUnmanaged(u16, identity.AccountId) = .empty,
+    grants: std.AutoHashMapUnmanaged(Hash32, state.AccessGrant) = .empty,
+    dirty_grants: std.ArrayList(Hash32) = .empty,
+    contracts: std.AutoHashMapUnmanaged(state.ContractId, state.ContractMeta) = .empty,
+    dirty_contracts: std.ArrayList(state.ContractId) = .empty,
+    escrows: std.AutoHashMapUnmanaged(Hash32, state.EscrowRecord) = .empty,
+    dirty_escrows: std.ArrayList(Hash32) = .empty,
+    receipts: std.AutoHashMapUnmanaged(Hash32, u64) = .empty,
+    dirty_receipts: std.ArrayList(Hash32) = .empty,
+    storage_writes: std.ArrayList(state.ContractStorageWrite) = .empty,
+
+    fn init(allocator: std.mem.Allocator, store: *state.StateStore, tx_hint: usize) !BlockOverlay {
+        var ov = BlockOverlay{ .allocator = allocator, .store = store };
+        try ov.accounts.ensureTotalCapacity(allocator, @intCast(tx_hint * 2 + 16));
+        try ov.dirty_accounts.ensureTotalCapacity(allocator, @intCast(tx_hint * 2 + 16));
+        return ov;
+    }
+
+    fn deinit(self: *BlockOverlay) void {
+        self.accounts.deinit(self.allocator);
+        self.dirty_accounts.deinit(self.allocator);
+        self.new_endpoints.deinit(self.allocator);
+        self.grants.deinit(self.allocator);
+        self.dirty_grants.deinit(self.allocator);
+        self.contracts.deinit(self.allocator);
+        self.dirty_contracts.deinit(self.allocator);
+        self.escrows.deinit(self.allocator);
+        self.dirty_escrows.deinit(self.allocator);
+        self.receipts.deinit(self.allocator);
+        self.dirty_receipts.deinit(self.allocator);
+        for (self.storage_writes.items) |w| self.allocator.free(w.value);
+        self.storage_writes.deinit(self.allocator);
+    }
+
+    fn getAccount(self: *BlockOverlay, id: identity.AccountId) !?state.AccountState {
+        if (self.accounts.get(id)) |acc| return acc;
+        const loaded = (try self.store.getAccount(id)) orelse return null;
+        try self.accounts.put(self.allocator, id, loaded);
+        return loaded;
+    }
+
+    fn putAccount(self: *BlockOverlay, acc: state.AccountState) !void {
+        try self.accounts.put(self.allocator, acc.id, acc);
+        try self.dirty_accounts.put(self.allocator, acc.id, {});
+    }
+
+    fn hasEndpoint(self: *BlockOverlay, ep: u16) !bool {
+        if (self.new_endpoints.contains(ep)) return true;
+        return self.store.hasEndpoint(ep);
+    }
+
+    fn getGrant(self: *BlockOverlay, gid: Hash32) !?state.AccessGrant {
+        if (self.grants.get(gid)) |g| return g;
+        const loaded = (try self.store.getGrant(gid)) orelse return null;
+        try self.grants.put(self.allocator, gid, loaded);
+        return loaded;
+    }
+
+    fn putGrant(self: *BlockOverlay, g: state.AccessGrant) !void {
+        const existed = self.grants.contains(g.grant_id);
+        try self.grants.put(self.allocator, g.grant_id, g);
+        if (!existed) try self.dirty_grants.append(self.allocator, g.grant_id);
+    }
+
+    fn getContractMeta(self: *BlockOverlay, id: state.ContractId) !?state.ContractMeta {
+        if (self.contracts.get(id)) |m| return m;
+        const loaded = (try self.store.getContractMeta(id)) orelse return null;
+        try self.contracts.put(self.allocator, id, loaded);
+        return loaded;
+    }
+
+    fn putContractMeta(self: *BlockOverlay, m: state.ContractMeta) !void {
+        const existed = self.contracts.contains(m.id);
+        try self.contracts.put(self.allocator, m.id, m);
+        if (!existed) try self.dirty_contracts.append(self.allocator, m.id);
+    }
+
+    fn getEscrow(self: *BlockOverlay, eid: Hash32) !?state.EscrowRecord {
+        if (self.escrows.get(eid)) |e| return e;
+        const loaded = (try self.store.getEscrow(eid)) orelse return null;
+        try self.escrows.put(self.allocator, eid, loaded);
+        return loaded;
+    }
+
+    fn putEscrow(self: *BlockOverlay, e: state.EscrowRecord) !void {
+        const existed = self.escrows.contains(e.escrow_id);
+        try self.escrows.put(self.allocator, e.escrow_id, e);
+        if (!existed) try self.dirty_escrows.append(self.allocator, e.escrow_id);
+    }
+
+    fn hasReceipt(self: *BlockOverlay, rkey: Hash32) !bool {
+        if (self.receipts.contains(rkey)) return true;
+        return self.store.hasReceipt(rkey);
+    }
+
+    fn markReceipt(self: *BlockOverlay, rkey: Hash32, epoch: u64) !void {
+        try self.receipts.put(self.allocator, rkey, epoch);
+        try self.dirty_receipts.append(self.allocator, rkey);
+    }
+
+    fn commit(self: *BlockOverlay) !void {
+        if (self.dirty_accounts.count() > 0) {
+            const dirty_slice = try self.allocator.alloc(state.AccountState, self.dirty_accounts.count());
+            defer self.allocator.free(dirty_slice);
+            var idx: usize = 0;
+            var it = self.dirty_accounts.keyIterator();
+            while (it.next()) |id_ptr| {
+                dirty_slice[idx] = self.accounts.get(id_ptr.*).?;
+                idx += 1;
+            }
+            // Sort by AccountId for deterministic Behemoth batch ordering.
+            std.mem.sort(state.AccountState, dirty_slice, {}, struct {
+                fn lessThan(_: void, a: state.AccountState, b: state.AccountState) bool {
+                    return a.id < b.id;
+                }
+            }.lessThan);
+            try self.store.putAccountsBatch(dirty_slice);
+        }
+        for (self.dirty_grants.items) |gid| {
+            try self.store.putGrant(self.grants.get(gid).?);
+        }
+        for (self.dirty_contracts.items) |cid| {
+            try self.store.putContractMeta(self.contracts.get(cid).?);
+        }
+        for (self.dirty_escrows.items) |eid| {
+            try self.store.putEscrow(self.escrows.get(eid).?);
+        }
+        for (self.dirty_receipts.items) |rkey| {
+            try self.store.markReceiptApplied(rkey, self.receipts.get(rkey).?);
+        }
+        if (self.storage_writes.items.len > 0) {
+            try self.store.putContractStorageBatch(self.storage_writes.items);
+        }
+    }
+};
+
 /// Full end-to-end Evolution block producer driving:
-///   parallel AuthProof verification -> 4-validator Expansion DAG BFT -> O(N) wave scheduling ->
-///   multi-core Revolution MCB1 execution -> atomic Behemoth batch commit ->
+///   parallel AuthProof verification -> Expansion DAG BFT -> O(N) wave scheduling ->
+///   multi-core Revolution MCB1 execution -> unified atomic BlockOverlay commit ->
 ///   Quorum Checkpoint -> FinalizedBlock chaining -> Expansion ColdArchive tiering.
 pub const BlockProducer = struct {
     allocator: std.mem.Allocator,
@@ -327,6 +495,9 @@ pub const BlockProducer = struct {
     prev_round_hashes: std.ArrayList(dag_consensus.VertexHash) = .empty,
     head_height: u64 = 0,
     head_hash: Hash32 = @splat(0),
+    last_timestamp_ms: u64 = 0,
+    /// Optional per-gas fee rate (0 preserves fee-free unit tests; >0 deducts `gas_used * gas_price`).
+    gas_price: u128 = 0,
     cold_archive: ?tiering.ColdArchive = null,
     /// Offload finalized batches older than `hot_rounds` into Expansion cold storage.
     hot_rounds: u64 = 4,
@@ -352,6 +523,7 @@ pub const BlockProducer = struct {
     }
 
     /// Execute a full finalized block from `(txs, proofs)` with `worker_threads` parallel cores.
+    /// Individual transaction business errors mark the tx `reverted` instead of aborting the block.
     pub fn produceBlock(
         self: *BlockProducer,
         txs: []const state.TxBody,
@@ -361,12 +533,12 @@ pub const BlockProducer = struct {
     ) !BlockMetrics {
         const t_total_start = monotonicNs();
         if (txs.len != proofs.len) return error.InvalidProof;
+        if (self.head_height > 0 and now_ms < self.last_timestamp_ms) return error.NonMonotonicTimestamp;
 
         // 1. Pre-consensus parallel AuthProof verification + nonce/account pre-load.
         const t_auth_start = monotonicNs();
-        var account_cache: std.AutoHashMapUnmanaged(identity.AccountId, state.AccountState) = .empty;
-        defer account_cache.deinit(self.allocator);
-        try account_cache.ensureTotalCapacity(self.allocator, @intCast(txs.len * 2 + 16));
+        var overlay = try BlockOverlay.init(self.allocator, &self.node.state_store, txs.len);
+        defer overlay.deinit();
 
         const policies = try self.allocator.alloc(identity.AuthPolicy, txs.len);
         defer self.allocator.free(policies);
@@ -375,11 +547,7 @@ pub const BlockProducer = struct {
         try next_nonce.ensureTotalCapacity(self.allocator, @intCast(txs.len + 16));
 
         for (txs, 0..) |*body, i| {
-            const acc = account_cache.get(body.sender) orelse blk: {
-                const loaded = (try self.node.state_store.getAccount(body.sender)) orelse return error.UnknownAccount;
-                try account_cache.put(self.allocator, body.sender, loaded);
-                break :blk loaded;
-            };
+            const acc = (try overlay.getAccount(body.sender)) orelse return error.UnknownAccount;
             const expected_nonce = next_nonce.get(body.sender) orelse acc.nonce;
             if (body.chain_id != self.node.chain_id or body.nonce != expected_nonce or body.key_epoch != acc.auth.key_epoch) {
                 return error.InvalidNonce;
@@ -410,8 +578,9 @@ pub const BlockProducer = struct {
         var r0_hashes = try self.allocator.alloc(dag_consensus.VertexHash, quorum);
         defer self.allocator.free(r0_hashes);
 
-        // Ensure leader0 is always included in the quorum slice of round r0.
-        var signers: [16]dag_consensus.MemberId = undefined;
+        // Dynamic quorum signer slice (supports arbitrary committee sizes up to max_members).
+        const signers = try self.allocator.alloc(dag_consensus.MemberId, quorum);
+        defer self.allocator.free(signers);
         var sc: usize = 0;
         signers[sc] = leader0;
         sc += 1;
@@ -482,42 +651,46 @@ pub const BlockProducer = struct {
         }
         const t_wave_end = monotonicNs();
 
-        // 4. Multi-core wave execution (lock-free parallel MCB1 native contracts + deterministic state merge).
+        // 4. Unified atomic BlockOverlay wave execution (zero direct store writes until step 5!).
         const t_exec_start = monotonicNs();
         const block_height = self.head_height + 1;
         const receipts = try self.allocator.alloc(TxReceipt, txs.len);
         defer self.allocator.free(receipts);
-        var dirty_accounts: std.AutoHashMapUnmanaged(identity.AccountId, state.AccountState) = .empty;
-        defer dirty_accounts.deinit(self.allocator);
-        try dirty_accounts.ensureTotalCapacity(self.allocator, @intCast(txs.len * 2 + 16));
-        var storage_writes: std.ArrayList(state.ContractStorageWrite) = .empty;
-        defer storage_writes.deinit(self.allocator);
+
         var wave_calls: std.ArrayList(executor.BatchCall) = .empty;
         defer wave_calls.deinit(self.allocator);
-        var wave_call_tx_indices: std.ArrayList(usize) = .empty;
-        defer wave_call_tx_indices.deinit(self.allocator);
+        var wave_call_valid: std.ArrayList(bool) = .empty;
+        defer wave_call_valid.deinit(self.allocator);
 
         var total_gas: u64 = 0;
         var contract_call_count: usize = 0;
+        var reverted_count: u32 = 0;
 
         for (waves.items) |wave| {
             wave_calls.clearRetainingCapacity();
-            wave_call_tx_indices.clearRetainingCapacity();
+            wave_call_valid.clearRetainingCapacity();
 
             for (wave.items) |tx_idx| {
                 const body = &txs[tx_idx];
                 if (body.action == .call_contract) {
-                    const sender_acc = dirty_accounts.get(body.sender) orelse account_cache.get(body.sender).?;
-                    try wave_calls.append(self.allocator, .{
-                        .contract_id = body.contract,
-                        .sender_ep = sender_acc.endpoint,
-                        .payload = body.action.call_contract,
-                    });
-                    try wave_call_tx_indices.append(self.allocator, tx_idx);
+                    const sender_acc = (try overlay.getAccount(body.sender)).?;
+                    const meta_opt = try overlay.getContractMeta(body.contract);
+                    const loaded_hash = self.node.contracts.contractMcbHash(body.contract);
+                    const can_run = (body.key_epoch == sender_acc.auth.key_epoch) and
+                        (sender_acc.allowed_contract == 0 or body.contract == sender_acc.allowed_contract) and
+                        meta_opt != null and meta_opt.?.active and loaded_hash != null and
+                        std.mem.eql(u8, &loaded_hash.?, &meta_opt.?.mcb_hash);
+                    try wave_call_valid.append(self.allocator, can_run);
+                    if (can_run) {
+                        try wave_calls.append(self.allocator, .{
+                            .contract_id = body.contract,
+                            .sender_ep = sender_acc.endpoint,
+                            .payload = body.action.call_contract,
+                        });
+                    }
                 }
             }
 
-            // Execute all native MCB1 contract calls in this conflict-free wave across `worker_threads` cores!
             const wave_results = try self.allocator.alloc(executor.CompactResult, wave_calls.items.len);
             defer self.allocator.free(wave_results);
             if (wave_calls.items.len > 0) {
@@ -530,12 +703,11 @@ pub const BlockProducer = struct {
                 contract_call_count += wave_calls.items.len;
             }
 
-            // Apply contract execution receipts & deterministic state deltas in canonical wave order.
-            var call_cursor: usize = 0;
+            var call_flag_idx: usize = 0;
+            var call_exec_idx: usize = 0;
             for (wave.items) |tx_idx| {
                 const body = &txs[tx_idx];
-                var sender_acc = dirty_accounts.get(body.sender) orelse account_cache.get(body.sender).?;
-                if (body.nonce != sender_acc.nonce) return error.InvalidNonce;
+                var sender_acc = (try overlay.getAccount(body.sender)).?;
 
                 var receipt = TxReceipt{
                     .tx_digest = body.digest(),
@@ -545,93 +717,300 @@ pub const BlockProducer = struct {
                     .gas_used = 1_000,
                 };
 
+                // Re-verify nonce and key_epoch against live overlay state (catches intra-block key rotation!).
+                if (body.nonce != sender_acc.nonce or body.key_epoch != sender_acc.auth.key_epoch) {
+                    if (body.action == .call_contract) {
+                        if (wave_call_valid.items[call_flag_idx]) call_exec_idx += 1;
+                        call_flag_idx += 1;
+                    }
+                    receipt.status = .reverted;
+                    reverted_count += 1;
+                    receipts[tx_idx] = receipt;
+                    total_gas += receipt.gas_used;
+                    continue;
+                }
+
+                // Estimate base gas and check fee affordability when `gas_price > 0`.
+                const action_gas: u64 = switch (body.action) {
+                    .call_contract => blk: {
+                        const valid_call = wave_call_valid.items[call_flag_idx];
+                        break :blk if (valid_call) wave_results[call_exec_idx].gas_used else 1_000;
+                    },
+                    .transfer => 1_200,
+                    .contract_store => |cs| 1_500 + @as(u64, cs.value.len) * 8,
+                    .deploy_contract => 10_000,
+                    else => 2_500,
+                };
+                receipt.gas_used = action_gas;
+                const tx_fee: u128 = std.math.mul(u128, action_gas, self.gas_price) catch std.math.maxInt(u128);
+                if (tx_fee > sender_acc.balance) {
+                    if (body.action == .call_contract) {
+                        if (wave_call_valid.items[call_flag_idx]) call_exec_idx += 1;
+                        call_flag_idx += 1;
+                    }
+                    receipt.status = .reverted;
+                    reverted_count += 1;
+                    sender_acc.nonce += 1;
+                    try overlay.putAccount(sender_acc);
+                    receipts[tx_idx] = receipt;
+                    total_gas += receipt.gas_used;
+                    continue;
+                }
+                sender_acc.balance -= tx_fee;
+
+                var ok: bool = true;
                 switch (body.action) {
                     .call_contract => {
-                        const res = &wave_results[call_cursor];
-                        call_cursor += 1;
-                        receipt.status = if (res.handled) .ok else .reverted;
-                        receipt.gas_used = res.gas_used;
-                        receipt.emitted_count = res.emitted_count;
-                        receipt.output_hash = res.output_hash;
-                        // Persist deterministic emitted contract output into contract storage when non-empty
-                        // and explicitly requested via `write_accounts` or stateful convention.
-                        if (res.handled and res.first_len > 0 and body.write_accounts.len > 0) {
-                            try storage_writes.append(self.allocator, .{
-                                .contract_id = body.contract,
-                                .key = receipt.tx_digest,
-                                .value = try self.allocator.dupe(u8, res.firstSlice()),
-                            });
+                        const valid_call = wave_call_valid.items[call_flag_idx];
+                        call_flag_idx += 1;
+                        if (!valid_call) {
+                            ok = false;
+                        } else {
+                            const res = &wave_results[call_exec_idx];
+                            call_exec_idx += 1;
+                            ok = res.handled;
+                            receipt.emitted_count = res.emitted_count;
+                            receipt.output_hash = res.output_hash;
+                            if (res.handled and res.first_len > 0 and body.write_accounts.len > 0) {
+                                try overlay.storage_writes.append(self.allocator, .{
+                                    .contract_id = body.contract,
+                                    .key = receipt.tx_digest,
+                                    .value = try self.allocator.dupe(u8, res.firstSlice()),
+                                });
+                            }
                         }
                     },
                     .transfer => |tr| {
-                        if (tr.recipient == body.sender) return error.SelfTransfer;
-                        if (sender_acc.balance < tr.amount) return error.InsufficientBalance;
-                        var rec_acc = dirty_accounts.get(tr.recipient) orelse account_cache.get(tr.recipient) orelse blk: {
-                            const loaded = (try self.node.state_store.getAccount(tr.recipient)) orelse return error.UnknownRecipient;
-                            try account_cache.put(self.allocator, tr.recipient, loaded);
-                            break :blk loaded;
-                        };
-                        sender_acc.balance -= tr.amount;
-                        rec_acc.balance = std.math.add(u128, rec_acc.balance, tr.amount) catch return error.BalanceOverflow;
-                        try dirty_accounts.put(self.allocator, tr.recipient, rec_acc);
-                        receipt.gas_used = 1_200;
+                        if (tr.recipient == body.sender or sender_acc.balance < tr.amount) {
+                            ok = false;
+                        } else if (try overlay.getAccount(tr.recipient)) |rec_loaded| {
+                            var rec_acc = rec_loaded;
+                            if (std.math.add(u128, rec_acc.balance, tr.amount)) |new_bal| {
+                                sender_acc.balance -= tr.amount;
+                                rec_acc.balance = new_bal;
+                                try overlay.putAccount(rec_acc);
+                            } else |_| {
+                                ok = false;
+                            }
+                        } else {
+                            ok = false;
+                        }
                     },
                     .contract_store => |cs| {
-                        try storage_writes.append(self.allocator, .{
-                            .contract_id = cs.contract_id,
-                            .key = cs.key,
-                            .value = try self.allocator.dupe(u8, cs.value),
-                        });
-                        receipt.gas_used = 1_500 + @as(u64, cs.value.len) * 8;
+                        if (try overlay.getContractMeta(cs.contract_id)) |meta| {
+                            if (meta.active and meta.owner == body.sender) {
+                                try overlay.storage_writes.append(self.allocator, .{
+                                    .contract_id = cs.contract_id,
+                                    .key = cs.key,
+                                    .value = try self.allocator.dupe(u8, cs.value),
+                                });
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            ok = false;
+                        }
                     },
                     .deploy_contract => |dc| {
-                        try self.node.state_store.putContractMeta(.{
-                            .id = dc.contract_id,
-                            .owner = body.sender,
-                            .mcb_hash = dc.mcb_hash,
-                            .active = true,
-                        });
-                        receipt.gas_used = 10_000;
+                        if (dc.contract_id == 0 or state.isReservedEndpoint(dc.contract_id)) {
+                            ok = false;
+                        } else {
+                            const allowed = if (try overlay.getContractMeta(dc.contract_id)) |existing|
+                                existing.owner == body.sender
+                            else
+                                true;
+                            if (allowed) {
+                                try overlay.putContractMeta(.{
+                                    .id = dc.contract_id,
+                                    .owner = body.sender,
+                                    .mcb_hash = dc.mcb_hash,
+                                    .active = true,
+                                });
+                            } else {
+                                ok = false;
+                            }
+                        }
                     },
-                    else => {
-                        // Fall back to canonical single-tx STF for rare administrative ops (escrow/grants/recovery).
-                        // Sync current dirty sender before delegating.
-                        try self.node.state_store.putAccount(sender_acc);
-                        _ = try self.node.applyTxBody(body);
-                        sender_acc = (try self.node.state_store.getAccount(body.sender)).?;
-                        try dirty_accounts.put(self.allocator, body.sender, sender_acc);
-                        receipt.gas_used = 2_500;
-                        receipts[tx_idx] = receipt;
-                        total_gas += receipt.gas_used;
-                        continue;
+                    .create_account => |ca| {
+                        if (state.isReservedEndpoint(ca.endpoint) or
+                            (try overlay.getAccount(ca.account)) != null or
+                            (try overlay.hasEndpoint(ca.endpoint)) or
+                            (try overlay.getContractMeta(ca.endpoint)) != null or
+                            sender_acc.balance < ca.initial_balance)
+                        {
+                            ok = false;
+                        } else {
+                            sender_acc.balance -= ca.initial_balance;
+                            try overlay.new_endpoints.put(self.allocator, ca.endpoint, ca.account);
+                            try overlay.putAccount(.{
+                                .id = ca.account,
+                                .endpoint = ca.endpoint,
+                                .allowed_contract = ca.allowed_contract,
+                                .nonce = 0,
+                                .balance = ca.initial_balance,
+                                .auth = .{
+                                    .account = ca.account,
+                                    .primary_alg = ca.primary_alg,
+                                    .primary_key_commitment = ca.primary_key_commitment,
+                                    .recovery_alg = ca.recovery_alg,
+                                    .recovery_key_commitment = ca.recovery_key_commitment,
+                                },
+                            });
+                        }
+                    },
+                    .rotate_key, .recover_account => |rk| {
+                        sender_acc.auth.rotatePrimary(rk.new_alg, rk.new_key_commitment);
+                    },
+                    .grant_access => |ga| {
+                        if (ga.issuer != body.sender or (try overlay.getGrant(ga.grant_id)) != null) {
+                            ok = false;
+                        } else {
+                            var clean_grant = ga;
+                            clean_grant.revoked = false;
+                            try overlay.putGrant(clean_grant);
+                        }
+                    },
+                    .revoke_access => |gid| {
+                        if (try overlay.getGrant(gid)) |g_loaded| {
+                            if (g_loaded.issuer == body.sender) {
+                                var g = g_loaded;
+                                g.revoked = true;
+                                try overlay.putGrant(g);
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    },
+                    .settle_usage => |su| {
+                        const rkey = state.usageReceiptKey(body.sender, su.provider, su.receipt_id);
+                        if ((try overlay.hasReceipt(rkey)) or sender_acc.balance < su.amount or su.provider == body.sender) {
+                            ok = false;
+                        } else if (try overlay.getAccount(su.provider)) |prov_loaded| {
+                            var prov_acc = prov_loaded;
+                            if (std.math.add(u128, prov_acc.balance, su.amount)) |new_bal| {
+                                sender_acc.balance -= su.amount;
+                                prov_acc.balance = new_bal;
+                                try overlay.putAccount(prov_acc);
+                                try overlay.markReceipt(rkey, su.epoch);
+                            } else |_| {
+                                ok = false;
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    },
+                    .open_escrow => |oe| {
+                        if (oe.amount == 0 or oe.provider == body.sender or
+                            (try overlay.getEscrow(oe.escrow_id)) != null or
+                            (try overlay.getAccount(oe.provider)) == null or
+                            sender_acc.balance < oe.amount)
+                        {
+                            ok = false;
+                        } else {
+                            sender_acc.balance -= oe.amount;
+                            try overlay.putEscrow(.{
+                                .escrow_id = oe.escrow_id,
+                                .consumer = body.sender,
+                                .provider = oe.provider,
+                                .locked_amount = oe.amount,
+                                .expires_ms = oe.expires_ms,
+                                .settled = false,
+                            });
+                        }
+                    },
+                    .settle_escrow => |se| {
+                        const rkey = state.escrowReceiptKey(se.escrow_id, se.receipt_id);
+                        if (try overlay.hasReceipt(rkey)) {
+                            ok = false;
+                        } else if (try overlay.getEscrow(se.escrow_id)) |e_loaded| {
+                            var escrow = e_loaded;
+                            if (escrow.settled or
+                                (body.sender != escrow.provider and body.sender != escrow.consumer) or
+                                se.actual_amount > escrow.locked_amount)
+                            {
+                                ok = false;
+                            } else {
+                                const refund = escrow.locked_amount - se.actual_amount;
+                                const s_digest = state.SettleEscrowAction.settlementDigest(se.escrow_id, se.receipt_id, se.actual_amount, se.epoch);
+                                if (escrow.provider == body.sender) {
+                                    if (try overlay.getAccount(escrow.consumer)) |c_loaded| {
+                                        var consumer_acc = c_loaded;
+                                        const approved = (se.actual_amount == 0) or
+                                            (se.counterparty_proof != null and identity.verifyProof(&consumer_acc.auth, s_digest, &se.counterparty_proof.?));
+                                        if (!approved) {
+                                            ok = false;
+                                        } else if (std.math.add(u128, sender_acc.balance, se.actual_amount)) |new_p_bal| {
+                                            if (std.math.add(u128, consumer_acc.balance, refund)) |new_c_bal| {
+                                                sender_acc.balance = new_p_bal;
+                                                if (refund > 0) {
+                                                    consumer_acc.balance = new_c_bal;
+                                                    try overlay.putAccount(consumer_acc);
+                                                }
+                                                escrow.locked_amount = 0;
+                                                escrow.settled = true;
+                                                try overlay.putEscrow(escrow);
+                                                try overlay.markReceipt(rkey, se.epoch);
+                                            } else |_| ok = false;
+                                        } else |_| ok = false;
+                                    } else ok = false;
+                                } else {
+                                    if (try overlay.getAccount(escrow.provider)) |p_loaded| {
+                                        var provider_acc = p_loaded;
+                                        const approved = (refund == 0) or
+                                            (se.counterparty_proof != null and identity.verifyProof(&provider_acc.auth, s_digest, &se.counterparty_proof.?));
+                                        if (!approved) {
+                                            ok = false;
+                                        } else if (std.math.add(u128, sender_acc.balance, refund)) |new_c_bal| {
+                                            if (std.math.add(u128, provider_acc.balance, se.actual_amount)) |new_p_bal| {
+                                                sender_acc.balance = new_c_bal;
+                                                if (se.actual_amount > 0) {
+                                                    provider_acc.balance = new_p_bal;
+                                                    try overlay.putAccount(provider_acc);
+                                                }
+                                                escrow.locked_amount = 0;
+                                                escrow.settled = true;
+                                                try overlay.putEscrow(escrow);
+                                                try overlay.markReceipt(rkey, se.epoch);
+                                            } else |_| ok = false;
+                                        } else |_| ok = false;
+                                    } else ok = false;
+                                }
+                            }
+                        } else ok = false;
+                    },
+                    .release_expired_escrow => |re| {
+                        if (try overlay.getEscrow(re.escrow_id)) |e_loaded| {
+                            var escrow = e_loaded;
+                            if (escrow.settled or now_ms < escrow.expires_ms or body.sender != escrow.consumer) {
+                                ok = false;
+                            } else if (std.math.add(u128, sender_acc.balance, escrow.locked_amount)) |new_bal| {
+                                sender_acc.balance = new_bal;
+                                escrow.locked_amount = 0;
+                                escrow.settled = true;
+                                try overlay.putEscrow(escrow);
+                            } else |_| ok = false;
+                        } else ok = false;
                     },
                 }
 
+                if (!ok) {
+                    receipt.status = .reverted;
+                    reverted_count += 1;
+                }
                 sender_acc.nonce += 1;
-                try dirty_accounts.put(self.allocator, body.sender, sender_acc);
+                try overlay.putAccount(sender_acc);
                 receipts[tx_idx] = receipt;
                 total_gas += receipt.gas_used;
             }
         }
         const t_exec_end = monotonicNs();
 
-        // 5. Atomic Behemoth batch commit (1 CoW tree rebuild per block instead of N!).
+        // 5. Single atomic Behemoth batch commit (all dirty accounts, grants, contracts, escrows, receipts, storage).
         const t_commit_start = monotonicNs();
-        defer {
-            for (storage_writes.items) |w| self.allocator.free(w.value);
-        }
-        const dirty_slice = try self.allocator.alloc(state.AccountState, dirty_accounts.count());
-        defer self.allocator.free(dirty_slice);
-        var d_idx: usize = 0;
-        var d_it = dirty_accounts.valueIterator();
-        while (d_it.next()) |acc_ptr| {
-            dirty_slice[d_idx] = acc_ptr.*;
-            d_idx += 1;
-        }
-        try self.node.state_store.putAccountsBatch(dirty_slice);
-        if (storage_writes.items.len > 0) {
-            try self.node.state_store.putContractStorageBatch(storage_writes.items);
-        }
+        try overlay.commit();
+        self.node.last_block_timestamp_ms = now_ms;
 
         // Compute deterministic tx_root & receipts_root and persist receipts in one batch.
         var tx_h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -658,7 +1037,7 @@ pub const BlockProducer = struct {
         rc_h.final(&receipts_root);
         const state_root = self.node.state_store.stateRoot();
 
-        // Sign 3/4 quorum Checkpoint over finalized (round, state_root).
+        // Sign quorum Checkpoint over finalized (round, state_root).
         var cp: ?dag_consensus.Checkpoint = null;
         for (0..quorum) |idx| {
             const author = signers[idx];
@@ -691,12 +1070,14 @@ pub const BlockProducer = struct {
             .gas_used = total_gas,
             .timestamp_ms = now_ms,
             .quorum_signers = finalized_cp.signer_count,
+            .quorum_mask = finalized_cp.signer_mask,
         };
         const bhash = block.blockHash();
         const benc = block.encode();
         try self.node.state_store.putBlockBytes(block.height, bhash, &benc);
         self.head_height = block.height;
         self.head_hash = bhash;
+        self.last_timestamp_ms = now_ms;
         const t_commit_end = monotonicNs();
 
         // 6. Optional Hot/Cold archival of finalized block to Expansion lower-layer storage.
@@ -720,15 +1101,28 @@ pub const BlockProducer = struct {
             .cold_ns = t_cold_end -| t_cold_start,
             .total_ns = monotonicNs() -| t_total_start,
             .contract_calls = contract_call_count,
+            .reverted_count = reverted_count,
             .offloaded = offloaded,
         };
     }
 };
 
-/// Cryptographically verify the entire chain `1..head_height` stored in Behemoth.
+/// Cryptographically verify the entire chain `1..head_height` stored in Behemoth,
+/// enforcing link integrity, monotonic rounds & timestamps, and quorum signer bitmask validity.
 pub fn verifyChain(allocator: std.mem.Allocator, store: *const state.StateStore, head_height: u64) !Hash32 {
+    return verifyChainWithQuorum(allocator, store, head_height, 1);
+}
+
+pub fn verifyChainWithQuorum(
+    allocator: std.mem.Allocator,
+    store: *const state.StateStore,
+    head_height: u64,
+    min_quorum: u16,
+) !Hash32 {
     var prev_hash: Hash32 = @splat(0);
     var prev_round: u64 = 0;
+    var prev_ts: u64 = 0;
+    const zero_hash: Hash32 = @splat(0);
     for (1..head_height + 1) |h| {
         const raw = (try store.getBlockBytesByHeight(allocator, h)) orelse return error.MissingBlock;
         defer allocator.free(raw);
@@ -736,12 +1130,18 @@ pub fn verifyChain(allocator: std.mem.Allocator, store: *const state.StateStore,
         if (blk.height != h) return error.HeightMismatch;
         if (!std.mem.eql(u8, &blk.prev_block_hash, &prev_hash)) return error.BrokenChainLink;
         if (h > 1 and blk.round <= prev_round) return error.NonMonotonicRound;
+        if (h > 1 and blk.timestamp_ms < prev_ts) return error.NonMonotonicTimestamp;
+        if (blk.quorum_signers < min_quorum or @popCount(blk.quorum_mask) != blk.quorum_signers) {
+            return error.InvalidQuorumCertificate;
+        }
+        if (std.mem.eql(u8, &blk.state_root, &zero_hash)) return error.InvalidStateRoot;
         const hash = blk.blockHash();
         const by_hash = (try store.getBlockBytesByHash(allocator, hash)) orelse return error.MissingBlockByHash;
         defer allocator.free(by_hash);
         if (!std.mem.eql(u8, raw, by_hash)) return error.BlockHashIndexMismatch;
         prev_hash = hash;
         prev_round = blk.round;
+        prev_ts = blk.timestamp_ms;
     }
     return prev_hash;
 }
@@ -769,10 +1169,10 @@ test "Evolution BlockProducer: 8-block chain with live Fujin 04_quote + 12_contr
     var node_par = try root.EvolutionNode.init(gpa, 1, &members);
     defer node_par.deinit();
 
-    try node_seq.contracts.deployMcb(10, quote_mcb_1);
-    try node_seq.contracts.deployMcb(12, credit_mcb_1);
-    try node_par.contracts.deployMcb(10, quote_mcb_2);
-    try node_par.contracts.deployMcb(12, credit_mcb_2);
+    try node_seq.deployVerifiedContract(1000, 10, quote_mcb_1);
+    try node_seq.deployVerifiedContract(1000, 12, credit_mcb_1);
+    try node_par.deployVerifiedContract(1000, 10, quote_mcb_2);
+    try node_par.deployVerifiedContract(1000, 12, credit_mcb_2);
 
     // Seed 32 distinct user accounts with identical keys on both nodes.
     const num_accounts = 32;

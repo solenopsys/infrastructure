@@ -573,9 +573,16 @@ fn verifyBatchChunk(items: []const BatchItem) bool {
     var c_scalars: [max_batch_chunk][32]u8 = undefined; // z_i * h_i mod l
     var z_scalars: [max_batch_chunk][32]u8 = undefined; // 128-bit randomizers z_i
 
-    // 1. Validate canonical S, decode points, reject small-order public keys, derive Fiat-Shamir seed.
-    var seed_buf: [64]u8 = @splat(0);
-    var acc_seed: [32]u8 = @splat(0);
+    // 1. Validate canonical S, decode points, reject small-order public keys, and bind
+    //    the Fiat-Shamir randomizer transcript to EVERY (R_i, S_i, A_i, len(msg_i), msg_i).
+    //    Binding S_i, A_i, and msg_i prevents S-shifting forgery (`S_0 += d, S_1 -= z_0*d/z_1`)
+    //    and Wagner-style cross-key batch cancellation attacks.
+    var transcript = std.crypto.hash.sha2.Sha256.init(.{});
+    transcript.update("Revolution/ed25519-batch/v2");
+    var n_be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &n_be, n, .big);
+    transcript.update(&n_be);
+
     for (items, 0..) |it, i| {
         const r_bytes = it.signature[0..32];
         const s_bytes = it.signature[32..64];
@@ -586,11 +593,16 @@ fn verifyBatchChunk(items: []const BatchItem) bool {
         neg_a[i] = CachedPoint.fromExt(a_pt.neg());
         neg_r[i] = CachedPoint.fromExt(r_pt.neg());
 
-        // Mix signature + pubkey into batch Fiat-Shamir seed using SHA-NI hardware SHA-256!
-        @memcpy(seed_buf[0..32], &acc_seed);
-        @memcpy(seed_buf[32..64], r_bytes);
-        acc_seed = crypto_hal.hash(&seed_buf);
+        transcript.update(r_bytes);
+        transcript.update(s_bytes);
+        transcript.update(it.public_key);
+        var msg_len_be: [8]u8 = undefined;
+        std.mem.writeInt(u64, &msg_len_be, it.msg.len, .big);
+        transcript.update(&msg_len_be);
+        transcript.update(it.msg);
     }
+    var acc_seed: [32]u8 = undefined;
+    transcript.final(&acc_seed);
 
     // 2. Compute z_i (128-bit non-zero), S_total = sum(z_i * S_i mod l), c_i = z_i * h_i mod l.
     var s_total: [32]u8 = @splat(0);
@@ -757,4 +769,37 @@ test "Revolution HAL hardware SHA-NI SHA-256 and BMI2/ADX Ed25519 single + 64-si
     try std.testing.expect(!verifyBatch(&items));
     msgs[0][0] ^= 0x80;
     try std.testing.expect(verifyBatch(&items));
+
+    // Security regression (POC-7): S-shifting forgery against R-only randomizer MUST fail!
+    var small_sigs: [3][64]u8 = .{ sigs[0], sigs[1], sigs[2] };
+    var small_items: [3]BatchItem = undefined;
+    var r_seed: [32]u8 = @splat(0);
+    for (0..3) |i| {
+        var buf: [64]u8 = undefined;
+        buf[0..32].* = r_seed;
+        buf[32..64].* = small_sigs[i][0..32].*;
+        r_seed = crypto_hal.hash(&buf);
+    }
+    var z_old: [3][32]u8 = undefined;
+    for (0..3) |i| {
+        var ctr: [40]u8 = undefined;
+        ctr[0..32].* = r_seed;
+        std.mem.writeInt(u64, ctr[32..40], @as(u64, @intCast(i)) + 1, .little);
+        const hz = crypto_hal.hash(&ctr);
+        z_old[i] = @splat(0);
+        @memcpy(z_old[i][0..16], hz[0..16]);
+        z_old[i][0] |= 1;
+    }
+    var delta: [32]u8 = @splat(0);
+    delta[0] = 7;
+    const z1_inv = scalar.Scalar.fromBytes(z_old[1]).invert().toBytes();
+    const delta1 = scalar.mul(scalar.mul(z_old[0], delta), z1_inv);
+    small_sigs[0][32..64].* = scalar.add(small_sigs[0][32..64].*, delta);
+    small_sigs[1][32..64].* = scalar.sub(small_sigs[1][32..64].*, delta1);
+    for (0..3) |i| {
+        small_items[i] = .{ .public_key = &pks[i], .msg = &msgs[i], .signature = &small_sigs[i] };
+    }
+    try std.testing.expect(!verifySingle(&pks[0], &msgs[0], &small_sigs[0]));
+    try std.testing.expect(!verifySingle(&pks[1], &msgs[1], &small_sigs[1]));
+    try std.testing.expect(!verifyBatch(&small_items));
 }

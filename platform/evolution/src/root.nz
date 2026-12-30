@@ -14,6 +14,7 @@ test {
     _ = rutines;
     _ = contract_graph;
     _ = chain;
+    _ = @import("security_regression.nz");
 }
 
 /// Minimal Evolution node integrating crypto-agile auth, shared Expansion DAG BFT
@@ -22,6 +23,8 @@ test {
 pub const EvolutionNode = struct {
     allocator: std.mem.Allocator,
     chain_id: u64 = 1,
+    /// Consensus-supplied timestamp (ms) of the latest finalized block.
+    last_block_timestamp_ms: u64 = 0,
     state_store: state.StateStore,
     consensus: dag_consensus.ChainConsensus,
     contracts: executor.ContractRegistry,
@@ -43,6 +46,28 @@ pub const EvolutionNode = struct {
         self.state_store.deinit();
         self.consensus.deinit();
         self.contracts.deinit();
+    }
+
+    /// Deploy a validated MCB1 image locally AND bind its cryptographic `mcb_hash` into
+    /// on-chain `contracts_kv` so `call_contract` verifies code integrity against `stateRoot`.
+    pub fn deployVerifiedContract(
+        self: *EvolutionNode,
+        owner: identity.AccountId,
+        id: state.ContractId,
+        mcb: compiler.CompileMcbResult,
+    ) !void {
+        if (id == 0 or state.isReservedEndpoint(id)) return error.ReservedEndpoint;
+        if (try self.state_store.getContractMeta(id)) |existing| {
+            if (existing.owner != owner) return error.UnauthorizedContract;
+        }
+        try self.contracts.deployMcb(id, mcb);
+        const hash = self.contracts.contractMcbHash(id) orelse return error.UnknownContract;
+        try self.state_store.putContractMeta(.{
+            .id = id,
+            .owner = owner,
+            .mcb_hash = hash,
+            .active = true,
+        });
     }
 
     /// Pre-consensus validation: verify detached user signature and nonce.
@@ -72,9 +97,16 @@ pub const EvolutionNode = struct {
         return identity.verifyProof(&acc.auth, tx.body.digest(), &tx.proof);
     }
 
-    /// Apply a single already-validated `TxBody` deterministically against Behemoth state.
+    /// Apply a single already-validated `TxBody` using the node's latest consensus timestamp.
     pub fn applyTxBody(self: *EvolutionNode, tx: *const state.TxBody) !?executor.ExecutionResult {
+        return self.applyTxBodyAt(tx, self.last_block_timestamp_ms);
+    }
+
+    /// Apply a single already-validated `TxBody` deterministically against Behemoth state
+    /// at the consensus-agreed `block_timestamp_ms`.
+    pub fn applyTxBodyAt(self: *EvolutionNode, tx: *const state.TxBody, block_timestamp_ms: u64) !?executor.ExecutionResult {
         var sender_acc = (try self.state_store.getAccount(tx.sender)) orelse return error.UnknownAccount;
+        if (tx.chain_id != self.chain_id) return error.WrongChainId;
         if (tx.nonce != sender_acc.nonce) return error.InvalidNonce;
         if (tx.key_epoch != sender_acc.auth.key_epoch) return error.InvalidKeyEpoch;
 
@@ -82,6 +114,10 @@ pub const EvolutionNode = struct {
         switch (tx.action) {
             .call_contract => |payload| {
                 if (sender_acc.allowed_contract != 0 and tx.contract != sender_acc.allowed_contract) return error.UnauthorizedContract;
+                const meta = (try self.state_store.getContractMeta(tx.contract)) orelse return error.UnknownContract;
+                if (!meta.active) return error.ContractInactive;
+                const loaded_hash = self.contracts.contractMcbHash(tx.contract) orelse return error.UnknownContract;
+                if (!std.mem.eql(u8, &loaded_hash, &meta.mcb_hash)) return error.ContractCodeHashMismatch;
                 exec_res = try self.contracts.executeX86_64(
                     self.allocator,
                     tx.contract,
@@ -90,6 +126,10 @@ pub const EvolutionNode = struct {
                 );
             },
             .deploy_contract => |dc| {
+                if (dc.contract_id == 0 or state.isReservedEndpoint(dc.contract_id)) return error.ReservedEndpoint;
+                if (try self.state_store.getContractMeta(dc.contract_id)) |existing| {
+                    if (existing.owner != tx.sender) return error.UnauthorizedContract;
+                }
                 try self.state_store.putContractMeta(.{
                     .id = dc.contract_id,
                     .owner = tx.sender,
@@ -98,10 +138,15 @@ pub const EvolutionNode = struct {
                 });
             },
             .contract_store => |cs| {
+                const meta = (try self.state_store.getContractMeta(cs.contract_id)) orelse return error.UnknownContract;
+                if (!meta.active or meta.owner != tx.sender) return error.UnauthorizedContract;
                 try self.state_store.putContractStorage(cs.contract_id, cs.key, cs.value);
             },
             .create_account => |ca| {
+                if (state.isReservedEndpoint(ca.endpoint)) return error.ReservedEndpoint;
                 if ((try self.state_store.getAccount(ca.account)) != null) return error.AccountAlreadyExists;
+                if (try self.state_store.hasEndpoint(ca.endpoint)) return error.DuplicateEndpoint;
+                if ((try self.state_store.getContractMeta(ca.endpoint)) != null) return error.ReservedEndpoint;
                 if (sender_acc.balance < ca.initial_balance) return error.InsufficientBalance;
                 sender_acc.balance -= ca.initial_balance;
                 try self.state_store.putAccount(.{
@@ -132,7 +177,10 @@ pub const EvolutionNode = struct {
             },
             .grant_access => |ga| {
                 if (ga.issuer != tx.sender) return error.UnauthorizedGrant;
-                try self.state_store.putGrant(ga);
+                if ((try self.state_store.getGrant(ga.grant_id)) != null) return error.GrantAlreadyExists;
+                var clean_grant = ga;
+                clean_grant.revoked = false;
+                try self.state_store.putGrant(clean_grant);
             },
             .revoke_access => |gid| {
                 var grant = (try self.state_store.getGrant(gid)) orelse return error.UnknownGrant;
@@ -141,16 +189,18 @@ pub const EvolutionNode = struct {
                 try self.state_store.putGrant(grant);
             },
             .settle_usage => |su| {
-                if (try self.state_store.hasReceipt(su.receipt_id)) return error.DuplicateReceipt;
+                const rkey = state.usageReceiptKey(tx.sender, su.provider, su.receipt_id);
+                if (try self.state_store.hasReceipt(rkey)) return error.DuplicateReceipt;
                 if (sender_acc.balance < su.amount) return error.InsufficientBalance;
                 var provider_acc = (try self.state_store.getAccount(su.provider)) orelse return error.UnknownRecipient;
                 sender_acc.balance -= su.amount;
                 provider_acc.balance = std.math.add(u128, provider_acc.balance, su.amount) catch return error.BalanceOverflow;
                 try self.state_store.putAccount(provider_acc);
-                try self.state_store.markReceiptApplied(su.receipt_id, su.epoch);
+                try self.state_store.markReceiptApplied(rkey, su.epoch);
             },
             .open_escrow => |oe| {
                 if (oe.amount == 0) return error.InvalidEscrowAmount;
+                if (oe.provider == tx.sender) return error.SelfTransfer;
                 if ((try self.state_store.getEscrow(oe.escrow_id)) != null) return error.EscrowAlreadyExists;
                 if ((try self.state_store.getAccount(oe.provider)) == null) return error.UnknownRecipient;
                 if (sender_acc.balance < oe.amount) return error.InsufficientBalance;
@@ -165,25 +215,37 @@ pub const EvolutionNode = struct {
                 });
             },
             .settle_escrow => |se| {
-                if (try self.state_store.hasReceipt(se.receipt_id)) return error.DuplicateReceipt;
+                const rkey = state.escrowReceiptKey(se.escrow_id, se.receipt_id);
+                if (try self.state_store.hasReceipt(rkey)) return error.DuplicateReceipt;
                 var escrow = (try self.state_store.getEscrow(se.escrow_id)) orelse return error.UnknownEscrow;
                 if (escrow.settled) return error.EscrowAlreadySettled;
                 if (tx.sender != escrow.provider and tx.sender != escrow.consumer) return error.UnauthorizedSettlement;
                 if (se.actual_amount > escrow.locked_amount) return error.SettlementExceedsEscrow;
 
                 const refund = escrow.locked_amount - se.actual_amount;
+                const s_digest = state.SettleEscrowAction.settlementDigest(se.escrow_id, se.receipt_id, se.actual_amount, se.epoch);
+
                 if (escrow.provider == tx.sender) {
+                    var consumer_acc = (try self.state_store.getAccount(escrow.consumer)) orelse return error.UnknownAccount;
+                    // Provider claiming funds MUST attach consumer's cryptographic approval over the exact amount.
+                    if (se.actual_amount > 0) {
+                        const cp = se.counterparty_proof orelse return error.MissingCounterpartyApproval;
+                        if (!identity.verifyProof(&consumer_acc.auth, s_digest, &cp)) return error.InvalidSettlementProof;
+                    }
                     sender_acc.balance = std.math.add(u128, sender_acc.balance, se.actual_amount) catch return error.BalanceOverflow;
                     if (refund > 0) {
-                        var consumer_acc = (try self.state_store.getAccount(escrow.consumer)) orelse return error.UnknownAccount;
                         consumer_acc.balance = std.math.add(u128, consumer_acc.balance, refund) catch return error.BalanceOverflow;
                         try self.state_store.putAccount(consumer_acc);
                     }
                 } else {
-                    // Consumer-initiated settlement.
+                    var provider_acc = (try self.state_store.getAccount(escrow.provider)) orelse return error.UnknownRecipient;
+                    // Consumer claiming a refund before expiry MUST attach provider's cryptographic approval.
+                    if (refund > 0) {
+                        const cp = se.counterparty_proof orelse return error.MissingCounterpartyApproval;
+                        if (!identity.verifyProof(&provider_acc.auth, s_digest, &cp)) return error.InvalidSettlementProof;
+                    }
                     sender_acc.balance = std.math.add(u128, sender_acc.balance, refund) catch return error.BalanceOverflow;
                     if (se.actual_amount > 0) {
-                        var provider_acc = (try self.state_store.getAccount(escrow.provider)) orelse return error.UnknownRecipient;
                         provider_acc.balance = std.math.add(u128, provider_acc.balance, se.actual_amount) catch return error.BalanceOverflow;
                         try self.state_store.putAccount(provider_acc);
                     }
@@ -191,12 +253,12 @@ pub const EvolutionNode = struct {
                 escrow.locked_amount = 0;
                 escrow.settled = true;
                 try self.state_store.putEscrow(escrow);
-                try self.state_store.markReceiptApplied(se.receipt_id, se.epoch);
+                try self.state_store.markReceiptApplied(rkey, se.epoch);
             },
             .release_expired_escrow => |re| {
                 var escrow = (try self.state_store.getEscrow(re.escrow_id)) orelse return error.UnknownEscrow;
                 if (escrow.settled) return error.EscrowAlreadySettled;
-                if (re.now_ms < escrow.expires_ms) return error.EscrowNotExpired;
+                if (block_timestamp_ms < escrow.expires_ms) return error.EscrowNotExpired;
                 if (tx.sender != escrow.consumer) return error.UnauthorizedSettlement;
 
                 sender_acc.balance = std.math.add(u128, sender_acc.balance, escrow.locked_amount) catch return error.BalanceOverflow;
@@ -592,7 +654,7 @@ test "Evolution end-to-end: 4-cluster Expansion DAG BFT + detached auth + live F
         .{},
         .{ .revolution_dir = "../revolution" },
     );
-    try node.contracts.deployMcb(10, mcb);
+    try node.deployVerifiedContract(77, 10, mcb);
 
     // 2. Register user account 77 with Ed25519 key in Behemoth state.
     const kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
@@ -951,8 +1013,10 @@ test "Evolution <-> Expansion settlement contour: escrow reserve, TTL AccessLeas
 
     const consumer_id: identity.AccountId = 100;
     const provider_id: identity.AccountId = 200;
-    const pk1: [32]u8 = @splat(0x11);
-    const pk2: [32]u8 = @splat(0x22);
+    const consumer_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const provider_kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const pk1 = consumer_kp.public_key.toBytes();
+    const pk2 = provider_kp.public_key.toBytes();
 
     try evo.state_store.putAccount(.{
         .id = consumer_id,
@@ -1029,6 +1093,19 @@ test "Evolution <-> Expansion settlement contour: escrow reserve, TTL AccessLeas
     defer gpa.free(batch);
     try std.testing.expectEqual(@as(usize, 1), batch.len);
 
+    const settle_digest = state.SettleEscrowAction.settlementDigest(
+        batch[0].escrow_id,
+        batch[0].receipt_id,
+        batch[0].billed_amount,
+        batch[0].epoch,
+    );
+    const consumer_settle_sig = (try consumer_kp.sign(&settle_digest, null)).toBytes();
+    const consumer_approval = identity.AuthProof{
+        .algorithm = .ed25519_v1,
+        .public_key = &pk1,
+        .signature = &consumer_settle_sig,
+    };
+
     _ = try evo.applyTxBody(&.{
         .sender = provider_id,
         .nonce = 0,
@@ -1037,6 +1114,7 @@ test "Evolution <-> Expansion settlement contour: escrow reserve, TTL AccessLeas
             .receipt_id = batch[0].receipt_id,
             .actual_amount = batch[0].billed_amount,
             .epoch = batch[0].epoch,
+            .counterparty_proof = consumer_approval,
         } },
     });
     try std.testing.expectEqual(@as(u128, 450), (try evo.state_store.getAccount(provider_id)).?.balance);
@@ -1047,7 +1125,7 @@ test "Evolution <-> Expansion settlement contour: escrow reserve, TTL AccessLeas
     try std.testing.expectError(error.DuplicateReceipt, evo.applyTxBody(&.{
         .sender = provider_id,
         .nonce = 1,
-        .action = .{ .settle_escrow = .{ .escrow_id = escrow1, .receipt_id = receipt1, .actual_amount = 350, .epoch = 1 } },
+        .action = .{ .settle_escrow = .{ .escrow_id = escrow1, .receipt_id = receipt1, .actual_amount = 350, .epoch = 1, .counterparty_proof = consumer_approval } },
     }));
 
     // 4. Revocation propagation: revoke in Evolution -> revokeLease in Expansion immediately blocks reuse.
@@ -1056,23 +1134,24 @@ test "Evolution <-> Expansion settlement contour: escrow reserve, TTL AccessLeas
     try std.testing.expect(!(try evo.state_store.isGrantActive(grant1, 3_000)));
     try std.testing.expectError(error.AccessRevoked, orch.authorizeLease(grant1, 100, 100, 3_000));
 
-    // 5. Failure / timeout dispute safety: expired unsettled escrow releases full reserve back to consumer.
+    // 5. Failure / timeout dispute safety: expired unsettled escrow releases full reserve back to consumer
+    //    using consensus-supplied `block_timestamp_ms` (never user-controlled time!).
     const escrow2: state.Hash32 = @splat(0xe2);
-    _ = try evo.applyTxBody(&.{
+    _ = try evo.applyTxBodyAt(&.{
         .sender = consumer_id,
         .nonce = 3,
         .action = .{ .open_escrow = .{ .escrow_id = escrow2, .provider = provider_id, .amount = 500, .expires_ms = 5_000 } },
-    });
+    }, 3_000);
     try std.testing.expectEqual(@as(u128, 1_150), (try evo.state_store.getAccount(consumer_id)).?.balance);
-    try std.testing.expectError(error.EscrowNotExpired, evo.applyTxBody(&.{
+    try std.testing.expectError(error.EscrowNotExpired, evo.applyTxBodyAt(&.{
         .sender = consumer_id,
         .nonce = 4,
-        .action = .{ .release_expired_escrow = .{ .escrow_id = escrow2, .now_ms = 4_999 } },
-    }));
-    _ = try evo.applyTxBody(&.{
+        .action = .{ .release_expired_escrow = .{ .escrow_id = escrow2 } },
+    }, 4_999));
+    _ = try evo.applyTxBodyAt(&.{
         .sender = consumer_id,
         .nonce = 4,
-        .action = .{ .release_expired_escrow = .{ .escrow_id = escrow2, .now_ms = 5_000 } },
-    });
+        .action = .{ .release_expired_escrow = .{ .escrow_id = escrow2 } },
+    }, 5_000);
     try std.testing.expectEqual(@as(u128, 1_650), (try evo.state_store.getAccount(consumer_id)).?.balance);
 }
