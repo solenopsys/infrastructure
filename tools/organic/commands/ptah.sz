@@ -1,4 +1,5 @@
-// Organic `ptah` section: declarative cluster workload orchestration over existing WT/QUIC NRPC.
+// Organic `ptah` section: declarative cluster workload orchestration over WT/QUIC NRPC
+// backed directly by the native Organic `rvs1` plugin (zero Bun).
 import {
   createCommandProcessor,
   optionalString,
@@ -7,58 +8,32 @@ import {
   requiredString,
 } from "../base.sz";
 
-fn runCtl(args: string[], root: string) any {
-  const fullArgs = [
-    "--preload",
-    `${root}/lang/transplit/bun-z-plugin.mjs`,
-    `${root}/tools/organic/scripts/node_ctl.sz`,
-  ].concat(args);
-  return plugin(ORGANIC_PLUGINS.execute).command("run", {
-    command: "bun",
-    args: fullArgs,
-    cwd: root,
-  });
-}
-
-fn appendTargetArgs(args: string[], input: any) void {
+fn nrpc(input: any, method: string, args: any) any {
+  const req: any = { service: "ptah", method, args };
   const profile = optionalString(input, "profile");
   if (profile) {
-    args.push("--profile", profile);
+    req.profile = profile;
   }
   const dir = optionalString(input, "dir");
   if (dir) {
-    args.push("--dir", dir);
+    req.dir = dir;
   }
-  const addr = optionalString(input, "addr");
+  const addr = optionalString(input, "addr") orelse optionalString(input, "address");
   if (addr) {
-    args.push("--addr", addr);
+    req.addr = addr;
   }
   if (input.port != undefined) {
-    args.push("--port", String(input.port));
+    req.port = Number(input.port);
   }
   const auth = optionalString(input, "auth");
   if (auth) {
-    args.push("--auth", auth);
+    req.auth = auth;
   }
-  const ca = optionalString(input, "ca");
+  const ca = optionalString(input, "ca") orelse optionalString(input, "ca_file");
   if (ca) {
-    args.push("--ca", ca);
+    req.ca = ca;
   }
-}
-
-fn formatOutput(result: any) any {
-  const out = (result.stdout or "").trim();
-  const err = (result.stderr or "").trim();
-  if (out) {
-    try {
-      return { view: "json", value: JSON.parse(out) };
-    } catch {}
-  }
-  const text = [out, err, result.error].filter(Boolean).join("\n");
-  return {
-    view: "text",
-    text: if (result.exitCode == undefined) text else `${text}\nexit code: ${result.exitCode}`,
-  };
+  return plugin(ORGANIC_PLUGINS.rvs1).command("nrpc", req);
 }
 
 const list = {
@@ -66,12 +41,8 @@ const list = {
   description: "List Tier-0 (immutable) and Tier-1 (dynamic) cluster workloads.",
   usage: "organic ptah list '{\"dir\":\"...\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["ptah-list"];
-    appendTargetArgs(args, input);
-    return runCtl(args, root);
+    return nrpc(input, "list_workloads", []);
   },
-  formatResult: formatOutput,
 };
 
 const plan = {
@@ -79,12 +50,8 @@ const plan = {
   description: "Inspect the current reconciled ClusterPlan placements and live HostRouter routes.",
   usage: "organic ptah plan '{\"dir\":\"...\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["ptah-plan"];
-    appendTargetArgs(args, input);
-    return runCtl(args, root);
+    return nrpc(input, "plan", []);
   },
-  formatResult: formatOutput,
 };
 
 const apply = {
@@ -92,8 +59,7 @@ const apply = {
   description: "Apply a declarative Tier-1 WorkloadSpec through VSR quorum and trigger Ptah reconciliation.",
   usage: "organic ptah apply '{\"dir\":\"...\",\"set_id\":50,\"name\":\"behemoth.shard\",\"required_roles\":2,\"topology\":\"per_core\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const spec = {
+    return nrpc(input, "apply_workload", {
       set_id: Number(input.set_id),
       name: requiredString(input, "name"),
       code_hash: optionalString(input, "code_hash") orelse "",
@@ -102,12 +68,8 @@ const apply = {
       target: Number(input.target orelse 1),
       min_ram_mib: Number(input.min_ram_mib orelse 0),
       rebalance_load_permille: Number(input.rebalance_load_permille orelse 850),
-    };
-    const args: string[] = ["ptah-apply", "--spec", JSON.stringify(spec)];
-    appendTargetArgs(args, input);
-    return runCtl(args, root);
+    });
   },
-  formatResult: formatOutput,
 };
 
 const del = {
@@ -115,12 +77,8 @@ const del = {
   description: "Delete a mutable Tier-1 workload through VSR quorum (Tier-0 system workloads are protected).",
   usage: "organic ptah delete '{\"dir\":\"...\",\"set_id\":50}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["ptah-delete", "--set-id", String(input.set_id)];
-    appendTargetArgs(args, input);
-    return runCtl(args, root);
+    return nrpc(input, "delete_workload", { set_id: Number(input.set_id) });
   },
-  formatResult: formatOutput,
 };
 
 const run = {
@@ -128,18 +86,11 @@ const run = {
   description: "Execute a deterministic RST1/DAG1 job by program and input Buddy hashes.",
   usage: "organic ptah run '{\"dir\":\"...\",\"program\":\"<64-hex>\",\"input\":\"<64-hex>\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = [
-      "ptah-run",
-      "--program",
+    return nrpc(input, "run", [
       requiredString(input, "program"),
-      "--input",
       requiredString(input, "input"),
-    ];
-    appendTargetArgs(args, input);
-    return runCtl(args, root);
+    ]);
   },
-  formatResult: formatOutput,
 };
 
 pub fn createSection() any {

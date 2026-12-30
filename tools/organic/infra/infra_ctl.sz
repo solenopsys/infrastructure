@@ -10,7 +10,7 @@ const GATE_SCRIPT = join(ROOT, "tools/organic/infra/gate.sz");
 
 const DET_KERNEL = join(ROOT, "platform/detonation/zig-out/z/detonation-kernel");
 const DET_KVM = join(ROOT, "platform/detonation/zig-out/z/detonation-kvm");
-const DET_RVS1 = join(ROOT, "platform/detonation/zig-out/z/detonation-rvs1");
+const ORGANIC_BIN = join(ROOT, "tools/organic/zig-out/z/organic");
 const ETH_BRIDGE = join(ROOT, "platform/detonation/zig-out/z/eth-bridge");
 const OWNER_MCB = join(ROOT, "platform/revolution/zig-out/z/disk-owner.mcb");
 const BLK_MCB = join(ROOT, "platform/revolution/zig-out/z/virtio-blk.mcb");
@@ -99,19 +99,26 @@ async fn waitFile(path: string, timeoutMs: f64) Promise<void> {
 async fn waitRvs1Bootstrap(prof: any, timeoutMs: f64) Promise<void> {
   const deadline = Date.now() + timeoutMs;
   var lastErr = "";
+  const arg = JSON.stringify({
+    addr: prof.address,
+    port: prof.port,
+    ca: prof.ca_file,
+    seed: prof.seed_file,
+  });
   while (Date.now() < deadline) {
-    const res = Bun.spawnSync([DET_RVS1, "bootstrap", prof.address, String(prof.port), prof.ca_file, prof.seed_file], {
+    const res = Bun.spawnSync([ORGANIC_BIN, "node", "bootstrap-detonation", arg], {
       cwd: ROOT,
       stdout: "pipe",
       stderr: "pipe",
     });
-    if (res.exitCode == 0) {
+    const out = res.stdout.toString();
+    if (res.exitCode == 0 and out.includes("\"ok\": true")) {
       return;
     }
-    lastErr = res.stderr.toString() orelse res.stdout.toString();
+    lastErr = res.stderr.toString() orelse out;
     await sleepMs(300);
   }
-  throw new Error(`Timeout bootstrapping bare Revolution via native detonation-rvs1 on ${prof.address}:${prof.port} (${lastErr})`);
+  throw new Error(`Timeout bootstrapping bare Revolution via organic node bootstrap-detonation on ${prof.address}:${prof.port} (${lastErr})`);
 }
 
 fn ensureArtifacts() void {

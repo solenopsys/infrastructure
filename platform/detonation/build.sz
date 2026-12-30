@@ -281,14 +281,6 @@ pub fn build(b) {
         root: "tools/detonation_kvm.nz",
         optimize: "ReleaseFast",
     })
-    const rvs1_ctl = b.exe("detonation-rvs1", {
-        root: "tools/rvs1_ctl.nz",
-        optimize: "ReleaseFast",
-        libc: true,
-        imports: {
-            rutineset: rutineset,
-        },
-    })
 
     const owner_mcb = revolution.artifact("disk_boot_owner")
     const blk_mcb = revolution.artifact("virtio_blk_mcb")
@@ -303,8 +295,6 @@ pub fn build(b) {
     vm_step.dependOn(hw_mcb)
     vm_step.dependOn(eth_bridge)
     vm_step.dependOn(kvm_launcher)
-    vm_step.dependOn(rvs1_ctl)
-    b.step("rvs1", "Build native Ed25519 RVS1 CLI & bare-node bootstrapper").dependOn(rvs1_ctl)
 
     const kernel_step = b.step("kernel", "Build the Detonation x86_64 KVM kernel")
     kernel_step.dependOn(det_kernel)

@@ -1,0 +1,8 @@
+# Vendored RV64I/M/B/crypto semantics (opencompl/riscv-lean, Apache-2.0 WITH LLVM-exception)
+# + Sv39/Sv48 PTE & permission checking derived from official riscv/sail-riscv (VmemPte.lean).
+name = "riscv64"
+defaultTargets = ["RISCV"]
+
+[[lean_lib]]
+name = "RISCV"
+leanOptions.linter.unusedSimpArgs = false

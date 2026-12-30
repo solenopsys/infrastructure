@@ -59,6 +59,10 @@ fn main() void {
   if (existsSync(codeSo)) {
     copyFileSync(codeSo, join(OUT, "plugins/code.so"));
   }
+  const rvs1So = join(ROOT, "tools/organic/plugins/rvs1/zig-out/z/librvs1.so");
+  if (existsSync(rvs1So)) {
+    copyFileSync(rvs1So, join(OUT, "plugins/rvs1.so"));
+  }
 
   const indexPath = join(OUT, "organic.json");
   var index: any = { version: 1, encoding: "identity", artifacts: {} };

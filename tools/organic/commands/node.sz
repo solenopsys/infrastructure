@@ -1,5 +1,5 @@
-// Organic `node` section: connect directly to any Revolution/Detonation node over existing WT/QUIC NRPC
-// using its initial disk auth key (`management.json` or explicit `addr`/`port`/`auth`/`ca`).
+// Organic `node` section: native WT/QUIC RVS1 (Ed25519-signed) & NRPC node control
+// backed directly by the native Organic `rvs1` plugin (zero Bun, zero external CLI binaries).
 import {
   createCommandProcessor,
   optionalString,
@@ -8,154 +8,116 @@ import {
   requiredString,
 } from "../base.sz";
 
-fn runNodeCtl(args: string[], root: string) any {
-  const fullArgs = [
-    "--preload",
-    `${root}/lang/transplit/bun-z-plugin.mjs`,
-    `${root}/tools/organic/scripts/node_ctl.sz`,
-  ].concat(args);
-  return plugin(ORGANIC_PLUGINS.execute).command("run", {
-    command: "bun",
-    args: fullArgs,
-    cwd: root,
-  });
-}
-
-fn appendTargetArgs(args: string[], input: any) void {
+fn targetPayload(input: any, extra: any) any {
+  const req: any = {};
   const profile = optionalString(input, "profile");
   if (profile) {
-    args.push("--profile", profile);
+    req.profile = profile;
   }
   const dir = optionalString(input, "dir");
   if (dir) {
-    args.push("--dir", dir);
+    req.dir = dir;
   }
-  const addr = optionalString(input, "addr");
+  const addr = optionalString(input, "addr") orelse optionalString(input, "address");
   if (addr) {
-    args.push("--addr", addr);
+    req.addr = addr;
   }
   if (input.port != undefined) {
-    args.push("--port", String(input.port));
+    req.port = Number(input.port);
   }
   const auth = optionalString(input, "auth");
   if (auth) {
-    args.push("--auth", auth);
+    req.auth = auth;
   }
-  const ca = optionalString(input, "ca");
+  const ca = optionalString(input, "ca") orelse optionalString(input, "ca_file");
   if (ca) {
-    args.push("--ca", ca);
+    req.ca = ca;
   }
-  const seed = optionalString(input, "seed");
+  const seed = optionalString(input, "seed") orelse optionalString(input, "seed_file");
   if (seed) {
-    args.push("--seed", seed);
+    req.seed = seed;
   }
+  if (input.packet_size != undefined) {
+    req.packet_size = Number(input.packet_size);
+  }
+  return Object.assign(req, extra orelse {});
 }
 
-fn formatOutput(result: any) any {
-  const out = (result.stdout or "").trim();
-  const err = (result.stderr or "").trim();
-  if (out) {
-    try {
-      return { view: "json", value: JSON.parse(out) };
-    } catch {}
-  }
-  const text = [out, err, result.error].filter(Boolean).join("\n");
-  return {
-    view: "text",
-    text: if (result.exitCode == undefined) text else `${text}\nexit code: ${result.exitCode}`,
-  };
+fn rvs1(method: string, payload: any) any {
+  return plugin(ORGANIC_PLUGINS.rvs1).command(method, payload);
+}
+
+fn nrpc(input: any, service: string, method: string, args: any) any {
+  return rvs1("nrpc", targetPayload(input, { service, method, args }));
 }
 
 const status = {
   name: "status",
-  description: "Inspect live RutineSets and hardware of a node over WT/QUIC using its disk key.",
-  usage: "organic node status '{\"profile\":\".zig-cache/.../management.json\"}'",
+  description: "Inspect live RutineSets and hardware of a node over WT/QUIC.",
+  usage: "organic node status '{\"dir\":\"...\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["status"];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    const node = nrpc(input, "node", "status", []);
+    const hw = nrpc(input, "hw", "get", []);
+    return { ok: true, node, hw };
   },
-  formatResult: formatOutput,
 };
 
 const startSet = {
   name: "start-set",
   description: "Start a RutineSet on the node via Revolution Owner over WT/QUIC.",
-  usage: "organic node start-set '{\"profile\":\"...\",\"set_id\":40}'",
+  usage: "organic node start-set '{\"dir\":\"...\",\"set_id\":40}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["start-set", "--set-id", String(input.set_id)];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "node", "start", [Number(input.set_id)]);
   },
-  formatResult: formatOutput,
 };
 
 const stopSet = {
   name: "stop-set",
   description: "Stop a RutineSet on the node via Revolution Owner over WT/QUIC.",
-  usage: "organic node stop-set '{\"profile\":\"...\",\"set_id\":40}'",
+  usage: "organic node stop-set '{\"dir\":\"...\",\"set_id\":40}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["stop-set", "--set-id", String(input.set_id)];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "node", "stop", [Number(input.set_id)]);
   },
-  formatResult: formatOutput,
 };
 
 const setQuota = {
   name: "set-quota",
   description: "Configure CPU mask, RAM pages, and weight quota for a RutineSet over WT/QUIC.",
-  usage: "organic node set-quota '{\"profile\":\"...\",\"set_id\":26,\"cpu_mask\":3,\"ram_pages\":32,\"cpu_weight\":4}'",
+  usage: "organic node set-quota '{\"dir\":\"...\",\"set_id\":26,\"cpu_mask\":3,\"ram_pages\":32,\"cpu_weight\":4}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = [
-      "set-quota",
-      "--set-id",
-      String(input.set_id),
-      "--cpu-mask",
-      String(input.cpu_mask orelse 1),
-      "--ram-pages",
-      String(input.ram_pages orelse 16),
-      "--cpu-weight",
-      String(input.cpu_weight orelse 1),
-    ];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "node", "set_quota", {
+      set_id: Number(input.set_id),
+      cpu_mask: Number(input.cpu_mask orelse 1),
+      ram_pages: Number(input.ram_pages orelse 16),
+      cpu_weight: Number(input.cpu_weight orelse 1),
+    });
   },
-  formatResult: formatOutput,
 };
 
 const putBlock = {
   name: "put-block",
-  description: "Upload a Buddy block to the node over WT/QUIC and return its SHA-256.",
-  usage: "organic node put-block '{\"profile\":\"...\",\"file\":\"path/to/data\"}'",
+  description: "Upload a Buddy block to the node over WT/QUIC Mosaic and return its SHA-256.",
+  usage: "organic node put-block '{\"dir\":\"...\",\"file\":\"path/to/data\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["put-block", "--file", requiredString(input, "file")];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return rvs1("mosaic_put", targetPayload(input, {
+      file: requiredString(input, "file"),
+      replicas: Number(input.replicas orelse 1),
+    }));
   },
-  formatResult: formatOutput,
 };
 
 const getBlock = {
   name: "get-block",
-  description: "Fetch and SHA-256 verify a Buddy block from the node over WT/QUIC.",
-  usage: "organic node get-block '{\"profile\":\"...\",\"hash\":\"<64-hex>\",\"out\":\"/tmp/out.blk\"}'",
+  description: "Fetch and SHA-256 verify a Buddy block from the node over WT/QUIC Mosaic.",
+  usage: "organic node get-block '{\"dir\":\"...\",\"hash\":\"<64-hex>\",\"out\":\"/tmp/out.blk\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["get-block", "--hash", requiredString(input, "hash")];
+    const extra: any = { hash: requiredString(input, "hash") };
     const out = optionalString(input, "out");
     if (out) {
-      args.push("--out", out);
+      extra.out = out;
     }
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return rvs1("mosaic_get", targetPayload(input, extra));
   },
-  formatResult: formatOutput,
 };
 
 const deleteBlock = {
@@ -163,12 +125,8 @@ const deleteBlock = {
   description: "Delete a Buddy block across the cluster via Mosaic and commit removal through VSR.",
   usage: "organic node delete-block '{\"dir\":\"...\",\"hash\":\"<64-hex>\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["delete-block", "--hash", requiredString(input, "hash")];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "mosaic", "delete", [requiredString(input, "hash")]);
   },
-  formatResult: formatOutput,
 };
 
 const members = {
@@ -176,12 +134,8 @@ const members = {
   description: "Inspect VSR control_plane quorum (3..7 nodes) and registered worker nodes.",
   usage: "organic node members '{\"dir\":\"...\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["members"];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "cluster", "members", []);
   },
-  formatResult: formatOutput,
 };
 
 const joinWorker = {
@@ -189,24 +143,14 @@ const joinWorker = {
   description: "Register a non-voting worker node in ClusterMembership (control_plane role stripped).",
   usage: "organic node join-worker '{\"dir\":\"...\",\"node_id\":4,\"roles\":6,\"vcpus\":4,\"ram_mib\":2048,\"rack_id\":4}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = [
-      "join-worker",
-      "--node-id",
-      String(input.node_id),
-      "--roles",
-      String(input.roles orelse 6),
-      "--vcpus",
-      String(input.vcpus orelse 2),
-      "--ram-mib",
-      String(input.ram_mib orelse 512),
-      "--rack-id",
-      String(input.rack_id orelse 0),
-    ];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "cluster", "join_worker", {
+      node_id: Number(input.node_id),
+      roles: Number(input.roles orelse 6),
+      vcpus: Number(input.vcpus orelse 2),
+      ram_mib: Number(input.ram_mib orelse 512),
+      rack_id: Number(input.rack_id orelse 0),
+    });
   },
-  formatResult: formatOutput,
 };
 
 const promote = {
@@ -214,15 +158,12 @@ const promote = {
   description: "Promote an eligible worker node into the VSR control_plane quorum.",
   usage: "organic node promote '{\"dir\":\"...\",\"node_id\":4}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["promote", "--node-id", String(input.node_id)];
+    const payload: any = { node_id: Number(input.node_id) };
     if (input.votes != undefined) {
-      args.push("--votes", String(input.votes));
+      payload.votes = Number(input.votes);
     }
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "cluster", "promote", payload);
   },
-  formatResult: formatOutput,
 };
 
 const demote = {
@@ -230,64 +171,151 @@ const demote = {
   description: "Demote a control_plane node out of the VSR quorum.",
   usage: "organic node demote '{\"dir\":\"...\",\"node_id\":4}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["demote", "--node-id", String(input.node_id)];
+    const payload: any = { node_id: Number(input.node_id) };
     if (input.votes != undefined) {
-      args.push("--votes", String(input.votes));
+      payload.votes = Number(input.votes);
     }
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return nrpc(input, "cluster", "demote", payload);
   },
-  formatResult: formatOutput,
 };
 
 const call = {
   name: "call",
   description: "Invoke any NRPC service method directly on the node over WT/QUIC.",
-  usage: "organic node call '{\"profile\":\"...\",\"service\":\"echo\",\"method\":\"ping\",\"args\":[]}'",
+  usage: "organic node call '{\"dir\":\"...\",\"service\":\"echo\",\"method\":\"ping\",\"args\":[]}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = [
-      "call",
-      "--service",
-      requiredString(input, "service"),
-      "--method",
-      requiredString(input, "method"),
-      "--args",
-      JSON.stringify(input.args orelse []),
-    ];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    const service = requiredString(input, "service");
+    const method = requiredString(input, "method");
+    const reply = nrpc(input, service, method, input.args orelse []);
+    return { ok: true, service, method, reply };
   },
-  formatResult: formatOutput,
 };
 
 const rvs1Status = {
   name: "rvs1-status",
-  description: "Query bare Revolution node status via native detonation-rvs1 Ed25519 call (no bearer token).",
-  usage: "organic node rvs1-status '{\"dir\":\"...\",\"seed\":\"...\"}'",
+  description: "Query bare Revolution node status via signed Ed25519 RVS1 call (no bearer token).",
+  usage: "organic node rvs1-status '{\"dir\":\"...\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["rvs1-status"];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return rvs1("status", targetPayload(input, {}));
   },
-  formatResult: formatOutput,
+};
+
+const rvs1PutBlock = {
+  name: "rvs1-put-block",
+  description: "Upload a 4 KiB Buddy block to bare Revolution via signed Ed25519 RVS1 put_block (no bearer token).",
+  usage: "organic node rvs1-put-block '{\"dir\":\"...\",\"file\":\"path/to/block\"}'",
+  execute: fn(input: any) {
+    const extra: any = {};
+    const file = optionalString(input, "file");
+    if (file) {
+      extra.file = file;
+    }
+    const data = optionalString(input, "data");
+    if (data) {
+      extra.data = data;
+    }
+    return rvs1("put_block", targetPayload(input, extra));
+  },
+};
+
+const rvs1DeleteBlock = {
+  name: "rvs1-delete-block",
+  description: "Delete a Buddy block from bare Revolution via signed Ed25519 RVS1 delete_block (no bearer token).",
+  usage: "organic node rvs1-delete-block '{\"dir\":\"...\",\"hash\":\"<64-hex>\"}'",
+  execute: fn(input: any) {
+    return rvs1("delete_block", targetPayload(input, { hash: requiredString(input, "hash") }));
+  },
+};
+
+const rvs1Start = {
+  name: "rvs1-start",
+  description: "Start a content-addressed RutineSet on bare Revolution via signed Ed25519 RVS1 start_by_hash.",
+  usage: "organic node rvs1-start '{\"dir\":\"...\",\"set_id\":2,\"base_endpoint\":10,\"manifest_hash\":\"<64-hex>\",\"ram_pages\":256}'",
+  execute: fn(input: any) {
+    return rvs1("start", targetPayload(input, {
+      set_id: Number(input.set_id),
+      base_endpoint: Number(input.base_endpoint orelse input.set_id),
+      manifest_hash: requiredString(input, "manifest_hash"),
+      cpu_mask: Number(input.cpu_mask orelse 1),
+      ram_pages: Number(input.ram_pages orelse 64),
+      cpu_weight: Number(input.cpu_weight orelse 1),
+    }));
+  },
+};
+
+const rvs1Stop = {
+  name: "rvs1-stop",
+  description: "Stop a RutineSet on bare Revolution via signed Ed25519 RVS1 stop_set.",
+  usage: "organic node rvs1-stop '{\"dir\":\"...\",\"set_id\":26}'",
+  execute: fn(input: any) {
+    return rvs1("stop", targetPayload(input, { set_id: Number(input.set_id) }));
+  },
+};
+
+const rvs1Quota = {
+  name: "rvs1-quota",
+  description: "Update CPU/RAM/weight quota on bare Revolution via signed Ed25519 RVS1 set_quota.",
+  usage: "organic node rvs1-quota '{\"dir\":\"...\",\"set_id\":11,\"cpu_mask\":1,\"ram_pages\":96,\"cpu_weight\":3}'",
+  execute: fn(input: any) {
+    return rvs1("quota", targetPayload(input, {
+      set_id: Number(input.set_id),
+      cpu_mask: Number(input.cpu_mask orelse 1),
+      ram_pages: Number(input.ram_pages orelse 16),
+      cpu_weight: Number(input.cpu_weight orelse 1),
+    }));
+  },
 };
 
 const bootstrapDetonation = {
   name: "bootstrap-detonation",
-  description: "Sequentially deploy Detonation (replica -> ptah -> mosaic -> zrun) onto bare Revolution node(s) via native detonation-rvs1.",
+  description: "Sequentially deploy Detonation (replica -> ptah -> mosaic -> zrun) onto bare Revolution via signed Ed25519 RVS1.",
   usage: "organic node bootstrap-detonation '{\"dir\":\"...\"}'",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const args: string[] = ["bootstrap-detonation"];
-    appendTargetArgs(args, input);
-    return runNodeCtl(args, root);
+    return rvs1("bootstrap", targetPayload(input, {}));
   },
-  formatResult: formatOutput,
+};
+
+const verifyBare = {
+  name: "verify-bare",
+  description: "Boot a bare Revolution x86_64 KVM node and verify Ed25519-only RVS1 enforcement & sequential Detonation bootstrap (7 checks).",
+  usage: "organic node verify-bare '{\"port\":14489}'",
+  execute: fn(input: any) {
+    const req: any = {};
+    if (input.port != undefined) {
+      req.port = Number(input.port);
+    }
+    const dir = optionalString(input, "dir");
+    if (dir) {
+      req.dir = dir;
+    }
+    if (input.keep != undefined) {
+      req.keep = Boolean(input.keep);
+    }
+    return rvs1("verify_bare", req);
+  },
 };
 
 pub fn createSection() any {
-  return createCommandProcessor("node", [status, startSet, stopSet, setQuota, putBlock, getBlock, deleteBlock, members, joinWorker, promote, demote, rvs1Status, bootstrapDetonation, call]);
+  return createCommandProcessor("node", [
+    status,
+    startSet,
+    stopSet,
+    setQuota,
+    putBlock,
+    getBlock,
+    deleteBlock,
+    members,
+    joinWorker,
+    promote,
+    demote,
+    rvs1Status,
+    rvs1PutBlock,
+    rvs1DeleteBlock,
+    rvs1Start,
+    rvs1Stop,
+    rvs1Quota,
+    bootstrapDetonation,
+    verifyBare,
+    call,
+  ]);
 }

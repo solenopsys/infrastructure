@@ -1,0 +1,31 @@
+pub const package = {
+    name: "organic-rvs1-plugin",
+    version: "0.1.0",
+    dependencies: {
+        plugin_abi: { path: "../../../../libs/plugin-abi" },
+        revolution: { path: "../../../../platform/revolution" },
+    },
+    paths: ["build.sz", "src"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const plugin_abi = b.dependency("plugin_abi")
+    const revolution = b.dependency("revolution")
+
+    const plugin_mod = b.createModule({
+        name: "rvs1-plugin",
+        root: "src/plugin.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            plugin_abi: plugin_abi.module("plugin-abi"),
+            rutineset: revolution.module("rutineset"),
+        },
+    })
+    const lib = b.sharedLib("rvs1", { root_module: plugin_mod })
+    b.step("plugin", "Build native Organic rvs1 plugin").dependOn(lib)
+}

@@ -1,5 +1,7 @@
 import proofs.security.Isolation
 import proofs.security.EncryptedBlocks
+import proofs.security.X86Paging
+import proofs.security.MultiArchPaging
 import proofs.efficiency.BlockReplication
 import proofs.efficiency.BlockDelivery
 import proofs.efficiency.WorkConservation

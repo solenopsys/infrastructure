@@ -6,6 +6,7 @@ pub const ORGANIC_PLUGINS = {
   scb: "scb",
   code: "code",
   transplit: "transplit",
+  rvs1: "rvs1",
 };
 
 pub const ZRUN_PLUGINS = {

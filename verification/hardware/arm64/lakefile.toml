@@ -1,0 +1,8 @@
+# Vendored from leanprover/LNSym (AWS ARMv8 AArch64 ISA model), Apache-2.0
+name = "arm64"
+defaultTargets = ["Arm"]
+
+[[lean_lib]]
+name = "Arm"
+leanOptions.linter.unusedSimpArgs = false
+leanOptions.linter.deprecated.automationAttr = false
