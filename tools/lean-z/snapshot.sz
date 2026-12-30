@@ -1,0 +1,153 @@
+import { dlopen, ptr } from "bun:ffi";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { prefix, root, run } from "./build.sz";
+import { sources } from "./guest.sz";
+import { capabilities } from "./compiler/emit.sz";
+
+fn json(path: string) any { return JSON.parse(readFileSync(path, "utf8")); }
+
+fn code(dir: string, args: string[]) void {
+  const res = Bun.spawnSync([root + "/tools/code/zig-out/z/code", ...args], { cwd: dir });
+  if (res.exitCode != 0) { throw new Error("CODE " + args[0] + ": " + res.stderr.toString()); }
+}
+
+fn init(dir: string, store: string) void {
+  if (not statSync(store).isSocket()) { throw new Error("Expected Ptah socket"); }
+  mkdirSync(dir);
+  code(dir, ["init", store]);
+  if (json(dir + "/.repo/config.json").store != store) { throw new Error("Unexpected CODE store"); }
+}
+
+fn createBuddy(file: string) void {
+  const lib = dlopen(root + "/platform/buddy/zig-out/z/libbuddy_c.so", {
+    buddy_store_open: { args: ["ptr", "u64", "ptr"], returns: "int" },
+    buddy_store_close: { args: ["ptr"], returns: "void" },
+  });
+  const store = new BigUint64Array(1);
+  const path = Buffer.from(file + "\0");
+  try {
+    if (lib.symbols.buddy_store_open(ptr(path), BigInt(256), ptr(store)) != 0) {
+      throw new Error("Cannot initialize Buddy " + file);
+    }
+    lib.symbols.buddy_store_close(Number(store[0]));
+  } finally { lib.close(); }
+}
+
+fn files(dir: string) string[] {
+  const list = [];
+  for (name in readdirSync(dir, { recursive: true })) {
+    const info = statSync(dir + "/" + name);
+    if (info.isFile()) { list.push(name); }
+  }
+  return list.sort();
+}
+
+fn restore(out: string, socket: string, hash: string) string[] {
+  const dir = out + "/checkout";
+  init(dir, socket);
+  code(dir, ["verify", hash]);
+  code(dir, ["checkout", hash]);
+  if (json(dir + "/.repo/state.json").head != hash) { throw new Error("Wrong CODE revision"); }
+  const names = files(dir + "/lean");
+  if (names.length == 0) { throw new Error("Empty source tree"); }
+  return names;
+}
+
+async fn upload(out: string, source: string) Promise<any> {
+  const dir = out + "/upload";
+  const file = out + "/store/blocks.buddy";
+  mkdirSync(out + "/store");
+  createBuddy(file);
+  const temp = mkdtempSync(tmpdir() + "/lean-z-");
+  const socket = temp + "/blocks.sock";
+  const server = Bun.spawn(["ptah", "block-server", file, socket, String(process.getgid())],
+    { stdout: "ignore", stderr: "inherit" });
+  try {
+    var attempts = 100;
+    while (not existsSync(socket) and attempts > 0 and server.exitCode == null) {
+      await Bun.sleep(50);
+      attempts -= 1;
+    }
+    init(dir, socket);
+    cpSync(source, dir + "/lean", { recursive: true });
+    code(dir, ["add", "lean"]);
+    code(dir, ["commit", "-m", "Lean source tree"]);
+    const hash = json(dir + "/.repo/state.json").head;
+    const names = restore(out, socket, hash);
+    if (JSON.stringify(names) != JSON.stringify(files(source))) { throw new Error("File list mismatch"); }
+    var bytes = 0;
+    for (name in names) {
+      const original = readFileSync(source + "/" + name);
+      bytes += original.length;
+      if (not original.equals(readFileSync(out + "/checkout/lean/" + name))) {
+        throw new Error("Content mismatch " + name);
+      }
+    }
+    rmSync(dir, { recursive: true });
+    return { file, hash, bytes, files: names.length, compared: true };
+  } finally {
+    server.kill();
+    await server.exited;
+    rmSync(temp, { recursive: true });
+  }
+}
+
+fn order(rows: any[]) any {
+  const modules = new Map();
+  const active = new Set();
+  const sorted = new Set();
+  for (row in rows) {
+    if (modules.has(row.name)) { throw new Error("Duplicate module " + row.name); }
+    modules.set(row.name, row.imports);
+  }
+  fn visit(name: string) void {
+    if (sorted.has(name)) { return; }
+    if (active.has(name)) { throw new Error("Import cycle at " + name); }
+    if (not modules.has(name)) { throw new Error("Missing module " + name); }
+    active.add(name);
+    for (dep in modules.get(name)) { visit(dep.module); }
+    active.delete(name);
+    sorted.add(name);
+  }
+  for (row in rows) { visit(row.name); }
+  return Array.from(sorted);
+}
+
+pub async fn snapshot(base: string, opts: any) Promise<void> {
+  if (opts.store or opts.hash) {
+    if (not opts.store or not opts.hash or opts.source) { throw new Error("Provide store and hash together for checkout"); }
+  }
+  mkdirSync(base, { recursive: true });
+  const out = mkdtempSync(base + "/lean-");
+  var tree = null;
+  if (opts.store) {
+    const names = restore(out, resolve(opts.store), opts.hash);
+    tree = { hash: opts.hash, files: names.length, compared: false };
+  } else {
+    tree = await upload(out, resolve(opts.source orelse prefix() + "/src/lean"));
+  }
+  run(["lean", "--run", "compiler/Audit.lean", out + "/checkout/lean", out]);
+  const modules = order(json(out + "/modules.json"));
+  writeFileSync(out + "/order.json", JSON.stringify(modules));
+  if (tree.file) {
+    tree.guest = await sources(out, tree.file, tree.hash);
+    const expected = "[lean-z] SOURCES " + tree.files + " " + modules.length + " " + tree.bytes;
+    if (tree.guest != expected) { throw new Error("Guest tree mismatch: " + tree.guest); }
+  }
+  const ir = json(out + "/ir.json");
+  const caps = capabilities();
+  const missing = ir.externs.filter(fn(e: any) { return not caps.symbols.includes(e.symbol); });
+  const unsupported = {};
+  for (key in Object.keys(ir.operations)) {
+    if (key.startsWith("apply:") or key == "inc" or key == "dec") { continue; }
+    if (key.startsWith("type:") and caps.types.includes(key.slice(5))) { continue; }
+    unsupported[key] = ir.operations[key];
+  }
+  const summary = { out, tree, modules: modules.length, installedLean: ir.installedLean,
+    visited: ir.visited, missingIR: ir.missing.length, externs: ir.externs.length,
+    missingAdapters: missing.length, unsupported };
+  writeFileSync(out + "/report.json", JSON.stringify({ ...summary, missing }, null, 2));
+  console.log(JSON.stringify(summary));
+}

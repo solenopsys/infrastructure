@@ -1,0 +1,36 @@
+const abi = @import("revolution-abi");
+const logic = @import("logic.nz");
+
+export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
+    if (capacity != @sizeOf(abi.rutine.Call) or @intFromPtr(memory) % @alignOf(abi.rutine.Call) != 0) return 0;
+    const call: *const abi.rutine.Call = @ptrCast(@alignCast(memory));
+    if (!@call(.always_inline, abi.rutine.Call.valid, .{call})) return 0;
+    const m = &call.message;
+    if (m.source == 0 or m.target != call.endpoint or m.kind != 0x7201 or
+        m.block_id == 0 or m.flags != 0 or m.status != 0) return 0;
+    var reply: abi.ipc.Message = .{
+        .target = m.source, .kind = 0x7202, .request_id = m.request_id, .connection_id = m.connection_id,
+        .block_id = m.block_id, .offset = m.offset, .length = m.length, .status = 1,
+    };
+    if (m.length >= 8 and m.length <= MAX_BYTES and m.length % 8 == 0) {
+        const data = call.operations.block(call.token, m) orelse return 0;
+        var words: [MAX_WORDS + 1]u64 = WORD_INIT;
+        words[0] = m.length / 8;
+        for (0..words[0]) |i| {
+            const source: *align(1) const u64 = @ptrCast(data + i * 8);
+            words[1 + i] = source.*;
+        }
+        SCRATCH
+        const result = logic.lean_0(ARGUMENT);
+        const output: *align(1) u64 = @ptrCast(data);
+        output.* = result;
+        reply.status = STATUS;
+    }
+    return if (call.operations.send(call.token, &reply) == .ok) 1 else 0;
+}
+
+// Freestanding backends may lower unaligned loads and copies to memcpy.
+export fn memcpy(dst: [*]u8, src: [*]const u8, n: usize) callconv(.c) [*]u8 {
+    for (0..n) |i| dst[i] = src[i];
+    return dst;
+}

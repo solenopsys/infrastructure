@@ -1,0 +1,39 @@
+import { test } from "./tests/test.sz";
+import { snapshot } from "./snapshot.sz";
+import { resolve } from "node:path";
+import { build, here } from "./build.sz";
+import { batch, catalog, guest, prove, sources } from "./guest.sz";
+import { input, exportProof } from "./compiler/term.sz";
+
+async fn main() Promise<void> {
+  const opts = JSON.parse(process.argv[3] orelse "{}");
+  const out = resolve(opts.out orelse here + "/zig-out/checker");
+  const action = process.argv[2];
+  if (action == "sources") {
+    console.log(await sources(resolve(opts.out orelse here + "/zig-out/sources"), resolve(opts.file), opts.hash));
+  } else if (action == "snapshot") {
+    await snapshot(resolve(opts.out orelse here + "/zig-out/snapshots"), opts);
+  } else if (action == "test") {
+    await test(out);
+  } else if (action == "build") {
+    const arch = opts.arch orelse "x86_64";
+    build(resolve(opts.source orelse here + "/Checker.lean"), opts.entry orelse "Proof.verify", out, arch);
+    if (arch == "x86_64" and not opts.source) { catalog(out); }
+    console.log(out + "/routine.mcb");
+  } else if (action == "export" or action == "goal") {
+    exportProof(opts.module, opts.theorem, out, resolve(opts.search orelse "."), action);
+  } else if (action == "batch") {
+    await batch(out, opts.tasks, opts.workers orelse 1, opts.epoch orelse 1);
+  } else if (action == "prove") {
+    const statement = resolve(opts.statement orelse out + "/statement.bin");
+    console.log(await prove(out, statement));
+  } else if (action == "verify") {
+    const statement = resolve(opts.statement orelse out + "/statement.bin");
+    const proof = resolve(opts.proof orelse out + "/proof.bin");
+    console.log(await guest(out, input(statement, proof)));
+  } else {
+    throw new Error("Expected sources, snapshot, build, batch, export, goal, prove, verify or test");
+  }
+}
+
+main().catch(fn(e: any) { console.error(e); process.exit(1); });

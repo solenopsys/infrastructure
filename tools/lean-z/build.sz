@@ -1,0 +1,145 @@
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+import { emit } from "./compiler/emit.sz";
+
+pub const here = import.meta.dir;
+pub const root = resolve(here, "../..");
+pub const rev = root + "/platform/revolution";
+pub const abi = root + "/libs/revolution-abi/root.nz";
+const host = root + "/lang/Z/.zig-cache/host";
+const targets = { x86_64: [62, 2], aarch64: [183, 1], riscv64: [243, 3] };
+
+pub fn run(args: string[], env: any = {}, expected: number = 0) string {
+  const result = Bun.spawnSync(args, { cwd: here, env: { ...process.env, ...env } });
+  if (result.exitCode != expected) {
+    throw new Error(args.join(" ") + "\n" + result.stdout.toString() + result.stderr.toString());
+  }
+  return result.stdout.toString().trim();
+}
+
+pub fn prefix() string { return run(["lean", "--print-prefix"]); }
+
+pub fn z(args: string[]) void {
+  run([host + "/zc", "build-obj", "-OReleaseFast", "-fPIC", "-fno-llvm", "-fno-lld", ...args],
+      { ZIG_LIB_DIR: host + "/lib", ZIG_GLOBAL_CACHE_DIR: host + "/global" });
+}
+
+// The PIC images linked with native_block.ld have a zero-based executable
+// segment optionally followed by initialized data. No BSS or dynamic loader.
+pub fn pack(elf: any, arch: string) any {
+  const target = targets[arch];
+  if (elf.readUInt32LE(0) != 1179403647 or elf[4] != 2 or elf[5] != 1 or
+      elf.readUInt16LE(16) != 2 or elf.readUInt16LE(18) != target[0]) {
+    throw new Error("Expected a linked little-endian ELF64 for " + arch);
+  }
+  const entry = Number(elf.readBigUInt64LE(24));
+  var pos = Number(elf.readBigUInt64LE(32));
+  var image = null;
+  var n = elf.readUInt16LE(56);
+  while (n > 0) {
+    if (elf.readUInt32LE(pos) == 1) {
+      const offset = Number(elf.readBigUInt64LE(pos + 8));
+      const size = Number(elf.readBigUInt64LE(pos + 32));
+      const address = Number(elf.readBigUInt64LE(pos + 16));
+      if (address + size > 16777216 or size != Number(elf.readBigUInt64LE(pos + 40)) or
+          offset + size > elf.length) { throw new Error("Unsupported MCB segment layout"); }
+      const bytes = elf.subarray(offset, offset + size);
+      if (image) {
+        if (address < image.length) { throw new Error("Overlapping segments"); }
+        image = Buffer.concat([image, Buffer.alloc(address - image.length), bytes]);
+      } else {
+        if (address != 0 or elf.readUInt32LE(pos + 4) != 5 or entry >= size) {
+          throw new Error("Invalid executable segment");
+        }
+        image = bytes;
+      }
+    }
+    n -= 1;
+    pos += elf.readUInt16LE(54);
+  }
+  if (not image) { throw new Error("No executable segment"); }
+  const header = Buffer.alloc(4096);
+  header.write("MCB1");
+  header.writeUInt16LE(1, 4);
+  header.writeUInt16LE(4096, 6);
+  header.writeUInt16LE(target[1], 8);
+  header.writeUInt16LE(1, 10);
+  header.writeUInt32LE(image.length, 12);
+  header.writeUInt32LE(image.length, 16);
+  header.writeUInt32LE(entry, 20);
+  header.writeUInt32LE(1, 24);
+  // MCB v2 relocates absolute pointers in linked x86-64 data (ld.lld --emit-relocs).
+  if (arch == "x86_64") {
+    const offsets = [];
+    var section = Number(elf.readBigUInt64LE(40));
+    var left = elf.readUInt16LE(60);
+    while (left > 0) {
+      if (elf.readUInt32LE(section + 4) == 4) {
+        var p = Number(elf.readBigUInt64LE(section + 24));
+        const end = p + Number(elf.readBigUInt64LE(section + 32));
+        if (Number(elf.readBigUInt64LE(section + 56)) != 24 or end > elf.length) {
+          throw new Error("Invalid ELF64 RELA section");
+        }
+        while (p < end) {
+          const kind = elf.readUInt32LE(p + 8);
+          if (kind == 1) {
+            const at = Number(elf.readBigUInt64LE(p));
+            if (at % 8 != 0 or at + 8 > image.length) { throw new Error("Invalid MCB relocation"); }
+            offsets.push(at);
+          } else if (kind != 2 and kind != 4) { throw new Error("Unsupported x86-64 relocation " + kind); }
+          p += 24;
+        }
+      }
+      section += elf.readUInt16LE(58);
+      left -= 1;
+    }
+    if (offsets.length > 0) {
+      const table = Buffer.alloc(offsets.length * 4);
+      offsets.forEach(fn(at: number, i: number) { table.writeUInt32LE(at, i * 4); });
+      header.writeUInt16LE(2, 4);
+      header.writeUInt32LE(4, 24);
+      header.writeUInt32LE(4096 + image.length, 32);
+      header.writeUInt32LE(offsets.length, 36);
+      header.writeUInt32LE(4096 + image.length + table.length, 40);
+      return Buffer.concat([header, image, table]);
+    }
+  }
+  return Buffer.concat([header, image]);
+}
+
+pub fn build(source: string, entry: string, out: string, arch: string, imports: string = "") void {
+  if (not Object.hasOwn(targets, arch)) { throw new Error("Unsupported target " + arch); }
+  mkdirSync(out, { recursive: true });
+  const mod = basename(source, ".lean");
+  const path = imports + ":" + (process.env.LEAN_PATH orelse "");
+  run(["lean", "-R", dirname(source), "-o", out + "/" + mod + ".olean", source], { LEAN_PATH: path });
+  const ir = out + "/ir.json";
+  run(["lean", "--run", "compiler/Export.lean", mod, entry, ir],
+      { LEAN_PATH: out + ":" + path });
+  const rows = JSON.parse(readFileSync(ir, "utf8"));
+  const logic = emit(rows, arch);
+  const array = rows[0].params[0][1] == "obj";
+  const words = if (array) 32768 else 1;
+  const arg = if (array) "@intFromPtr(&words)" else "words[1]";
+  const init = if (arch == "riscv64") "@splat(m.length)" else "undefined";
+  const scratch = if (logic.frame) "var buf: [16384]u64 = undefined;\n        var heap = logic.Frame{ .words = &buf, .capacity = buf.len };" else "";
+  const status = if (logic.frame) "if (heap.failed) 2 else 0" else "0";
+  const args = if (logic.frame) "&heap, " + arg else arg;
+  if (logic.frame) { writeFileSync(out + "/frame.nz", readFileSync(here + "/runtime/frame.nz")); }
+  const wrapper = readFileSync(here + "/runtime/routine.nz.in", "utf8")
+    .replace("MAX_BYTES", String(words * 8)).replace("MAX_WORDS", String(words))
+    .replace("ARGUMENT", args).replace("SCRATCH", scratch).replace("STATUS", status).replace("WORD_INIT", init);
+  writeFileSync(out + "/logic.nz", logic.code);
+  writeFileSync(out + "/routine.nz", wrapper);
+  const cpu = if (arch == "riscv64") ["-mcpu=baseline+v+zbb"] else [];
+  for (d in rows) { d.body = undefined; }
+  const manifest = { lean: readFileSync(here + "/lean-toolchain", "utf8").trim(), arch, entry,
+    module: mod, initializers: [], declarations: rows, cpu_flags: cpu, abi: 1,
+    request: 0x7201, reply: 0x7202, max_words: words, arena_words: if (logic.frame) 16384 else 0 };
+  writeFileSync(out + "/manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+  z([...cpu, "-fstrip", "-target", arch + "-freestanding", "--dep", "revolution-abi",
+     "-Mroot=" + out + "/routine.nz", "-Mrevolution-abi=" + abi, "-femit-bin=" + out + "/routine.o"]);
+  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/tools/native_block.ld",
+       out + "/routine.o", "-o", out + "/routine.elf"]);
+  writeFileSync(out + "/routine.mcb", pack(readFileSync(out + "/routine.elf"), arch));
+}

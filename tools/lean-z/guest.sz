@@ -1,0 +1,163 @@
+import { input as proofInput } from "./compiler/term.sz";
+import { mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
+import { run, z, root, prefix, abi, rev, pack, build, here } from "./build.sz";
+
+pub fn catalog(out: string) void {
+  build(here + "/Tactic.lean", "Proof.synthesize", out + "/tactic", "x86_64", out);
+  z(["-target", "x86_64-freestanding", "-fstrip", "-fdata-sections", "--dep", "revolution-abi", "--dep", "disk-boot",
+     "-Mroot=runtime/client.nz", "--dep", "revolution-abi", "-Mdisk-boot=" + rev + "/src/disk_boot_abi.nz",
+     "-Mrevolution-abi=" + abi, "-femit-bin=" + out + "/client.o"]);
+  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/tools/native_block.ld",
+       out + "/client.o", "-o", out + "/client.elf"]);
+  writeFileSync(out + "/client.mcb", pack(readFileSync(out + "/client.elf"), "x86_64"));
+}
+
+pub async fn guest(out: string, input: any, construct: bool = false, workers: number = 0) Promise<string> {
+  const size = Buffer.alloc(16);
+  size.writeUInt32LE(if (workers > 0) 2 else Number(construct), 0);
+  size.writeUInt32LE(input.length / 8, 8);
+  return await boot(out, Buffer.concat([size, input]), construct, workers, null);
+}
+
+pub async fn sources(out: string, file: string, hash: string) Promise<string> {
+  mkdirSync(out, { recursive: true });
+  if (statSync(file).size != 268435456 or not hash.startsWith("sha256:") or hash.length != 71) {
+    throw new Error("Expected a 256 MiB Buddy snapshot and CODE commit hash");
+  }
+  const digest = Buffer.from(hash.slice(7), "hex");
+  if (digest.length != 32) { throw new Error("Bad CODE hash"); }
+  z(["-target", "x86_64-freestanding", "-fstrip", "-fdata-sections", "--dep", "revolution-abi", "--dep", "disk-boot",
+     "--dep", "boot-buddy", "-Mroot=runtime/sources.nz", "--dep", "revolution-abi", "-Mdisk-boot=" + rev + "/src/disk_boot_abi.nz",
+     "-Mrevolution-abi=" + abi, "--dep", "buddy_format", "-Mboot-buddy=" + rev + "/tools/boot_buddy.nz",
+     "-Mbuddy_format=" + root + "/platform/buddy/src/format.nz", "-femit-bin=" + out + "/sources.o"]);
+  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/tools/native_block.ld",
+       "--emit-relocs", out + "/sources.o", "-o", out + "/sources.elf"]);
+  writeFileSync(out + "/sources.mcb", pack(readFileSync(out + "/sources.elf"), "x86_64"));
+  return await boot(out, digest, false, 0, file);
+}
+
+async fn boot(out: string, input: any, construct: bool, workers: number, file: any) Promise<string> {
+  const handoff = Buffer.alloc(536);
+  handoff.write("RVBUDDY1");
+  handoff.writeUInt32LE(if (file) 2 else if (construct) 4 else Math.max(1, workers) + 2, 8);
+  const args = ["qemu-system-x86_64", "-accel", "kvm", "-cpu", "host",
+    "-m", if (file) "512M" else "256M", "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none",
+    "-kernel", root + "/platform/detonation/zig-out/z/detonation-kernel"];
+  const load = fn(file: string, address: number) {
+    args.push("-device", "loader,file=" + file + ",addr=" + address + ",force-raw=on");
+  };
+  const image = fn(pos: number, file: string, addr: number, endpoint: number, flags: number) {
+    const size = statSync(file).size;
+    if (size > 1048576 and pos != 448) { throw new Error("MCB too large for catalog slot"); }
+    handoff.writeUInt32LE(addr, pos);
+    handoff.writeUInt32LE(size, pos + 8);
+    handoff.writeUInt16LE(endpoint, pos + 16);
+    handoff.writeUInt16LE(flags, pos + 18);
+    handoff.writeUInt16LE(endpoint, pos + 20);
+    load(file, addr);
+  };
+  image(16, rev + "/zig-out/z/disk-owner.mcb", 0x04100000, 0, 0);
+  if (file) {
+    image(40, out + "/sources.mcb", 0x04200000, 20, 5);
+    load(file, 0x08000000);
+  } else {
+    image(40, out + "/routine.mcb", 0x04200000, 21, 1);
+    image(64, out + "/client.mcb", 0x04300000, 20, 5);
+  }
+  if (construct) { image(88, out + "/tactic/routine.mcb", 0x05500000, 22, 1); }
+  var i = 1;
+  while (i < workers) {
+    const pos = 64 + i * 24;
+    handoff.copy(handoff, pos, 40, 64);
+    handoff.writeUInt16LE(21 + i, pos + 16);
+    i += 1;
+  }
+  image(448, rev + "/zig-out/z/virtio-net.mcb", 0x04400000, 0, 0);
+  writeFileSync(out + "/handoff.bin", handoff);
+  writeFileSync(out + "/input.bin", input);
+  load(out + "/handoff.bin", 0x04000000);
+  load(out + "/input.bin", 0x06000000);
+  const vm = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+  const timer = setTimeout(fn() { vm.kill(); }, 15000);
+  var log = "";
+  try {
+    const reader = vm.stdout.getReader();
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) { break; }
+      log += Buffer.from(chunk.value).toString();
+      if (file and log.includes("[lean-z] INVALID TREE") and log.endsWith("\n")) {
+        throw new Error(log);
+      }
+      if (log.includes("[revolution] OWNER RUTINESET CATALOG READY")) {
+        if (file) {
+          for (line in log.split("\r\n").slice(0, -1)) {
+            if (line.startsWith("[lean-z] SOURCES ")) { return line; }
+          }
+        }
+        for (answer in ["ACCEPT", "REJECT", "UNKNOWN"]) {
+          if (log.includes("[lean-z] " + answer + "\r\n")) { return answer; }
+        }
+      }
+    }
+    throw new Error("Guest did not return a verdict\n" + log + await new Response(vm.stderr).text());
+  } finally {
+    clearTimeout(timer);
+    vm.kill();
+    await vm.exited;
+    writeFileSync(out + "/guest.log", log);
+  }
+}
+
+pub async fn prove(out: string, statement: string) Promise<string> {
+  const goal = readFileSync(statement);
+  if (goal.length < 24 or goal.length > (32768-257)*8 or Number(goal.readBigUInt64LE(0))*8 != goal.length) {
+    throw new Error("Invalid statement framing");
+  }
+  const verdict = await guest(out, goal, true);
+  if (verdict != "ACCEPT") { return verdict; }
+  const lines = readFileSync(out + "/guest.log", "utf8").split("\r\n");
+  const nodes = lines.filter(fn(s: string) { return s.startsWith("term "); });
+  if (nodes.length == 0) { throw new Error("Missing guest proof"); }
+  const proof = Buffer.alloc((nodes.length + 1)*8);
+  proof.writeUInt32LE(nodes.length, 0);
+  nodes.forEach(fn(s: string, i: number) {
+    proof.writeBigUInt64LE(BigInt("0x" + s.slice(5)), (i+1)*8);
+  });
+  const file = out + "/generated.bin";
+  writeFileSync(file, proof);
+  console.log("Generated " + nodes.length + " nodes in Revolution: " + file);
+  return verdict;
+}
+
+pub async fn batch(out: string, tasks: any[], workers: number, epoch: number) Promise<string> {
+  if (not Number.isInteger(workers) or workers < 1 or workers > 8 or tasks.length < 1 or tasks.length > 32) {
+    throw new Error("Expected 1..8 workers and 1..32 proof tasks");
+  }
+  const header = Buffer.alloc(24 + 32*16);
+  header.writeUInt32LE(workers, 0);
+  header.writeUInt32LE(tasks.length, 4);
+  header.writeUInt32LE(epoch, 8);
+  const parts = [header];
+  var offset = header.length;
+  tasks.forEach(fn(task: any, i: number) {
+    const payload = proofInput(task.statement, task.proof);
+    const pos = 24 + i*16;
+    var mask = 0;
+    for (j in (task.deps orelse [])) {
+      if (not Number.isInteger(j) or j < 0 or j >= i) { throw new Error("Invalid dependency for task " + i); }
+      mask = mask | (1 << j);
+    }
+    header.writeUInt32LE(mask, pos);
+    header.writeUInt32LE(offset, pos+4);
+    header.writeUInt32LE(payload.length, pos+8);
+    parts.push(payload);
+    offset += payload.length;
+  });
+  const verdict = await guest(out, Buffer.concat(parts), false, workers);
+  const log = readFileSync(out + "/guest.log", "utf8");
+  const line = log.split("\r\n").find(fn(s: string) { return s.startsWith("tasks "); });
+  if (not line or line.length != 6 + tasks.length) { throw new Error("Missing batch results"); }
+  console.log("Epoch " + epoch + ", " + workers + " workers, " + line + " " + verdict);
+  return line.slice(6);
+}

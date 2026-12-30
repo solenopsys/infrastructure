@@ -1,0 +1,102 @@
+import { exportProof } from "../compiler/term.sz";
+import { readFileSync, writeFileSync } from "node:fs";
+import { run, prefix } from "../build.sz";
+
+// Translate the external solver's positive LRAT hints to ordinary Lean proofs.
+// Each clause is curried into a contradiction under its negated literals.
+fn atom(i: number) string {
+  return if (i > 0) "p" + i else "(¬ p" + Math.abs(i) + ")";
+}
+
+fn clauseType(c: number[]) string {
+  return c.map(fn(i: number) { return atom(-i); }).concat(["False"]).join(" → ");
+}
+
+fn instance() any[] {
+  const clauses = [];
+  var i = 1;
+  while (i <= 30) {
+    clauses.push([i, i+1, i+2, i+3, i+4]);
+    i += 5;
+  }
+  var h = 1;
+  while (h <= 5) {
+    var a = h;
+    while (a <= 30) {
+      var b = a + 5;
+      while (b <= 30) {
+        clauses.push([-a, -b]);
+        b += 5;
+      }
+      a += 5;
+    }
+    h += 1;
+  }
+  return clauses;
+}
+
+pub fn pigeonhole(out: string) void {
+  const clauses = instance();
+  const cnf = out + "/php.cnf";
+  const cert = out + "/php.lrat";
+  const lines = clauses.map(fn(c: any) { return c.join(" ") + " 0"; });
+  writeFileSync(cnf, "p cnf 30 81\n" + lines.join("\n") + "\n");
+  run([prefix() + "/bin/cadical", "-q", "--lrat", "--no-binary", cnf, cert], {}, 20);
+  const db = new Map();
+  const props = Array.from({ length: 30 }, fn(v: any, i: number) { return atom(i+1); });
+  const code = ["set_option maxHeartbeats 4000000", "theorem php (" + props.join(" ") + " : Prop)"];
+  clauses.forEach(fn(c: any, i: number) {
+    db.set(i+1, c);
+    code.push(`    (h${i+1} : ${clauseType(c)})`);
+  });
+  code.push("    : False := by");
+  var finalId = 0;
+  for (line in readFileSync(cert, "utf8").trim().split("\n")) {
+    const fields = line.trim().split(" ");
+    if (fields[1] == "d") {
+      for (k in fields.slice(2, -1)) { db.delete(Number(k)); }
+      continue;
+    }
+    const key = Number(fields[0]);
+    const split = fields.indexOf("0");
+    const c = fields.slice(1, split).map(Number);
+    const known = new Map();
+    c.forEach(fn(lit: number, i: number) { known.set(lit, "a" + i); });
+    code.push(`  have h${key} : ${clauseType(c)} := by`);
+    if (c.length > 0) { code.push("    intro " + Array.from(known.values()).join(" ")); }
+    var j = 0;
+    for (id in fields.slice(split + 1, -1)) {
+      const hint = db.get(Number(id));
+      if (not hint) { throw new Error("Missing or unsupported LRAT hint " + id); }
+      const remaining = hint.filter(fn(l: number) { return not known.has(l); });
+      const args = hint.map(fn(l: number) { return known.get(l) orelse "hyp"; });
+      const term = "h" + id + " " + args.join(" ");
+      if (remaining.length == 0) {
+        code.push("    exact " + term);
+        break;
+      }
+      if (remaining.length != 1) { throw new Error("Non-unit LRAT hint " + id); }
+      const lit = remaining[0];
+      const rule = if (lit > 0) "Classical.byContradiction " else "";
+      code.push(`    have u${j} : ${atom(lit)} := ${rule}(fun hyp => ${term})`);
+      known.set(-lit, "u" + j);
+      j += 1;
+    }
+    db.set(key, c);
+    if (c.length == 0) {
+      finalId = key;
+      break;
+    }
+  }
+  if (finalId == 0) { throw new Error("No empty clause"); }
+  code.push("  exact h" + finalId, "#print axioms php");
+  const path = out + "/Pigeonhole.lean";
+  writeFileSync(path, code.join("\n") + "\n");
+  const result = run(["lean", "-R", out, "-o", out + "/Pigeonhole.olean", path]);
+  if (result != "'php' depends on axioms: [propext, Classical.choice, Quot.sound]") {
+    throw new Error("Unexpected kernel audit: " + result);
+  }
+  console.log(result);
+  exportProof("Pigeonhole", "php", out, out);
+}
+

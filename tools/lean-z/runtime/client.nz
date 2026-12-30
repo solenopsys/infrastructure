@@ -1,0 +1,80 @@
+// Native catalog client. Only the two Lean-generated members construct or check terms.
+const abi = @import("revolution-abi");
+const boot = @import("disk-boot");
+const checker = 21;
+const tactic = 22;
+const block_id = 17;
+const capacity_words = 32768;
+const Job = extern struct {
+    construct: u64,
+    count: u64,
+    words: [capacity_words]u64,
+};
+
+fn send(call: *const abi.rutine.Call, target: u16, id: u32, count: usize) usize {
+    return if (call.operations.send(call.token, &.{
+        .target = target, .kind = 0x7201, .block_id = block_id,
+        .length = @intCast(count * 8), .request_id = id,
+    }) == .ok) 1 else 0;
+}
+
+fn reportProof(ctx: *boot.OwnerContext, nodes: []const u64) void {
+    const digits = "0123456789abcdef";
+    for (nodes) |node| {
+        var line: [23]u8 = "term 0000000000000000\r\n".*;
+        for (0..16) |i| {
+            const shift: u6 = @intCast(4 * (15 - i));
+            line[i + 5] = digits[(node >> shift) & 15];
+        }
+        ctx.report(&line, line.len);
+    }
+}
+
+export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
+    if (capacity != @sizeOf(abi.rutine.Call)) return 0;
+    const call: *const abi.rutine.Call = @ptrCast(@alignCast(memory));
+    if (!call.valid()) return 0;
+    const ops = call.operations;
+    const m = &call.message;
+    const job: *Job = @ptrFromInt(0x0600_0000);
+    const n = job.count;
+    if (job.construct == 2 and n <= 1100000) return @import("pool.nz").run(call, @ptrCast(&job.words), n * 8);
+    const data = &job.words;
+    if (n < 3 or n > capacity_words) return 0;
+    if (m.kind == abi.rutine_set.started and m.source == 0) {
+        if (ops.register_block(call.token, block_id, @ptrCast(data), capacity_words * 8) != .ok) return 0;
+        if (job.construct == 0) return send(call, checker, 1, n);
+        if (n > capacity_words - 257 or data[0] != n) return 0;
+        data[n] = 0;
+        return send(call, tactic, 1, n + 1);
+    }
+    if (m.kind != 0x7202 or m.status != 0 or m.block_id != block_id or
+        m.offset != 0 or ops.block(call.token, m) == null) return 0;
+    const ctx: *boot.OwnerContext = @ptrCast(@alignCast(ops.state(call.token)));
+    if (m.source == tactic and job.construct == 1) {
+        if (m.length != (n+1)*8 or m.request_id == 0 or m.request_id > 256) return 0;
+        if (data[0] == 0) {
+            ctx.report("[lean-z] UNKNOWN\r\n", 18);
+            return 1;
+        }
+        // Keep generated nodes after the query word until the last reply.
+        data[n + m.request_id] = data[0];
+        data[0] = n;
+        const total = (data[n + 1] >> 20) & 0x3fffff;
+        if (total > 256 or total < m.request_id) return 0;
+        if (m.request_id < total) {
+            data[n] = m.request_id;
+            return send(call, tactic, m.request_id + 1, n + 1);
+        }
+        for (0..total) |i| data[n + i] = data[n + 1 + i];
+        return send(call, checker, 1, n + total);
+    }
+    if (m.source != checker or m.request_id != 1 or m.length < n*8) return 0;
+    if (job.construct == 1 and data[0] == 1) reportProof(ctx, data[n..m.length/8]);
+    switch (data[0]) {
+        1 => ctx.report("[lean-z] ACCEPT\r\n", 17),
+        0 => ctx.report("[lean-z] REJECT\r\n", 17),
+        else => return 0,
+    }
+    return 1;
+}

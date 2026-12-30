@@ -1,0 +1,82 @@
+// A native coordinator for a topologically ordered batch of independent terms.
+// Successful dependencies gate scheduling. No mutable Lean objects cross endpoints.
+const abi = @import("revolution-abi");
+const boot = @import("disk-boot");
+const Task = extern struct {
+    deps: u32,
+    offset: u32,
+    length: u32,
+    worker: u32,
+};
+const Batch = extern struct {
+    workers: u32,
+    count: u32,
+    epoch: u32,
+    accepted: u32,
+    failed: u32,
+    busy: u32,
+    tasks: [32]Task,
+};
+fn bit(i: usize) u32 {
+    return @as(u32, 1) << @intCast(i);
+}
+pub fn run(call: *const abi.rutine.Call, data: [*]u8, bytes: usize) usize {
+    if (bytes < @sizeOf(Batch)) return 0;
+    const b: *Batch = @ptrCast(@alignCast(data));
+    if (b.workers == 0 or b.workers > 8 or b.count == 0 or b.count > 32) return 0;
+    const ops = call.operations;
+    const m = &call.message;
+    if (m.kind == abi.rutine_set.started and m.source == 0) {
+        b.accepted = 0;
+        b.failed = 0;
+        b.busy = 0;
+        var end: usize = @sizeOf(Batch);
+        for (b.tasks[0..b.count], 0..) |*t, i| {
+            if (t.offset != end or t.length == 0 or t.length > 262144 or t.length % 8 != 0 or
+                t.deps >= bit(i)) return 0;
+            end += t.length;
+            if (end > bytes) return 0;
+            t.worker = 0;
+        }
+    } else {
+        if (m.kind != 0x7202 or m.status != 0 or m.block_id == 0 or m.block_id > b.count or
+            m.connection_id != b.epoch or m.request_id != m.block_id) return 0;
+        const i = m.block_id - 1;
+        const t = &b.tasks[i];
+        if (m.source != t.worker or m.source < 21 or m.source >= 21 + b.workers or m.length != t.length) return 0;
+        const result = ops.block(call.token, m) orelse return 0;
+        const value: *align(1) const u64 = @ptrCast(result);
+        if (value.* == 1) b.accepted |= bit(i) else if (value.* == 0) b.failed |= bit(i) else return 0;
+        b.busy &= ~bit(m.source - 21);
+        t.worker = 0;
+    }
+    for (b.tasks[0..b.count], 0..) |*t, i| {
+        if (t.worker != 0 or (b.accepted | b.failed) & bit(i) != 0) continue;
+        if (b.failed & t.deps != 0) {
+            b.failed |= bit(i);
+            continue;
+        }
+        if (b.accepted & t.deps != t.deps) continue;
+        for (0..b.workers) |slot| {
+            if (b.busy & bit(slot) != 0) continue;
+            const id: u32 = @intCast(i + 1);
+            if (ops.register_block(call.token, id, data + t.offset, t.length) != .ok) return 0;
+            t.worker = @intCast(21 + slot);
+            b.busy |= bit(slot);
+            if (ops.send(call.token, &.{
+                .target = @intCast(t.worker), .kind = 0x7201, .request_id = id,
+                .connection_id = b.epoch, .block_id = id, .length = t.length,
+            }) != .ok) return 0;
+            break;
+        }
+    }
+    if (b.busy != 0) return 1;
+    const ctx: *boot.OwnerContext = @ptrCast(@alignCast(ops.state(call.token)));
+    var summary: [40]u8 = undefined;
+    for (0..b.count) |i| summary[i] = if (b.accepted & bit(i) != 0) '1' else '0';
+    ctx.report("tasks ", 6);
+    ctx.report(&summary, b.count);
+    ctx.report("\r\n", 2);
+    if (b.failed == 0) ctx.report("[lean-z] ACCEPT\r\n", 17) else ctx.report("[lean-z] REJECT\r\n", 17);
+    return 1;
+}

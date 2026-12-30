@@ -1,0 +1,63 @@
+// Host integration test. The caller keeps the MCB mapped across exchanges.
+const rt = @import("rutineset");
+const abi = @import("revolution-abi");
+var owner: rt.Runtime = .{};
+var state: u8 = 0;
+
+fn unexpected(_: rt.Context, _: rt.Message) rt.Error!void {
+    return error.InvalidConfiguration;
+}
+
+fn setup(entry: abi.rutine.LegacyEntry) bool {
+    owner.init(&.{.{
+        .id = 1, .autostart = true,
+        .routines = &.{.{ .endpoint = 1, .handle = unexpected }},
+    }}, .trusted, &state) catch return false;
+    owner.installImages(&.{.{
+        .entry = entry, .member = .{ .endpoint = 2, .flags = .{ .autostart = true } },
+    }}) catch return false;
+    return true;
+}
+
+export fn request(data: [*]u8, size: u32, id: u32) u32 {
+    const client = rt.Context{ .runtime = &owner, .routine = owner.findRoutine(1) orelse return 2 };
+    client.registerBlock(1, data[0..size]) catch return 3;
+    const reply = client.exchange(.{
+        .target = 2, .request_id = id, .kind = 0x7201, .block_id = 1, .length = size,
+    }, 0x7202, 8) catch return 4;
+    if (reply.block_id != 1 or reply.length != size or client.block(reply) == null) return 5;
+    client.unregisterBlock(1) catch return 6;
+    return reply.status;
+}
+
+// Linux x86-64 test loader for the single RX segment produced by build.sz.
+extern "c" fn mmap(?*anyopaque, usize, c_int, c_int, c_int, i64) ?*anyopaque;
+extern "c" fn mprotect(*anyopaque, usize, c_int) c_int;
+extern "c" fn munmap(*anyopaque, usize) c_int;
+
+var mapping: ?*anyopaque = null;
+var length: usize = 0;
+
+export fn unload() void {
+    if (mapping) |p| _ = munmap(p, length);
+    mapping = null;
+}
+
+export fn install(bytes: [*]const u8, size: u32) bool {
+    if (size <= 4096 or mapping != null) return false;
+    const header: *align(1) const [8]u32 = @ptrCast(bytes);
+    if (header[0] != 0x3142434d or header[1] != 0x10000001 or header[2] != 0x00010002 or
+        header[3] != size - 4096 or header[4] != header[3] or header[5] >= header[3] or
+        header[6] != 1 or header[7] != 0) return false;
+    length = header[3];
+    const p = mmap(null, length, 3, 0x22, -1, 0) orelse return false;
+    if (@intFromPtr(p) == ~@as(usize, 0)) return false;
+    mapping = p;
+    const dst: [*]u8 = @ptrCast(p);
+    @memcpy(dst[0..length], bytes[4096..size]);
+    if (mprotect(p, length, 5) != 0 or !setup(@ptrCast(dst + header[5]))) {
+        unload();
+        return false;
+    }
+    return true;
+}

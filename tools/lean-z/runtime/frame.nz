@@ -1,0 +1,138 @@
+// Per-call arena. Handles index a tag, a field count, then the fields.
+// No handle can escape the UInt64 result boundary.
+pub const Frame = struct {
+    words: [*]u64,
+    capacity: usize,
+    next: usize = 1,
+    failed: bool = false,
+
+    pub fn alloc(self: *Frame, tag: u64, count: usize) u64 {
+        if (self.failed or count + 2 > self.capacity - self.next) {
+            self.failed = true;
+            return 0;
+        }
+        const id = self.next;
+        self.next += count + 2;
+        self.words[id] = tag;
+        self.words[id + 1] = count;
+        for (0..count) |i| self.words[id + 2 + i] = 0;
+        return id;
+    }
+
+    pub fn get(self: *Frame, id: u64, i: usize) u64 {
+        if (self.failed or id == 0 or i >= self.words[id + 1]) return 0;
+        return self.words[id + 2 + i];
+    }
+
+    pub fn field(self: *Frame, id: u64, offset: usize, comptime T: type) *align(1) T {
+        if (self.failed) return @ptrCast(self.words);
+        return @ptrCast(@as([*]u8, @ptrCast(self.words + id + 2)) + offset);
+    }
+
+    // Naturals are little-endian, with 32 significant bits per limb so
+    // multiplication with carry fits in a native word on all three targets.
+    pub fn nat(self: *Frame, x: u64) u64 {
+        const id = self.alloc(0, if (x > 0xffffffff) 2 else 1);
+        if (self.failed) return 0;
+        self.words[id+2] = x & 0xffffffff;
+        if (x > 0xffffffff) self.words[id+3] = x >> 32;
+        return id;
+    }
+
+    pub fn low(self: *Frame, id: u64) u64 {
+        return self.get(id, 0) | (self.get(id, 1) << 32);
+    }
+
+    fn len(self: *Frame, id: u64) usize {
+        if (self.failed) return 0;
+        var n = self.words[id + 1];
+        while (n != 0 and self.get(id, n - 1) == 0) n -= 1;
+        return n;
+    }
+
+    pub fn cmp(self: *Frame, a: u64, b: u64) i8 {
+        var i = self.len(a);
+        const n = self.len(b);
+        if (i != n) return if (i > n) 1 else -1;
+        while (i != 0) {
+            i -= 1;
+            const x = self.get(a, i);
+            const y = self.get(b, i);
+            if (x != y) return if (x > y) 1 else -1;
+        }
+        return 0;
+    }
+
+    pub fn mul(self: *Frame, a: u64, b: u64) u64 {
+        const m = self.len(a);
+        const n = self.len(b);
+        const result = self.alloc(0, m + n);
+        if (self.failed) return 0;
+        const dst = self.words + result + 2;
+        for (0..m) |i| {
+            var carry: u64 = 0;
+            for (0..n) |j| {
+                const v = self.get(a, i) * self.get(b, j) + dst[i+j] + carry;
+                dst[i+j] = v & 0xffffffff;
+                carry = v >> 32;
+            }
+            dst[i+n] = carry;
+        }
+        return result;
+    }
+
+    fn subtract(self: *Frame, dst: u64, a: u64, b: u64) void {
+        var borrow: u64 = 0;
+        for (0..self.words[dst+1]) |i| {
+            const v = self.get(a, i) -% self.get(b, i) -% borrow;
+            self.words[dst+2+i] = v & 0xffffffff;
+            borrow = v >> 63;
+        }
+    }
+
+    pub fn sub(self: *Frame, a: u64, b: u64) u64 {
+        if (self.cmp(a, b) <= 0) return self.nat(0);
+        const result = self.alloc(0, self.len(a));
+        if (!self.failed) self.subtract(result, a, b);
+        return result;
+    }
+
+    pub fn add(self: *Frame, a: u64, b: u64) u64 {
+        const n = @max(self.len(a), self.len(b));
+        const result = self.alloc(0, n + 1);
+        if (self.failed) return 0;
+        var carry: u64 = 0;
+        for (0..n) |i| {
+            const v = self.get(a, i) + self.get(b, i) + carry;
+            self.words[result+2+i] = v & 0xffffffff;
+            carry = v >> 32;
+        }
+        self.words[result+2+n] = carry;
+        return result;
+    }
+
+    pub fn divMod(self: *Frame, a: u64, b: u64, quotient: bool) u64 {
+        if (self.len(b) == 0) return if (quotient) self.nat(0) else a;
+        const m = self.len(a);
+        const n = self.len(b) + 1;
+        const rem = self.alloc(0, n);
+        const q = self.alloc(0, m);
+        if (self.failed) return 0;
+        var bit = m * 32;
+        while (bit > 0) {
+            bit -= 1;
+            const shift: u6 = @intCast(bit % 32);
+            var carry = (self.get(a, bit / 32) >> shift) & 1;
+            for (0..n) |i| {
+                const v = (self.get(rem, i) << 1) | carry;
+                self.words[rem+2+i] = v & 0xffffffff;
+                carry = v >> 32;
+            }
+            if (self.cmp(rem, b) >= 0) {
+                self.subtract(rem, rem, b);
+                self.words[q+2+bit/32] |= @as(u64, 1) << shift;
+            }
+        }
+        return if (quotient) q else rem;
+    }
+};

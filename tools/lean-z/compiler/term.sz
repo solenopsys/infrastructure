@@ -1,0 +1,19 @@
+import { readFileSync, mkdirSync } from "node:fs";
+import { run } from "../build.sz";
+
+pub fn exportProof(mod: string, name: string, out: string, search: string, mode: string = "export") void {
+  mkdirSync(out, { recursive: true });
+  const env = { LEAN_PATH: search + ":" + (process.env.LEAN_PATH orelse "") };
+  console.log(name + ": " + run(["lean", "--run", "compiler/Term.lean", mod, name, out, mode], env));
+}
+
+pub fn input(statement: string, proof: string) any {
+  const goal = readFileSync(statement);
+  const body = readFileSync(proof);
+  if (goal.length < 24 or Number(goal.readBigUInt64LE(0)) * 8 != goal.length or
+      body.length < 16 or Number(body.readBigUInt64LE(0)) * 8 != body.length - 8 or
+      goal.length + body.length - 8 > 32768 * 8) {
+    throw new Error("Invalid proof framing or input exceeds 32768 words");
+  }
+  return Buffer.concat([goal, body.subarray(8)]);
+}

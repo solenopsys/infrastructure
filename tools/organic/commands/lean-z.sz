@@ -1,0 +1,38 @@
+import { createCommandProcessor, optionalString, ORGANIC_PLUGINS, plugin } from "../base.sz";
+
+fn command(name: string, description: string) any {
+  return {
+    name,
+    description,
+    usage: "organic lean-z " + name + " [JSON arguments]",
+    execute: fn(input: any) {
+      const root = optionalString(input, "root") orelse ".";
+      const result = plugin(ORGANIC_PLUGINS.execute).command("run", {
+        command: "bun",
+        args: ["--preload", "./lang/transplit/bun-z-plugin.mjs",
+               "./tools/lean-z/main.sz", name, JSON.stringify(input)],
+        cwd: root,
+      });
+      const text = [result.stdout, result.stderr, result.error].filter(Boolean).join("\n");
+      if (result.exitCode != 0) {
+        throw text;
+      }
+      return text;
+    },
+    formatResult: fn(text: string) { return { view: "text", text }; },
+  };
+}
+
+pub fn createSection() any {
+  return createCommandProcessor("lean-z", [
+    command("snapshot", "Store Lean sources in a private Buddy, verify and audit. Options: out, source, store, hash."),
+    command("sources", "Read a CODE tree in a Revolution Routine. Required: file, hash. Optional: out."),
+    command("build", "Compile a Lean entry into a Revolution MCB. Options: source, entry, arch, out."),
+    command("export", "Export a theorem from an installed module. Options: module, theorem, search, out."),
+    command("goal", "Export only the statement of a declaration. Options: module, theorem, search, out."),
+    command("prove", "Construct a propositional proof inside Revolution. Options: out, statement."),
+    command("batch", "Schedule proof tasks on 1..8 Routine endpoints. Options: tasks, workers, epoch, out."),
+    command("verify", "Submit a proof to a booted Revolution Owner. Options: out, statement, proof."),
+    command("test", "Cross-build and verify an external CaDiCaL proof via Revolution Owner."),
+  ]);
+}

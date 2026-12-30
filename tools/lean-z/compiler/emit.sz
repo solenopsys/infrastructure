@@ -1,0 +1,223 @@
+// Lean boxed words and indices are passed by value. The input array starts with its length.
+const types = { obj: "u64", u64: "u64", u8: "u8", u16: "u16", u32: "u32", tobj: "u64", tagged: "u64" };
+const primitives = {
+  lean_array_get_size: "@as([*]const u64, @ptrFromInt(A))[0]",
+  lean_array_fget_borrowed: "@as([*]const u64, @ptrFromInt(A))[1 + B]",
+  lean_uint64_to_nat: "A",
+  lean_nat_dec_eq: "if (A == B) 1 else 0",
+  lean_nat_dec_lt: "if (A < B) 1 else 0",
+  lean_uint64_complement: "~A",
+  lean_uint64_shift_left: "A << @as(u6, @truncate(B))",
+  lean_uint64_shift_right: "A >> @as(u6, @truncate(B))",
+  lean_uint64_div: "if (B == 0) 0 else A / B",
+  lean_uint64_mod: "if (B == 0) A else A % B",
+  lean_uint64_add: "A +% B",
+  lean_uint64_sub: "A -% B",
+  lean_uint64_mul: "A *% B",
+  lean_uint64_land: "A & B",
+  lean_uint64_lor: "A | B",
+  lean_uint64_xor: "A ^ B",
+  lean_uint64_dec_eq: "if (A == B) 1 else 0",
+  lean_uint64_dec_lt: "if (A < B) 1 else 0",
+  lean_uint64_dec_le: "if (A <= B) 1 else 0",
+};
+
+const arithmetic = {
+  lean_nat_add: "h.add(A, B)", lean_nat_sub: "h.sub(A, B)", lean_nat_mul: "h.mul(A, B)",
+  lean_nat_mod: "h.divMod(A, B, false)", lean_nat_div: "h.divMod(A, B, true)",
+  lean_uint64_of_nat: "h.low(A)",
+};
+
+fn dispatch(closures: any, code: any[]) void {
+  if (closures.size == 0) { return; }
+  code.push("fn apply(h: *Frame, id: u64, arg: u64) u64 {",
+            "    if (h.failed) return 0;", "    switch (h.words[id]) {");
+  closures.forEach(fn(c: any, tag: number) {
+    const args = ["h"];
+    var i = 0;
+    while (i < c.count) {
+      args.push("h.get(id, " + i + ")");
+      i += 1;
+    }
+    args.push("arg");
+    code.push("        " + tag + " => return " + c.name + "(" + args.join(", ") + "),");
+  });
+  code.push("        else => unreachable,", "    }", "}");
+}
+
+fn typeName(t: string) string {
+  if (not Object.hasOwn(types, t)) { throw new Error("Unsupported IR type " + t); }
+  return types[t];
+}
+
+fn needsArena(body: any) bool {
+  if (not body) { return false; }
+  while (body[0] == "let") {
+    const op = body[3][0];
+    if (op == "pap" or op == "ctor") { return true; }
+    body = body[4];
+  }
+  if (body[0] == "join") { return needsArena(body[3]) or needsArena(body[4]); }
+  if (body[0] == "case") {
+    return body[2].some(fn(alt: any) { return needsArena(alt[1]); });
+  }
+  return body[0] == "store";
+}
+
+fn lower(ctx: any, b: any, joins: any, pad: string) void {
+  const line = fn(s: string) { ctx.lines.push(pad + s); };
+  while (b[0] == "let" or b[0] == "store") {
+    if (b[0] == "store") {
+      ctx.usesFrame = true;
+      line("h.field(" + b[1] + ", " + b[2] + ", " + typeName(b[4]) + ").* = " + b[3] + ";");
+      b = b[5];
+      continue;
+    }
+    const irType = b[2];
+    const x = b[1];
+    const ty = typeName(b[2]);
+    const rhs = b[3];
+    b = b[4];
+    var expr = rhs[1];
+    if (rhs[0] == "call") {
+      const args = rhs[2].filter(fn(a: string) { return a != "_"; });
+      if (rhs[1] == ctx.name and b[0] == "return" and b[1] == x) {
+        ctx.loop = true;
+        ctx.params.forEach(fn(p: any, i: number) { line(`next_${p[0]} = ${args[i]};`); });
+        line("continue;");
+        return;
+      }
+      if (ctx.frame) {
+        ctx.usesFrame = true;
+        args.unshift("h");
+      }
+      expr = ctx.names.get(rhs[1]) + "(" + args.join(", ") + ")";
+    } else if (rhs[0] == "pap" or rhs[0] == "ctor") {
+      ctx.usesFrame = true;
+      const fields = rhs[2].map(fn(v: string) { return if (v == "_") "0" else v; });
+      var tag = rhs[1];
+      if (rhs[0] == "pap") {
+        const arity = ctx.arity.get(tag);
+        if (arity != fields.length + 1) { throw new Error("Expected unary closure: " + tag); }
+        const name = ctx.names.get(tag);
+        tag = ctx.closures.size;
+        ctx.closures.set(tag, { name, count: fields.length });
+      }
+      const count = fields.length + (rhs[3] orelse 0);
+      line("const " + x + " = h.alloc(" + tag + ", " + count + ");");
+      line("if (h.failed) return 0;");
+      fields.forEach(fn(v: string, i: number) { line("h.words[" + x + " + " + (2+i) + "] = " + v + ";"); });
+      continue;
+    } else if (rhs[0] == "apply") {
+      ctx.usesFrame = true;
+      for (arg in rhs[2]) { expr = "apply(h, " + expr + ", " + arg + ")"; }
+    } else if (rhs[0] == "scalar") {
+      ctx.usesFrame = true;
+      expr = "h.field(" + rhs[1] + ", " + rhs[2] + ", " + ty + ").*";
+    } else if (rhs[0] == "field") {
+      ctx.usesFrame = true;
+      expr = "h.get(" + rhs[1] + ", " + rhs[2] + ")";
+    } else if (ctx.big and rhs[0] == "lit" and ["tobj", "tagged", "obj"].includes(irType)) {
+      ctx.usesFrame = true;
+      expr = "h.nat(" + expr + ")";
+    }
+    line(`const ${x}: ${ty} = ${expr};`);
+  }
+  if (b[0] == "return") {
+    line("return " + b[1] + ";");
+  } else if (b[0] == "case") {
+    const object = b[3] == "obj" or b[3] == "tobj";
+    if (object) { ctx.usesFrame = true; }
+    const key = if (object) "h.words[" + b[1] + "]" else b[1];
+    line("switch (" + key + ") {");
+    var fallback = false;
+    for (alt in b[2]) {
+      if (alt[0] == "else") { fallback = true; }
+      line("    " + alt[0] + " => {");
+      lower(ctx, alt[1], joins, pad + "        ");
+      line("    },");
+    }
+    if (not fallback) { line("    else => unreachable,"); }
+    line("}");
+  } else if (b[0] == "join") {
+    const nested = new Map(joins);
+    nested.set(b[1], b);
+    lower(ctx, b[4], nested, pad);
+  } else if (b[0] == "jump") {
+    const target = joins.get(b[1]);
+    target[2].forEach(fn(p: any, i: number) {
+      line(`const ${p[0]}: ${typeName(p[1])} = ${b[2][i]};`);
+    });
+    lower(ctx, target[3], joins, pad);
+  } else if (b[0] == "unreachable") {
+    line("unreachable;");
+  } else {
+    throw new Error("Unknown IR node " + b[0]);
+  }
+}
+
+fn adapters(big: bool) any {
+  const ops = Object.assign({}, primitives);
+  if (big) {
+    Object.assign(ops, arithmetic, {
+      lean_uint64_to_nat: "h.nat(A)",
+      lean_nat_dec_eq: "if (h.cmp(A, B) == 0) 1 else 0",
+      lean_nat_dec_lt: "if (h.cmp(A, B) < 0) 1 else 0",
+      lean_nat_dec_le: "if (h.cmp(A, B) <= 0) 1 else 0",
+      lean_array_get_size: "h.nat(@as([*]const u64, @ptrFromInt(A))[0])",
+      lean_array_fget_borrowed: "@as([*]const u64, @ptrFromInt(A))[1 + h.low(B)]",
+    });
+  }
+  return ops;
+}
+
+pub fn capabilities() any {
+  return { symbols: Object.keys(adapters(true)), types: Object.keys(types) };
+}
+
+pub fn emit(rows: any[], arch: string) any {
+  const names = new Map();
+  const arity = new Map();
+  const closures = new Map();
+  const big = rows.some(fn(d: any) { return Object.hasOwn(arithmetic, d.symbol); });
+  const frame = big or rows.some(fn(d: any) { return needsArena(d.body); });
+  const ops = adapters(big);
+  rows.forEach(fn(d: any) { arity.set(d.name, d.params.length); });
+  rows.forEach(fn(d: any, i: number) { names.set(d.name, "lean_" + i); });
+  const code = [];
+  if (frame) { code.push(`pub const Frame = @import("frame.nz").Frame;`); }
+  for (d in rows) {
+    const params = d.params.filter(fn(p: any) { return p[1] != "◾"; });
+    const ctx = { names, params, name: d.name, lines: [], loop: false, closures, arity, frame, big, usesFrame: false };
+    if (d.body) {
+      lower(ctx, d.body, new Map(), "    ");
+    } else {
+      if (not Object.hasOwn(ops, d.symbol)) {
+        throw new Error(d.path + ": missing primitive " + d.symbol);
+      }
+      var expr = ops[d.symbol];
+      ctx.usesFrame = expr.includes("h.");
+      params.forEach(fn(p: any, i: number) { expr = expr.replaceAll("AB"[i], p[0]); });
+      ctx.lines.push("    return " + expr + ";");
+    }
+    const prefix = if (ctx.loop) "init_" else "";
+    const sig = params.map(fn(p: any) { return prefix + p[0] + ": " + typeName(p[1]); });
+    if (frame) {
+      sig.unshift(if (ctx.usesFrame) "h: *Frame" else "_: *Frame");
+    }
+    const modifier = if (arch == "riscv64") "inline " else "";
+    code.push(`pub ${modifier}fn ${names.get(d.name)}(${sig.join(", ")}) ${typeName(d.result)} {`);
+    if (ctx.loop) {
+      for (p in params) { code.push(`    var next_${p[0]} = init_${p[0]};`); }
+      code.push("    while (true) {");
+      for (p in params) { code.push(`        const ${p[0]} = next_${p[0]};`); }
+      for (s in ctx.lines) { code.push("    " + s); }
+      code.push("    }");
+    } else {
+      code.push(...ctx.lines);
+    }
+    code.push("}");
+  }
+  dispatch(closures, code);
+  return { frame, code: code.join("\n") + "\n" };
+}

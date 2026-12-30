@@ -1,0 +1,45 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { abi, here, root, rev, z, run, pack } from "./build.sz";
+import { boot } from "./guest.sz";
+import { upload } from "./snapshot.sz";
+
+// Build the reusable compiler Routine. No project source is available at this step.
+fn compiler(out: string) string {
+  const linker = process.env.LD_LLD orelse Bun.which("ld.lld") orelse "/usr/lib/llvm21/bin/ld.lld";
+  if (not existsSync(linker)) { throw new Error("Set LD_LLD to the path of ld.lld"); }
+  const flags = ["-target", "x86_64-freestanding", "-fstrip", "-fdata-sections"];
+  z([...flags, root + "/lang/Z/guest.nz", "-femit-bin=" + out + "/z.o"], "-OReleaseSmall");
+  z([...flags, "-fcompiler-rt", "--dep", "revolution-abi", "--dep", "disk-boot",
+     "--dep", "boot-buddy", "-Mroot=runtime/project.nz", "--dep", "revolution-abi", "-Mdisk-boot=" + rev + "/src/disk_boot_abi.nz",
+     "-Mrevolution-abi=" + abi, "--dep", "buddy_format", "-Mboot-buddy=" + rev + "/tools/boot_buddy.nz",
+     "-Mbuddy_format=" + root + "/platform/buddy/src/format.nz", "-femit-bin=" + out + "/project.o"]);
+  run([linker, "--gc-sections", "--emit-relocs", "-T", rev + "/tools/native_block.ld",
+       out + "/project.o", out + "/z.o", "-o", out + "/project.elf"]);
+  const path = out + "/compiler.mcb";
+  writeFileSync(path, pack(readFileSync(out + "/project.elf"), "x86_64"));
+  return path;
+}
+
+pub async fn executeProject(out: string, source: string, image: string) Promise<string> {
+  mkdirSync(out, { recursive: true });
+  const tree = await upload(out, source);
+  const answer = await boot(out, Buffer.from(tree.hash.slice(7), "hex"), false, 0, tree.file, image);
+  writeFileSync(out + "/project.json", JSON.stringify({ tree, image, answer }, null, 2));
+  console.log(out + " " + answer);
+  return answer;
+}
+
+pub fn prepare(opts: any) any {
+  const base = resolve(opts.out orelse here + "/zig-out/projects");
+  mkdirSync(base, { recursive: true });
+  const out = mkdtempSync(base + "/run-");
+  const image = if (opts.compiler) resolve(opts.compiler) else compiler(out);
+  return { out, image };
+}
+
+pub async fn project(opts: any) Promise<void> {
+  const setup = prepare(opts);
+  const answer = await executeProject(setup.out, resolve(opts.source orelse here + "/examples/two"), setup.image);
+  if (not answer.startsWith("[lean-z] EVAL ")) { throw new Error(answer); }
+}

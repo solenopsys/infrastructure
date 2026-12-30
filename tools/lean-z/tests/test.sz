@@ -1,0 +1,173 @@
+import { input, exportProof } from "../compiler/term.sz";
+import { batch, catalog, guest, prove } from "../guest.sz";
+import { pigeonhole } from "./proof.sz";
+import { dlopen, ptr } from "bun:ffi";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { build, here, rev, abi, run, z } from "../build.sz";
+
+fn check(ok: any, msg: string) void {
+  if (not ok) { throw new Error(msg); }
+}
+
+fn compileOwner(out: string) any {
+  const s = rev + "/src";
+  z(["-lc", "--dep", "rutineset", "--dep", "revolution-abi", "-Mroot=tests/owner.nz",
+     "--dep", "ipc_abi", "--dep", "revolution-abi", "--dep", "mmu",
+     "-Mrutineset=" + s + "/rutineset.nz", "--dep", "revolution-abi",
+     "-Mipc_abi=" + s + "/ipc_abi.nz", "--dep", "revolution-abi",
+     "-Mmmu=" + s + "/hal/mmu.nz", "-Mrevolution-abi=" + abi, "-femit-bin=" + out + "/owner.o"]);
+  run(["cc", "-shared", out + "/owner.o", "-o", out + "/owner.so"]);
+  return dlopen(out + "/owner.so", {
+    install: { args: ["ptr", "u32"], returns: "bool" },
+    unload: { args: [], returns: "void" },
+    request: { args: ["ptr", "u32", "u32"], returns: "u32" },
+  });
+}
+
+fn install(owner: any, out: string) void {
+  const block = readFileSync(out + "/routine.mcb");
+  check(owner.install(ptr(block), block.length), "Owner installation failed");
+}
+
+fn request(owner: any, words: any[], id: number) string {
+  const buffer = new BigUint64Array(words.map(fn(w: any) { return BigInt(w); }));
+  check(owner.request(ptr(buffer), buffer.byteLength, id) == 0, "Owner request failed " + id);
+  return String(buffer[0]);
+}
+
+fn scalar(owner: any, out: string) void {
+  const src = here + "/tests/Scalar.lean";
+  const xs = ["0", "1", "10", "987654321", "1234567890", "9223372036854775808", "18446744073709551615"];
+  for (entry in ["gcd", "capture", "treeTest", "large", "arithmetic"]) {
+    const dir = out + "/" + entry;
+    build(src, entry, dir, "x86_64");
+    const manifest = readFileSync(dir + "/manifest.json", "utf8");
+    check(not manifest.includes("absent"), "Unreachable external included");
+    const ref = dir + "/ScalarRef.lean";
+    writeFileSync(ref, readFileSync(src, "utf8") + "\n#eval ([" + xs.join(",") +
+      "] : List UInt64).map (fun x => toString (" + entry + " x))\n");
+    const expected = JSON.parse(run(["lean", ref]));
+    install(owner, dir);
+    try {
+      xs.forEach(fn(x: string, i: number) {
+        check(request(owner, [x], i) == expected[i], entry + " mismatch " + x);
+      });
+    } finally { owner.unload(); }
+    console.log("PASS " + entry + " vs Lean");
+  }
+  var failed = false;
+  try { build(src, "unsupported", out + "/negative", "x86_64"); }
+  catch |e| { failed = String(e).includes("unsupported → absent: missing primitive missing"); }
+  check(failed, "Missing dependency diagnostic");
+  console.log("PASS scalar GCD, reachability, missing primitive");
+}
+
+fn hostCheck(owner: any, data: any, expected: number) void {
+  const copy = Buffer.from(data);
+  const status = owner.request(ptr(copy), copy.length, 1);
+  check(status == 0 and Number(copy.readBigUInt64LE(0)) == expected, "Unexpected Owner result");
+}
+
+fn replay(dir: string, mod: string, name: string, statement: string, proof: string) string {
+  return run(["lean", "--run", "compiler/Replay.lean", mod, name, statement, proof], { LEAN_PATH: dir });
+}
+
+// Only the target type is available. Replay reconstructs the proof using
+// lambdas, applications and local variables, without referring to the axiom.
+async fn chain(out: string) Promise<void> {
+  const dir = out + "/chain";
+  mkdirSync(dir, { recursive: true });
+  const vars = Array.from({ length: 33 }, fn(v: any, i: number) { return "p" + i; });
+  const rules = vars.slice(1).map(fn(p: string, i: number) { return "(p" + i + " → " + p + ")"; });
+  const src = dir + "/Chain.lean";
+  writeFileSync(src, "axiom chain (" + vars.join(" ") + " : Prop) : p0 → " + rules.join(" → ") + " → p32\n");
+  run(["lean", "-R", dir, "-o", dir + "/Chain.olean", src]);
+  exportProof("Chain", "chain", dir, dir, "goal");
+  const statement = dir + "/statement.bin";
+  check(await prove(out, statement) == "ACCEPT", "Failed to construct chain");
+  const result = dir + "/proof.bin";
+  writeFileSync(result, readFileSync(out + "/generated.bin"));
+  check(replay(dir, "Chain", "chain", statement, result) == "ACCEPT", "Kernel rejected guest chain");
+  console.log("PASS guest construction from a statement alone, kernel replay accepted");
+}
+
+pub async fn test(out: string) Promise<void> {
+  mkdirSync(out, { recursive: true });
+  const src = here + "/Checker.lean";
+  build(src, "Proof.verify", out, "x86_64");
+  catalog(out);
+  pigeonhole(out);
+  const statement = out + "/statement.bin";
+  const proof = out + "/proof.bin";
+  const valid = input(statement, proof);
+  const damaged = readFileSync(proof);
+  // Keep the tree and statement intact but point the final variable at h1.
+  const last = damaged.length - 8;
+  check((damaged[last] % 16) == 1, "Expected final variable");
+  damaged.writeUInt32LE(damaged.readUInt32LE(last + 4) % 1024, last + 4);
+  const invalid = out + "/invalid.bin";
+  writeFileSync(invalid, damaged);
+  const bad = input(statement, invalid);
+  check(not bad.equals(valid), "Mutation did not change the proof");
+  check(replay(out, "Pigeonhole", "php", statement, proof) == "ACCEPT", "Kernel rejected original");
+  check(replay(out, "Pigeonhole", "php", statement, invalid) == "REJECT", "Kernel accepted mutation");
+  console.log("PASS kernel replay of the exact original and mutated proof files");
+  const other = out + "/stdlib";
+  exportProof("Init.Core", "mt", other, here);
+  const mt = input(other + "/statement.bin", other + "/proof.bin");
+  for (sample in [[valid, "ACCEPT", "php"], [bad, "REJECT", "php-invalid"], [mt, "ACCEPT", "mt"]]) {
+    const verdict = await guest(out, sample[0]);
+    const log = readFileSync(out + "/guest.log", "utf8");
+    writeFileSync(out + "/" + sample[2] + ".log", log);
+    check(verdict == sample[1], "Unexpected guest verdict " + verdict);
+    console.log("PASS Revolution guest " + sample[2] + " " + verdict);
+  }
+
+  await chain(out);
+  const built = await prove(out, other + "/statement.bin");
+  check(built == "ACCEPT", "Guest failed to construct mt");
+  check(readFileSync(out + "/generated.bin").equals(readFileSync(other + "/proof.bin")),
+    "Generated mt differs from Lean");
+  console.log("PASS guest synthesis matches Init.Core.mt");
+
+  const tasks = Array.from({ length: 8 }, fn() { return { statement, proof }; });
+  tasks.push({ statement, proof, deps: [0, 1, 2, 3, 4, 5, 6, 7] });
+  for (workers in [1, 2, 4, 8]) {
+    const start = performance.now();
+    const verdicts = await batch(out, tasks, workers, 1);
+    check(verdicts == "111111111", "Pool failed");
+    console.log("Cold batch including QEMU boot, ms: " + Math.round(performance.now() - start));
+  }
+  tasks[1] = { statement, proof: invalid };
+  const failed = await batch(out, tasks, 8, 2);
+  check(failed == "101111110", "Dependency failure did not block the final theorem");
+  writeFileSync(out + "/pool.log", readFileSync(out + "/guest.log"));
+
+  const lib = compileOwner(out);
+  try {
+    const owner = lib.symbols;
+    scalar(owner, out + "/scalar");
+    install(owner, out);
+    try {
+      check(owner.request(ptr(valid), 7, 0) == 1, "Unaligned length accepted");
+      hostCheck(owner, valid, 1);
+      hostCheck(owner, bad, 0);
+      hostCheck(owner, valid.subarray(0, valid.length - 8), 0);
+      const fake = Buffer.alloc(32);
+      fake.writeUInt32LE(3, 0);
+      fake.writeUInt32LE(1, 8);
+      fake.writeUInt32LE(1048596, 24);
+      hostCheck(owner, fake, 0);
+      var i = 0;
+      while (i < 1000) {
+        hostCheck(owner, mt, 1);
+        i += 1;
+      }
+      console.log("PASS 1000 repeated calls and malformed inputs");
+    } finally { owner.unload(); }
+  } finally { lib.close(); }
+  for (arch in ["aarch64", "riscv64"]) {
+    build(src, "Proof.verify", out + "/" + arch, arch);
+    console.log("PASS cross-build " + arch);
+  }
+}
