@@ -2,6 +2,7 @@ const std = @import("std");
 pub const lexer = @import("lexer.zig");
 pub const ast = @import("ast.zig");
 pub const parser = @import("parser.zig");
+pub const check = @import("check.zig");
 pub const emit_js = @import("emit_js.zig");
 
 pub const Profile = ast.Profile;
@@ -29,6 +30,12 @@ pub fn transpile(
     var p = parser.Parser.init(a, source, profile);
     const prog = p.parseProgram() catch |err| {
         std.debug.print("z parse error at {d}:{d}: {s}\n", .{ p.diag.line, p.diag.col, p.diag.message });
+        return err;
+    };
+
+    var checker = check.Checker.init(a);
+    checker.check(prog) catch |err| {
+        std.debug.print("z check error at {d}:{d}: {s}\n", .{ checker.diag.line, checker.diag.col, checker.diag.message });
         return err;
     };
 
@@ -124,4 +131,67 @@ test "cz: profile rejects while, float, jsx, async" {
     try std.testing.expectError(error.DisallowedInProfile, parse(a, "pub fn f() void { const x = 3.14 }", .cz));
     try std.testing.expectError(error.DisallowedInProfile, parse(a, "pub async fn f() void {}", .cz));
     try std.testing.expectError(error.DisallowedInProfile, parse(a, "pub fn f() void { const x = <div /> }", .cz));
+}
+
+test "sz: exhaustive match enforces all variants and forbids wildcard else on closed enum/union" {
+    const gpa = std.testing.allocator;
+
+    const ok_src =
+        \\enum TransferOutcome {
+        \\    transferred,
+        \\    rejected,
+        \\    pending_ack,
+        \\}
+        \\
+        \\fn handle(outcome: TransferOutcome) i32 {
+        \\    return match (outcome) {
+        \\        .transferred => 1,
+        \\        .rejected => 2,
+        \\        .pending_ack => 3,
+        \\    }
+        \\}
+    ;
+    const js = try transpile(gpa, ok_src, .sz, .{});
+    defer gpa.free(js);
+
+    const missing_variant =
+        \\enum TransferOutcome {
+        \\    transferred,
+        \\    rejected,
+        \\    pending_ack,
+        \\}
+        \\fn handle(outcome: TransferOutcome) i32 {
+        \\    return match (outcome) {
+        \\        .transferred => 1,
+        \\        .rejected => 2,
+        \\    }
+        \\}
+    ;
+    try std.testing.expectError(error.NonExhaustiveMatch, transpile(gpa, missing_variant, .sz, .{}));
+
+    const wildcard_else =
+        \\union Command {
+        \\    put { key: string }
+        \\    del { key: string }
+        \\    sync
+        \\}
+        \\fn dispatch(cmd: Command) i32 {
+        \\    return match (cmd) {
+        \\        .put(p) => 1,
+        \\        else => 0,
+        \\    }
+        \\}
+    ;
+    try std.testing.expectError(error.WildcardElseOnClosedType, transpile(gpa, wildcard_else, .sz, .{}));
+
+    const unknown_variant =
+        \\enum Mode { a, b }
+        \\fn f(m: Mode) i32 {
+        \\    return match (m) {
+        \\        .a => 1,
+        \\        .c => 2,
+        \\    }
+        \\}
+    ;
+    try std.testing.expectError(error.UnknownVariant, transpile(gpa, unknown_variant, .sz, .{}));
 }

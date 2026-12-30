@@ -18,6 +18,7 @@ const print = @import("Air/print.nz");
 pub const Legalize = @import("Air/Legalize.nz");
 pub const Liveness = @import("Air/Liveness.nz");
 pub const Verify = @import("Air/Verify.nz");
+pub const RustMinimum = @import("Air/RustMinimum.nz");
 
 instructions: std.MultiArrayList(Inst).Slice,
 /// The meaning of this data is determined by `Inst.Tag` value.

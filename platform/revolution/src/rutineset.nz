@@ -11,9 +11,13 @@ test {
 pub const hash_set = @import("hash_set.nz");
 pub const domains = @import("domains.nz");
 pub const memory_isolation = @import("memory_isolation.nz");
+pub const sandbox = @import("sandbox.nz");
+pub const cap = @import("cap.nz");
 test {
     _ = domains;
     _ = memory_isolation;
+    _ = sandbox;
+    _ = cap;
 }
 const ipc = @import("ipc_abi");
 

@@ -93,10 +93,11 @@ pub fn main() !void {
     });
 
     // ------------------------------------------------------------------------
-    // Benchmark 1: Pure Native MCB1 Execution Throughput (Revolution IPC)
+    // Benchmark 1: Pure Native MCB1 Execution Throughput (Revolution IPC, trusted mode)
     // ------------------------------------------------------------------------
     var reg = evo.executor.ContractRegistry.init(alloc);
     defer reg.deinit();
+    reg.mode = .trusted_in_process;
     try reg.deployMcb(10, quote_mcb);
     try reg.deployMcb(12, credit_mcb);
 

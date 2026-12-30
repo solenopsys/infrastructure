@@ -10,7 +10,7 @@
 //! and `Wakeup` interfaces so unit tests run deterministically with `MockClock`
 //! and `MockWakeup` (zero wall-clock sleeps, zero flakiness).
 const std = @import("std");
-const vc = @import("verified_core.nz");
+const vc = @import("verified_core");
 
 pub const CoreState = union(enum) {
     running,

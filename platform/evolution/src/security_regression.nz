@@ -405,3 +405,195 @@ test "SEC-8 (#11 & Medium): checked slice overflow, MCB header validation, hot_b
     try std.testing.expectEqual(@as(u128, 95_000), (try node.state_store.getAccount(1)).?.balance);
     try std.testing.expectEqual(@as(u32, 2), (try node.state_store.getAccount(1)).?.auth.key_epoch);
 }
+
+fn makeRawMcb(allocator: std.mem.Allocator, code: []const u8) !root.compiler.CompileMcbResult {
+    const hdr_len: u16 = 32;
+    const raw = try allocator.alloc(u8, hdr_len + code.len);
+    @memset(raw[0..hdr_len], 0);
+    raw[0..4].* = "MCB1".*;
+    std.mem.writeInt(u16, raw[4..6], 1, .little);
+    std.mem.writeInt(u16, raw[6..8], hdr_len, .little);
+    std.mem.writeInt(u16, raw[8..10], 1, .little);
+    std.mem.writeInt(u16, raw[10..12], 1, .little);
+    std.mem.writeInt(u32, raw[12..16], @intCast(code.len), .little);
+    std.mem.writeInt(u32, raw[16..20], 4096, .little);
+    std.mem.writeInt(u32, raw[20..24], 0, .little);
+    @memcpy(raw[hdr_len..], code);
+    return .{
+        .mcb_bytes = raw,
+        .header = .{
+            .magic = "MCB1".*,
+            .version = 1,
+            .header_size = hdr_len,
+            .target_arch = 1,
+            .abi_version = 1,
+            .image_size = @intCast(code.len),
+            .memory_size = 4096,
+            .entry_offset = 0,
+            .flags = 0,
+            .image_base = 0,
+        },
+    };
+}
+
+test "SEC-9 (#5 Hardware Sandbox): hostile MCB1 contracts (infinite loop, forbidden syscall, secret memory escape) revert cleanly in live Evolution blocks while benign Fujin contracts succeed" {
+    if (comptime builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const rt = @import("rutineset");
+
+    // Hardware-protected validator secret page (`MADV_DONTFORK`, unmapped in sandbox workers).
+    var validator_secret = try rt.sandbox.SecretPage.init();
+    defer validator_secret.deinit();
+    std.mem.writeInt(u64, validator_secret.slice()[0..8], 0x5EC4_E700_DEAD_BEEF, .little);
+    const secret_addr: u64 = @intFromPtr(validator_secret.slice().ptr);
+
+    var kps: [4]dag_consensus.KeyPair = undefined;
+    var members: [4]dag_consensus.Member = undefined;
+    committee(io, &kps, &members);
+    var node = try root.EvolutionNode.init(gpa, 1, &members);
+    defer node.deinit();
+    node.contracts.sandbox_timeout_ms = 25;
+
+    // Default execution mode MUST be hardware-sandboxed!
+    try std.testing.expectEqual(executor.ExecutionMode.sandboxed, node.contracts.mode);
+
+    const usr1 = mkUser(io);
+    const usr2 = mkUser(io);
+    const usr3 = mkUser(io);
+    const usr4 = mkUser(io);
+    const usr5 = mkUser(io);
+    try seed(&node, 1, 101, 1_000_000, &usr1.pk);
+    try seed(&node, 2, 102, 1_000_000, &usr2.pk);
+    try seed(&node, 3, 103, 1_000_000, &usr3.pk);
+    try seed(&node, 4, 104, 1_000_000, &usr4.pk);
+    try seed(&node, 5, 105, 1_000_000, &usr5.pk);
+
+    // 1. Deploy real Fujin smart contract (`04_quote.cz`) + 3 hostile raw MCB1 contracts.
+    const quote_mcb = try root.compiler.compileFileToMcb(
+        gpa,
+        io,
+        "../../lang/fujin/examples/04_quote.cz",
+        .x86_64,
+        .O2,
+        .{},
+        .{ .revolution_dir = "../revolution" },
+    );
+    try node.deployVerifiedContract(1, 10, quote_mcb);
+
+    // Contract 300: Infinite loop DoS (`jmp $`).
+    const loop_mcb = try makeRawMcb(gpa, &[_]u8{ 0xEB, 0xFE });
+    try node.deployVerifiedContract(1, 300, loop_mcb);
+
+    // Contract 301: Forbidden Linux syscall (`getpid` = 39 -> killed by seccomp-BPF SIGSYS).
+    const sys_mcb = try makeRawMcb(gpa, &[_]u8{ 0xB8, 0x27, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3 });
+    try node.deployVerifiedContract(1, 301, sys_mcb);
+
+    // Contract 302: Attempts to read validator's `MADV_DONTFORK` SecretPage -> SIGSEGV!
+    var escape_code: [14]u8 = undefined;
+    escape_code[0] = 0x48;
+    escape_code[1] = 0xB8;
+    std.mem.writeInt(u64, escape_code[2..10], secret_addr, .little);
+    escape_code[10] = 0x48;
+    escape_code[11] = 0x8B;
+    escape_code[12] = 0x00;
+    escape_code[13] = 0xC3;
+    const esc_mcb = try makeRawMcb(gpa, &escape_code);
+    try node.deployVerifiedContract(1, 302, esc_mcb);
+
+    // Validator process MUST have ZERO untrusted executable pages mapped in-process!
+    try std.testing.expectEqual(@as(usize, 0), node.contracts.images.count());
+
+    // Direct single-call fault classification checks.
+    var r_loop = try node.contracts.executeX86_64(gpa, 300, 101, "");
+    defer r_loop.deinit(gpa);
+    try std.testing.expect(!r_loop.handled);
+    try std.testing.expectEqual(rt.sandbox.FaultKind.timeout, r_loop.fault);
+
+    var r_sys = try node.contracts.executeX86_64(gpa, 301, 102, "");
+    defer r_sys.deinit(gpa);
+    try std.testing.expect(!r_sys.handled);
+    try std.testing.expectEqual(rt.sandbox.FaultKind.seccomp_violation, r_sys.fault);
+
+    var r_esc = try node.contracts.executeX86_64(gpa, 302, 103, "");
+    defer r_esc.deinit(gpa);
+    try std.testing.expect(!r_esc.handled);
+    try std.testing.expectEqual(rt.sandbox.FaultKind.memory_fault, r_esc.fault);
+
+    // 2. Run a real multi-core Evolution block mixing all 3 hostile contracts + real 04_quote.cz + transfer!
+    var quote_payload: [24]u8 = @splat(0);
+    std.mem.writeInt(u64, quote_payload[0..8], 777, .little);
+    std.mem.writeInt(u128, quote_payload[8..24], 50_000, .little);
+    const quote_writes = [_]identity.AccountId{4};
+
+    const txs = [_]state.TxBody{
+        .{ .sender = 1, .nonce = 0, .contract = 300, .action = .{ .call_contract = "" } }, // infinite loop
+        .{ .sender = 2, .nonce = 0, .contract = 301, .action = .{ .call_contract = "" } }, // forbidden syscall
+        .{ .sender = 3, .nonce = 0, .contract = 302, .action = .{ .call_contract = "" } }, // secret memory escape
+        .{ .sender = 4, .nonce = 0, .contract = 10, .write_accounts = &quote_writes, .action = .{ .call_contract = &quote_payload } }, // valid Fujin contract
+        .{ .sender = 5, .nonce = 0, .action = .{ .transfer = .{ .recipient = 4, .amount = 1_000 } } }, // valid transfer
+    };
+    const s0 = (try usr1.kp.sign(&txs[0].digest(), null)).toBytes();
+    const s1 = (try usr2.kp.sign(&txs[1].digest(), null)).toBytes();
+    const s2 = (try usr3.kp.sign(&txs[2].digest(), null)).toBytes();
+    const s3 = (try usr4.kp.sign(&txs[3].digest(), null)).toBytes();
+    const s4 = (try usr5.kp.sign(&txs[4].digest(), null)).toBytes();
+    const proofs = [_]identity.AuthProof{
+        .{ .algorithm = .ed25519_v1, .public_key = &usr1.pk, .signature = &s0 },
+        .{ .algorithm = .ed25519_v1, .public_key = &usr2.pk, .signature = &s1 },
+        .{ .algorithm = .ed25519_v1, .public_key = &usr3.pk, .signature = &s2 },
+        .{ .algorithm = .ed25519_v1, .public_key = &usr4.pk, .signature = &s3 },
+        .{ .algorithm = .ed25519_v1, .public_key = &usr5.pk, .signature = &s4 },
+    };
+
+    var prod = chain.BlockProducer.init(gpa, &node, &kps, 1, null);
+    defer prod.deinit();
+    prod.gas_price = 1; // Attackers pay real gas penalties for DoS/exploit faults!
+
+    const m1 = try prod.produceBlock(&txs, &proofs, 2, 10_000);
+    try std.testing.expectEqual(@as(u64, 1), prod.head_height);
+    // Exactly the 3 hostile txs reverted; the legitimate Fujin contract & transfer succeeded!
+    try std.testing.expectEqual(@as(u32, 3), m1.reverted_count);
+
+    for (0..3) |i| {
+        const raw_r = (try node.state_store.getTxReceiptBytes(gpa, txs[i].digest())).?;
+        defer gpa.free(raw_r);
+        const rec = try chain.TxReceipt.decode(raw_r);
+        try std.testing.expectEqual(chain.TxStatus.reverted, rec.status);
+        try std.testing.expectEqual(@as(u64, 50_000), rec.gas_used);
+    }
+    // Attackers paid 50_000 gas penalty each.
+    try std.testing.expectEqual(@as(u128, 950_000), (try node.state_store.getAccount(1)).?.balance);
+    try std.testing.expectEqual(@as(u128, 950_000), (try node.state_store.getAccount(2)).?.balance);
+    try std.testing.expectEqual(@as(u128, 950_000), (try node.state_store.getAccount(3)).?.balance);
+
+    // Legitimate 04_quote.cz contract succeeded and persisted output!
+    const raw_q = (try node.state_store.getTxReceiptBytes(gpa, txs[3].digest())).?;
+    defer gpa.free(raw_q);
+    const rec_q = try chain.TxReceipt.decode(raw_q);
+    try std.testing.expectEqual(chain.TxStatus.ok, rec_q.status);
+    try std.testing.expectEqual(@as(u8, 1), rec_q.emitted_count);
+    const persisted = (try node.state_store.getContractStorage(gpa, 10, txs[3].digest())).?;
+    defer gpa.free(persisted);
+    try std.testing.expect(persisted.len > 0);
+
+    // Legitimate transfer succeeded!
+    const raw_t = (try node.state_store.getTxReceiptBytes(gpa, txs[4].digest())).?;
+    defer gpa.free(raw_t);
+    try std.testing.expectEqual(chain.TxStatus.ok, (try chain.TxReceipt.decode(raw_t)).status);
+    try std.testing.expectEqual(@as(u128, 1_000_000 - 1_200 - 1_000), (try node.state_store.getAccount(5)).?.balance);
+
+    // Block 2 immediately runs another 04_quote.cz call -> verifies automatic worker respawn!
+    const txs2 = [_]state.TxBody{
+        .{ .sender = 4, .nonce = 1, .contract = 10, .action = .{ .call_contract = &quote_payload } },
+    };
+    const s2_0 = (try usr4.kp.sign(&txs2[0].digest(), null)).toBytes();
+    const proofs2 = [_]identity.AuthProof{
+        .{ .algorithm = .ed25519_v1, .public_key = &usr4.pk, .signature = &s2_0 },
+    };
+    const m2 = try prod.produceBlock(&txs2, &proofs2, 2, 11_000);
+    try std.testing.expectEqual(@as(u32, 0), m2.reverted_count);
+
+    // Full chain + quorum cryptographic verification passes!
+    _ = try chain.verifyChainWithQuorum(gpa, &node.state_store, 2, 3);
+}

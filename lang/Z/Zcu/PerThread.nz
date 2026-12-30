@@ -3523,6 +3523,17 @@ fn analyzeFuncBodyInner(
     sema.air_extra.appendSliceAssumeCapacity(@ptrCast(inner_block.instructions.items));
     sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)] = main_block_index;
 
+    // Enforce Z Rust-Minimum rules (`z_move_only` affine capabilities & `z_noescape` views).
+    const finished_air: Air = .{
+        .instructions = sema.air_instructions.slice(),
+        .extra = sema.air_extra,
+    };
+    Air.RustMinimum.check(&sema, &inner_block, &finished_air, func_index) catch |err| switch (err) {
+        error.ComptimeReturn => unreachable,
+        error.ComptimeBreak => unreachable,
+        else => |e| return e,
+    };
+
     // Resolving inferred error sets is done *before* setting the function
     // state to success, so that "unable to resolve inferred error set" errors
     // can be emitted here.

@@ -11,7 +11,18 @@ pub const catalog_key = "\x00behemoth/catalog/v1";
 pub const mosaic_key_prefix = "mosaic/";
 
 // Retired command 6 remains reserved. Never reinterpret an old journal entry.
-pub const Command = enum(u8) { put = 1, get = 2, mosaic_publish = 3, config_publish = 4, config_set = 5, insert_document = 7, mosaic_group = 8, security = 9, mosaic_delete = 10 };
+pub const Command = enum(u8) {
+    pub const z_strict_switch = true;
+    put = 1,
+    get = 2,
+    mosaic_publish = 3,
+    config_publish = 4,
+    config_set = 5,
+    insert_document = 7,
+    mosaic_group = 8,
+    security = 9,
+    mosaic_delete = 10,
+};
 
 pub const Volume = @import("behemoth-revolution").Volume;
 
@@ -89,95 +100,100 @@ pub const State = struct {
         if (length == 0 or payload.len < end or (command == .get and payload.len != end)) return false;
         if (op <= self.operation()) return true;
         const key = payload[3..end];
-        if (command == .insert_document) {
-            documents.apply(self, key, payload[end..], op) catch |err| switch (err) {
-                error.Invalid => return false,
-                error.StorageFailure => @panic("document write failed: kv volume full"),
-                error.OutOfMemory => @panic("document write failed: out of memory"),
-                else => @panic("document write failed"),
-            };
-        }
-        if (command == .security) security.apply(self, payload) catch @panic("security state failed");
-        if (command == .put) {
-            if (std.mem.startsWith(u8, key, security.prefix)) return false;
-            if (std.mem.eql(u8, key, catalog_key) or std.mem.startsWith(u8, key, documents.prefix)) return false;
-            if (config.isReserved(key)) return false;
-            self.kv.put(key, payload[end..]) catch @panic("Behemoth put failed");
-        }
-        if (command == .config_publish) {
-            if (std.mem.eql(u8, key, config.settings_key)) return false;
-            config.publish(&self.kv, self.volume.allocator, key, payload[end..]) catch |err| switch (err) {
-                error.InvalidConfiguration, error.ConfigurationTooComplex => return false,
-                else => @panic("Behemoth configuration write failed"),
-            };
-        }
-        if (command == .config_set) {
-            if (!std.mem.eql(u8, key, config.settings_key)) return false;
-            config.set(&self.kv, self.volume.allocator, payload[end..]) catch |err| switch (err) {
-                error.InvalidConfiguration, error.InvalidPath, error.PathConflict, error.ConfigurationTooComplex => {
-                    // Persist the decision together with the apply watermark.
-                    self.kv.put(&config.rejectionKey(op), &.{1}) catch @panic("Behemoth configuration write failed");
-                },
-                else => @panic("Behemoth configuration write failed"),
-            };
-        }
-        if (command == .mosaic_group) {
-            // Single-replica placement. Validate the entire set before applying
-            // any insertion, including replays against an existing catalog.
-            const limit = @import("revolution-abi").storage.group_limit;
-            if (end != payload.len or key.len % 33 != 0 or key.len / 33 > limit) return false;
-            var keys: [limit][mosaic_key_prefix.len + 32]u8 = undefined;
-            var values: [limit][3]u8 = undefined;
-            var entries: [limit]db.KV.Input = undefined;
-            var n: usize = 0;
-            for (0..key.len / 33) |i| {
-                const record = key[i * 33 ..][0..33];
-                if (record[32] > 8) return false;
-                keys[i] = mosaic_key_prefix.* ++ record[0..32].*;
-                for (keys[0..i]) |*prior| if (std.mem.eql(u8, prior, &keys[i])) return false;
-                values[i] = .{ 1, 1, record[32] };
-                const value = values[i][0..if (record[32] == 0) @as(usize, 2) else 3];
-                if (self.kv.get(self.volume.allocator, &keys[i]) catch @panic("Mosaic group read failed")) |existing| {
-                    defer self.volume.allocator.free(existing);
-                    if (!std.mem.eql(u8, existing, value)) return false;
-                } else {
-                    entries[n] = .{ .key = &keys[i], .value = value };
-                    n += 1;
+        // Strict exhaustive dispatch (forbids wildcard `else` via `Command.z_strict_switch`):
+        // adding a new command variant to `Command` fails compilation until handled here.
+        switch (command) {
+            .get => {},
+            .insert_document => {
+                documents.apply(self, key, payload[end..], op) catch |err| switch (err) {
+                    error.Invalid => return false,
+                    error.StorageFailure => @panic("document write failed: kv volume full"),
+                    error.OutOfMemory => @panic("document write failed: out of memory"),
+                    else => @panic("document write failed"),
+                };
+            },
+            .security => security.apply(self, payload) catch @panic("security state failed"),
+            .put => {
+                if (std.mem.startsWith(u8, key, security.prefix)) return false;
+                if (std.mem.eql(u8, key, catalog_key) or std.mem.startsWith(u8, key, documents.prefix)) return false;
+                if (config.isReserved(key)) return false;
+                self.kv.put(key, payload[end..]) catch @panic("Behemoth put failed");
+            },
+            .config_publish => {
+                if (std.mem.eql(u8, key, config.settings_key)) return false;
+                config.publish(&self.kv, self.volume.allocator, key, payload[end..]) catch |err| switch (err) {
+                    error.InvalidConfiguration, error.ConfigurationTooComplex => return false,
+                    else => @panic("Behemoth configuration write failed"),
+                };
+            },
+            .config_set => {
+                if (!std.mem.eql(u8, key, config.settings_key)) return false;
+                config.set(&self.kv, self.volume.allocator, payload[end..]) catch |err| switch (err) {
+                    error.InvalidConfiguration, error.InvalidPath, error.PathConflict, error.ConfigurationTooComplex => {
+                        // Persist the decision together with the apply watermark.
+                        self.kv.put(&config.rejectionKey(op), &.{1}) catch @panic("Behemoth configuration write failed");
+                    },
+                    else => @panic("Behemoth configuration write failed"),
+                };
+            },
+            .mosaic_group => {
+                // Single-replica placement. Validate the entire set before applying
+                // any insertion, including replays against an existing catalog.
+                const limit = @import("revolution-abi").storage.group_limit;
+                if (end != payload.len or key.len % 33 != 0 or key.len / 33 > limit) return false;
+                var keys: [limit][mosaic_key_prefix.len + 32]u8 = undefined;
+                var values: [limit][3]u8 = undefined;
+                var entries: [limit]db.KV.Input = undefined;
+                var n: usize = 0;
+                for (0..key.len / 33) |i| {
+                    const record = key[i * 33 ..][0..33];
+                    if (record[32] > 8) return false;
+                    keys[i] = mosaic_key_prefix.* ++ record[0..32].*;
+                    for (keys[0..i]) |*prior| if (std.mem.eql(u8, prior, &keys[i])) return false;
+                    values[i] = .{ 1, 1, record[32] };
+                    const value = values[i][0..if (record[32] == 0) @as(usize, 2) else 3];
+                    if (self.kv.get(self.volume.allocator, &keys[i]) catch @panic("Mosaic group read failed")) |existing| {
+                        defer self.volume.allocator.free(existing);
+                        if (!std.mem.eql(u8, existing, value)) return false;
+                    } else {
+                        entries[n] = .{ .key = &keys[i], .value = value };
+                        n += 1;
+                    }
                 }
-            }
-            if (n != 0) self.kv.putBatch(entries[0..n]) catch @panic("Mosaic group publication failed");
-        }
-        if (command == .mosaic_publish) {
-            const placement = payload[end..];
-            const size_class: u8 = if (placement.len == 4) placement[3] else 0;
-            if (key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
-                !std.mem.startsWith(u8, key, mosaic_key_prefix) or (placement.len != 3 and placement.len != 4) or
-                size_class > 8 or
-                placement[0] == 0 or placement[1] & ~@as(u8, 0b0111_1111) != 0 or
-                @popCount(placement[1]) != placement[0] or
-                placement[2] & ~@as(u8, 0b0111_1111) != 0 or
-                (placement[2] != 0 and @popCount(placement[2]) != placement[0])) return false;
-            const existing = self.kv.get(self.volume.allocator, key) catch @panic("Mosaic metadata read failed");
-            defer if (existing) |value| self.volume.allocator.free(value);
-            // The previous placement is a compare-and-swap precondition. An
-            // empty mask is reserved for first publication.
-            const matches = if (existing) |value|
-                (value.len == 2 or value.len == 3) and value[0] == placement[0] and value[1] == placement[2]
-            else
-                placement[2] == 0;
-            if (matches) {
-                if (size_class == 0) {
-                    self.kv.put(key, placement[0..2]) catch @panic("Mosaic metadata write failed");
-                } else {
-                    const meta = [3]u8{ placement[0], placement[1], size_class };
-                    self.kv.put(key, &meta) catch @panic("Mosaic metadata write failed");
+                if (n != 0) self.kv.putBatch(entries[0..n]) catch @panic("Mosaic group publication failed");
+            },
+            .mosaic_publish => {
+                const placement = payload[end..];
+                const size_class: u8 = if (placement.len == 4) placement[3] else 0;
+                if (key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
+                    !std.mem.startsWith(u8, key, mosaic_key_prefix) or (placement.len != 3 and placement.len != 4) or
+                    size_class > 8 or
+                    placement[0] == 0 or placement[1] & ~@as(u8, 0b0111_1111) != 0 or
+                    @popCount(placement[1]) != placement[0] or
+                    placement[2] & ~@as(u8, 0b0111_1111) != 0 or
+                    (placement[2] != 0 and @popCount(placement[2]) != placement[0])) return false;
+                const existing = self.kv.get(self.volume.allocator, key) catch @panic("Mosaic metadata read failed");
+                defer if (existing) |value| self.volume.allocator.free(value);
+                // The previous placement is a compare-and-swap precondition. An
+                // empty mask is reserved for first publication.
+                const matches = if (existing) |value|
+                    (value.len == 2 or value.len == 3) and value[0] == placement[0] and value[1] == placement[2]
+                else
+                    placement[2] == 0;
+                if (matches) {
+                    if (size_class == 0) {
+                        self.kv.put(key, placement[0..2]) catch @panic("Mosaic metadata write failed");
+                    } else {
+                        const meta = [3]u8{ placement[0], placement[1], size_class };
+                        self.kv.put(key, &meta) catch @panic("Mosaic metadata write failed");
+                    }
                 }
-            }
-        }
-        if (command == .mosaic_delete) {
-            if (end != payload.len or key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
-                !std.mem.startsWith(u8, key, mosaic_key_prefix)) return false;
-            _ = self.kv.delete(key) catch @panic("Mosaic metadata delete failed");
+            },
+            .mosaic_delete => {
+                if (end != payload.len or key.len != mosaic_key_prefix.len + @sizeOf(block_store.Hash) or
+                    !std.mem.startsWith(u8, key, mosaic_key_prefix)) return false;
+                _ = self.kv.delete(key) catch @panic("Mosaic metadata delete failed");
+            },
         }
         self.volume.publish(self.kv.snapshot, op) catch @panic("Behemoth snapshot flush failed");
         return true;

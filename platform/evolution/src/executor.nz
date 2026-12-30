@@ -1,9 +1,15 @@
 //! Revolution-backed native MCB1 smart-contract executor.
 //!
-//! Contracts are mapped ONCE at deploy time using strict W^X (`PROT_READ | PROT_WRITE`
-//! during load, then `mprotect` to `PROT_READ | PROT_EXEC`) and installed as real
-//! `Revolution` `RutineSet`s inside `rt.Runtime`. All invocation and emitted replies
-//! travel across Revolution's `ipc.RouterBus` via `rt.Context.send` + `rt.Runtime.tickBatch`.
+//! By default (`ExecutionMode.sandboxed`), untrusted `MCB1` contracts execute inside
+//! Revolution's `rt.sandbox.HardwareSandbox` — a dedicated OS process with:
+//!   - Separate hardware MMU address space (`MADV_DONTFORK` protects validator secrets)
+//!   - Guard-paged strict W^X (`PROT_NONE` guards + `PROT_READ | PROT_EXEC` code)
+//!   - Kernel `seccomp-BPF` allowlist (blocks all filesystem, network, process, and memory syscalls)
+//!   - Hard watchdog timeout (`poll` + `SIGKILL`) preventing infinite-loop chain halts
+//!   - Automatic worker respawn after crashes/faults with zero validator impact
+//!   - Zero untrusted executable pages ever mapped inside the validator process!
+//!
+//! Locally audited system contracts can opt into `ExecutionMode.trusted_in_process`.
 const std = @import("std");
 const builtin = @import("builtin");
 const compiler = @import("compiler");
@@ -17,8 +23,16 @@ pub const EmittedMessage = struct {
     payload: []u8,
 };
 
+pub const ExecutionMode = enum {
+    /// Default: full hardware isolation via Revolution `HardwareSandbox` (MMU + W^X + seccomp-BPF + watchdog).
+    sandboxed,
+    /// Opt-in in-process execution via `rt.Runtime` (ONLY for formally verified / trusted system routines).
+    trusted_in_process,
+};
+
 pub const ExecutionResult = struct {
     handled: bool,
+    fault: rt.sandbox.FaultKind = .none,
     emitted: std.ArrayList(EmittedMessage),
 
     pub fn deinit(self: *ExecutionResult, allocator: std.mem.Allocator) void {
@@ -137,8 +151,12 @@ const RuntimeState = struct {
 /// Encapsulated Revolution-backed MCB1 smart-contract registry & executor.
 pub const ContractRegistry = struct {
     allocator: std.mem.Allocator,
+    mode: ExecutionMode = .sandboxed,
+    sandbox_timeout_ms: i32 = 50,
     images: std.AutoHashMapUnmanaged(state.ContractId, MappedImage) = .empty,
     raw_mcbs: std.AutoHashMapUnmanaged(state.ContractId, compiler.CompileMcbResult) = .empty,
+    mcb_hashes: std.AutoHashMapUnmanaged(state.ContractId, state.Hash32) = .empty,
+    sandbox_pool: std.ArrayList(rt.sandbox.HardwareSandbox) = .empty,
     runtime: rt.Runtime = .{},
     rt_state: ?*RuntimeState = null,
     initialized: bool = false,
@@ -148,7 +166,15 @@ pub const ContractRegistry = struct {
         return .{ .allocator = allocator };
     }
 
+    pub fn resetSandboxPool(self: *ContractRegistry) void {
+        for (self.sandbox_pool.items) |*sb| sb.deinit();
+        self.sandbox_pool.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *ContractRegistry) void {
+        self.resetSandboxPool();
+        self.sandbox_pool.deinit(self.allocator);
+
         var img_it = self.images.valueIterator();
         while (img_it.next()) |img| img.deinit();
         self.images.deinit(self.allocator);
@@ -156,6 +182,7 @@ pub const ContractRegistry = struct {
         var mcb_it = self.raw_mcbs.valueIterator();
         while (mcb_it.next()) |mcb| mcb.deinit(self.allocator);
         self.raw_mcbs.deinit(self.allocator);
+        self.mcb_hashes.deinit(self.allocator);
 
         if (self.rt_state) |rs| self.allocator.destroy(rs);
         self.rt_state = null;
@@ -179,43 +206,108 @@ pub const ContractRegistry = struct {
         self.initialized = true;
     }
 
-    /// Map `mcb` once with W^X and install it as a live Revolution `RutineSet`.
+    fn buildSortedSpecs(self: *const ContractRegistry, buf: *[max_worker_contracts]rt.sandbox.ContractSpec) ![]const rt.sandbox.ContractSpec {
+        var ids_buf: [max_worker_contracts]state.ContractId = undefined;
+        var count: usize = 0;
+        var it = self.raw_mcbs.keyIterator();
+        while (it.next()) |id_ptr| {
+            if (count >= max_worker_contracts) return error.TooManyContracts;
+            ids_buf[count] = id_ptr.*;
+            count += 1;
+        }
+        std.mem.sort(state.ContractId, ids_buf[0..count], {}, std.sort.asc(state.ContractId));
+        for (ids_buf[0..count], 0..) |cid, i| {
+            const mcb = self.raw_mcbs.get(cid).?;
+            buf[i] = .{
+                .id = cid,
+                .mcb_bytes = mcb.mcb_bytes,
+                .header_size = mcb.header.header_size,
+                .memory_size = mcb.header.memory_size,
+                .entry_offset = mcb.header.entry_offset,
+            };
+        }
+        return buf[0..count];
+    }
+
+    fn ensureSandboxPool(self: *ContractRegistry, needed: usize) !void {
+        if (self.sandbox_pool.items.len >= needed) return;
+        var specs_buf: [max_worker_contracts]rt.sandbox.ContractSpec = undefined;
+        const specs = try self.buildSortedSpecs(&specs_buf);
+        try self.sandbox_pool.ensureTotalCapacity(self.allocator, needed);
+        while (self.sandbox_pool.items.len < needed) {
+            const sb = try rt.sandbox.HardwareSandbox.init(self.allocator, specs, self.sandbox_timeout_ms);
+            self.sandbox_pool.appendAssumeCapacity(sb);
+        }
+    }
+
+    /// Validate and register `mcb`. In `.sandboxed` mode (default), ZERO executable pages are
+    /// mapped inside the validator process — code is mapped W^X only inside isolated sandbox workers.
     pub fn deployMcb(self: *ContractRegistry, id: state.ContractId, mcb: compiler.CompileMcbResult) !void {
         if (id == 0 or state.isReservedEndpoint(id)) return error.ReservedEndpoint;
-        try self.ensureRuntime();
-        if (self.images.contains(id)) return error.ContractAlreadyDeployed;
-        if (self.images.count() >= max_worker_contracts) return error.TooManyContracts;
+        if (self.raw_mcbs.contains(id)) return error.ContractAlreadyDeployed;
+        if (self.raw_mcbs.count() >= max_worker_contracts) return error.TooManyContracts;
+        try validateMcbHeader(&mcb);
 
-        var mapped = try MappedImage.loadWx(&mcb);
-        errdefer mapped.deinit();
+        const mcb_hash = rt.security.hash(mcb.mcb_bytes);
 
-        const set = [_]rt.RutineSet{.{
-            .id = id,
-            .autostart = true,
-            .routines = &.{.{
-                .endpoint = id,
-                .handle = handleContractRoutine,
-            }},
-        }};
-        try self.runtime.install(&set);
-        try self.images.put(self.allocator, id, mapped);
+        if (self.mode == .trusted_in_process) {
+            try self.ensureRuntime();
+            var mapped = try MappedImage.loadWx(&mcb);
+            errdefer mapped.deinit();
+
+            const set = [_]rt.RutineSet{.{
+                .id = id,
+                .autostart = true,
+                .routines = &.{.{
+                    .endpoint = id,
+                    .handle = handleContractRoutine,
+                }},
+            }};
+            try self.runtime.install(&set);
+            try self.images.put(self.allocator, id, mapped);
+        }
+
+        try self.mcb_hashes.put(self.allocator, id, mcb_hash);
         try self.raw_mcbs.put(self.allocator, id, mcb);
+        // Contract set changed -> rebuild persistent sandbox workers lazily on next execution.
+        self.resetSandboxPool();
     }
 
     pub fn contractMcbHash(self: *const ContractRegistry, id: state.ContractId) ?state.Hash32 {
-        const img = self.images.get(id) orelse return null;
-        return img.mcb_hash;
+        return self.mcb_hashes.get(id);
     }
 
     pub fn hasContract(self: *const ContractRegistry, id: state.ContractId) bool {
-        return self.images.contains(id);
+        return self.raw_mcbs.contains(id);
     }
 
-    /// Execute a batch of conflict-free contract calls across `worker_count` CPU threads.
-    /// Each worker owns an isolated `WorkerSession` (`rt.Runtime` + zero-alloc IPC scratch)
-    /// executing the shared immutable W^X `RX` `MappedImage`s with zero lock contention.
+    fn outcomeToCompact(outcome: rt.sandbox.ExecOutcome, payload_len: usize) CompactResult {
+        var res = CompactResult{
+            .handled = outcome.handled and outcome.fault == .none,
+            .fault = outcome.fault,
+            .emitted_count = outcome.emitted_count,
+            .output_hash = outcome.output_hash,
+            .gas_used = if (outcome.fault == .none)
+                2_000 + @as(u64, payload_len) * 16 + @as(u64, outcome.emitted_count) * 500
+            else
+                50_000,
+        };
+        if (outcome.emitted_count > 0) {
+            const first = &outcome.emitted[0];
+            const copy_len = @min(@as(usize, first.len), res.first_payload.len);
+            @memcpy(res.first_payload[0..copy_len], first.payload[0..copy_len]);
+            res.first_len = @intCast(copy_len);
+            res.first_target = first.target;
+            res.first_kind = first.kind;
+        }
+        return res;
+    }
+
+    /// Execute a batch of conflict-free contract calls across `worker_count` parallel workers.
+    /// In `.sandboxed` mode (default), each worker owns a persistent hardware-isolated
+    /// `rt.sandbox.HardwareSandbox` OS process (pre-forked on the calling thread, reused across blocks).
     pub fn executeBatchParallel(
-        self: *const ContractRegistry,
+        self: *ContractRegistry,
         allocator: std.mem.Allocator,
         calls: []const BatchCall,
         worker_count: usize,
@@ -227,6 +319,75 @@ pub const ContractRegistry = struct {
             1
         else
             @max(@as(usize, 1), @min(worker_count, calls.len));
+
+        if (self.mode == .sandboxed) {
+            // Pre-spawn all sandbox OS worker processes on the calling thread before threading.
+            try self.ensureSandboxPool(n_workers);
+
+            if (n_workers == 1) {
+                const sb = &self.sandbox_pool.items[0];
+                for (calls, 0..) |c, i| {
+                    const outcome = try sb.execute(c.contract_id, c.sender_ep, c.payload);
+                    out[i] = outcomeToCompact(outcome, c.payload.len);
+                }
+                return;
+            }
+
+            const SandboxWorkerCtx = struct {
+                sb: *rt.sandbox.HardwareSandbox,
+                calls: []const BatchCall,
+                out: []CompactResult,
+                start: usize,
+                end: usize,
+                err: ?anyerror = null,
+
+                fn run(ctx: *@This()) void {
+                    for (ctx.start..ctx.end) |idx| {
+                        const c = ctx.calls[idx];
+                        const outcome = ctx.sb.execute(c.contract_id, c.sender_ep, c.payload) catch |e| {
+                            ctx.err = e;
+                            return;
+                        };
+                        ctx.out[idx] = outcomeToCompact(outcome, c.payload.len);
+                    }
+                }
+            };
+
+            const ctxs = try allocator.alloc(SandboxWorkerCtx, n_workers);
+            defer allocator.free(ctxs);
+            const threads = try allocator.alloc(?std.Thread, n_workers);
+            defer allocator.free(threads);
+            @memset(threads, null);
+
+            const chunk = (calls.len + n_workers - 1) / n_workers;
+            var spawned: usize = 0;
+            for (0..n_workers) |w| {
+                const start = w * chunk;
+                if (start >= calls.len) break;
+                const end = @min(calls.len, start + chunk);
+                ctxs[w] = .{
+                    .sb = &self.sandbox_pool.items[w],
+                    .calls = calls,
+                    .out = out,
+                    .start = start,
+                    .end = end,
+                };
+                if (w == 0) {
+                    spawned += 1;
+                } else {
+                    threads[w] = try std.Thread.spawn(.{}, SandboxWorkerCtx.run, .{&ctxs[w]});
+                    spawned += 1;
+                }
+            }
+            if (spawned > 0) SandboxWorkerCtx.run(&ctxs[0]);
+            for (1..spawned) |w| {
+                if (threads[w]) |t| t.join();
+            }
+            for (0..spawned) |w| {
+                if (ctxs[w].err) |e| return e;
+            }
+            return;
+        }
 
         if (n_workers == 1) {
             var session = try WorkerSession.init(self);
@@ -289,7 +450,7 @@ pub const ContractRegistry = struct {
         }
     }
 
-    /// Dispatch a contract call over Revolution's `rt.Runtime` IPC bus.
+    /// Dispatch a single contract call (runs in hardware sandbox by default).
     pub fn executeX86_64(
         self: *ContractRegistry,
         allocator: std.mem.Allocator,
@@ -297,6 +458,32 @@ pub const ContractRegistry = struct {
         sender_ep: u16,
         input_payload: []const u8,
     ) !ExecutionResult {
+        if (!self.raw_mcbs.contains(contract_id)) return error.UnknownContract;
+
+        if (self.mode == .sandboxed) {
+            try self.ensureSandboxPool(1);
+            const outcome = try self.sandbox_pool.items[0].execute(contract_id, sender_ep, input_payload);
+            var emitted: std.ArrayList(EmittedMessage) = .empty;
+            errdefer {
+                for (emitted.items) |m| allocator.free(m.payload);
+                emitted.deinit(allocator);
+            }
+            for (0..outcome.emitted_count) |i| {
+                const rep = &outcome.emitted[i];
+                const copy = try allocator.dupe(u8, rep.slice());
+                try emitted.append(allocator, .{
+                    .target = rep.target,
+                    .kind = rep.kind,
+                    .payload = copy,
+                });
+            }
+            return .{
+                .handled = outcome.handled and outcome.fault == .none,
+                .fault = outcome.fault,
+                .emitted = emitted,
+            };
+        }
+
         if (!self.images.contains(contract_id)) return error.UnknownContract;
         try self.ensureRuntime();
         const rs = self.rt_state.?;
@@ -496,6 +683,7 @@ pub const BatchCall = struct {
 /// Stack-resident execution summary (avoids per-tx heap allocations on the hot path).
 pub const CompactResult = struct {
     handled: bool = false,
+    fault: rt.sandbox.FaultKind = .none,
     emitted_count: u8 = 0,
     first_target: u16 = 0,
     first_kind: u16 = 0,

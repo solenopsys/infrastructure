@@ -16,7 +16,7 @@ const std = @import("std");
 const rt = @import("rutineset.nz");
 const sec = @import("security.nz");
 const hs = @import("hash_set.nz");
-const vc = @import("verified_core.nz");
+const vc = @import("verified_core");
 const Store = @import("revolution-abi").storage.BlockStore;
 
 pub const wire_magic = "RVS1";

@@ -11428,6 +11428,14 @@ fn validateSwitchBlock(
             } else true;
 
             if (has_else) {
+                if (Air.RustMinimum.isStrictSwitch(operand_ty, zcu) or Air.RustMinimum.isStrictSwitch(item_ty, zcu)) {
+                    return sema.fail(
+                        block,
+                        else_prong_src,
+                        "strict exhaustive type '{f}' forbids wildcard 'else' prong; list every variant explicitly",
+                        .{operand_ty.fmt(zcu)},
+                    );
+                }
                 if (all_tags_handled) {
                     if (operand_ty.isNonexhaustiveEnum(zcu)) {
                         if (has_under) return sema.fail(

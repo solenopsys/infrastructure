@@ -33,6 +33,12 @@ pub fn build(b) {
         imports: { "revolution-abi": abi },
     })
 
+    const verified_core = b.module("verified_core", {
+        root: "src/verified_core.nz",
+        target: target,
+        optimize: optimize,
+    })
+
     const rutineset = b.module("rutineset", {
         root: "src/rutineset.nz",
         target: target,
@@ -41,6 +47,7 @@ pub fn build(b) {
             ipc_abi: ipc_abi,
             "revolution-abi": abi,
             mmu: mmu,
+            verified_core: verified_core,
         },
     })
 
@@ -111,6 +118,12 @@ pub fn build(b) {
         optimize: "ReleaseSmall",
         imports: { ipc_abi: qemu_ipc },
     })
+    const qemu_verified_core = b.createModule({
+        name: "qemu_verified_core",
+        root: "src/verified_core.nz",
+        target: qemu_target,
+        optimize: kernel_opt,
+    })
     const qemu_rutineset = b.module("qemu_rutineset", {
         root: "src/rutineset.nz",
         target: qemu_target,
@@ -119,6 +132,7 @@ pub fn build(b) {
             ipc_abi: qemu_ipc,
             "revolution-abi": abi,
             mmu: qemu_mmu,
+            verified_core: qemu_verified_core,
         },
     })
     const qemu_hal = b.module("qemu_hal", {
@@ -229,6 +243,7 @@ pub fn build(b) {
             nvme: qemu_nvme,
             "disk-client": qemu_disk_client,
             rutineset: qemu_rutineset,
+            verified_core: qemu_verified_core,
             "buddy-store": buddy_store,
             "block-store": qemu_block_store,
             sql_abi: sql_abi,
@@ -351,7 +366,14 @@ pub fn build(b) {
     })
     test_step.dependOn(b.test("microcore-tests", { root_module: host_tests }))
     test_step.dependOn(b.test("mmu-tests", { root_module: mmu }))
-    test_step.dependOn(b.test("reactor-tests", { root: "src/reactor.nz", target: target, optimize: optimize }))
+    const reactor_mod = b.createModule({
+        name: "reactor-tests",
+        root: "src/reactor.nz",
+        target: target,
+        optimize: optimize,
+        imports: { verified_core: verified_core },
+    })
+    test_step.dependOn(b.test("reactor-tests", { root_module: reactor_mod }))
     test_step.dependOn(b.test("dma-ring-tests", { root: "src/dma_ring.nz", target: target, optimize: optimize }))
     test_step.dependOn(b.test("rutineset-tests", { root_module: rutineset }))
 
