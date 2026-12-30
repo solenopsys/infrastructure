@@ -117,7 +117,7 @@ def boundedEpochAdvance (fuel : Nat) (v0 : (BitVec 64)) (v1 : (BitVec 64)) : ZAi
         let v30 ← ZAir.memLoadU64 v7
         let v32 ← ZAir.lift (ZAir.usub v30 (1#64))
         let _ ← ZAir.memStoreU64 v7 v32
-        pure ()
+        pure ZAir.LoopStep.repeat
     else do
       pure (ZAir.LoopStep.break ())
   )

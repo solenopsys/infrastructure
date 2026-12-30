@@ -80,6 +80,11 @@ theorem memAlloc8_valid (m : Mem) :
     · rfl
     · exact ha
 
+private theorem bind_ok_state {α β : Type} (x : MemM α) (f : α → MemM β)
+    (m m1 : Mem) (v : α) (h : x m = .ok (v, m1)) :
+    (x >>= f) m = f v m1 := by
+  simp [Bind.bind, StateT.bind, h]
+
 /-- Storing a `u64` into a valid 8-byte slot succeeds and preserves validity everywhere. -/
 theorem memStoreU64_ok (m : Mem) (addr v : BitVec 64) (hv : validU64 m addr) :
     ∃ m1, memStoreU64 addr v m = .ok ((), m1) ∧
@@ -88,19 +93,30 @@ theorem memStoreU64_ok (m : Mem) (addr v : BitVec 64) (hv : validU64 m addr) :
           (∀ a, (∀ k < 8, a ≠ addr + BitVec.ofNat 64 k) → m1.bytes a = m.bytes a) ∧
           memLoadU64 addr m1 = .ok (v, m1) := by
   rcases hv with ⟨v0, v1, v2, v3, v4, v5, v6, v7⟩
-  refine ⟨_, ?_, rfl, rfl, ?_, ?_⟩
-  · simp [memStoreU64, v0, v1, v2, v3, v4, v5, v6, v7]
+  let bytes' : BitVec 64 → BitVec 8 := fun a =>
+    if a == addr then v.extractLsb' 0 8
+    else if a == addr + 1#64 then v.extractLsb' 8 8
+    else if a == addr + 2#64 then v.extractLsb' 16 8
+    else if a == addr + 3#64 then v.extractLsb' 24 8
+    else if a == addr + 4#64 then v.extractLsb' 32 8
+    else if a == addr + 5#64 then v.extractLsb' 40 8
+    else if a == addr + 6#64 then v.extractLsb' 48 8
+    else if a == addr + 7#64 then v.extractLsb' 56 8
+    else m.bytes a
+  let m1 : Mem := { m with bytes := bytes' }
+  refine ⟨m1, ?_, rfl, rfl, ?_, ?_⟩
+  · simp [m1, bytes', memStoreU64, v0, v1, v2, v3, v4, v5, v6, v7]
   · intro a hdisj
-    have h0 : (a == addr) = false := beq_false_of_ne (by simpa using hdisj 0 (by omega))
-    have h1 : (a == addr + 1#64) = false := beq_false_of_ne (hdisj 1 (by omega))
-    have h2 : (a == addr + 2#64) = false := beq_false_of_ne (hdisj 2 (by omega))
-    have h3 : (a == addr + 3#64) = false := beq_false_of_ne (hdisj 3 (by omega))
-    have h4 : (a == addr + 4#64) = false := beq_false_of_ne (hdisj 4 (by omega))
-    have h5 : (a == addr + 5#64) = false := beq_false_of_ne (hdisj 5 (by omega))
-    have h6 : (a == addr + 6#64) = false := beq_false_of_ne (hdisj 6 (by omega))
-    have h7 : (a == addr + 7#64) = false := beq_false_of_ne (hdisj 7 (by omega))
-    simp [h0, h1, h2, h3, h4, h5, h6, h7]
-  · simp only [memLoadU64, v0, v1, v2, v3, v4, v5, v6, v7, Bool.and_self, ↓reduceIte]
+    have h0 : a ≠ addr := by simpa using hdisj 0 (by omega)
+    have h1 : a ≠ addr + 1#64 := hdisj 1 (by omega)
+    have h2 : a ≠ addr + 2#64 := hdisj 2 (by omega)
+    have h3 : a ≠ addr + 3#64 := hdisj 3 (by omega)
+    have h4 : a ≠ addr + 4#64 := hdisj 4 (by omega)
+    have h5 : a ≠ addr + 5#64 := hdisj 5 (by omega)
+    have h6 : a ≠ addr + 6#64 := hdisj 6 (by omega)
+    have h7 : a ≠ addr + 7#64 := hdisj 7 (by omega)
+    simp [m1, bytes', h0, h1, h2, h3, h4, h5, h6, h7]
+  · simp only [m1, bytes', memLoadU64, v0, v1, v2, v3, v4, v5, v6, v7, Bool.and_self, ↓reduceIte]
     have b0 : (addr == addr) = true := beq_self_eq_true addr
     have e10 := add_ne_self_symm_of_pos_lt8 addr 1 (by omega) (by omega)
     have e20 := add_ne_self_symm_of_pos_lt8 addr 2 (by omega) (by omega)
@@ -161,7 +177,9 @@ private theorem adjacent_slots_disjoint (base : BitVec 64) (i j : Nat) (hi : i <
   intro heq
   have hr : (base + 8#64) + BitVec.ofNat 64 j = base + BitVec.ofNat 64 (8 + j) := by
     rw [BitVec.add_assoc]; congr 1
-    apply BitVec.eq_of_toNat_eq; simp; omega
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+    omega
   rw [hr] at heq
   have h1 := congrArg (fun x => (x - base).toNat) heq
   rw [add_sub_self_toNat base i (by omega), add_sub_self_toNat base (8 + j) (by omega)] at h1
@@ -179,14 +197,23 @@ theorem localVarMax_exact (m : Mem) (a b : BitVec 64) :
   rcases memAlloc8_valid m with ⟨halloc, hv1, _⟩
   rcases memStoreU64_ok _ m.nextAlloc a hv1 with ⟨m2, hst1, hv2_eq, _, _, hld1⟩
   have hv2 : validU64 m2 m.nextAlloc := by simpa [validU64, hv2_eq] using hv1
-  simp only [Bind.bind, StateT.bind, Pure.pure, StateT.pure, halloc, hst1, hld1,
-             ZAir.lift, ZAir.ucmpGt, Result.bind_ok, Result.pure_eq]
   by_cases hlt : a.toNat < b.toNat
   · rcases memStoreU64_ok m2 m.nextAlloc b hv2 with ⟨m3, hst2, _, _, _, hld2⟩
     refine ⟨m3, ?_⟩
-    simp [hlt, hst2, hld2]
+    rw [bind_ok_state _ _ m _ m.nextAlloc halloc]
+    rw [bind_ok_state _ _ _ m2 () hst1]
+    rw [bind_ok_state _ _ m2 m2 a hld1]
+    rw [bind_ok_state _ _ m2 m2 (decide (a.toNat < b.toNat)) (by simp [ZAir.lift, ZAir.ucmpGt])]
+    simp only [hlt, decide_true, ↓reduceIte]
+    rw [bind_ok_state _ _ m2 m3 () hst2]
+    exact hld2
   · refine ⟨m2, ?_⟩
-    simp [hlt, hld1]
+    rw [bind_ok_state _ _ m _ m.nextAlloc halloc]
+    rw [bind_ok_state _ _ _ m2 () hst1]
+    rw [bind_ok_state _ _ m2 m2 a hld1]
+    rw [bind_ok_state _ _ m2 m2 (decide (a.toNat < b.toNat)) (by simp [ZAir.lift, ZAir.ucmpGt])]
+    simp only [hlt, decide_false, Bool.false_eq_true, ↓reduceIte]
+    exact hld1
 
 /-! ## 3. Proof of `verified_core.rvs1HeaderMagicValid` (Memory Bounds + `"RVS1"` Check) -/
 
@@ -200,8 +227,10 @@ theorem rvs1HeaderMagicValid_short_no_deref (m : Mem) (buf len : BitVec 64)
   rcases memAlloc8_valid m with ⟨halloc, hv1, _⟩
   rcases memStoreU64_ok _ m.nextAlloc buf hv1 with ⟨m2, hst, _, _, _, _⟩
   refine ⟨m2, ?_⟩
-  simp [Bind.bind, StateT.bind, Pure.pure, StateT.pure, halloc, hst,
-        ZAir.lift, ZAir.ucmpLt, hshort]
+  rw [bind_ok_state _ _ m _ m.nextAlloc halloc]
+  rw [bind_ok_state _ _ _ m2 () hst]
+  rw [bind_ok_state _ _ m2 m2 true (by simp [ZAir.lift, ZAir.ucmpLt, hshort])]
+  rfl
 
 /-- **Full Memory-Safety & Functional Exactness (`verified_core.rvs1HeaderMagicValid`)**:
     Whenever the 4 header magic bytes `[buf .. buf + 4)` are valid in `m` and disjoint
@@ -229,25 +258,39 @@ theorem rvs1HeaderMagicValid_exact (m : Mem) (buf len : BitVec 64)
   have hb1 : m2.bytes (buf + 1#64) = m.bytes (buf + 1#64) := hbytes _ (hdisj 1 (by omega))
   have hb2 : m2.bytes (buf + 2#64) = m.bytes (buf + 2#64) := hbytes _ (hdisj 2 (by omega))
   have hb3 : m2.bytes (buf + 3#64) = m.bytes (buf + 3#64) := hbytes _ (hdisj 3 (by omega))
-  simp only [Bind.bind, StateT.bind, Pure.pure, StateT.pure, halloc, hst, hld_ptr,
-             ZAir.lift, ZAir.ucmpLt, ZAir.memPtrAdd, ZAir.memLoadU8,
-             ZAir.cmpNeq, ZAir.cmpEq, Result.bind_ok, Result.pure_eq]
+  rw [bind_ok_state _ _ m _ m.nextAlloc halloc]
+  rw [bind_ok_state _ _ _ m2 () hst]
+  rw [bind_ok_state _ _ m2 m2 (decide (len.toNat < 80)) (by simp [ZAir.lift, ZAir.ucmpLt])]
   by_cases hlen : len.toNat < 80
   · have hge : ¬ (80 ≤ len.toNat) := by omega
-    simp [hlen, hge]
+    simp [hlen, hge, Pure.pure, StateT.pure]
   · have hge : 80 ≤ len.toNat := by omega
-    have hmul0 : buf + BitVec.setWidth 64 0#64 * BitVec.ofNat 64 1 = buf := by simp
-    have hmul1 : buf + BitVec.setWidth 64 1#64 * BitVec.ofNat 64 1 = buf + 1#64 := by simp
-    have hmul2 : buf + BitVec.setWidth 64 2#64 * BitVec.ofNat 64 1 = buf + 2#64 := by simp
-    have hmul3 : buf + BitVec.setWidth 64 3#64 * BitVec.ofNat 64 1 = buf + 3#64 := by simp
-    simp only [hlen, hge, decide_false, decide_true, Bool.false_eq_true, ↓reduceIte,
-               Bool.true_and, hmul0, hmul1, hmul2, hmul3,
-               hval0, hval1, hval2, hval3, hb0, hb1, hb2, hb3]
-    cases hb_0 : (m.bytes buf == 82#8) <;>
-      cases hb_1 : (m.bytes (buf + 1#64) == 86#8) <;>
-      cases hb_2 : (m.bytes (buf + 2#64) == 83#8) <;>
-      cases hb_3 : (m.bytes (buf + 3#64) == 49#8) <;>
-      simp [bne, hb_0, hb_1, hb_2, hb_3]
+    simp only [hlen, hge, decide_false, decide_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+    rw [bind_ok_state _ _ m2 m2 buf hld_ptr]
+    rw [bind_ok_state _ _ m2 m2 buf (by simp [ZAir.memPtrAdd])]
+    rw [bind_ok_state _ _ m2 m2 (m.bytes buf) (by simp [ZAir.memLoadU8, hval0, hb0])]
+    rw [bind_ok_state _ _ m2 m2 (m.bytes buf != 82#8) (by simp [ZAir.lift, ZAir.cmpNeq])]
+    cases hb_0 : (m.bytes buf == 82#8)
+    · simp [bne, hb_0, Pure.pure, StateT.pure]
+    · simp only [bne, hb_0, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+      rw [bind_ok_state _ _ m2 m2 buf hld_ptr]
+      rw [bind_ok_state _ _ m2 m2 (buf + 1#64) (by simp [ZAir.memPtrAdd])]
+      rw [bind_ok_state _ _ m2 m2 (m.bytes (buf + 1#64)) (by simp [ZAir.memLoadU8, hval1, hb1])]
+      rw [bind_ok_state _ _ m2 m2 (m.bytes (buf + 1#64) != 86#8) (by simp [ZAir.lift, ZAir.cmpNeq])]
+      cases hb_1 : (m.bytes (buf + 1#64) == 86#8)
+      · simp [bne, hb_1, Pure.pure, StateT.pure]
+      · simp only [bne, hb_1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+        rw [bind_ok_state _ _ m2 m2 buf hld_ptr]
+        rw [bind_ok_state _ _ m2 m2 (buf + 2#64) (by simp [ZAir.memPtrAdd])]
+        rw [bind_ok_state _ _ m2 m2 (m.bytes (buf + 2#64)) (by simp [ZAir.memLoadU8, hval2, hb2])]
+        rw [bind_ok_state _ _ m2 m2 (m.bytes (buf + 2#64) != 83#8) (by simp [ZAir.lift, ZAir.cmpNeq])]
+        cases hb_2 : (m.bytes (buf + 2#64) == 83#8)
+        · simp [bne, hb_2, Pure.pure, StateT.pure]
+        · simp only [bne, hb_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+          rw [bind_ok_state _ _ m2 m2 buf hld_ptr]
+          rw [bind_ok_state _ _ m2 m2 (buf + 3#64) (by simp [ZAir.memPtrAdd])]
+          rw [bind_ok_state _ _ m2 m2 (m.bytes (buf + 3#64)) (by simp [ZAir.memLoadU8, hval3, hb3])]
+          rfl
 
 /-! ## 4. Proof of `verified_core.boundedEpochAdvance` (`loop`/`repeat` + Overflow Safety) -/
 
@@ -311,10 +354,9 @@ private theorem boundedEpochAdvance_loop_inv
       · have hcur_lt : cur.toNat < 2 ^ 64 - 1 := by
           have hne : cur ≠ 18446744073709551615#64 := fun h => hmax (by simp [h])
           have hlt := cur.isLt
-          by_contra hge
-          apply hne
-          apply BitVec.eq_of_toNat_eq
           have h1 : (18446744073709551615#64 : BitVec 64).toNat = 2 ^ 64 - 1 := by decide
+          have hnat_ne : cur.toNat ≠ 2 ^ 64 - 1 := fun heq =>
+            hne (BitVec.eq_of_toNat_eq (by omega))
           omega
         have hadd_ok : cur.toNat + (1#64 : BitVec 64).toNat < 2 ^ 64 := by simp; omega
         have hsub_ok : (1#64 : BitVec 64).toNat ≤ rem.toNat := by simp; omega
@@ -339,16 +381,46 @@ private theorem boundedEpochAdvance_loop_inv
         have hrem2 : (rem - 1#64).toNat = k := by
           rw [BitVec.toNat_sub_of_le hsub_ok]; simp; omega
         have hcur1_nat : (cur + 1#64).toNat = cur.toNat + 1 := by
-          rw [BitVec.toNat_add]; simp; exact Nat.mod_eq_of_lt (by omega)
+          simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+          omega
         -- Inductive hypothesis for remaining `k` iterations
         rcases ih f m2 (cur + 1#64) (rem - 1#64) hrem2 (by omega) hv2_cur hv2_rem hld_cur2 hld_rem2
           with ⟨m', res, hloop_rest, hres_ld, hmono, hres_eq⟩
         refine ⟨m', res, ?_, hres_ld, ?_, ?_⟩
-        · simp only [ZAir.loopFuel, Bind.bind, StateT.bind, Pure.pure, StateT.pure,
-                     hrem_ld, hcur, ZAir.lift, ZAir.ucmpGt, ZAir.cmpEq,
-                     ZAir.uadd_ok hadd_ok, ZAir.usub_ok hsub_ok,
-                     hpos, hmax, hst1, hld_rem1, hst2,
-                     Result.bind_ok, Result.pure_eq, decide_true, ↓reduceIte, Bool.false_eq_true]
+        · have hbody : (do
+              let v14 ← ZAir.memLoadU64 (base + 8#64)
+              let v15 ← ZAir.lift (ZAir.ucmpGt v14 (0#64))
+              if v15 then do
+                let v19 ← ZAir.memLoadU64 base
+                let v20 ← ZAir.lift (ZAir.cmpEq v19 (18446744073709551615#64))
+                if v20 then do
+                  pure (ZAir.LoopStep.break ())
+                else do
+                  let v25 ← ZAir.memLoadU64 base
+                  let v27 ← ZAir.lift (ZAir.uadd v25 (1#64))
+                  let _ ← ZAir.memStoreU64 base v27
+                  let v30 ← ZAir.memLoadU64 (base + 8#64)
+                  let v32 ← ZAir.lift (ZAir.usub v30 (1#64))
+                  let _ ← ZAir.memStoreU64 (base + 8#64) v32
+                  pure ZAir.LoopStep.repeat
+              else do
+                pure (ZAir.LoopStep.break ())) m =
+              .ok ((ZAir.LoopStep.repeat : ZAir.LoopStep Unit (BitVec 64)), m2) := by
+            rw [bind_ok_state _ _ m m rem hrem_ld]
+            rw [bind_ok_state _ _ m m true (by simp [ZAir.lift, ZAir.ucmpGt, hpos])]
+            simp only [↓reduceIte]
+            rw [bind_ok_state _ _ m m cur hcur]
+            rw [bind_ok_state _ _ m m false (by simp [ZAir.lift, ZAir.cmpEq, hmax])]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            rw [bind_ok_state _ _ m m cur hcur]
+            rw [bind_ok_state _ _ m m (cur + 1#64) (by simp [ZAir.lift, ZAir.uadd_ok hadd_ok])]
+            rw [bind_ok_state _ _ m m1 () hst1]
+            rw [bind_ok_state _ _ m1 m1 rem hld_rem1]
+            rw [bind_ok_state _ _ m1 m1 (rem - 1#64) (by simp [ZAir.lift, ZAir.usub_ok hsub_ok])]
+            rw [bind_ok_state _ _ m1 m2 () hst2]
+            rfl
+          unfold ZAir.loopFuel
+          rw [bind_ok_state _ _ m m2 .repeat hbody]
           exact hloop_rest
         · omega
         · omega
@@ -372,28 +444,30 @@ theorem boundedEpochAdvance_exact (m : Mem) (start steps : BitVec 64) (fuel : Na
   have hv2_cur : validU64 m2 m.nextAlloc := by simpa [validU64, hv2_eq] using hv1_cur
   -- Slot 2: `rem` at `m.nextAlloc + 8`
   rcases memAlloc8_valid m2 with ⟨halloc2, hv3_rem_raw, hpres2⟩
+  let m3 : Mem := { m2 with
+    valid := fun a => if (a - m2.nextAlloc).toNat < 8 then true else m2.valid a,
+    nextAlloc := m2.nextAlloc + 8#64 }
   have hbase2 : m2.nextAlloc = m.nextAlloc + 8#64 := hnext2
-  have hv3_rem : validU64 _ (m.nextAlloc + 8#64) := by simpa [hbase2] using hv3_rem_raw
-  have hv3_cur : validU64 _ m.nextAlloc := by
+  have hv3_rem : validU64 m3 (m.nextAlloc + 8#64) := by simpa [m3, hbase2] using hv3_rem_raw
+  have hv3_cur : validU64 m3 m.nextAlloc := by
     rcases hv2_cur with ⟨c0, c1, c2, c3, c4, c5, c6, c7⟩
     exact ⟨hpres2 _ c0, hpres2 _ c1, hpres2 _ c2, hpres2 _ c3,
            hpres2 _ c4, hpres2 _ c5, hpres2 _ c6, hpres2 _ c7⟩
-  rcases memStoreU64_ok _ (m.nextAlloc + 8#64) steps hv3_rem with ⟨m4, hst2, hv4_eq, _, hb4, hld_rem4⟩
+  rcases memStoreU64_ok m3 (m.nextAlloc + 8#64) steps hv3_rem with ⟨m4, hst2, hv4_eq, _, hb4, hld_rem4⟩
   have hv4_cur : validU64 m4 m.nextAlloc := by simpa [validU64, hv4_eq] using hv3_cur
   have hv4_rem : validU64 m4 (m.nextAlloc + 8#64) := by simpa [validU64, hv4_eq] using hv3_rem
   have hld_cur4 : memLoadU64 m.nextAlloc m4 = .ok (start, m4) := by
-    have hld_cur3 : memLoadU64 m.nextAlloc { m2 with
-        valid := fun a => if (a - m2.nextAlloc).toNat < 8 then true else m2.valid a,
-        nextAlloc := m2.nextAlloc + 8#64 } = .ok (start, { m2 with
-        valid := fun a => if (a - m2.nextAlloc).toNat < 8 then true else m2.valid a,
-        nextAlloc := m2.nextAlloc + 8#64 }) := by
+    have hld_cur3 : memLoadU64 m.nextAlloc m3 = .ok (start, m3) := by
       rcases hv2_cur with ⟨c0, c1, c2, c3, c4, c5, c6, c7⟩
       rcases hv3_cur with ⟨d0, d1, d2, d3, d4, d5, d6, d7⟩
       simp only [memLoadU64, c0, c1, c2, c3, c4, c5, c6, c7, Bool.and_self, ↓reduceIte] at hld_cur2
-      simp only [memLoadU64, d0, d1, d2, d3, d4, d5, d6, d7, Bool.and_self, ↓reduceIte]
-      have hval := Prod.mk.inj (Result.ok.inj hld_cur2)
-      rw [hval.1]
-    have hagree := memLoadU64_eq_of_bytes_agree _ m4 m.nextAlloc hv4_eq (fun i hi =>
+      have hval := (Prod.mk.inj (Result.ok.inj hld_cur2)).1
+      unfold memLoadU64
+      rw [d0, d1, d2, d3, d4, d5, d6, d7]
+      simp only [Bool.and_self, ↓reduceIte]
+      change Result.ok (_, m3) = Result.ok (start, m3)
+      exact congrArg (fun v => Result.ok (v, m3)) hval
+    have hagree := memLoadU64_eq_of_bytes_agree m3 m4 m.nextAlloc hv4_eq (fun i hi =>
       hb4 _ (fun j hj => adjacent_slots_disjoint m.nextAlloc i j hi hj))
     rw [hld_cur3] at hagree
     exact hagree
@@ -402,9 +476,12 @@ theorem boundedEpochAdvance_exact (m : Mem) (start steps : BitVec 64) (fuel : Na
       rfl hfuel hv4_cur hv4_rem hld_cur4 hld_rem4
     with ⟨m', res, hloop, hres_ld, hmono, hres_eq⟩
   refine ⟨m', res, ?_, hmono, hres_eq⟩
-  simp only [Bind.bind, StateT.bind, Pure.pure, StateT.pure,
-             halloc1, hst1, halloc2, hbase2, hst2, Result.bind_ok]
-  rw [hloop]
-  simpa using hres_ld
+  rw [bind_ok_state _ _ m _ m.nextAlloc halloc1]
+  rw [bind_ok_state _ _ _ m2 () hst1]
+  rw [bind_ok_state _ _ m2 m3 m2.nextAlloc halloc2]
+  rw [hbase2]
+  rw [bind_ok_state _ _ m3 m4 () hst2]
+  rw [bind_ok_state _ _ m4 m' (.break ()) hloop]
+  simpa [Bind.bind, StateT.bind, Pure.pure, StateT.pure] using hres_ld
 
 end Refinement.MemLoop

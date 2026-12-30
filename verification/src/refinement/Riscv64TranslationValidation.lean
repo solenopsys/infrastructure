@@ -149,25 +149,29 @@ theorem creditConsume_rv64_translation_valid (s : RegState) :
       Generated.RevolutionCore.creditConsume (s.get 18#5) = .ok (s_final.get 10#5) ∧
       (s_final.get 10#5).toNat ≤ (s.get 18#5).toNat := by
   refine ⟨creditConsume_rv64_full_decode.1, ?_⟩
-  by_cases hpos : 0 < (s.get 18#5).toNat
+  have h18 : s.get 18#5 = s.regs 18#5 := rfl
+  by_cases hpos : 0 < (s.regs 18#5).toNat
   · -- Branch `s2 > 0`: `addi s3, zero, 1` → `sub s1, s2, s3` → `addi a0, s1, 0`.
     let s1 := execReg (.addi 19#5 0#5 1#12) s
     let s2 := execReg (.sub 9#5 18#5 19#5) s1
     let s3 := execReg (.addi 10#5 9#5 0#12) s2
+    have hval : s3.get 10#5 = s.regs 18#5 - 1#64 := by
+      simp [s3, s2, s1, execReg, RegState.get, RegState.set, RV64.addi, RV64.sub]
     refine ⟨s3, ?_, ?_⟩
-    · rw [Refinement.RevolutionCore.creditConsume_exact]
-      simp [s3, s2, s1, execReg, RegState.get, RegState.set, RV64.addi, RV64.sub, hpos]
-    · have hval : s3.get 10#5 = s.get 18#5 - 1#64 := by
-        simp [s3, s2, s1, execReg, RegState.get, RegState.set, RV64.addi, RV64.sub]
-      rw [hval]
-      have hle : (1#64 : BitVec 64).toNat ≤ (s.get 18#5).toNat := by simp; omega
-      simp [BitVec.toNat_sub_of_le hle]
+    · rw [Refinement.RevolutionCore.creditConsume_exact, h18, hval]
+      simp [hpos]
+    · rw [hval, h18]
+      have hle : (1#64 : BitVec 64).toNat ≤ (s.regs 18#5).toNat := by simp; omega
+      rw [BitVec.toNat_sub_of_le hle]
+      simp
   · -- Branch `s2 == 0`: `addi s1, zero, 0` → `addi a0, s1, 0`.
     let s1 := execReg (.addi 9#5 0#5 0#12) s
     let s2 := execReg (.addi 10#5 9#5 0#12) s1
+    have hval : s2.get 10#5 = 0#64 := by
+      simp [s2, s1, execReg, RegState.get, RegState.set, RV64.addi]
     refine ⟨s2, ?_, ?_⟩
-    · rw [Refinement.RevolutionCore.creditConsume_exact]
-      simp [s2, s1, execReg, RegState.get, RegState.set, RV64.addi, hpos]
-    · simp [s2, s1, execReg, RegState.get, RegState.set, RV64.addi]
+    · rw [Refinement.RevolutionCore.creditConsume_exact, h18, hval]
+      simp [hpos]
+    · rw [hval]; simp
 
 end Refinement.Riscv64TV

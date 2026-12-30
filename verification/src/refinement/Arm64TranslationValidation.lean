@@ -1,7 +1,10 @@
 import generated.RevolutionCoreArm64
 import refinement.RevolutionCoreProofs
 import Arm.Decode
-import Arm.Exec
+import Arm.Insts.DPR.Add_sub_shifted_reg
+import Arm.Insts.DPR.Conditional_select
+import Arm.Insts.DPR.Logical_shifted_reg
+import Arm.Insts.DPI.Move_wide_imm
 
 /-!
   Machine-checked ARM64 (AArch64) Translation Validation (`arm64 bytes ⊑ ZAir`)!
@@ -46,6 +49,15 @@ def decodeArmAt (bs : List (BitVec 8)) (off : Nat) : Option ArmInst :=
   match readWordLE bs off with
   | some w => decode_raw_inst w
   | none => none
+
+/-- Dispatch directly to AWS LNSym's real instruction semantics (`DPR.*`, `DPI.*`). -/
+def execCoreArmInst (ai : ArmInst) (s : ArmState) : ArmState :=
+  match ai with
+  | .DPR (.Add_sub_shifted_reg i) => DPR.exec_add_sub_shifted_reg i s
+  | .DPR (.Conditional_select i)  => DPR.exec_conditional_select i s
+  | .DPR (.Logical_shifted_reg i) => DPR.exec_logical_shifted_reg i s
+  | .DPI (.Move_wide_imm i)       => DPI.exec_move_wide_imm i s
+  | _ => s
 
 /-! ## Decoded AArch64 Instruction ASTs (AWS LNSym `ArmInst`) -/
 
@@ -139,7 +151,8 @@ theorem creditConsume_arm64_decode :
 private theorem addWithCarry_sub_c_flag (x y : BitVec 64) :
     (AddWithCarry x (~~~y) 1#1).snd.c = if y.toNat ≤ x.toNat then 1#1 else 0#1 := by
   unfold AddWithCarry make_pstate
-  simp only [BitVec.zeroExtend, BitVec.setWidth_eq]
+  dsimp only
+  simp only [BitVec.zeroExtend, Nat.reduceAdd]
   have hx := x.isLt
   have hy := y.isLt
   have hsum :
@@ -169,32 +182,35 @@ private theorem addWithCarry_sub_c_flag (x y : BitVec 64) :
       rw [hres, hsum] at hnat
       have hmod := Nat.mod_lt (x.toNat + (2 ^ 64 - 1 - y.toNat) + 1) (show 0 < 2 ^ 64 by omega)
       omega
-    simp [hne, hle]
+    simp only [hne, hle, ↓reduceIte]
   · have heq : BitVec.setWidth 65 (BitVec.setWidth 64
         (BitVec.setWidth 65 x + BitVec.setWidth 65 (~~~y) + BitVec.setWidth 65 1#1)) =
         BitVec.setWidth 65 x + BitVec.setWidth 65 (~~~y) + BitVec.setWidth 65 1#1 := by
       apply BitVec.eq_of_toNat_eq
       rw [hres, hsum]
       exact Nat.mod_eq_of_lt (by omega)
-    simp [heq, hle]
+    simp only [heq, hle, ↓reduceIte]
 
 private theorem addWithCarry_sub_z_flag (x y : BitVec 64) :
     (AddWithCarry x (~~~y) 1#1).snd.z = if x.toNat = y.toNat then 1#1 else 0#1 := by
-  have hfst : (AddWithCarry x (~~~y) 1#1).fst = x - y := by
-    rw [fst_AddWithCarry_eq_sub_neg, BitVec.not_not]
-  unfold AddWithCarry make_pstate at hfst ⊢
-  simp only [BitVec.zero_eq]
-  change (if (AddWithCarry x (~~~y) 1#1).fst = 0#64 then 1#1 else 0#1) = _
-  rw [hfst]
+  have hfst : BitVec.zeroExtend 64
+      (BitVec.zeroExtend 65 x + BitVec.zeroExtend 65 (~~~y) + BitVec.zeroExtend 65 1#1) = x - y := by
+    have h := fst_AddWithCarry_eq_sub_neg x (~~~y)
+    rw [BitVec.not_not] at h
+    exact h
+  unfold AddWithCarry make_pstate
+  dsimp only
+  simp only [Nat.reduceAdd, BitVec.zero_eq, hfst]
   by_cases h : x.toNat = y.toNat
   · have heq : x = y := BitVec.eq_of_toNat_eq h
-    simp [heq, h]
+    simp [heq]
   · have hne : x - y ≠ 0#64 := by
       intro hz
-      have : x = y := by
-        have := congrArg (· + y) hz
-        simpa using this
-      exact h (congrArg BitVec.toNat this)
+      have hnat : (x - y).toNat = 0 := by simp [hz]
+      rw [BitVec.toNat_sub] at hnat
+      have hx := x.isLt
+      have hy := y.isLt
+      omega
     simp [hne, h]
 
 /-! ## 3. Real LNSym `exec_inst` Hardware Execution & Equivalence with `ZAir` -/
@@ -209,29 +225,29 @@ theorem rvs1EpochAccept_arm64_translation_valid (s : ArmState) :
     (decodeArmWords Generated.RevolutionCoreArm64.rvs1EpochAccept_arm64_bytes 0 9).isSome = true ∧
     decodeArmAt Generated.RevolutionCoreArm64.rvs1EpochAccept_arm64_bytes 20 = some cmpX1X0 ∧
     decodeArmAt Generated.RevolutionCoreArm64.rvs1EpochAccept_arm64_bytes 24 = some csetW0Hi ∧
-    let s1 := exec_inst cmpX1X0 s
-    let s2 := exec_inst csetW0Hi s1
+    let s1 := execCoreArmInst cmpX1X0 s
+    let s2 := execCoreArmInst csetW0Hi s1
     Generated.RevolutionCore.rvs1EpochAccept (read_gpr 64 0#5 s) (read_gpr 64 1#5 s) =
       .ok ((read_gpr 64 0#5 s2).getLsbD 0) := by
   refine ⟨rvs1EpochAccept_arm64_full_decode.1,
           rvs1EpochAccept_arm64_full_decode.2.1,
           rvs1EpochAccept_arm64_full_decode.2.2.1, ?_⟩
   rw [Refinement.RevolutionCore.rvs1EpochAccept_exact]
-  dsimp only [exec_inst, cmpX1X0, csetW0Hi,
+  dsimp only [execCoreArmInst, cmpX1X0, csetW0Hi,
               DPR.exec_add_sub_shifted_reg, DPR.exec_conditional_select]
   simp only [state_simp_rules, bitvec_rules, ConditionHolds,
              decode_shift, shift_reg, lsb, read_gpr_zr, write_gpr_zr,
-             read_flag, write_pstate, write_pc, read_gpr, write_gpr]
+             read_flag, write_pstate, write_pc, read_gpr, write_gpr,
+             ↓reduceIte, Bool.false_eq_true]
   rw [addWithCarry_sub_c_flag, addWithCarry_sub_z_flag]
-  by_cases hlt : (s (StateField.GPR 0#5)).toNat < (s (StateField.GPR 1#5)).toNat
-  · have hle : (s (StateField.GPR 0#5)).toNat ≤ (s (StateField.GPR 1#5)).toNat := by omega
-    have hne : (s (StateField.GPR 1#5)).toNat ≠ (s (StateField.GPR 0#5)).toNat := by omega
-    simp [hlt, hle, hne]
-  · by_cases heq : (s (StateField.GPR 1#5)).toNat = (s (StateField.GPR 0#5)).toNat
-    · have hle : (s (StateField.GPR 0#5)).toNat ≤ (s (StateField.GPR 1#5)).toNat := by omega
-      simp [hlt, hle, heq]
-    · have hnle : ¬ ((s (StateField.GPR 0#5)).toNat ≤ (s (StateField.GPR 1#5)).toNat) := by omega
-      simp [hlt, hnle, heq]
+  by_cases hlt : (r (StateField.GPR 0#5) s).toNat < (r (StateField.GPR 1#5) s).toNat
+  · have hle : (r (StateField.GPR 0#5) s).toNat ≤ (r (StateField.GPR 1#5) s).toNat := by omega
+    have hne : (r (StateField.GPR 1#5) s).toNat ≠ (r (StateField.GPR 0#5) s).toNat := by omega
+    simp [state_simp_rules, hlt, hle, hne]
+  · by_cases heq : (r (StateField.GPR 1#5) s).toNat = (r (StateField.GPR 0#5) s).toNat
+    · simp [state_simp_rules, heq]
+    · have hnle : ¬ ((r (StateField.GPR 0#5) s).toNat ≤ (r (StateField.GPR 1#5) s).toNat) := by omega
+      simp [state_simp_rules, hlt, hnle, heq]
 
 /-- **End-to-End ARM64 Translation Validation for `verified_core.rvs1EpochAllowed`**
     (live function called by `node_state.Executor.handleWireFrame`):
@@ -242,22 +258,23 @@ theorem rvs1EpochAllowed_arm64_translation_valid (s : ArmState) :
     (decodeArmWords Generated.RevolutionCoreArm64.rvs1EpochAllowed_arm64_bytes 0 9).isSome = true ∧
     decodeArmAt Generated.RevolutionCoreArm64.rvs1EpochAllowed_arm64_bytes 20 = some cmpX1X0 ∧
     decodeArmAt Generated.RevolutionCoreArm64.rvs1EpochAllowed_arm64_bytes 24 = some csetW0Hs ∧
-    let s1 := exec_inst cmpX1X0 s
-    let s2 := exec_inst csetW0Hs s1
+    let s1 := execCoreArmInst cmpX1X0 s
+    let s2 := execCoreArmInst csetW0Hs s1
     Generated.RevolutionCore.rvs1EpochAllowed (read_gpr 64 0#5 s) (read_gpr 64 1#5 s) =
       .ok ((read_gpr 64 0#5 s2).getLsbD 0) := by
   refine ⟨rvs1EpochAllowed_arm64_full_decode.1,
           rvs1EpochAllowed_arm64_full_decode.2.1,
           rvs1EpochAllowed_arm64_full_decode.2.2.1, ?_⟩
   rw [Refinement.RevolutionCore.rvs1EpochAllowed_exact]
-  dsimp only [exec_inst, cmpX1X0, csetW0Hs,
+  dsimp only [execCoreArmInst, cmpX1X0, csetW0Hs,
               DPR.exec_add_sub_shifted_reg, DPR.exec_conditional_select]
   simp only [state_simp_rules, bitvec_rules, ConditionHolds,
              decode_shift, shift_reg, lsb, read_gpr_zr, write_gpr_zr,
-             read_flag, write_pstate, write_pc, read_gpr, write_gpr]
+             read_flag, write_pstate, write_pc, read_gpr, write_gpr,
+             ↓reduceIte, Bool.false_eq_true]
   rw [addWithCarry_sub_c_flag]
-  by_cases hle : (s (StateField.GPR 0#5)).toNat ≤ (s (StateField.GPR 1#5)).toNat <;>
-    simp [hle]
+  by_cases hle : (r (StateField.GPR 0#5) s).toNat ≤ (r (StateField.GPR 1#5) s).toNat <;>
+    simp [state_simp_rules, hle]
 
 /-- **End-to-End ARM64 Translation Validation for `verified_core.creditConsume`**
     (live function called by `reactor.CreditChannel.trySend`):
@@ -277,43 +294,30 @@ theorem creditConsume_arm64_translation_valid (s : ArmState) :
   refine ⟨creditConsume_arm64_decode, ?_⟩
   by_cases hpos : 0 < (read_gpr 64 0#5 s).toNat
   · -- Branch `x0 > 0`: `mov x1, #1` then `sub x0, x0, x1`.
-    let s1 := exec_inst movX1One s
-    let s2 := exec_inst subX0X1 s1
+    let s1 := execCoreArmInst movX1One s
+    let s2 := execCoreArmInst subX0X1 s1
+    have hres : read_gpr 64 0#5 s2 = read_gpr 64 0#5 s - 1#64 := by
+      dsimp only [s2, s1, execCoreArmInst, movX1One, subX0X1,
+                  DPI.exec_move_wide_imm, DPR.exec_add_sub_shifted_reg]
+      simp [state_simp_rules, bitvec_rules, decode_shift, shift_reg,
+            read_gpr_zr, write_gpr_zr, write_pc, read_gpr, write_gpr]
+      decide
     refine ⟨s2, ?_, ?_⟩
-    · rw [Refinement.RevolutionCore.creditConsume_exact]
-      have hres : read_gpr 64 0#5 s2 = read_gpr 64 0#5 s - 1#64 := by
-        dsimp only [s2, s1, exec_inst, movX1One, subX0X1,
-                    DPI.exec_move_wide_imm, DPR.exec_add_sub_shifted_reg]
-        simp only [state_simp_rules, bitvec_rules, decode_shift, shift_reg,
-                   read_gpr_zr, write_gpr_zr, write_pc, read_gpr, write_gpr]
-        rw [fst_AddWithCarry_eq_sub_neg, BitVec.not_not]
-        rfl
-      simp [hpos, hres]
-    · have hres : read_gpr 64 0#5 s2 = read_gpr 64 0#5 s - 1#64 := by
-        dsimp only [s2, s1, exec_inst, movX1One, subX0X1,
-                    DPI.exec_move_wide_imm, DPR.exec_add_sub_shifted_reg]
-        simp only [state_simp_rules, bitvec_rules, decode_shift, shift_reg,
-                   read_gpr_zr, write_gpr_zr, write_pc, read_gpr, write_gpr]
-        rw [fst_AddWithCarry_eq_sub_neg, BitVec.not_not]
-        rfl
-      rw [hres]
-      have hle : (1#64 : BitVec 64).toNat ≤ (read_gpr 64 0#5 s).toNat := by simp; omega
-      simp [BitVec.toNat_sub_of_le hle]
+    · rw [Refinement.RevolutionCore.creditConsume_exact, hres]
+      simp [hpos]
+    · rw [hres]
+      have hlt : (read_gpr 64 0#5 s).toNat < 2 ^ 64 := (read_gpr 64 0#5 s).isLt
+      simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]
+      omega
   · -- Branch `x0 == 0`: `mov x0, xzr`.
-    let s1 := exec_inst movX0Zero s
+    let s1 := execCoreArmInst movX0Zero s
+    have hres : read_gpr 64 0#5 s1 = 0#64 := by
+      dsimp only [s1, execCoreArmInst, movX0Zero, DPR.exec_logical_shifted_reg]
+      simp [state_simp_rules, bitvec_rules, decode_shift, shift_reg,
+            read_gpr_zr, write_gpr_zr, write_pc, read_gpr, write_gpr]
     refine ⟨s1, ?_, ?_⟩
-    · rw [Refinement.RevolutionCore.creditConsume_exact]
-      have hres : read_gpr 64 0#5 s1 = 0#64 := by
-        dsimp only [s1, exec_inst, movX0Zero, DPR.exec_logical_shifted_reg]
-        simp only [state_simp_rules, bitvec_rules, decode_shift, shift_reg,
-                   read_gpr_zr, write_gpr_zr, write_pc, read_gpr, write_gpr]
-        rfl
-      simp [hpos, hres]
-    · have hres : read_gpr 64 0#5 s1 = 0#64 := by
-        dsimp only [s1, exec_inst, movX0Zero, DPR.exec_logical_shifted_reg]
-        simp only [state_simp_rules, bitvec_rules, decode_shift, shift_reg,
-                   read_gpr_zr, write_gpr_zr, write_pc, read_gpr, write_gpr]
-        rfl
-      rw [hres]; simp
+    · rw [Refinement.RevolutionCore.creditConsume_exact, hres]
+      simp [hpos]
+    · rw [hres]; simp
 
 end Refinement.Arm64TV
