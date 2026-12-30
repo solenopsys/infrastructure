@@ -36,7 +36,7 @@ pub async fn sources(out: string, file: string, hash: string) Promise<string> {
   return await boot(out, digest, false, 0, file);
 }
 
-async fn boot(out: string, input: any, construct: bool, workers: number, file: any) Promise<string> {
+pub async fn boot(out: string, input: any, construct: bool, workers: number, file: any, compiler: string = "") Promise<string> {
   const handoff = Buffer.alloc(536);
   handoff.write("RVBUDDY1");
   handoff.writeUInt32LE(if (file) 2 else if (construct) 4 else Math.max(1, workers) + 2, 8);
@@ -48,7 +48,8 @@ async fn boot(out: string, input: any, construct: bool, workers: number, file: a
   };
   const image = fn(pos: number, file: string, addr: number, endpoint: number, flags: number) {
     const size = statSync(file).size;
-    if (size > 1048576 and pos != 448) { throw new Error("MCB too large for catalog slot"); }
+    const limit = if (addr == 0x05000000) 16777216 else 1048576;
+    if (size > limit and pos != 448) { throw new Error("MCB too large for catalog slot"); }
     handoff.writeUInt32LE(addr, pos);
     handoff.writeUInt32LE(size, pos + 8);
     handoff.writeUInt16LE(endpoint, pos + 16);
@@ -58,7 +59,8 @@ async fn boot(out: string, input: any, construct: bool, workers: number, file: a
   };
   image(16, rev + "/zig-out/z/disk-owner.mcb", 0x04100000, 0, 0);
   if (file) {
-    image(40, out + "/sources.mcb", 0x04200000, 20, 5);
+    if (compiler) { image(40, compiler, 0x05000000, 20, 5); }
+    else { image(40, out + "/sources.mcb", 0x04200000, 20, 5); }
     load(file, 0x08000000);
   } else {
     image(40, out + "/routine.mcb", 0x04200000, 21, 1);
@@ -92,7 +94,8 @@ async fn boot(out: string, input: any, construct: bool, workers: number, file: a
       if (log.includes("[revolution] OWNER RUTINESET CATALOG READY")) {
         if (file) {
           for (line in log.split("\r\n").slice(0, -1)) {
-            if (line.startsWith("[lean-z] SOURCES ")) { return line; }
+            if (compiler and (line.startsWith("[lean-z] EVAL ") or line.startsWith("[lean-z] REJECT "))) { return line; }
+            if (not compiler and line.startsWith("[lean-z] SOURCES ")) { return line; }
           }
         }
         for (answer in ["ACCEPT", "REJECT", "UNKNOWN"]) {

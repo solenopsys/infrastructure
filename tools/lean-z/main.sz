@@ -1,5 +1,7 @@
 import { test } from "./tests/test.sz";
 import { snapshot } from "./snapshot.sz";
+import { project } from "./project.sz";
+import { testProject } from "./tests/project.sz";
 import { resolve } from "node:path";
 import { build, here } from "./build.sz";
 import { batch, catalog, guest, prove, sources } from "./guest.sz";
@@ -9,7 +11,11 @@ async fn main() Promise<void> {
   const opts = JSON.parse(process.argv[3] orelse "{}");
   const out = resolve(opts.out orelse here + "/zig-out/checker");
   const action = process.argv[2];
-  if (action == "sources") {
+  if (action == "project-test") {
+    await testProject(opts);
+  } else if (action == "project") {
+    await project(opts);
+  } else if (action == "sources") {
     console.log(await sources(resolve(opts.out orelse here + "/zig-out/sources"), resolve(opts.file), opts.hash));
   } else if (action == "snapshot") {
     await snapshot(resolve(opts.out orelse here + "/zig-out/snapshots"), opts);
@@ -32,7 +38,7 @@ async fn main() Promise<void> {
     const proof = resolve(opts.proof orelse out + "/proof.bin");
     console.log(await guest(out, input(statement, proof)));
   } else {
-    throw new Error("Expected sources, snapshot, build, batch, export, goal, prove, verify or test");
+    throw new Error("Expected project, project-test, sources, snapshot, build, batch, export, goal, prove, verify or test");
   }
 }
 

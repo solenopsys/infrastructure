@@ -1,0 +1,362 @@
+//! Closed UInt64 fragment. The only host inputs are a CODE commit and its Buddy image.
+const std = @import("std");
+const Context = @import("disk-boot").OwnerContext;
+const Str = []const u8;
+comptime { _ = @import("sources.nz"); }
+
+extern fn z_compile([*:0]const u8, usize, [*]u8, usize, [*]u8, usize, usize) callconv(.c) isize;
+
+// Pass the entry as a runtime value. The self-hosted backend elides
+// calls through a comptime integer converted directly to a function pointer.
+noinline fn invoke(code: [*]u8, a: u64, b: u64) u64 {
+    const f: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(code);
+    return f(a, b);
+}
+
+fn eq(a: Str, b: Str) bool { return std.mem.eql(u8, a, b); }
+fn ident(c: u8) bool { return std.ascii.isAlphabetic(c) or c == '_'; }
+
+const Tokens = struct {
+    rest: Str,
+    fn peek(t: *Tokens) Str {
+        while (true) {
+            t.rest = std.mem.trimStart(u8, t.rest, " \r\n\t");
+            if (!std.mem.startsWith(u8, t.rest, "--")) break;
+            t.rest = t.rest[std.mem.indexOfScalar(u8, t.rest, '\n') orelse t.rest.len ..];
+        }
+        const s = t.rest;
+        if (s.len == 0) return s;
+        if (std.mem.startsWith(u8, s, ":=")) return s[0..2];
+        var n: usize = 1;
+        if (ident(s[0]) or std.ascii.isDigit(s[0])) {
+            while (n < s.len and (ident(s[n]) or std.ascii.isDigit(s[n]))) n += 1;
+        }
+        return s[0..n];
+    }
+    fn take(t: *Tokens) Str {
+        const s = t.peek();
+        t.rest = t.rest[s.len..];
+        return s;
+    }
+    fn eat(t: *Tokens, s: Str) bool {
+        if (!eq(t.peek(), s)) return false;
+        _ = t.take();
+        return true;
+    }
+    fn need(t: *Tokens, s: Str) !void {
+        if (!t.eat(s)) return error.Syntax;
+    }
+    fn name(t: *Tokens) !Str {
+        const s = t.take();
+        if (s.len == 0 or !ident(s[0]) or eq(s, "_")) return error.Name;
+        inline for (.{ "theorem", "def", "import", "rfl", "sorry", "by", "UInt64" }) |kw|
+            if (eq(s, kw)) return error.Name;
+        return s;
+    }
+};
+
+const Node = struct {
+    op: enum { literal, arg, call, plus, minus, times },
+    a: usize = 0,
+    b: usize = 0,
+    value: u64 = 0,
+};
+const Decl = struct { name: Str, body: ?usize, module: usize };
+const Module = struct {
+    name: Str, text: Str, state: enum { fresh, active, done } = .fresh,
+    scope: u32 = 0,
+};
+fn bit(i: usize) u32 { return @as(u32, 1) << @intCast(i); }
+
+const Parser = struct {
+    project: *Project,
+    module: usize,
+    t: Tokens,
+    arg: Str = "",
+
+    fn atom(p: *Parser, depth: usize) anyerror!usize {
+        if (depth > 48) return error.Limit;
+        if (p.t.eat("(")) {
+            const inner = try p.expr(0, depth + 1);
+            try p.t.need(")");
+            return inner;
+        }
+        const s = p.t.take();
+        if (s.len == 0) return error.Syntax;
+        if (std.ascii.isDigit(s[0])) {
+            for (s) |c| if (!std.ascii.isDigit(c)) return error.Syntax;
+            return p.project.node(.{ .op = .literal, .value = try std.fmt.parseInt(u64, s, 10) });
+        }
+        if (eq(s, p.arg)) return p.project.node(.{ .op = .arg });
+        const d = p.project.lookup(s) orelse return error.Unknown;
+        if (p.project.modules[p.module].scope & bit(d.module) == 0) return error.Unknown;
+        const body = d.body orelse return error.Type;
+        const input = try p.atom(depth + 1);
+        return p.project.node(.{ .op = .call, .a = body, .b = input });
+    }
+
+    fn expr(p: *Parser, min: usize, depth: usize) anyerror!usize {
+        var left = try p.atom(depth);
+        while (true) {
+            const op = p.t.peek();
+            const prec: usize = if (eq(op, "*")) 2 else if (eq(op, "+") or eq(op, "-")) 1 else break;
+            if (prec < min) break;
+            _ = p.t.take();
+            const right = try p.expr(prec + 1, depth + 1);
+            left = try p.project.node(.{ .op = if (prec == 2) .times else if (eq(op, "+")) .plus else .minus,
+                .a = left, .b = right });
+        }
+        return left;
+    }
+
+    fn parse(p: *Parser) anyerror!void {
+        const project = p.project;
+        const m = &project.modules[p.module];
+        while (p.t.eat("import")) {
+            const dep = try project.find(try p.t.name());
+            try project.load(dep);
+            m.scope |= project.modules[dep].scope;
+        }
+        while (p.t.peek().len != 0) {
+            if (p.t.eat("#")) {
+                try p.t.need("eval");
+                if (project.eval != null or !eq(m.name, "Main")) return error.Syntax;
+                project.eval = try p.expr(0, 0);
+                if (project.nodes[project.eval.?].op != .call or p.t.peek().len != 0) return error.Type;
+                break;
+            }
+            const is_def = p.t.eat("def");
+            if (!is_def) try p.t.need("theorem");
+            const name = try p.t.name();
+            if (project.lookup(name) != null) return error.Duplicate;
+            var body: ?usize = null;
+            if (is_def) {
+                try p.t.need("(");
+                p.arg = try p.t.name();
+                try p.t.need(":");
+                try p.t.need("UInt64");
+                try p.t.need(")");
+                try p.t.need(":");
+                try p.t.need("UInt64");
+                try p.t.need(":=");
+                body = try p.expr(0, 0);
+                p.arg = "";
+            } else {
+                try p.t.need(":");
+                const lhs = try p.expr(0, 0);
+                if (project.nodes[lhs].op != .call) return error.Type;
+                try p.t.need("=");
+                const rhs = try p.expr(0, 0);
+                try p.t.need(":=");
+                try p.t.need("rfl");
+                const delta = try project.node(.{ .op = .minus, .a = lhs, .b = rhs });
+                if (try project.execute(delta) != 0) return error.FalseEquality;
+                project.theorems += 1;
+                project.log("[lean-z] PROVED ");
+                project.log(name);
+                project.log("\r\n");
+            }
+            if (project.count == project.decls.len) return error.Limit;
+            project.decls[project.count] = .{ .name = name, .body = body, .module = p.module };
+            project.count += 1;
+        }
+    }
+};
+
+fn decimal(buf: *[20]u8, value: u64) Str {
+    var pos: usize = buf.len;
+    var n = value;
+    while (true) {
+        pos -= 1;
+        buf[pos] = '0' + @as(u8, @intCast(n % 10));
+        n /= 10;
+        if (n == 0) return buf[pos..];
+    }
+}
+
+const Value = struct { id: usize, value: u64 };
+const Lower = struct {
+    nodes: []const Node,
+    text: [4097]u8 = undefined,
+    len: usize = 0,
+    args: [2]u64 = .{0,0},
+    literals: usize = 0,
+    next: usize = 0,
+    budget: usize = 512,
+
+    fn put(l: *Lower, s: Str) !void {
+        if (s.len > 4096 - l.len) return error.Limit;
+        @memcpy(l.text[l.len..][0..s.len], s);
+        l.len += s.len;
+    }
+    fn ref(l: *Lower, id: usize) !void {
+        var buf: [20]u8 = undefined;
+        try l.put("v");
+        try l.put(decimal(&buf, id));
+    }
+    fn variable(l: *Lower) !usize {
+        const id = l.next;
+        l.next += 1;
+        try l.put("const ");
+        try l.ref(id);
+        try l.put(": u64 = ");
+        return id;
+    }
+    // Keep the first two literals as runtime arguments. The reference value
+    // follows UInt64 reduction independently of the machine-code result.
+    fn emit(l: *Lower, i: usize, arg: ?Value, depth: usize) anyerror!Value {
+        if (depth > 64 or l.budget == 0) return error.Limit;
+        l.budget -= 1;
+        const n = l.nodes[i];
+        switch (n.op) {
+            .arg => return arg orelse error.Type,
+            .call => {
+                const input = try l.emit(n.b, arg, depth + 1);
+                return l.emit(n.a, input, depth + 1);
+            },
+            .literal => {
+                const id = try l.variable();
+                if (l.literals < 2) {
+                    l.args[l.literals] = n.value;
+                    try l.put(if (l.literals == 0) "a" else "b");
+                    l.literals += 1;
+                } else {
+                    var buf: [20]u8 = undefined;
+                    try l.put(decimal(&buf, n.value));
+                }
+                try l.put("; ");
+                return .{ .id = id, .value = n.value };
+            },
+            else => {
+                const a = try l.emit(n.a, arg, depth + 1);
+                const b = try l.emit(n.b, arg, depth + 1);
+                const id = try l.variable();
+                try l.ref(a.id);
+                try l.put(switch (n.op) { .plus => " +% ", .minus => " -% ", .times => " *% ", else => unreachable });
+                try l.ref(b.id);
+                try l.put("; ");
+                const v = switch (n.op) {
+                    .plus => a.value +% b.value, .minus => a.value -% b.value,
+                    .times => a.value *% b.value, else => unreachable,
+                };
+                return .{ .id = id, .value = v };
+            },
+        }
+    }
+};
+
+pub const Project = struct {
+    ctx: *Context,
+    modules: [16]Module,
+    files: usize,
+    nodes: [1024]Node,
+    used: usize,
+    decls: [128]Decl,
+    count: usize,
+    theorems: usize,
+    eval: ?usize,
+
+    pub fn init(self: *Project, ctx: *Context) void {
+        self.ctx = ctx;
+        self.files = 0;
+        self.used = 0;
+        self.count = 0;
+        self.theorems = 0;
+        self.eval = null;
+    }
+    pub fn reserve(self: *Project, name: Str, depth: usize) ![]u8 {
+        if (depth != 2 or self.files >= self.modules.len or !std.mem.endsWith(u8, name, ".lean")) return error.BadEntry;
+        const ptr: [*]u8 = @ptrFromInt(0x1810_0000 + self.files * 65536);
+        return ptr[0..65536];
+    }
+    pub fn add(self: *Project, name: Str, src: Str) !void {
+        // The parent entry is in the root directory's buffer. Copy its name
+        // so no module retains a reference to the tree walker's scratch space.
+        if (name.len > 255) return error.BadEntry;
+        const ptr: [*]u8 = @ptrFromInt(0x1820_0000 + self.files * 256);
+        const mod = ptr[0..name.len - 5];
+        @memcpy(mod, name[0..mod.len]);
+        for (self.modules[0..self.files]) |m| if (eq(m.name, mod)) return error.Duplicate;
+        self.modules[self.files] = .{ .name = mod, .text = src };
+        self.files += 1;
+    }
+    fn find(self: *Project, name: Str) !usize {
+        for (self.modules[0..self.files], 0..) |m, i| if (eq(m.name, name)) return i;
+        return error.MissingImport;
+    }
+    fn lookup(self: *Project, name: Str) ?Decl {
+        for (self.decls[0..self.count]) |d| if (eq(name, d.name)) return d;
+        return null;
+    }
+    fn node(self: *Project, n: Node) !usize {
+        if (self.used >= self.nodes.len) return error.Limit;
+        self.nodes[self.used] = n;
+        self.used += 1;
+        return self.used - 1;
+    }
+    fn load(self: *Project, index: usize) anyerror!void {
+        const m = &self.modules[index];
+        if (m.state == .done) return;
+        if (m.state == .active) return error.Cycle;
+        m.state = .active;
+        m.scope = bit(index);
+        var p = Parser{ .project = self, .module = index, .t = .{ .rest = m.text } };
+        try p.parse();
+        m.state = .done;
+        self.log("[lean-z] MODULE ");
+        self.log(m.name);
+        self.log("\r\n");
+    }
+    fn log(self: *Project, s: Str) void { self.ctx.report(s.ptr, s.len); }
+    fn execute(self: *Project, index: usize) !u64 {
+        var l = Lower{ .nodes = self.nodes[0..self.used] };
+        try l.put("fn run(a: u64, b: u64) u64 { ");
+        const result = try l.emit(index, null, 0);
+        try l.put("return ");
+        try l.ref(result.id);
+        try l.put("; }");
+        l.text[l.len] = 0;
+        self.log("[lean-z] Z ");
+        self.log(l.text[0..l.len]);
+        self.log("\r\n");
+        const code: [*]u8 = @ptrFromInt(0x1900_0000);
+        const size = z_compile(@ptrCast(&l.text), l.len, @ptrFromInt(0x1a00_0000), 16 * 1024 * 1024, code, 65536, 0);
+        if (size <= 0 or size > 65536) return error.Compile;
+        var buf: [20]u8 = undefined;
+        self.log("[lean-z] X86 ");
+        const hex = "0123456789abcdef";
+        for (code[0..@intCast(size)]) |byte| {
+            self.log(&.{hex[byte >> 4], hex[byte & 15]});
+        }
+        self.log(" a=");
+        self.log(decimal(&buf, l.args[0]));
+        self.log(" b=");
+        self.log(decimal(&buf, l.args[1]));
+        self.log("\r\n");
+        const actual = invoke(code, l.args[0], l.args[1]);
+        self.log("[lean-z] NATIVE bytes=");
+        self.log(decimal(&buf, @intCast(size)));
+        self.log(" result=");
+        self.log(decimal(&buf, actual));
+        self.log("\r\n");
+        if (actual != result.value) return error.Disagreement;
+        return actual;
+    }
+    fn check(self: *Project) !u64 {
+        try self.load(try self.find("Main"));
+        if (self.theorems == 0) return error.NoTheorem;
+        return self.execute(self.eval orelse return error.NoEval);
+    }
+    pub fn run(self: *Project) void {
+        const result = self.check() catch |err| {
+            self.log("[lean-z] REJECT ");
+            self.log(@errorName(err));
+            self.log("\r\n");
+            return;
+        };
+        var buf: [20]u8 = undefined;
+        self.log("[lean-z] EVAL ");
+        self.log(decimal(&buf, result));
+        self.log("\r\n");
+    }
+};

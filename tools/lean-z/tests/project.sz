@@ -1,0 +1,39 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { here } from "../build.sz";
+import { prepare, executeProject } from "../project.sz";
+
+pub async fn testProject(opts: any) Promise<void> {
+  const setup = prepare(opts);
+  const example = here + "/examples/two/";
+  const numbers = readFileSync(example + "Numbers.lean", "utf8");
+  const main = readFileSync(example + "Main.lean", "utf8");
+  const cases = [
+    ["original", numbers, main, "EVAL 42"],
+    ["different-input", numbers, main.replace("#eval nextEven 20", "#eval nextEven 33"), "EVAL 68"],
+    ["different-definition", numbers.replace("x + x", "x * x"), main.replace("= 42", "= 441"), "EVAL 441"],
+    ["overflow", numbers, main.replace("#eval nextEven 20", "#eval nextEven 18446744073709551615"), "EVAL 0"],
+    ["false-equality", numbers, main.replace("= 42", "= 43"), "REJECT FalseEquality"],
+    ["bad-proof", numbers, main.replace("rfl", "sorry"), "REJECT Syntax"],
+    ["missing-import", numbers, main.replace("import Numbers", "import Absent"), "REJECT MissingImport"],
+    ["out-of-scope", numbers, main.replace("import Numbers", ""), "REJECT Unknown"],
+    ["cycle", "import Main\n" + numbers, main, "REJECT Cycle"],
+  ];
+  for (item in cases) {
+    const dir = setup.out + "/" + item[0];
+    const src = dir + "/input";
+    mkdirSync(src, { recursive: true });
+    writeFileSync(src + "/Numbers.lean", item[1]);
+    writeFileSync(src + "/Main.lean", item[2]);
+    const answer = await executeProject(dir, src, setup.image);
+    const log = readFileSync(dir + "/guest.log", "utf8");
+    if (answer != "[lean-z] " + item[3]) { throw new Error(item[0] + " expected " + item[3]); }
+    if (item[3].startsWith("EVAL")) {
+      if (not log.includes("[lean-z] PROVED nextEven_twenty") or log.split("[lean-z] NATIVE bytes=").length != 3) {
+        throw new Error(item[0] + " missing native runs");
+      }
+    } else if (log.includes("[lean-z] EVAL ") or log.includes("[lean-z] PROVED ")) {
+      throw new Error(item[0] + " accepted invalid project");
+    }
+  }
+  console.log("PASS " + cases.length + " projects, one compiler " + setup.image);
+}

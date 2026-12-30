@@ -19,13 +19,13 @@ pub fn run(args: string[], env: any = {}, expected: number = 0) string {
 
 pub fn prefix() string { return run(["lean", "--print-prefix"]); }
 
-pub fn z(args: string[]) void {
-  run([host + "/zc", "build-obj", "-OReleaseFast", "-fPIC", "-fno-llvm", "-fno-lld", ...args],
+pub fn z(args: string[], opt: string = "-OReleaseFast") void {
+  run([host + "/zc", "build-obj", opt, "-fPIC", "-fno-llvm", "-fno-lld", ...args],
       { ZIG_LIB_DIR: host + "/lib", ZIG_GLOBAL_CACHE_DIR: host + "/global" });
 }
 
 // The PIC images linked with native_block.ld have a zero-based executable
-// segment optionally followed by initialized data. No BSS or dynamic loader.
+// segment optionally followed by data. Materialize BSS as zeros for MCB v2.
 pub fn pack(elf: any, arch: string) any {
   const target = targets[arch];
   if (elf.readUInt32LE(0) != 1179403647 or elf[4] != 2 or elf[5] != 1 or
@@ -41,9 +41,10 @@ pub fn pack(elf: any, arch: string) any {
       const offset = Number(elf.readBigUInt64LE(pos + 8));
       const size = Number(elf.readBigUInt64LE(pos + 32));
       const address = Number(elf.readBigUInt64LE(pos + 16));
-      if (address + size > 16777216 or size != Number(elf.readBigUInt64LE(pos + 40)) or
+      const memory = Number(elf.readBigUInt64LE(pos + 40));
+      if (address + memory > 16777216 or size > memory or
           offset + size > elf.length) { throw new Error("Unsupported MCB segment layout"); }
-      const bytes = elf.subarray(offset, offset + size);
+      const bytes = Buffer.concat([elf.subarray(offset, offset + size), Buffer.alloc(memory - size)]);
       if (image) {
         if (address < image.length) { throw new Error("Overlapping segments"); }
         image = Buffer.concat([image, Buffer.alloc(address - image.length), bytes]);

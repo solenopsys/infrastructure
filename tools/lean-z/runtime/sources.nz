@@ -4,6 +4,8 @@ const boot = @import("disk-boot");
 const Reader = @import("boot-buddy").Reader(Image);
 const Sha = std.crypto.hash.sha2.Sha256;
 const Str = []const u8;
+const root_module = @import("root");
+const compiling = @hasDecl(root_module, "Project");
 
 const Image = struct {
     pub fn readAt(_: Image, offset: u64, output: []u8) !void {
@@ -77,6 +79,7 @@ const Walk = struct {
     modules: usize = 0,
     bytes: usize = 0,
     objects: usize = 0,
+    project: if (compiling) *root_module.Project else void = undefined,
 
     fn block(self: *Walk, hash: [32]u8, depth: usize) !Str {
         self.objects += 1;
@@ -91,7 +94,8 @@ const Walk = struct {
         return p;
     }
 
-    fn file(self: *Walk, hash: [32]u8, name: Str) !void {
+    fn file(self: *Walk, hash: [32]u8, name: Str, depth: usize) !void {
+        const source = if (compiling) try self.project.reserve(name, depth) else {};
         var nesting: [8]u8 = undefined;
         var p = try self.object(hash, 27, &nesting);
         try p.word("chunks");
@@ -106,6 +110,10 @@ const Walk = struct {
             try p.expect(.object_end);
             if (n > data.len or !std.mem.allEqual(u8, data[n..], 0)) return error.BadChunk;
             sha.update(data[0..n]);
+            if (compiling) {
+                if (n > source.len - len) return error.SourceTooLarge;
+                @memcpy(source[len..][0..n], data[0..n]);
+            }
             len += n;
         }
         try p.word("codec");
@@ -119,6 +127,7 @@ const Walk = struct {
         try p.word("type");
         try p.word("file");
         try p.end();
+        if (compiling) try self.project.add(name, source[0..len]);
         self.files += 1;
         self.bytes += len;
         if (std.mem.endsWith(u8, name, ".lean")) self.modules += 1;
@@ -141,9 +150,10 @@ const Walk = struct {
             const name = try p.string();
             try p.expect(.object_end);
             if (std.mem.eql(u8, kind, "dir")) {
+                if (compiling and (depth != 1 or !std.mem.eql(u8, name, "lean"))) return error.BadEntry;
                 try self.tree(child, depth + 1);
             } else if (std.mem.eql(u8, kind, "file")) {
-                try self.file(child, name);
+                try self.file(child, name, depth);
             } else return error.BadEntry;
         }
         try p.word("type");
@@ -153,6 +163,10 @@ const Walk = struct {
 
     fn run(ctx: *boot.OwnerContext) !void {
         var self = Walk{ .reader = try Reader.open(.{}) };
+        if (compiling) {
+            self.project = @ptrFromInt(0x1800_0000);
+            self.project.init(ctx);
+        }
         const root: *const [32]u8 = @ptrFromInt(0x0600_0000);
         var nesting: [8]u8 = undefined;
         var p = try self.object(root.*, 0, &nesting);
@@ -168,6 +182,7 @@ const Walk = struct {
         try p.word("committed");
         try p.end();
         try self.tree(top, 1);
+        if (compiling) return self.project.run();
         const prefix = "[lean-z] SOURCES";
         ctx.report(prefix, prefix.len);
         for ([_]usize{ self.files, self.modules, self.bytes }) |value| {

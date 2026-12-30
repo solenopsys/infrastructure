@@ -25,6 +25,8 @@ fn command(name: string, description: string) any {
 
 pub fn createSection() any {
   return createCommandProcessor("lean-z", [
+    command("project", "Compile a small UInt64 Lean project from Buddy and run #eval in Revolution. Options: source, compiler, out."),
+    command("project-test", "Run positive and negative source projects with one guest compiler. Options: compiler, out."),
     command("snapshot", "Store Lean sources in a private Buddy, verify and audit. Options: out, source, store, hash."),
     command("sources", "Read a CODE tree in a Revolution Routine. Required: file, hash. Optional: out."),
     command("build", "Compile a Lean entry into a Revolution MCB. Options: source, entry, arch, out."),

@@ -55,7 +55,7 @@ fn restore(out: string, socket: string, hash: string) string[] {
   return names;
 }
 
-async fn upload(out: string, source: string) Promise<any> {
+pub async fn upload(out: string, source: string) Promise<any> {
   const dir = out + "/upload";
   const file = out + "/store/blocks.buddy";
   mkdirSync(out + "/store");
