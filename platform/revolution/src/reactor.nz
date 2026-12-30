@@ -10,6 +10,7 @@
 //! and `Wakeup` interfaces so unit tests run deterministically with `MockClock`
 //! and `MockWakeup` (zero wall-clock sleeps, zero flakiness).
 const std = @import("std");
+const vc = @import("verified_core.nz");
 
 pub const CoreState = union(enum) {
     running,
@@ -130,7 +131,7 @@ pub const CreditChannel = struct {
 
     pub fn trySend(self: *CreditChannel) bool {
         if (self.sender_credits == 0) return false;
-        self.sender_credits -= 1;
+        self.sender_credits = @intCast(vc.creditConsume(self.sender_credits));
         self.in_flight += 1;
         return true;
     }

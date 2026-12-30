@@ -16,6 +16,7 @@ const std = @import("std");
 const rt = @import("rutineset.nz");
 const sec = @import("security.nz");
 const hs = @import("hash_set.nz");
+const vc = @import("verified_core.nz");
 const Store = @import("revolution-abi").storage.BlockStore;
 
 pub const wire_magic = "RVS1";
@@ -329,13 +330,13 @@ pub const Executor = struct {
     tx_block_seq: u32 = 1,
 
     pub fn handleWireFrame(self: *Executor, context: rt.Context, frame: []const u8) StatusCode {
-        if (frame.len < header_size or !std.mem.eql(u8, frame[0..4], wire_magic)) return .invalid_frame;
+        if (!vc.rvs1HeaderMagicValid(frame.ptr, frame.len)) return .invalid_frame;
         if (!verifyFrame(self.authority, frame)) return .access_denied;
 
         const op = std.enums.fromInt(Opcode, frame[4]) orelse return .invalid_frame;
         const epoch = std.mem.readInt(u64, frame[8..16], .big);
 
-        if (op != .query_status and epoch < self.current_epoch) return .stale_epoch;
+        if (op != .query_status and !vc.rvs1EpochAllowed(self.current_epoch, epoch)) return .stale_epoch;
 
         switch (op) {
             .query_status => {
@@ -351,7 +352,7 @@ pub const Executor = struct {
                 const page_ptr: *const hs.Page = @ptrCast(frame[header_size + 32 ..][0..4096].ptr);
                 if (!std.mem.eql(u8, &expected_hash, &hs.digest(page_ptr))) return .corrupt_block;
                 self.store.put(self.store.context, expected_hash, page_ptr) catch return .storage_error;
-                self.current_epoch = epoch;
+                self.current_epoch = vc.rvs1NextEpoch(self.current_epoch, epoch);
                 return .ok;
             },
             .delete_block => {
@@ -359,7 +360,7 @@ pub const Executor = struct {
                 const del_fn = self.delete_block_fn orelse return .unsupported;
                 const target_hash: hs.Hash = frame[header_size..][0..32].*;
                 const removed = del_fn(self.store.context, target_hash) catch return .storage_error;
-                self.current_epoch = epoch;
+                self.current_epoch = vc.rvs1NextEpoch(self.current_epoch, epoch);
                 return if (removed) .ok else .missing_block;
             },
             .start_by_hash => {
@@ -367,7 +368,7 @@ pub const Executor = struct {
                 const entry = readEntry(frame[header_size..][0..entry_wire_size]);
                 if (entry.set_id == 0 or !entry.quota.valid()) return .invalid_frame;
                 const code = self.startEntry(context, entry);
-                if (code == .ok) self.current_epoch = epoch;
+                if (code == .ok) self.current_epoch = vc.rvs1NextEpoch(self.current_epoch, epoch);
                 return code;
             },
             .stop_set => {
@@ -375,7 +376,7 @@ pub const Executor = struct {
                 const set_id = std.mem.readInt(u16, frame[header_size..][0..2], .big);
                 if (set_id == 0) return .invalid_frame;
                 const code = self.stopSet(context, set_id);
-                if (code == .ok) self.current_epoch = epoch;
+                if (code == .ok) self.current_epoch = vc.rvs1NextEpoch(self.current_epoch, epoch);
                 return code;
             },
             .set_quota => {
@@ -385,7 +386,7 @@ pub const Executor = struct {
                 if (set_id == 0 or !quota.valid()) return .invalid_frame;
                 const slot = self.findSlot(set_id) orelse return .unknown_set;
                 slot.quota = quota;
-                self.current_epoch = epoch;
+                self.current_epoch = vc.rvs1NextEpoch(self.current_epoch, epoch);
                 return .ok;
             },
             .apply_state => {
@@ -404,7 +405,7 @@ pub const Executor = struct {
                         _ = self.stopSet(context, e.set_id);
                     }
                 }
-                self.current_epoch = epoch;
+                self.current_epoch = vc.rvs1NextEpoch(self.current_epoch, epoch);
                 return .ok;
             },
         }

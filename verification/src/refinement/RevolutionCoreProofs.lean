@@ -66,6 +66,11 @@ theorem rvs1EpochAccept_exact (cur inc : BitVec 64) :
       .ok (decide (cur.toNat < inc.toNat)) := by
   simp [Generated.RevolutionCore.rvs1EpochAccept]
 
+theorem rvs1EpochAllowed_exact (cur inc : BitVec 64) :
+    Generated.RevolutionCore.rvs1EpochAllowed cur inc =
+      .ok (decide (cur.toNat ≤ inc.toNat)) := by
+  simp [Generated.RevolutionCore.rvs1EpochAllowed]
+
 theorem rvs1NextEpoch_exact (cur inc : BitVec 64) :
     Generated.RevolutionCore.rvs1NextEpoch cur inc =
       .ok (if cur.toNat < inc.toNat then inc else cur) := by

@@ -4,6 +4,9 @@ import proofs.security.X86Paging
 import proofs.security.MultiArchPaging
 import refinement.RevolutionCoreProofs
 import refinement.X86TranslationValidation
+import refinement.Arm64TranslationValidation
+import refinement.Riscv64TranslationValidation
+import refinement.MemLoopProofs
 import proofs.efficiency.BlockReplication
 import proofs.efficiency.BlockDelivery
 import proofs.efficiency.WorkConservation

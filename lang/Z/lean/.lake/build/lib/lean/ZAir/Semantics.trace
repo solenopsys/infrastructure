@@ -1,10 +1,10 @@
 {"synthetic": false,
  "schemaVersion": "2025-09-10",
  "outputs":
- {"o": ["018abe220f5954d4.olean"],
+ {"o": ["f8c9ee99a5310545.olean"],
   "m": false,
-  "i": "455632387a886e5e.ilean",
-  "c": "2b6d9a9ca32a8200.c"},
+  "i": "20547a13f6932992.ilean",
+  "c": "67158fb69427ff26.c"},
  "log":
  [{"message":
    ".> LEAN_PATH=/home/alexstorm/distrib/infrastructure/lang/Z/lean/.lake/build/lib/lean:/home/alexstorm/distrib/infrastructure/verification/hardware/x86/.lake/build/lib/lean:/home/alexstorm/distrib/infrastructure/verification/hardware/arm64/.lake/build/lib/lean:/home/alexstorm/distrib/infrastructure/verification/hardware/riscv64/.lake/build/lib/lean:/home/alexstorm/distrib/infrastructure/verification/.lake/build/lib/lean /home/alexstorm/.elan/toolchains/leanprover--lean4---v4.37.1/bin/lean /home/alexstorm/distrib/infrastructure/lang/Z/lean/ZAir/Semantics.lean -o /home/alexstorm/distrib/infrastructure/lang/Z/lean/.lake/build/lib/lean/ZAir/Semantics.olean -i /home/alexstorm/distrib/infrastructure/lang/Z/lean/.lake/build/lib/lean/ZAir/Semantics.ilean -c /home/alexstorm/distrib/infrastructure/lang/Z/lean/.lake/build/ir/ZAir/Semantics.c --setup /home/alexstorm/distrib/infrastructure/lang/Z/lean/.lake/build/ir/ZAir/Semantics.setup.json --json",
@@ -21,10 +21,10 @@
   ["Lean 4.37.1, commit 6be762c4573d467cf3159beda61a8e74cc269a36",
    "485c9e081f019b16"],
   ["/home/alexstorm/distrib/infrastructure/lang/Z/lean/ZAir/Semantics.lean",
-   "c4d6d23db1d67329"],
+   "a2652535d35ea984"],
   ["options", "00000000000006bb"],
   ["isModule: false", "feefd2a0d3a1847e"],
   ["Module.name: ZAir.Semantics", "5c56815fb96c0f1c"],
   ["Package.id?: (some z_air)", "5854673b6a0d8b1f"],
   ["Module.leanArgs: #[]", "00000000000006bb"]],
- "depHash": "6700ef70b41b8bd7"}
+ "depHash": "83767c4db19fe07b"}

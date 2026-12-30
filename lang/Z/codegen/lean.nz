@@ -163,13 +163,51 @@ fn emitFunction(
     const ret_ty = fn_ty.fnReturnType(zcu);
     const main_body = air.getMainBody();
 
+    const tags = air.instructions.items(.tag);
+    var stateful = false;
+    var has_loop = false;
+    for (tags, 0..) |t, i| {
+        switch (t) {
+            .loop, .repeat => {
+                stateful = true;
+                has_loop = true;
+            },
+            .alloc,
+            .ret_ptr,
+            .load,
+            .ret_load,
+            .store,
+            .store_safe,
+            .ptr_add,
+            .ptr_sub,
+            .ptr_elem_val,
+            .ptr_elem_ptr,
+            .slice,
+            .slice_len,
+            .slice_ptr,
+            .slice_elem_val,
+            .slice_elem_ptr,
+            => stateful = true,
+            .arg => {
+                const arg_ty = air.typeOfIndex(@enumFromInt(i), ip);
+                if (arg_ty.zigTypeTag(zcu) == .pointer) stateful = true;
+            },
+            else => {},
+        }
+    }
+    e.stateful = stateful;
+    e.has_loop = has_loop;
+
     try e.write("/-- Auto-generated from `lang/Z` AIR for `");
     try e.write(fqn);
     try e.write("`. -/\n");
     try e.write("def ");
     try e.write(fn_name);
 
-    const tags = air.instructions.items(.tag);
+    if (has_loop) {
+        try e.write(" (fuel : Nat)");
+    }
+
     var first_non_arg: usize = 0;
     for (main_body, 0..) |inst, i| {
         if (tags[@backingInt(inst)] != .arg) {
@@ -183,11 +221,15 @@ fn emitFunction(
         first_non_arg = i + 1;
     }
 
-    try e.write(" : ZAir.Result ");
+    if (stateful) {
+        try e.write(" : ZAir.MemM ");
+    } else {
+        try e.write(" : ZAir.Result ");
+    }
     try e.writeLeanType(ret_ty);
     try e.write(" := do\n");
 
-    try e.emitBodyCont(main_body[first_non_arg..], 2, null, &.{});
+    try e.emitBodyCont(main_body[first_non_arg..], 2, null);
     try e.write("\n");
 
     try emitted_defs.appendSlice(a, fn_buf.items);
@@ -211,12 +253,23 @@ fn sanitizeName(a: std.mem.Allocator, fqn: []const u8) ![]const u8 {
     return out;
 }
 
+const Cont = struct {
+    block: Air.Inst.Index,
+    body: []const Air.Inst.Index,
+    parent: ?*const Cont,
+};
+
 const Emitter = struct {
     a: std.mem.Allocator,
     zcu: *Zcu,
     ip: *const InternPool,
     air: *const Air,
     out: *std.ArrayList(u8),
+    stateful: bool = false,
+    has_loop: bool = false,
+    in_loop: bool = false,
+    loop_break_block: ?Air.Inst.Index = null,
+    loop_counter: u32 = 0,
 
     fn write(e: *Emitter, s: []const u8) !void {
         try e.out.appendSlice(e.a, s);
@@ -230,6 +283,57 @@ const Emitter = struct {
 
     fn indent(e: *Emitter, n: usize) !void {
         for (0..n) |_| try e.out.append(e.a, ' ');
+    }
+
+    fn emitFault(e: *Emitter, fault_expr: []const u8) !void {
+        if (e.stateful) {
+            try e.write("ZAir.memFault ");
+        } else {
+            try e.write("ZAir.Result.fault ");
+        }
+        try e.write(fault_expr);
+    }
+
+    fn writeLoadFn(e: *Emitter, ty: Type) !void {
+        switch (ty.zigTypeTag(e.zcu)) {
+            .bool => try e.write("ZAir.memLoadBool"),
+            .pointer => {
+                if (ty.ptrInfo(e.zcu).flags.size == .slice) {
+                    try e.write("ZAir.memLoadSlice");
+                } else {
+                    try e.write("ZAir.memLoadU64");
+                }
+            },
+            .int, .@"enum" => switch (e.typeBits(ty)) {
+                8 => try e.write("ZAir.memLoadU8"),
+                16 => try e.write("ZAir.memLoadU16"),
+                32 => try e.write("ZAir.memLoadU32"),
+                64 => try e.write("ZAir.memLoadU64"),
+                else => try e.write("ZAir.memLoadU64"),
+            },
+            else => try e.write("ZAir.memLoadU64"),
+        }
+    }
+
+    fn writeStoreFn(e: *Emitter, ty: Type) !void {
+        switch (ty.zigTypeTag(e.zcu)) {
+            .bool => try e.write("ZAir.memStoreBool"),
+            .pointer => {
+                if (ty.ptrInfo(e.zcu).flags.size == .slice) {
+                    try e.write("ZAir.memStoreSlice");
+                } else {
+                    try e.write("ZAir.memStoreU64");
+                }
+            },
+            .int, .@"enum" => switch (e.typeBits(ty)) {
+                8 => try e.write("ZAir.memStoreU8"),
+                16 => try e.write("ZAir.memStoreU16"),
+                32 => try e.write("ZAir.memStoreU32"),
+                64 => try e.write("ZAir.memStoreU64"),
+                else => try e.write("ZAir.memStoreU64"),
+            },
+            else => try e.write("ZAir.memStoreU64"),
+        }
     }
 
     fn typeBits(e: *Emitter, ty: Type) u16 {
@@ -250,6 +354,13 @@ const Emitter = struct {
         switch (ty.zigTypeTag(e.zcu)) {
             .bool => try e.write("Bool"),
             .void, .noreturn => try e.write("Unit"),
+            .pointer => {
+                if (ty.ptrInfo(e.zcu).flags.size == .slice) {
+                    try e.write("ZAir.Slice");
+                } else {
+                    try e.write("(BitVec 64)");
+                }
+            },
             .int, .@"enum" => {
                 const bits = e.typeBits(ty);
                 if (bits == 0) {
@@ -289,15 +400,14 @@ const Emitter = struct {
         }
     }
 
-    /// Emits a block of AIR instructions. When lowering a `void` block that may
-    /// contain early `ret` instructions, `cont_block` and `cont_body` hold the
-    /// enclosing continuation emitted whenever `br(cont_block, _)` is reached.
+    /// Emits a block of AIR instructions with a stack of enclosing void-block
+    /// continuations (`cont`) so arbitrarily nested `block(void)` / `if` / `break`
+    /// / `while` loops all lower cleanly to structured Lean `do`-notation.
     fn emitBodyCont(
         e: *Emitter,
         body: []const Air.Inst.Index,
         ind: usize,
-        cont_block: ?Air.Inst.Index,
-        cont_body: []const Air.Inst.Index,
+        cont: ?*const Cont,
     ) anyerror!void {
         const tags = e.air.instructions.items(.tag);
         const datas = e.air.instructions.items(.data);
@@ -316,23 +426,58 @@ const Emitter = struct {
 
                 .dbg_inline_block => {
                     const dbg_blk = e.air.unwrapDbgBlock(inst);
-                    try e.emitBodyCont(dbg_blk.body, ind, cont_block, cont_body);
+                    try e.emitBodyCont(dbg_blk.body, ind, cont);
                 },
 
                 .ret, .ret_safe => {
                     const op = datas[idx].un_op;
                     try e.indent(ind);
-                    try e.write("pure ");
+                    if (e.in_loop) {
+                        try e.write("pure (ZAir.LoopStep.ret ");
+                        try e.writeRef(op);
+                        try e.write(")\n");
+                    } else {
+                        try e.write("pure ");
+                        try e.writeRef(op);
+                        try e.write("\n");
+                    }
+                },
+
+                .ret_load => {
+                    const op = datas[idx].un_op;
+                    const ptr_ty = e.air.typeOf(op, e.ip);
+                    const elem_ty = ptr_ty.childType(e.zcu);
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ", .{idx});
+                    try e.writeLoadFn(elem_ty);
+                    try e.write(" ");
                     try e.writeRef(op);
                     try e.write("\n");
+                    try e.indent(ind);
+                    if (e.in_loop) {
+                        try e.fmt("pure (ZAir.LoopStep.ret v{d})\n", .{idx});
+                    } else {
+                        try e.fmt("pure v{d}\n", .{idx});
+                    }
                 },
 
                 .br => {
                     const br = datas[idx].br;
-                    if (cont_block) |cb| {
-                        if (br.block_inst == cb and cont_body.len > 0) {
-                            try e.emitBodyCont(cont_body, ind, null, &.{});
+                    var cur_c = cont;
+                    while (cur_c) |c| {
+                        if (br.block_inst == c.block and c.body.len > 0) {
+                            try e.emitBodyCont(c.body, ind, c.parent);
                             return;
+                        }
+                        cur_c = c.parent;
+                    }
+                    if (e.in_loop) {
+                        if (e.loop_break_block) |lbb| {
+                            if (br.block_inst == lbb) {
+                                try e.indent(ind);
+                                try e.write("pure (ZAir.LoopStep.break ())\n");
+                                return;
+                            }
                         }
                     }
                     try e.indent(ind);
@@ -341,9 +486,203 @@ const Emitter = struct {
                     try e.write("\n");
                 },
 
+                .loop => {
+                    const loop_blk = e.air.unwrapBlock(inst);
+                    const lid = e.loop_counter;
+                    e.loop_counter += 1;
+                    const prev_in_loop = e.in_loop;
+                    const prev_break_block = e.loop_break_block;
+                    e.in_loop = true;
+                    e.loop_break_block = if (cont) |c| c.block else null;
+
+                    try e.indent(ind);
+                    try e.fmt("let _loop{d} ← ZAir.loopFuel fuel (do\n", .{lid});
+                    try e.emitBodyCont(loop_blk.body, ind + 2, null);
+                    try e.indent(ind);
+                    try e.write(")\n");
+
+                    e.in_loop = prev_in_loop;
+                    e.loop_break_block = prev_break_block;
+
+                    try e.indent(ind);
+                    try e.fmt("match _loop{d} with\n", .{lid});
+                    try e.indent(ind);
+                    if (e.in_loop) {
+                        try e.write("| .ret _r => pure (ZAir.LoopStep.ret _r)\n");
+                    } else {
+                        try e.write("| .ret _r => pure _r\n");
+                    }
+                    try e.indent(ind);
+                    try e.write("| .repeat => ");
+                    try e.emitFault(".outOfFuel");
+                    try e.write("\n");
+                    try e.indent(ind);
+                    if (cont) |c| {
+                        if (c.body.len > 0) {
+                            try e.write("| .break _ => do\n");
+                            try e.emitBodyCont(c.body, ind + 2, c.parent);
+                        } else {
+                            try e.write("| .break _ => ");
+                            try e.emitFault(".unreachable");
+                            try e.write("\n");
+                        }
+                    } else {
+                        try e.write("| .break _ => ");
+                        try e.emitFault(".unreachable");
+                        try e.write("\n");
+                    }
+                    return;
+                },
+
+                .repeat => {
+                    try e.indent(ind);
+                    try e.write("pure ZAir.LoopStep.repeat\n");
+                    return;
+                },
+
+                .alloc, .ret_ptr => {
+                    const ptr_ty = e.air.typeOfIndex(inst, e.ip);
+                    const elem_ty = ptr_ty.childType(e.zcu);
+                    const raw_sz = elem_ty.abiSize(e.zcu);
+                    const alloc_sz: u64 = if (raw_sz == 0) 1 else raw_sz;
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ZAir.memAlloc {d}\n", .{ idx, alloc_sz });
+                },
+
+                .load => {
+                    const ty_op = datas[idx].ty_op;
+                    const dst_ty = e.air.typeOfIndex(inst, e.ip);
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ", .{idx});
+                    try e.writeLoadFn(dst_ty);
+                    try e.write(" ");
+                    try e.writeRef(ty_op.operand);
+                    try e.write("\n");
+                },
+
+                .store, .store_safe => {
+                    const bin = datas[idx].bin_op;
+                    const val_ty = e.air.typeOf(bin.rhs, e.ip);
+                    try e.indent(ind);
+                    try e.write("let _ ← ");
+                    try e.writeStoreFn(val_ty);
+                    try e.write(" ");
+                    try e.writeRef(bin.lhs);
+                    try e.write(" ");
+                    try e.writeRef(bin.rhs);
+                    try e.write("\n");
+                },
+
+                .ptr_cast, .ptr_from_int, .int_from_ptr => {
+                    const ty_op = datas[idx].ty_op;
+                    try e.indent(ind);
+                    try e.fmt("let v{d} := ", .{idx});
+                    try e.writeRef(ty_op.operand);
+                    try e.write("\n");
+                },
+
+                .ptr_add, .ptr_elem_ptr => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = e.air.extraData(Air.Bin, ty_pl.payload).data;
+                    const res_ty = e.air.typeOfIndex(inst, e.ip);
+                    const elem_sz = res_ty.childType(e.zcu).abiSize(e.zcu);
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ZAir.memPtrAdd ", .{idx});
+                    try e.writeRef(extra.lhs);
+                    try e.write(" ");
+                    try e.writeRef(extra.rhs);
+                    try e.fmt(" {d}\n", .{elem_sz});
+                },
+
+                .ptr_sub => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = e.air.extraData(Air.Bin, ty_pl.payload).data;
+                    const res_ty = e.air.typeOfIndex(inst, e.ip);
+                    const elem_sz = res_ty.childType(e.zcu).abiSize(e.zcu);
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ZAir.memPtrSub ", .{idx});
+                    try e.writeRef(extra.lhs);
+                    try e.write(" ");
+                    try e.writeRef(extra.rhs);
+                    try e.fmt(" {d}\n", .{elem_sz});
+                },
+
+                .ptr_elem_val => {
+                    const bin = datas[idx].bin_op;
+                    const elem_ty = e.air.typeOfIndex(inst, e.ip);
+                    const elem_sz = elem_ty.abiSize(e.zcu);
+                    try e.indent(ind);
+                    try e.fmt("let _p{d} ← ZAir.memPtrAdd ", .{idx});
+                    try e.writeRef(bin.lhs);
+                    try e.write(" ");
+                    try e.writeRef(bin.rhs);
+                    try e.fmt(" {d}\n", .{elem_sz});
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ", .{idx});
+                    try e.writeLoadFn(elem_ty);
+                    try e.fmt(" _p{d}\n", .{idx});
+                },
+
+                .slice => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = e.air.extraData(Air.Bin, ty_pl.payload).data;
+                    try e.indent(ind);
+                    try e.fmt("let v{d} := (", .{idx});
+                    try e.writeRef(extra.lhs);
+                    try e.write(", ");
+                    try e.writeRef(extra.rhs);
+                    try e.write(")\n");
+                },
+
+                .slice_ptr => {
+                    const ty_op = datas[idx].ty_op;
+                    try e.indent(ind);
+                    try e.fmt("let v{d} := (", .{idx});
+                    try e.writeRef(ty_op.operand);
+                    try e.write(").1\n");
+                },
+
+                .slice_len => {
+                    const ty_op = datas[idx].ty_op;
+                    try e.indent(ind);
+                    try e.fmt("let v{d} := (", .{idx});
+                    try e.writeRef(ty_op.operand);
+                    try e.write(").2\n");
+                },
+
+                .slice_elem_ptr => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = e.air.extraData(Air.Bin, ty_pl.payload).data;
+                    const res_ty = e.air.typeOfIndex(inst, e.ip);
+                    const elem_sz = res_ty.childType(e.zcu).abiSize(e.zcu);
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ZAir.memPtrAdd (", .{idx});
+                    try e.writeRef(extra.lhs);
+                    try e.write(").1 ");
+                    try e.writeRef(extra.rhs);
+                    try e.fmt(" {d}\n", .{elem_sz});
+                },
+
+                .slice_elem_val => {
+                    const bin = datas[idx].bin_op;
+                    const elem_ty = e.air.typeOfIndex(inst, e.ip);
+                    const elem_sz = elem_ty.abiSize(e.zcu);
+                    try e.indent(ind);
+                    try e.fmt("let _p{d} ← ZAir.memPtrAdd (", .{idx});
+                    try e.writeRef(bin.lhs);
+                    try e.write(").1 ");
+                    try e.writeRef(bin.rhs);
+                    try e.fmt(" {d}\n", .{elem_sz});
+                    try e.indent(ind);
+                    try e.fmt("let v{d} ← ", .{idx});
+                    try e.writeLoadFn(elem_ty);
+                    try e.fmt(" _p{d}\n", .{idx});
+                },
+
                 .unreach, .trap => {
                     try e.indent(ind);
-                    try e.write("ZAir.Result.fault .unreachable\n");
+                    try e.emitFault(".unreachable");
+                    try e.write("\n");
                 },
 
                 .cond_br => {
@@ -352,10 +691,10 @@ const Emitter = struct {
                     try e.write("if ");
                     try e.writeRef(cb.condition);
                     try e.write(" then do\n");
-                    try e.emitBodyCont(cb.then_body, ind + 2, cont_block, cont_body);
+                    try e.emitBodyCont(cb.then_body, ind + 2, cont);
                     try e.indent(ind);
                     try e.write("else do\n");
-                    try e.emitBodyCont(cb.else_body, ind + 2, cont_block, cont_body);
+                    try e.emitBodyCont(cb.else_body, ind + 2, cont);
                 },
 
                 .block => {
@@ -363,18 +702,22 @@ const Emitter = struct {
                     const blk = e.air.unwrapBlock(inst);
                     const blk_tag = blk_ty.zigTypeTag(e.zcu);
                     if (blk_tag == .void and pos + 1 < body.len) {
-                        // CPS lowering for void statement blocks: `br(inst, void)` jumps
-                        // directly into `body[pos+1..]`, while early `ret` exits cleanly.
-                        try e.emitBodyCont(blk.body, ind, inst, body[pos + 1 ..]);
+                        // CPS lowering for void statement blocks: push continuation onto stack.
+                        const next_cont = Cont{
+                            .block = inst,
+                            .body = body[pos + 1 ..],
+                            .parent = cont,
+                        };
+                        try e.emitBodyCont(blk.body, ind, &next_cont);
                         return;
                     }
                     try e.indent(ind);
                     if (blk_tag == .noreturn) {
                         try e.write("do\n");
-                        try e.emitBodyCont(blk.body, ind + 2, cont_block, cont_body);
+                        try e.emitBodyCont(blk.body, ind + 2, cont);
                     } else {
                         try e.fmt("let v{d} ← do\n", .{idx});
-                        try e.emitBodyCont(blk.body, ind + 2, null, &.{});
+                        try e.emitBodyCont(blk.body, ind + 2, null);
                     }
                 },
 
@@ -393,16 +736,18 @@ const Emitter = struct {
                             try e.writeRef(item);
                         }
                         try e.write(" => do\n");
-                        try e.emitBodyCont(c.body, ind + 2, cont_block, cont_body);
+                        try e.emitBodyCont(c.body, ind + 2, cont);
                     }
                     const else_body = it.elseBody();
                     if (else_body.len > 0) {
                         try e.indent(ind);
                         try e.write("| _ => do\n");
-                        try e.emitBodyCont(else_body, ind + 2, cont_block, cont_body);
+                        try e.emitBodyCont(else_body, ind + 2, cont);
                     } else {
                         try e.indent(ind);
-                        try e.write("| _ => ZAir.Result.fault .unreachable\n");
+                        try e.write("| _ => ");
+                        try e.emitFault(".unreachable");
+                        try e.write("\n");
                     }
                 },
 
@@ -461,7 +806,9 @@ const Emitter = struct {
                         try e.writeRef(extra.struct_operand);
                         try e.write(").2\n");
                     } else {
-                        try e.fmt("let v{d} ← ZAir.Result.fault (.unsupported \"agg_field_val\")\n", .{idx});
+                        try e.fmt("let v{d} ← ", .{idx});
+                        try e.emitFault("(.unsupported \"agg_field_val\")");
+                        try e.write("\n");
                     }
                 },
                 .div_trunc, .div_floor, .div_exact, .div_trunc_optimized, .div_floor_optimized, .div_exact_optimized => {
@@ -498,14 +845,8 @@ const Emitter = struct {
                 .not => {
                     const ty_op = datas[idx].ty_op;
                     const op_ty = e.air.typeOf(ty_op.operand, e.ip);
-                    try e.indent(ind);
-                    if (op_ty.zigTypeTag(e.zcu) == .bool) {
-                        try e.fmt("let v{d} ← ZAir.boolNot ", .{idx});
-                    } else {
-                        try e.fmt("let v{d} ← ZAir.bitNot ", .{idx});
-                    }
-                    try e.writeRef(ty_op.operand);
-                    try e.write("\n");
+                    const op_name: []const u8 = if (op_ty.zigTypeTag(e.zcu) == .bool) "ZAir.boolNot" else "ZAir.bitNot";
+                    try e.emitUnaryPure(idx, ind, op_name, ty_op.operand);
                 },
 
                 .cmp_eq, .cmp_eq_optimized => {
@@ -542,9 +883,15 @@ const Emitter = struct {
                     const dst_ty = e.air.typeOfIndex(inst, e.ip);
                     const dst_bits = e.typeBits(dst_ty);
                     try e.indent(ind);
-                    try e.fmt("let v{d} ← ZAir.uIntCast {d} ", .{ idx, dst_bits });
-                    try e.writeRef(ty_op.operand);
-                    try e.write("\n");
+                    if (e.stateful) {
+                        try e.fmt("let v{d} ← ZAir.lift (ZAir.uIntCast {d} ", .{ idx, dst_bits });
+                        try e.writeRef(ty_op.operand);
+                        try e.write(")\n");
+                    } else {
+                        try e.fmt("let v{d} ← ZAir.uIntCast {d} ", .{ idx, dst_bits });
+                        try e.writeRef(ty_op.operand);
+                        try e.write("\n");
+                    }
                 },
 
                 .trunc => {
@@ -552,9 +899,15 @@ const Emitter = struct {
                     const dst_ty = e.air.typeOfIndex(inst, e.ip);
                     const dst_bits = e.typeBits(dst_ty);
                     try e.indent(ind);
-                    try e.fmt("let v{d} ← ZAir.trunc {d} ", .{ idx, dst_bits });
-                    try e.writeRef(ty_op.operand);
-                    try e.write("\n");
+                    if (e.stateful) {
+                        try e.fmt("let v{d} ← ZAir.lift (ZAir.trunc {d} ", .{ idx, dst_bits });
+                        try e.writeRef(ty_op.operand);
+                        try e.write(")\n");
+                    } else {
+                        try e.fmt("let v{d} ← ZAir.trunc {d} ", .{ idx, dst_bits });
+                        try e.writeRef(ty_op.operand);
+                        try e.write("\n");
+                    }
                 },
 
                 .bit_cast, .bit_cast_safe => {
@@ -563,13 +916,25 @@ const Emitter = struct {
                     const dst_ty = e.air.typeOfIndex(inst, e.ip);
                     try e.indent(ind);
                     if (src_ty.zigTypeTag(e.zcu) == .bool and dst_ty.zigTypeTag(e.zcu) == .int) {
-                        try e.fmt("let v{d} ← ZAir.boolToInt {d} ", .{ idx, e.typeBits(dst_ty) });
-                        try e.writeRef(ty_op.operand);
-                        try e.write("\n");
+                        if (e.stateful) {
+                            try e.fmt("let v{d} ← ZAir.lift (ZAir.boolToInt {d} ", .{ idx, e.typeBits(dst_ty) });
+                            try e.writeRef(ty_op.operand);
+                            try e.write(")\n");
+                        } else {
+                            try e.fmt("let v{d} ← ZAir.boolToInt {d} ", .{ idx, e.typeBits(dst_ty) });
+                            try e.writeRef(ty_op.operand);
+                            try e.write("\n");
+                        }
                     } else if (src_ty.zigTypeTag(e.zcu) == .int and dst_ty.zigTypeTag(e.zcu) == .bool) {
-                        try e.fmt("let v{d} ← ZAir.cmpNeq ", .{idx});
-                        try e.writeRef(ty_op.operand);
-                        try e.fmt(" (0#{d})\n", .{e.typeBits(src_ty)});
+                        if (e.stateful) {
+                            try e.fmt("let v{d} ← ZAir.lift (ZAir.cmpNeq ", .{idx});
+                            try e.writeRef(ty_op.operand);
+                            try e.fmt(" (0#{d}))\n", .{e.typeBits(src_ty)});
+                        } else {
+                            try e.fmt("let v{d} ← ZAir.cmpNeq ", .{idx});
+                            try e.writeRef(ty_op.operand);
+                            try e.fmt(" (0#{d})\n", .{e.typeBits(src_ty)});
+                        }
                     } else {
                         try e.fmt("let v{d} ← pure ", .{idx});
                         try e.writeRef(ty_op.operand);
@@ -592,7 +957,9 @@ const Emitter = struct {
                         };
                         if (callee_name) |cname| {
                             if (std.mem.eql(u8, cname, "integerOverflow") or std.mem.eql(u8, cname, "panic")) {
-                                try e.fmt("let v{d} ← ZAir.Result.fault .overflow\n", .{idx});
+                                try e.fmt("let v{d} ← ", .{idx});
+                                try e.emitFault(".overflow");
+                                try e.write("\n");
                             } else {
                                 try e.fmt("let v{d} ← {s}", .{ idx, cname });
                                 for (call.args) |arg| {
@@ -602,18 +969,44 @@ const Emitter = struct {
                                 try e.write("\n");
                             }
                         } else {
-                            try e.fmt("let v{d} ← ZAir.Result.fault (.unsupported \"call\")\n", .{idx});
+                            try e.fmt("let v{d} ← ", .{idx});
+                            try e.emitFault("(.unsupported \"call\")");
+                            try e.write("\n");
                         }
                     } else {
-                        try e.fmt("let v{d} ← ZAir.Result.fault (.unsupported \"indirect_call\")\n", .{idx});
+                        try e.fmt("let v{d} ← ", .{idx});
+                        try e.emitFault("(.unsupported \"indirect_call\")");
+                        try e.write("\n");
                     }
                 },
 
                 else => {
                     try e.indent(ind);
-                    try e.fmt("let v{d} ← ZAir.Result.fault (.unsupported \"{s}\")\n", .{ idx, @tagName(tag) });
+                    try e.fmt("let v{d} ← ", .{idx});
+                    try e.emitFault("(.unsupported \"");
+                    try e.write(@tagName(tag));
+                    try e.write("\")\n");
                 },
             }
+        }
+    }
+
+    fn emitUnaryPure(
+        e: *Emitter,
+        idx: u32,
+        ind: usize,
+        op_name: []const u8,
+        operand: Air.Inst.Ref,
+    ) !void {
+        try e.indent(ind);
+        if (e.stateful) {
+            try e.fmt("let v{d} ← ZAir.lift ({s} ", .{ idx, op_name });
+            try e.writeRef(operand);
+            try e.write(")\n");
+        } else {
+            try e.fmt("let v{d} ← {s} ", .{ idx, op_name });
+            try e.writeRef(operand);
+            try e.write("\n");
         }
     }
 
@@ -626,10 +1019,18 @@ const Emitter = struct {
         rhs: Air.Inst.Ref,
     ) !void {
         try e.indent(ind);
-        try e.fmt("let v{d} ← {s} ", .{ idx, op_name });
-        try e.writeRef(lhs);
-        try e.write(" ");
-        try e.writeRef(rhs);
-        try e.write("\n");
+        if (e.stateful) {
+            try e.fmt("let v{d} ← ZAir.lift ({s} ", .{ idx, op_name });
+            try e.writeRef(lhs);
+            try e.write(" ");
+            try e.writeRef(rhs);
+            try e.write(")\n");
+        } else {
+            try e.fmt("let v{d} ← {s} ", .{ idx, op_name });
+            try e.writeRef(lhs);
+            try e.write(" ");
+            try e.writeRef(rhs);
+            try e.write("\n");
+        }
     }
 };

@@ -319,6 +319,17 @@ const build_sdk_prelude =
     \\    return __addArtifact("zbc", name, c, false);
     \\  },
     \\  cmd: function(name, cfg) { return __addArtifact("cmd", name, cfg, true); },
+    \\  emitLean: function(name, cfg) {
+    \\    var src = __joinPath(__dir, cfg.source);
+    \\    var out = __joinPath(__dir, cfg.output);
+    \\    var zCli = __joinPath(__dir, cfg.z_cli || "../../lang/Z/z");
+    \\    var argv = [zCli, "emit-lean", src, out, cfg.namespace || "Generated"];
+    \\    if (cfg.target) {
+    \\      argv.push(cfg.target);
+    \\      if (cfg.mcpu) argv.push(cfg.mcpu);
+    \\    }
+    \\    return __addArtifact("cmd", name, { argv: argv, stream: true, deps: cfg.deps }, true);
+    \\  },
     \\  verify: function(name, cfg) {
     \\    var src = __joinPath(__dir, cfg.source);
     \\    var out = __joinPath(__dir, cfg.output);

@@ -14,6 +14,7 @@ inductive Fault where
   | divByZero
   | unreachable
   | outOfBounds
+  | outOfFuel
   | unsupported (tag : String)
   deriving Repr, BEq, DecidableEq
 
@@ -194,5 +195,186 @@ def uIntCast (dst : Nat) {src : Nat} (a : BitVec src) : Result (BitVec dst) :=
     have hpow : 2 ^ src ≤ 2 ^ dst := Nat.pow_le_pow_right (by omega) h
     omega
   simp [uIntCast, hlt]
+
+/-! ## Stateful Byte-Addressed Memory & Bounded Loops (`MemM`) -/
+
+/-- Byte-addressed flat memory with validity predicate and stack bump allocator. -/
+structure Mem where
+  bytes : BitVec 64 → BitVec 8
+  valid : BitVec 64 → Bool
+  nextAlloc : BitVec 64
+
+/-- Stateful `ZAir` evaluation monad for functions using memory, pointers, or loops. -/
+abbrev MemM (α : Type) := StateT Mem Result α
+
+/-- Slice fat pointer `(ptr, len)`. -/
+abbrev Slice := BitVec 64 × BitVec 64
+
+/-- Lift a pure `ZAir.Result` operation into `ZAir.MemM` without modifying memory. -/
+@[simp] def lift {α : Type} (r : Result α) : MemM α :=
+  fun m =>
+    match r with
+    | .ok v => .ok (v, m)
+    | .fault f => .fault f
+
+/-- Raise a fault in `ZAir.MemM`. -/
+@[simp] def memFault {α : Type} (f : Fault) : MemM α :=
+  fun _ => .fault f
+
+/-- Predicate stating that a `MemM` computation terminates without UB/fault. -/
+def memNoFault {α : Type} (m : Mem) (comp : MemM α) : Prop :=
+  noFault (comp m)
+
+/-- Allocate `size` stack bytes at `m.nextAlloc` (8-byte aligned stride) and mark them valid. -/
+def memAlloc (size : Nat) : MemM (BitVec 64) := fun m =>
+  let base := m.nextAlloc
+  let stride := BitVec.ofNat 64 (((size + 7) / 8) * 8)
+  let valid' : BitVec 64 → Bool := fun a =>
+    if (a - base).toNat < size then true else m.valid a
+  .ok (base, { m with valid := valid', nextAlloc := base + stride })
+
+/-- Pointer arithmetic `ptr + idx * elemSize` (wrapping modulo 2^64). -/
+@[simp] def memPtrAdd {w : Nat} (ptr : BitVec 64) (idx : BitVec w) (elemSize : Nat) : MemM (BitVec 64) :=
+  fun m => .ok (ptr + BitVec.setWidth 64 idx * BitVec.ofNat 64 elemSize, m)
+
+/-- Pointer arithmetic `ptr - idx * elemSize` (wrapping modulo 2^64). -/
+@[simp] def memPtrSub {w : Nat} (ptr : BitVec 64) (idx : BitVec w) (elemSize : Nat) : MemM (BitVec 64) :=
+  fun m => .ok (ptr - BitVec.setWidth 64 idx * BitVec.ofNat 64 elemSize, m)
+
+/-- Load 1 byte (`u8`) with validity check. -/
+def memLoadU8 (addr : BitVec 64) : MemM (BitVec 8) := fun m =>
+  if m.valid addr then .ok (m.bytes addr, m) else .fault .outOfBounds
+
+/-- Store 1 byte (`u8`) with validity check. -/
+def memStoreU8 (addr : BitVec 64) (v : BitVec 8) : MemM Unit := fun m =>
+  if m.valid addr then
+    .ok ((), { m with bytes := fun a => if a == addr then v else m.bytes a })
+  else
+    .fault .outOfBounds
+
+/-- Load `Bool` (1 byte, `≠ 0`). -/
+def memLoadBool (addr : BitVec 64) : MemM Bool := fun m =>
+  if m.valid addr then .ok (m.bytes addr != 0#8, m) else .fault .outOfBounds
+
+/-- Store `Bool` (1 byte, `1` or `0`). -/
+def memStoreBool (addr : BitVec 64) (v : Bool) : MemM Unit :=
+  memStoreU8 addr (if v then 1#8 else 0#8)
+
+/-- Load 2 bytes (`u16`, little-endian) with validity check on all bytes. -/
+def memLoadU16 (addr : BitVec 64) : MemM (BitVec 16) := fun m =>
+  if m.valid addr && m.valid (addr + 1#64) then
+    .ok (m.bytes (addr + 1#64) ++ m.bytes addr, m)
+  else
+    .fault .outOfBounds
+
+/-- Store 2 bytes (`u16`, little-endian) with validity check on all bytes. -/
+def memStoreU16 (addr : BitVec 64) (v : BitVec 16) : MemM Unit := fun m =>
+  if m.valid addr && m.valid (addr + 1#64) then
+    let b0 := v.extractLsb' 0 8
+    let b1 := v.extractLsb' 8 8
+    let bytes' := fun a =>
+      if a == addr then b0
+      else if a == addr + 1#64 then b1
+      else m.bytes a
+    .ok ((), { m with bytes := bytes' })
+  else
+    .fault .outOfBounds
+
+/-- Load 4 bytes (`u32`, little-endian) with validity check on all bytes. -/
+def memLoadU32 (addr : BitVec 64) : MemM (BitVec 32) := fun m =>
+  if m.valid addr && m.valid (addr + 1#64) &&
+     m.valid (addr + 2#64) && m.valid (addr + 3#64) then
+    let lo := m.bytes (addr + 1#64) ++ m.bytes addr
+    let hi := m.bytes (addr + 3#64) ++ m.bytes (addr + 2#64)
+    .ok (hi ++ lo, m)
+  else
+    .fault .outOfBounds
+
+/-- Store 4 bytes (`u32`, little-endian) with validity check on all bytes. -/
+def memStoreU32 (addr : BitVec 64) (v : BitVec 32) : MemM Unit := fun m =>
+  if m.valid addr && m.valid (addr + 1#64) &&
+     m.valid (addr + 2#64) && m.valid (addr + 3#64) then
+    let bytes' := fun a =>
+      if a == addr then v.extractLsb' 0 8
+      else if a == addr + 1#64 then v.extractLsb' 8 8
+      else if a == addr + 2#64 then v.extractLsb' 16 8
+      else if a == addr + 3#64 then v.extractLsb' 24 8
+      else m.bytes a
+    .ok ((), { m with bytes := bytes' })
+  else
+    .fault .outOfBounds
+
+/-- Load 8 bytes (`u64` / pointer, little-endian) with validity check on all 8 bytes. -/
+def memLoadU64 (addr : BitVec 64) : MemM (BitVec 64) := fun m =>
+  if m.valid addr && m.valid (addr + 1#64) &&
+     m.valid (addr + 2#64) && m.valid (addr + 3#64) &&
+     m.valid (addr + 4#64) && m.valid (addr + 5#64) &&
+     m.valid (addr + 6#64) && m.valid (addr + 7#64) then
+    let w0 := m.bytes (addr + 1#64) ++ m.bytes addr
+    let w1 := m.bytes (addr + 3#64) ++ m.bytes (addr + 2#64)
+    let w2 := m.bytes (addr + 5#64) ++ m.bytes (addr + 4#64)
+    let w3 := m.bytes (addr + 7#64) ++ m.bytes (addr + 6#64)
+    .ok ((w3 ++ w2) ++ (w1 ++ w0), m)
+  else
+    .fault .outOfBounds
+
+/-- Store 8 bytes (`u64` / pointer, little-endian) with validity check on all 8 bytes. -/
+def memStoreU64 (addr : BitVec 64) (v : BitVec 64) : MemM Unit := fun m =>
+  if m.valid addr && m.valid (addr + 1#64) &&
+     m.valid (addr + 2#64) && m.valid (addr + 3#64) &&
+     m.valid (addr + 4#64) && m.valid (addr + 5#64) &&
+     m.valid (addr + 6#64) && m.valid (addr + 7#64) then
+    let bytes' := fun a =>
+      if a == addr then v.extractLsb' 0 8
+      else if a == addr + 1#64 then v.extractLsb' 8 8
+      else if a == addr + 2#64 then v.extractLsb' 16 8
+      else if a == addr + 3#64 then v.extractLsb' 24 8
+      else if a == addr + 4#64 then v.extractLsb' 32 8
+      else if a == addr + 5#64 then v.extractLsb' 40 8
+      else if a == addr + 6#64 then v.extractLsb' 48 8
+      else if a == addr + 7#64 then v.extractLsb' 56 8
+      else m.bytes a
+    .ok ((), { m with bytes := bytes' })
+  else
+    .fault .outOfBounds
+
+/-- Load a fat slice `(ptr, len)` (16 bytes). -/
+def memLoadSlice (addr : BitVec 64) : MemM Slice := do
+  let p ← memLoadU64 addr
+  let l ← memLoadU64 (addr + 8#64)
+  pure (p, l)
+
+/-- Store a fat slice `(ptr, len)` (16 bytes). -/
+def memStoreSlice (addr : BitVec 64) (s : Slice) : MemM Unit := do
+  memStoreU64 addr s.1
+  memStoreU64 (addr + 8#64) s.2
+
+/-- Control-flow outcome of one iteration of a `ZAir` `loop` body. -/
+inductive LoopStep (β ρ : Type) where
+  | repeat
+  | break (val : β)
+  | ret (val : ρ)
+  deriving Repr, BEq, DecidableEq
+
+/-- Total fuel-bounded execution of a `ZAir` `loop` (`loop` / `repeat`).
+    Structurally recursive on `fuel : Nat` (no `partial`, zero extra axioms). -/
+def loopFuel {β ρ : Type} (fuel : Nat) (body : MemM (LoopStep β ρ)) : MemM (LoopStep β ρ) :=
+  match fuel with
+  | 0 => fun _ => .fault .outOfFuel
+  | n + 1 => do
+    match (← body) with
+    | .repeat => loopFuel n body
+    | .break v => pure (.break v)
+    | .ret r => pure (.ret r)
+
+/-- Reassembling the 8 little-endian bytes of any `BitVec 64` yields the exact same `BitVec 64`. -/
+theorem reassemble_u64 (v : BitVec 64) :
+    ((v.extractLsb' 56 8 ++ v.extractLsb' 48 8) ++ (v.extractLsb' 40 8 ++ v.extractLsb' 32 8)) ++
+    ((v.extractLsb' 24 8 ++ v.extractLsb' 16 8) ++ (v.extractLsb' 8 8 ++ v.extractLsb' 0 8)) = v := by
+  ext i hi
+  simp only [BitVec.getElem_append, BitVec.getElem_extractLsb']
+  rw [← BitVec.getLsbD_eq_getElem]
+  repeat' split
+  all_goals congr 1; omega
 
 end ZAir

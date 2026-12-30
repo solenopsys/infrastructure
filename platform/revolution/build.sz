@@ -366,21 +366,48 @@ pub fn build(b) {
         b.runArtifact(b.exe("bench-reactor", { root_module: bench_mod }))
     )
 
-    // Formal Lean 4 verification step (`.nz` -> AIR + x86-64 bytes -> Lean proofs + axiom audit)
+    // Formal Lean 4 verification step (`.nz` -> AIR + x86-64/ARM64/RISC-V 64 bytes -> Lean proofs + axiom audit)
+    const emit_arm64 = b.emitLean("emit-revolution-arm64", {
+        source: "src/verified_core.nz",
+        output: "../../verification/src/generated/RevolutionCoreArm64.lean",
+        namespace: "Generated.RevolutionCoreArm64",
+        target: "aarch64-linux",
+    })
+    const emit_riscv64 = b.emitLean("emit-revolution-riscv64", {
+        source: "src/verified_core.nz",
+        output: "../../verification/src/generated/RevolutionCoreRiscv64.lean",
+        namespace: "Generated.RevolutionCoreRiscv64",
+        target: "riscv64-linux",
+        mcpu: "generic_rv64+d+m+a+zicsr+v+zbb",
+    })
     const verify_core = b.verify("verify-revolution-core", {
         source: "src/verified_core.nz",
         output: "../../verification/src/generated/RevolutionCore.lean",
         namespace: "Generated.RevolutionCore",
-        proof: "refinement.X86TranslationValidation",
+        proof: "proofs",
+        deps: [emit_arm64, emit_riscv64],
         theorems: [
             "Refinement.RevolutionCore.creditConsume_no_ub",
+            "Refinement.RevolutionCore.rvs1EpochAllowed_exact",
             "Refinement.RevolutionCore.rvs1NextEpoch_monotonic",
             "Refinement.RevolutionCore.x86EncodePageEntry_hw_wx_and_isolation",
             "Refinement.RevolutionCore.arm64EncodePageDesc_hw_wx_and_pxn",
             "Refinement.RevolutionCore.riscv64EncodePte_hw_security",
             "Refinement.X86TV.rvs1EpochAccept_translation_valid",
+            "Refinement.X86TV.rvs1EpochAllowed_translation_valid",
             "Refinement.X86TV.rvs1NextEpoch_translation_valid",
+            "Refinement.X86TV.creditConsume_translation_valid",
+            "Refinement.Arm64TV.rvs1EpochAccept_arm64_translation_valid",
+            "Refinement.Arm64TV.rvs1EpochAllowed_arm64_translation_valid",
+            "Refinement.Arm64TV.creditConsume_arm64_translation_valid",
+            "Refinement.Riscv64TV.rvs1EpochAccept_rv64_translation_valid",
+            "Refinement.Riscv64TV.rvs1EpochAllowed_rv64_translation_valid",
+            "Refinement.Riscv64TV.creditConsume_rv64_translation_valid",
+            "Refinement.MemLoop.localVarMax_exact",
+            "Refinement.MemLoop.rvs1HeaderMagicValid_short_no_deref",
+            "Refinement.MemLoop.rvs1HeaderMagicValid_exact",
+            "Refinement.MemLoop.boundedEpochAdvance_exact",
         ],
     })
-    b.step("verify", "Emit Lean 4 AIR + x86-64 bytes and check formal proofs + axioms").dependOn(verify_core)
+    b.step("verify", "Emit Lean 4 AIR + x86-64/ARM64/RISC-V 64 bytes and check formal proofs + axioms").dependOn(verify_core)
 }

@@ -14,7 +14,7 @@
    [["z_air/ZAir:extraDep", "3bbcb9642bf89ff6"],
     ["imports",
      [["ZAir.Semantics transitive imports (legacy)", "00000000000006bb"],
-      ["ZAir.Semantics:importAllArts", "637f62d1921e85fb"]]]]],
+      ["ZAir.Semantics:importAllArts", "208c87ea3d850cfb"]]]]],
   ["libs",
    [["import dynlibs", "00000000000006bb"],
     ["package external libraries", "00000000000006bb"],
@@ -29,4 +29,4 @@
   ["Module.name: ZAir", "63700ac7133e4c2a"],
   ["Package.id?: (some z_air)", "5854673b6a0d8b1f"],
   ["Module.leanArgs: #[]", "00000000000006bb"]],
- "depHash": "fe248f33ca417704"}
+ "depHash": "27da2ab8cccea124"}

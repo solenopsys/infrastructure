@@ -26,6 +26,12 @@ def exec_conditional_select (inst : Conditional_select_cls) (s : ArmState) : Arm
               read_gpr_zr datasize inst.Rn s
             else
               read_gpr_zr datasize inst.Rm s)
+        | 0b0#1, 0b0#1, 0b01#2 => -- CSINC (also implements CSET when Rn = Rm = 31)
+          (false,
+            if ConditionHolds inst.cond s then
+              read_gpr_zr datasize inst.Rn s
+            else
+              read_gpr_zr datasize inst.Rm s + BitVec.ofNat datasize 1)
         | _, _, _ =>
           (true, BitVec.ofNat datasize 0)
     -- State Updates

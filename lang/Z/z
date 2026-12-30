@@ -16,14 +16,24 @@ case ${1:-} in
     bootstrap) exit 0 ;;
     emit-lean)
         shift
-        src_file=${1:?usage: z emit-lean <src.nz> <out.lean> [Namespace]}
-        out_lean=${2:?usage: z emit-lean <src.nz> <out.lean> [Namespace]}
+        src_file=${1:?usage: z emit-lean <src.nz> <out.lean> [Namespace] [target] [mcpu]}
+        out_lean=${2:?usage: z emit-lean <src.nz> <out.lean> [Namespace] [target] [mcpu]}
         lean_ns=${3:-Generated}
+        target_arg=${4:-}
+        mcpu_arg=${5:-}
         mkdir -p "$(dirname "$out_lean")"
-        Z_EMIT_LEAN="$out_lean" Z_EMIT_LEAN_NS="$lean_ns" \
-            "$compiler" build-obj "$src_file" -fno-llvm -fno-lld -OReleaseFast -femit-bin="$host/emit-lean.o"
+        if [ -n "$target_arg" ] && [ -n "$mcpu_arg" ]; then
+            Z_EMIT_LEAN="$out_lean" Z_EMIT_LEAN_NS="$lean_ns" \
+                "$compiler" build-obj "$src_file" -fno-llvm -fno-lld -OReleaseFast -target "$target_arg" "-mcpu=$mcpu_arg" -femit-bin="$host/emit-lean.o"
+        elif [ -n "$target_arg" ]; then
+            Z_EMIT_LEAN="$out_lean" Z_EMIT_LEAN_NS="$lean_ns" \
+                "$compiler" build-obj "$src_file" -fno-llvm -fno-lld -OReleaseFast -target "$target_arg" -femit-bin="$host/emit-lean.o"
+        else
+            Z_EMIT_LEAN="$out_lean" Z_EMIT_LEAN_NS="$lean_ns" \
+                "$compiler" build-obj "$src_file" -fno-llvm -fno-lld -OReleaseFast -femit-bin="$host/emit-lean.o"
+        fi
         rm -f "$host/emit-lean.o"
-        echo "Z emit-lean -> $out_lean (namespace $lean_ns)"
+        echo "Z emit-lean -> $out_lean (namespace $lean_ns${target_arg:+, target $target_arg})"
         exit 0
         ;;
     verify)
