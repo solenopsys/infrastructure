@@ -1,6 +1,6 @@
 const std = @import("std");
-const lexer_mod = @import("lexer.zig");
-const ast = @import("ast.zig");
+const lexer_mod = @import("lexer.nz");
+const ast = @import("ast.nz");
 
 const Lexer = lexer_mod.Lexer;
 const Token = lexer_mod.Token;

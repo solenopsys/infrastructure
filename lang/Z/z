@@ -119,7 +119,7 @@ export ZRUN_COMPILE="$zrun_compile"
 transplit=${ZTRANSPLIT:-"$host/transplit-z"}
 if [ -z "${ZTRANSPLIT:-}" ]; then
     tsrc="$here/../transplit/src/z"
-    build_host_tool "$transplit" "$tsrc/cli.zig" "$tsrc"
+    build_host_tool "$transplit" "$tsrc/cli.nz" "$tsrc"
 fi
 build_host_tool "$host/driver" "$here/driver.nz" "$here/driver.nz"
 exec "$host/driver" "$compiler" "$runtime" "$transplit" "$here/host/linux" "$@"

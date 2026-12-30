@@ -1,0 +1,997 @@
+//! Z Rust-Minimum static verification pass on post-Sema AIR (`Z_RUST_MINIMUM.md`).
+//!
+//! Enforces three minimal, zero-overhead ownership/safety rules without requiring
+//! a full borrow checker or explicit lifetime annotations:
+//!
+//!   1. **Move-only exclusive capabilities (`pub const z_move_only = true;`)**:
+//!      Types marked `z_move_only` — and transitively any struct, union, optional,
+//!      error union, or array containing one — are affine (move-only, never copied).
+//!      The pass tracks flow-sensitive move state across branches (`if`, `switch`,
+//!      `try`), re-initializations (`var cap = returned_cap`), and loops (2-pass
+//!      fixpoint), forbidding use-after-move, copies through wrapper structs, and
+//!      moving out from behind external/borrowed pointers (`*const Cap` / `*Cap`).
+//!
+//!   2. **Non-escaping temporary views (`pub const z_noescape = true;`)**:
+//!      Types marked `z_noescape` — and any pointers, slices, nested structs, or
+//!      closures derived from them — cannot escape the handler scope via `return`,
+//!      stores into non-local memory (`self.*`, out-parameters, globals, heap), or
+//!      calls taking non-`z_noescape` parameters. Scalar reads and explicit byte
+//!      copies (`@memcpy` / `copyInto` / `copyAlloc`) cleanly clear taint.
+//!
+//!   3. **Strict exhaustive switch (`pub const z_strict_switch = true;`)**:
+//!      Enforced directly in `Sema.zirSwitchBlock`: closed enums and tagged unions
+//!      marked `z_strict_switch` forbid wildcard `else` prongs so newly added
+//!      commands/outcomes can never be silently swallowed.
+//!
+//! Fast path: functions that do not reference any `z_move_only` or `z_noescape`
+//! type return immediately with zero allocations.
+const std = @import("std");
+const Air = @import("../Air.nz");
+const InternPool = @import("../InternPool.nz");
+const Sema = @import("../Sema.nz");
+const Type = @import("../Type.nz");
+const Value = @import("../Value.nz");
+const Zcu = @import("../Zcu.nz");
+
+const max_type_depth: u8 = 32;
+
+const TypeQueryKind = enum(u8) {
+    move_only,
+    no_escape,
+    carry_ref,
+};
+
+threadlocal var memo_zcu: ?*Zcu = null;
+threadlocal var memo_move_only: std.AutoHashMapUnmanaged(InternPool.Index, bool) = .empty;
+threadlocal var memo_no_escape: std.AutoHashMapUnmanaged(InternPool.Index, bool) = .empty;
+threadlocal var memo_carry_ref: std.AutoHashMapUnmanaged(InternPool.Index, bool) = .empty;
+
+fn getMemo(zcu: *Zcu, kind: TypeQueryKind) *std.AutoHashMapUnmanaged(InternPool.Index, bool) {
+    if (memo_zcu != zcu) {
+        memo_move_only.clearRetainingCapacity();
+        memo_no_escape.clearRetainingCapacity();
+        memo_carry_ref.clearRetainingCapacity();
+        memo_zcu = zcu;
+    }
+    return switch (kind) {
+        .move_only => &memo_move_only,
+        .no_escape => &memo_no_escape,
+        .carry_ref => &memo_carry_ref,
+    };
+}
+
+fn hasPubDeclNamed(ty: Type, zcu: *Zcu, name: []const u8) bool {
+    const ns_idx = ty.getNamespace(zcu).unwrap() orelse return false;
+    const ip = &zcu.intern_pool;
+    const ns = zcu.namespacePtr(ns_idx);
+    for (ns.pub_decls.keys()) |nav| {
+        if (std.mem.eql(u8, ip.getNav(nav).name.toSlice(ip), name)) return true;
+    }
+    return false;
+}
+
+/// Rule 3 marker: closed enum / tagged union that forbids wildcard `else` in `switch`.
+pub fn isStrictSwitch(ty: Type, zcu: *Zcu) bool {
+    return switch (ty.zigTypeTag(zcu)) {
+        .@"enum", .@"union" => hasPubDeclNamed(ty, zcu, "z_strict_switch"),
+        else => false,
+    };
+}
+
+fn queryTypeDfs(
+    ty: Type,
+    zcu: *Zcu,
+    kind: TypeQueryKind,
+    memo: *const std.AutoHashMapUnmanaged(InternPool.Index, bool),
+    visited: *std.AutoHashMapUnmanaged(InternPool.Index, void),
+    depth: u8,
+) bool {
+    const idx = ty.toIntern();
+    if (memo.get(idx)) |cached| return cached;
+    if (depth >= max_type_depth) return false;
+    if (visited.contains(idx)) return false;
+    visited.put(std.heap.page_allocator, idx, {}) catch return false;
+
+    const ip = &zcu.intern_pool;
+    return switch (ty.zigTypeTag(zcu)) {
+        .pointer => switch (kind) {
+            .move_only => false,
+            .no_escape => queryTypeDfs(ty.childType(zcu), zcu, kind, memo, visited, depth + 1),
+            .carry_ref => true,
+        },
+        .@"struct" => {
+            const direct = switch (kind) {
+                .move_only => hasPubDeclNamed(ty, zcu, "z_move_only"),
+                .no_escape, .carry_ref => hasPubDeclNamed(ty, zcu, "z_noescape"),
+            };
+            if (direct) return true;
+            const n = ty.structFieldCount(zcu);
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                if (queryTypeDfs(ty.fieldType(i, zcu), zcu, kind, memo, visited, depth + 1)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const direct = switch (kind) {
+                .move_only => hasPubDeclNamed(ty, zcu, "z_move_only"),
+                .no_escape, .carry_ref => hasPubDeclNamed(ty, zcu, "z_noescape"),
+            };
+            if (direct) return true;
+            const u = ip.loadUnionType(idx);
+            for (u.field_types.get(ip)) |ft| {
+                if (queryTypeDfs(Type.fromInterned(ft), zcu, kind, memo, visited, depth + 1)) return true;
+            }
+            return false;
+        },
+        .optional => queryTypeDfs(ty.optionalChild(zcu), zcu, kind, memo, visited, depth + 1),
+        .error_union => queryTypeDfs(ty.errorUnionPayload(zcu), zcu, kind, memo, visited, depth + 1),
+        .array => queryTypeDfs(ty.childType(zcu), zcu, kind, memo, visited, depth + 1),
+        else => false,
+    };
+}
+
+fn queryTypeMemo(ty: Type, zcu: *Zcu, kind: TypeQueryKind) bool {
+    const idx = ty.toIntern();
+    const memo = getMemo(zcu, kind);
+    if (memo.get(idx)) |cached| return cached;
+
+    // Fast leaf check avoids allocating a visited map for primitives (int/bool/void/enum).
+    switch (ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .optional, .error_union, .array => {},
+        .pointer => switch (kind) {
+            .move_only => return false,
+            .carry_ref => return true,
+            .no_escape => {},
+        },
+        else => return false,
+    }
+
+    var visited: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
+    defer visited.deinit(std.heap.page_allocator);
+
+    const res = queryTypeDfs(ty, zcu, kind, memo, &visited, 0);
+    if (res) {
+        memo.put(std.heap.page_allocator, idx, true) catch {};
+    } else {
+        // Sound closure property: if the entire reachable subgraph has no marker,
+        // every visited type in it also has no marker.
+        var it = visited.keyIterator();
+        while (it.next()) |k| {
+            memo.put(std.heap.page_allocator, k.*, false) catch {};
+        }
+    }
+    return res;
+}
+
+/// Rule 1 predicate: true if `ty` is marked `z_move_only` or transitively owns one.
+pub fn isMoveOnly(ty: Type, zcu: *Zcu) bool {
+    return queryTypeMemo(ty, zcu, .move_only);
+}
+
+/// Rule 2 predicate: true if `ty` is marked `z_noescape` or transitively contains/points to one.
+pub fn isNoEscape(ty: Type, zcu: *Zcu) bool {
+    return queryTypeMemo(ty, zcu, .no_escape);
+}
+
+/// Returns true if a value of type `ty` can carry a pointer, slice, or non-escaping view.
+/// Plain scalars (`u8`, `u64`, `bool`, `enum`, `error_set`, `void`) cannot carry references.
+fn canCarryRef(ty: Type, zcu: *Zcu) bool {
+    return queryTypeMemo(ty, zcu, .carry_ref);
+}
+
+const SlotState = enum(u8) {
+    uninit = 0,
+    live = 1,
+    moved = 2,
+};
+
+const FlowState = struct {
+    /// For every AIR instruction: move state for `z_move_only` SSA values and local `alloc` slots.
+    move_state: []SlotState,
+    /// For every AIR instruction: true if this SSA value or local `alloc` slot holds a `z_noescape` ref.
+    tainted: []bool,
+
+    fn init(allocator: std.mem.Allocator, n: usize) !FlowState {
+        const ms = try allocator.alloc(SlotState, n);
+        errdefer allocator.free(ms);
+        @memset(ms, .uninit);
+        const ta = try allocator.alloc(bool, n);
+        @memset(ta, false);
+        return .{ .move_state = ms, .tainted = ta };
+    }
+
+    fn clone(self: FlowState, allocator: std.mem.Allocator) !FlowState {
+        const ms = try allocator.dupe(SlotState, self.move_state);
+        errdefer allocator.free(ms);
+        const ta = try allocator.dupe(bool, self.tainted);
+        return .{ .move_state = ms, .tainted = ta };
+    }
+
+    fn deinit(self: FlowState, allocator: std.mem.Allocator) void {
+        allocator.free(self.move_state);
+        allocator.free(self.tainted);
+    }
+
+    /// Join `other` into `self` at a CFG merge point:
+    /// - Move state: if moved on ANY reaching path, result is `.moved`; else if live on any, `.live`.
+    /// - Taint: if tainted on ANY reaching path, result is tainted.
+    fn mergeFrom(self: *FlowState, other: FlowState) void {
+        for (self.move_state, other.move_state) |*dst, src| {
+            if (dst.* == .moved or src == .moved) {
+                dst.* = .moved;
+            } else if (src == .live) {
+                dst.* = .live;
+            }
+        }
+        for (self.tainted, other.tainted) |*dst, src| {
+            if (src) dst.* = true;
+        }
+    }
+};
+
+const BlockMerge = struct {
+    block_inst: Air.Inst.Index,
+    merged: ?FlowState = null,
+    result_tainted: bool = false,
+};
+
+const LoopMerge = struct {
+    repeat_state: ?FlowState = null,
+};
+
+const Checker = struct {
+    gpa: std.mem.Allocator,
+    sema: *Sema,
+    block: *Sema.Block,
+    zcu: *Zcu,
+    ip: *const InternPool,
+    air: *const Air,
+    ret_ty: Type,
+    ret_is_noescape: bool,
+    inst_count: usize,
+    /// Maps pointer instructions back to their owning stack `alloc` instruction index, if local.
+    local_root: []?u32,
+    /// True if the pointer instruction derives from `ret_ptr`.
+    is_ret_ptr: []bool,
+    /// Maps a fresh local `alloc` initialized by spilling/aliasing a `z_move_only` value
+    /// to the shared ownership cell index (so Sema's read-only param spills share one cell
+    /// with the parameter, while any move through either alias consumes both!).
+    move_alias: []?u32,
+    /// Stack of active `block` merge states for `br` targets.
+    block_merges: std.ArrayList(BlockMerge) = .empty,
+    /// Stack of active `loop` merge states for `repeat` edges.
+    loop_merges: std.ArrayList(LoopMerge) = .empty,
+
+    fn fail(self: *Checker, comptime fmt: []const u8, args: anytype) Zcu.CompileError {
+        return self.sema.fail(self.block, self.block.nodeOffset(.zero), fmt, args);
+    }
+
+    fn refIdx(ref: Air.Inst.Ref) ?u32 {
+        const idx = ref.toIndex() orelse return null;
+        return @backingInt(idx);
+    }
+
+    fn isRefTainted(self: *Checker, st: *const FlowState, ref: Air.Inst.Ref) bool {
+        const i = refIdx(ref) orelse return false;
+        if (st.tainted[i]) return true;
+        if (self.local_root[i]) |root| {
+            if (st.tainted[root]) return true;
+        }
+        return false;
+    }
+
+    fn resolveMoveCell(self: *const Checker, i: u32) u32 {
+        var cur = i;
+        var steps: u8 = 0;
+        while (steps < 16) : (steps += 1) {
+            if (self.move_alias[cur]) |next| {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    /// Consume (move) an operand if its type is `z_move_only`.
+    fn consumeOperand(self: *Checker, st: *FlowState, ref: Air.Inst.Ref) Zcu.CompileError!void {
+        const i = refIdx(ref) orelse return;
+        const ty = self.air.typeOf(ref, self.ip);
+        if (!isMoveOnly(ty, self.zcu)) return;
+        const cell = self.resolveMoveCell(i);
+
+        if (st.move_state[cell] == .moved) {
+            return self.fail("use of moved z_move_only value of type '{f}'", .{ty.fmt(self.zcu)});
+        }
+        st.move_state[cell] = .moved;
+    }
+
+    /// Ensure a `z_move_only` value or local slot is still live without moving it (e.g. reading a scalar field or borrowing `&cap`).
+    fn checkLive(self: *Checker, st: *const FlowState, ref: Air.Inst.Ref) Zcu.CompileError!void {
+        const i = refIdx(ref) orelse return;
+        const ty = self.air.typeOf(ref, self.ip);
+        if (isMoveOnly(ty, self.zcu) and st.move_state[self.resolveMoveCell(i)] == .moved) {
+            return self.fail("use of moved z_move_only value of type '{f}'", .{ty.fmt(self.zcu)});
+        }
+        if (self.local_root[i]) |root| {
+            if (st.move_state[self.resolveMoveCell(root)] == .moved) {
+                const root_ptr_ty = self.air.typeOfIndex(@enumFromInt(root), self.ip);
+                const elem_ty = root_ptr_ty.childType(self.zcu);
+                return self.fail("use of moved z_move_only local of type '{f}'", .{elem_ty.fmt(self.zcu)});
+            }
+        }
+    }
+
+    fn recordBlockMerge(self: *Checker, target_block: Air.Inst.Index, st: FlowState, operand: Air.Inst.Ref) !void {
+        const op_tainted = self.isRefTainted(&st, operand);
+        var k: usize = self.block_merges.items.len;
+        while (k > 0) {
+            k -= 1;
+            const bm = &self.block_merges.items[k];
+            if (bm.block_inst == target_block) {
+                if (op_tainted) bm.result_tainted = true;
+                if (bm.merged) |*m| {
+                    m.mergeFrom(st);
+                } else {
+                    bm.merged = try st.clone(self.gpa);
+                }
+                return;
+            }
+        }
+    }
+
+    fn checkBody(self: *Checker, body: []const Air.Inst.Index, st: *FlowState) Zcu.CompileError!bool {
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+
+        for (body) |inst| {
+            const idx = @backingInt(inst);
+            const tag = tags[idx];
+
+            switch (tag) {
+                // Debug metadata never moves or escapes values.
+                .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => continue,
+
+                .dbg_inline_block => {
+                    const blk = self.air.unwrapDbgBlock(inst);
+                    const falls = try self.checkBody(blk.body, st);
+                    if (!falls) return false;
+                },
+
+                .arg => {
+                    const ty = self.air.typeOfIndex(inst, self.ip);
+                    if (isMoveOnly(ty, self.zcu)) st.move_state[idx] = .live;
+                    if (isNoEscape(ty, self.zcu)) st.tainted[idx] = true;
+                },
+
+                .alloc => {
+                    self.local_root[idx] = idx;
+                    st.move_state[idx] = .uninit;
+                    const ptr_ty = self.air.typeOfIndex(inst, self.ip);
+                    if (isNoEscape(ptr_ty.childType(self.zcu), self.zcu)) {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .ret_ptr => {
+                    self.is_ret_ptr[idx] = true;
+                },
+
+                .load => {
+                    const ptr_ref = datas[idx].ty_op.operand;
+                    const res_ty = self.air.typeOfIndex(inst, self.ip);
+                    const ptr_idx = refIdx(ptr_ref);
+
+                    if (isMoveOnly(res_ty, self.zcu)) {
+                        // Loading a move-only value out of memory MUST come from a live local slot,
+                        // and moves it out of that slot (forbids copying out of `*const Cap` / `*Cap`!).
+                        if (ptr_idx) |pi| {
+                            if (self.local_root[pi]) |root| {
+                                const cell = self.resolveMoveCell(root);
+                                if (st.move_state[cell] == .moved) {
+                                    return self.fail(
+                                        "use of moved z_move_only value of type '{f}'",
+                                        .{res_ty.fmt(self.zcu)},
+                                    );
+                                }
+                                st.move_state[cell] = .moved;
+                                st.move_state[idx] = .live;
+                            } else {
+                                return self.fail(
+                                    "cannot copy z_move_only value of type '{f}' out of borrowed or external pointer",
+                                    .{res_ty.fmt(self.zcu)},
+                                );
+                            }
+                        } else {
+                            return self.fail(
+                                "cannot copy z_move_only value of type '{f}' out of external pointer",
+                                .{res_ty.fmt(self.zcu)},
+                            );
+                        }
+                    } else {
+                        // Reading a non-move-only field from a local requires the local to still be live.
+                        try self.checkLive(st, ptr_ref);
+                    }
+
+                    if (isNoEscape(res_ty, self.zcu) or
+                        (self.isRefTainted(st, ptr_ref) and canCarryRef(res_ty, self.zcu)))
+                    {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .store, .store_safe => {
+                    const bin = datas[idx].bin_op;
+                    const dst_ref = bin.lhs;
+                    const rhs_ref = bin.rhs;
+                    const rhs_ty = self.air.typeOf(rhs_ref, self.ip);
+                    const rhs_tainted = self.isRefTainted(st, rhs_ref) or isNoEscape(rhs_ty, self.zcu);
+
+                    // Rule 1: consuming RHS if move-only, and updating destination local slot state.
+                    const dst_idx_opt = refIdx(dst_ref);
+                    const rhs_idx_opt = refIdx(rhs_ref);
+                    const is_whole_local_spill = blk: {
+                        const di = dst_idx_opt orelse break :blk false;
+                        const ri = rhs_idx_opt orelse break :blk false;
+                        if (self.local_root[di] != di) break :blk false;
+                        if (!isMoveOnly(rhs_ty, self.zcu)) break :blk false;
+                        if (st.move_state[di] != .uninit or self.move_alias[di] != null) break :blk false;
+                        const dst_elem = self.air.typeOfIndex(@enumFromInt(di), self.ip).childType(self.zcu);
+                        if (dst_elem.toIntern() != rhs_ty.toIntern()) break :blk false;
+                        const src_cell = self.resolveMoveCell(ri);
+                        if (st.move_state[src_cell] == .moved) {
+                            return self.fail("use of moved z_move_only value of type '{f}'", .{rhs_ty.fmt(self.zcu)});
+                        }
+                        self.move_alias[di] = src_cell;
+                        break :blk true;
+                    };
+
+                    if (!is_whole_local_spill) {
+                        try self.consumeOperand(st, rhs_ref);
+                    }
+                    if (dst_idx_opt) |di| {
+                        if (self.local_root[di]) |root| {
+                            if (!is_whole_local_spill) {
+                                if (isMoveOnly(rhs_ty, self.zcu)) {
+                                    self.move_alias[root] = null;
+                                    st.move_state[root] = .live;
+                                } else if (st.move_state[self.resolveMoveCell(root)] == .moved) {
+                                    const root_ty = self.air.typeOfIndex(@enumFromInt(root), self.ip).childType(self.zcu);
+                                    return self.fail(
+                                        "cannot mutate moved z_move_only local of type '{f}'",
+                                        .{root_ty.fmt(self.zcu)},
+                                    );
+                                }
+                            }
+                            if (rhs_tainted) {
+                                st.tainted[root] = true;
+                            }
+                        } else if (self.is_ret_ptr[di]) {
+                            if (rhs_tainted and !self.ret_is_noescape) {
+                                return self.fail(
+                                    "temporary z_noescape reference cannot escape function via return",
+                                    .{},
+                                );
+                            }
+                        } else if (rhs_tainted) {
+                            return self.fail(
+                                "temporary z_noescape reference cannot be stored outside handler scope",
+                                .{},
+                            );
+                        }
+                    } else if (rhs_tainted) {
+                        return self.fail(
+                            "temporary z_noescape reference cannot be stored in global or external memory",
+                            .{},
+                        );
+                    }
+                },
+
+                .ret, .ret_safe => {
+                    const op = datas[idx].un_op;
+                    try self.consumeOperand(st, op);
+                    if (self.isRefTainted(st, op) and !self.ret_is_noescape) {
+                        return self.fail(
+                            "temporary z_noescape reference cannot escape function via return",
+                            .{},
+                        );
+                    }
+                    return false;
+                },
+
+                .ret_load => {
+                    const ptr_ref = datas[idx].un_op;
+                    const ptr_ty = self.air.typeOf(ptr_ref, self.ip);
+                    const elem_ty = ptr_ty.childType(self.zcu);
+
+                    if (isMoveOnly(elem_ty, self.zcu)) {
+                        if (refIdx(ptr_ref)) |pi| {
+                            if (self.local_root[pi]) |root| {
+                                const cell = self.resolveMoveCell(root);
+                                if (st.move_state[cell] == .moved) {
+                                    return self.fail(
+                                        "use of moved z_move_only value of type '{f}'",
+                                        .{elem_ty.fmt(self.zcu)},
+                                    );
+                                }
+                                st.move_state[cell] = .moved;
+                            } else if (self.is_ret_ptr[pi]) {
+                                // Returning a freshly constructed `z_move_only` value from `ret_ptr`.
+                            } else {
+                                return self.fail(
+                                    "cannot move z_move_only value of type '{f}' out of borrowed pointer",
+                                    .{elem_ty.fmt(self.zcu)},
+                                );
+                            }
+                        }
+                    } else {
+                        try self.checkLive(st, ptr_ref);
+                    }
+
+                    if (self.isRefTainted(st, ptr_ref) and !self.ret_is_noescape and canCarryRef(elem_ty, self.zcu)) {
+                        return self.fail(
+                            "temporary z_noescape reference cannot escape function via return",
+                            .{},
+                        );
+                    }
+                    return false;
+                },
+
+                .aggregate_init => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const agg_ty = ty_pl.ty;
+                    const len: usize = @intCast(agg_ty.arrayLen(self.zcu));
+                    const elements: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[ty_pl.payload..][0..len]);
+                    var any_tainted = isNoEscape(agg_ty, self.zcu);
+                    for (elements) |el| {
+                        try self.consumeOperand(st, el);
+                        if (self.isRefTainted(st, el)) any_tainted = true;
+                    }
+                    if (isMoveOnly(agg_ty, self.zcu)) st.move_state[idx] = .live;
+                    if (any_tainted) st.tainted[idx] = true;
+                },
+
+                .union_init => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = self.air.extraData(Air.UnionInit, ty_pl.payload).data;
+                    try self.consumeOperand(st, extra.init);
+                    const u_ty = ty_pl.ty;
+                    if (isMoveOnly(u_ty, self.zcu)) st.move_state[idx] = .live;
+                    if (isNoEscape(u_ty, self.zcu) or self.isRefTainted(st, extra.init)) {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .agg_field_val => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = self.air.extraData(Air.StructField, ty_pl.payload).data;
+                    const field_ty = self.air.typeOfIndex(inst, self.ip);
+                    if (isMoveOnly(field_ty, self.zcu)) {
+                        // Extracting a move-only field from a struct moves out of the struct!
+                        try self.consumeOperand(st, extra.struct_operand);
+                        st.move_state[idx] = .live;
+                    } else {
+                        // Reading a copyable scalar field requires the struct to still be live.
+                        try self.checkLive(st, extra.struct_operand);
+                    }
+                    if (isNoEscape(field_ty, self.zcu) or
+                        (self.isRefTainted(st, extra.struct_operand) and canCarryRef(field_ty, self.zcu)))
+                    {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .struct_field_ptr => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = self.air.extraData(Air.StructField, ty_pl.payload).data;
+                    self.propagatePtrMeta(idx, extra.struct_operand, st);
+                },
+
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .optional_payload_ptr,
+                .optional_payload_ptr_set,
+                .unwrap_errunion_payload_ptr,
+                .unwrap_errunion_err_ptr,
+                .errunion_payload_ptr_set,
+                .ptr_cast,
+                .array_to_slice,
+                .slice_ptr,
+                .ptr_slice_ptr_ptr,
+                .ptr_slice_len_ptr,
+                => {
+                    const op = datas[idx].ty_op.operand;
+                    self.propagatePtrMeta(idx, op, st);
+                },
+
+                .field_parent_ptr => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = self.air.extraData(Air.FieldParentPtr, ty_pl.payload).data;
+                    self.propagatePtrMeta(idx, extra.field_ptr, st);
+                },
+
+                .bit_cast, .bit_cast_safe => {
+                    const op = datas[idx].ty_op.operand;
+                    const dst_ty = self.air.typeOfIndex(inst, self.ip);
+                    if (dst_ty.zigTypeTag(self.zcu) == .pointer) {
+                        self.propagatePtrMeta(idx, op, st);
+                    } else {
+                        if (isMoveOnly(dst_ty, self.zcu)) {
+                            try self.consumeOperand(st, op);
+                            st.move_state[idx] = .live;
+                        } else {
+                            try self.checkLive(st, op);
+                        }
+                        if (isNoEscape(dst_ty, self.zcu) or
+                            (self.isRefTainted(st, op) and canCarryRef(dst_ty, self.zcu)))
+                        {
+                            st.tainted[idx] = true;
+                        }
+                    }
+                },
+
+                .int_from_ptr => {
+                    const op = datas[idx].ty_op.operand;
+                    // Converting a temporary pointer to integer preserves taint so it cannot be smuggled out.
+                    if (self.isRefTainted(st, op)) st.tainted[idx] = true;
+                },
+
+                .ptr_from_int => {
+                    const op = datas[idx].ty_op.operand;
+                    if (self.isRefTainted(st, op)) st.tainted[idx] = true;
+                },
+
+                .slice, .ptr_add, .ptr_sub, .ptr_elem_ptr, .slice_elem_ptr => {
+                    const ty_pl = datas[idx].ty_pl;
+                    const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
+                    self.propagatePtrMeta(idx, extra.lhs, st);
+                },
+
+                .ptr_elem_val, .slice_elem_val, .array_elem_val => {
+                    const bin = datas[idx].bin_op;
+                    const elem_ty = self.air.typeOfIndex(inst, self.ip);
+                    if (isMoveOnly(elem_ty, self.zcu)) {
+                        if (refIdx(bin.lhs)) |li| {
+                            if (self.local_root[li]) |root| {
+                                const cell = self.resolveMoveCell(root);
+                                if (st.move_state[cell] == .moved) {
+                                    return self.fail(
+                                        "use of moved z_move_only element of type '{f}'",
+                                        .{elem_ty.fmt(self.zcu)},
+                                    );
+                                }
+                                st.move_state[cell] = .moved;
+                                st.move_state[idx] = .live;
+                            } else {
+                                return self.fail(
+                                    "cannot copy z_move_only element of type '{f}' out of external slice/pointer",
+                                    .{elem_ty.fmt(self.zcu)},
+                                );
+                            }
+                        }
+                    } else {
+                        try self.checkLive(st, bin.lhs);
+                    }
+                    if (isNoEscape(elem_ty, self.zcu) or
+                        (self.isRefTainted(st, bin.lhs) and canCarryRef(elem_ty, self.zcu)))
+                    {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .optional_payload,
+                .wrap_optional,
+                .unwrap_errunion_payload,
+                .wrap_errunion_payload,
+                => {
+                    const op = datas[idx].ty_op.operand;
+                    const dst_ty = self.air.typeOfIndex(inst, self.ip);
+                    if (isMoveOnly(dst_ty, self.zcu)) {
+                        try self.consumeOperand(st, op);
+                        st.move_state[idx] = .live;
+                    } else {
+                        try self.checkLive(st, op);
+                    }
+                    if (isNoEscape(dst_ty, self.zcu) or
+                        (self.isRefTainted(st, op) and canCarryRef(dst_ty, self.zcu)))
+                    {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .get_union_tag, .is_null, .is_non_null, .is_err, .is_non_err => {
+                    const op = datas[idx].un_op;
+                    try self.checkLive(st, op);
+                },
+
+                .is_null_ptr, .is_non_null_ptr, .is_err_ptr, .is_non_err_ptr => {
+                    const op = datas[idx].un_op;
+                    try self.checkLive(st, op);
+                },
+
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                    const call = self.air.unwrapCall(inst);
+                    for (call.args) |arg| {
+                        const arg_ty = self.air.typeOf(arg, self.ip);
+                        if (isMoveOnly(arg_ty, self.zcu)) {
+                            try self.consumeOperand(st, arg);
+                        } else {
+                            try self.checkLive(st, arg);
+                        }
+                        // Rule 2: tainted raw references/closures cannot be passed to a parameter
+                        // whose type is NOT `z_noescape` (otherwise callee could persist them!).
+                        if (self.isRefTainted(st, arg) and !isNoEscape(arg_ty, self.zcu)) {
+                            return self.fail(
+                                "temporary z_noescape reference cannot escape through call argument of type '{f}'",
+                                .{arg_ty.fmt(self.zcu)},
+                            );
+                        }
+                    }
+                    const res_ty = self.air.typeOfIndex(inst, self.ip);
+                    if (isMoveOnly(res_ty, self.zcu)) st.move_state[idx] = .live;
+                    if (isNoEscape(res_ty, self.zcu)) st.tainted[idx] = true;
+                },
+
+                .memcpy, .memmove => {
+                    // Explicit byte copy (`@memcpy` / `copyInto` / `copyAlloc`):
+                    // safely reads source bytes without transferring a pointer reference!
+                    const bin = datas[idx].bin_op;
+                    try self.checkLive(st, bin.rhs);
+                },
+
+                .block => {
+                    const blk = self.air.unwrapBlock(inst);
+                    const res_ty = self.air.typeOfIndex(inst, self.ip);
+                    try self.block_merges.append(self.gpa, .{ .block_inst = inst });
+                    defer {
+                        const popped = self.block_merges.pop().?;
+                        if (popped.merged) |m| m.deinit(self.gpa);
+                    }
+
+                    const falls = try self.checkBody(blk.body, st);
+                    const bm = &self.block_merges.items[self.block_merges.items.len - 1];
+                    if (bm.merged) |m| {
+                        if (falls) {
+                            st.mergeFrom(m);
+                        } else {
+                            @memcpy(st.move_state, m.move_state);
+                            @memcpy(st.tainted, m.tainted);
+                        }
+                        if (isMoveOnly(res_ty, self.zcu)) st.move_state[idx] = .live;
+                        if (isNoEscape(res_ty, self.zcu) or bm.result_tainted) st.tainted[idx] = true;
+                    } else if (!falls) {
+                        return false;
+                    }
+                },
+
+                .br => {
+                    const br = datas[idx].br;
+                    try self.consumeOperand(st, br.operand);
+                    try self.recordBlockMerge(br.block_inst, st.*, br.operand);
+                    return false;
+                },
+
+                .cond_br => {
+                    const cb = self.air.unwrapCondBr(inst);
+                    var else_st = try st.clone(self.gpa);
+                    defer else_st.deinit(self.gpa);
+
+                    const then_falls = try self.checkBody(cb.then_body, st);
+                    const else_falls = try self.checkBody(cb.else_body, &else_st);
+                    if (then_falls and else_falls) {
+                        st.mergeFrom(else_st);
+                        return true;
+                    } else if (then_falls) {
+                        return true;
+                    } else if (else_falls) {
+                        @memcpy(st.move_state, else_st.move_state);
+                        @memcpy(st.tainted, else_st.tainted);
+                        return true;
+                    }
+                    return false;
+                },
+
+                .switch_br, .loop_switch_br => {
+                    const sw = self.air.unwrapSwitch(inst);
+                    try self.checkLive(st, sw.operand);
+
+                    var any_falls = false;
+                    var joined: ?FlowState = null;
+                    defer if (joined) |j| j.deinit(self.gpa);
+
+                    var it = sw.iterateCases();
+                    while (it.next()) |c| {
+                        var branch_st = try st.clone(self.gpa);
+                        defer branch_st.deinit(self.gpa);
+                        if (try self.checkBody(c.body, &branch_st)) {
+                            any_falls = true;
+                            if (joined) |*j| {
+                                j.mergeFrom(branch_st);
+                            } else {
+                                joined = try branch_st.clone(self.gpa);
+                            }
+                        }
+                    }
+                    const else_body = it.elseBody();
+                    if (else_body.len > 0) {
+                        var branch_st = try st.clone(self.gpa);
+                        defer branch_st.deinit(self.gpa);
+                        if (try self.checkBody(else_body, &branch_st)) {
+                            any_falls = true;
+                            if (joined) |*j| {
+                                j.mergeFrom(branch_st);
+                            } else {
+                                joined = try branch_st.clone(self.gpa);
+                            }
+                        }
+                    }
+                    if (!any_falls) return false;
+                    if (joined) |j| {
+                        @memcpy(st.move_state, j.move_state);
+                        @memcpy(st.tainted, j.tainted);
+                    }
+                },
+
+                .@"try", .try_cold => {
+                    const t = self.air.unwrapTry(inst);
+                    const res_ty = self.air.typeOfIndex(inst, self.ip);
+                    var err_st = try st.clone(self.gpa);
+                    defer err_st.deinit(self.gpa);
+                    _ = try self.checkBody(t.else_body, &err_st);
+                    if (isMoveOnly(res_ty, self.zcu)) {
+                        try self.consumeOperand(st, t.error_union);
+                        st.move_state[idx] = .live;
+                    } else {
+                        try self.checkLive(st, t.error_union);
+                    }
+                    if (isNoEscape(res_ty, self.zcu) or
+                        (self.isRefTainted(st, t.error_union) and canCarryRef(res_ty, self.zcu)))
+                    {
+                        st.tainted[idx] = true;
+                    }
+                },
+
+                .try_ptr, .try_ptr_cold => {
+                    const t = self.air.unwrapTryPtr(inst);
+                    var err_st = try st.clone(self.gpa);
+                    defer err_st.deinit(self.gpa);
+                    _ = try self.checkBody(t.else_body, &err_st);
+                    self.propagatePtrMeta(idx, t.error_union_ptr, st);
+                },
+
+                .loop => {
+                    const loop_blk = self.air.unwrapBlock(inst);
+                    try self.loop_merges.append(self.gpa, .{});
+                    defer {
+                        const popped = self.loop_merges.pop().?;
+                        if (popped.repeat_state) |rs| rs.deinit(self.gpa);
+                    }
+
+                    // Pass 1: analyze loop body from entry state.
+                    var pass1 = try st.clone(self.gpa);
+                    defer pass1.deinit(self.gpa);
+                    _ = try self.checkBody(loop_blk.body, &pass1);
+
+                    // Pass 2: if any `repeat` edge exists, merge its post-iteration state
+                    // back into loop entry and re-check to catch outer capabilities moved
+                    // inside the loop without re-initialization.
+                    const lm = &self.loop_merges.items[self.loop_merges.items.len - 1];
+                    if (lm.repeat_state) |rep| {
+                        var pass2 = try st.clone(self.gpa);
+                        defer pass2.deinit(self.gpa);
+                        pass2.mergeFrom(rep);
+                        _ = try self.checkBody(loop_blk.body, &pass2);
+                    }
+                    return false;
+                },
+
+                .repeat => {
+                    if (self.loop_merges.items.len > 0) {
+                        const lm = &self.loop_merges.items[self.loop_merges.items.len - 1];
+                        if (lm.repeat_state) |*rs| {
+                            rs.mergeFrom(st.*);
+                        } else {
+                            lm.repeat_state = try st.clone(self.gpa);
+                        }
+                    }
+                    return false;
+                },
+
+                .unreach, .trap => return false,
+
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    fn propagatePtrMeta(self: *Checker, dst_idx: u32, src_ref: Air.Inst.Ref, st: *FlowState) void {
+        if (refIdx(src_ref)) |si| {
+            self.local_root[dst_idx] = self.local_root[si];
+            self.is_ret_ptr[dst_idx] = self.is_ret_ptr[si];
+            if (st.tainted[si]) st.tainted[dst_idx] = true;
+            if (self.local_root[si]) |root| {
+                if (st.tainted[root]) st.tainted[dst_idx] = true;
+            }
+        }
+        const dst_ty = self.air.typeOfIndex(@enumFromInt(dst_idx), self.ip);
+        if (isNoEscape(dst_ty, self.zcu)) st.tainted[dst_idx] = true;
+    }
+};
+
+/// Fast-path scan + flow-sensitive verification of Rules 1 & 2 on a single function's AIR.
+pub fn check(
+    sema: *Sema,
+    block: *Sema.Block,
+    air: *const Air,
+    func_index: InternPool.Index,
+) Zcu.CompileError!void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = sema.gpa;
+
+    const func_ty = Value.fromInterned(func_index).typeOf(zcu);
+    const ret_ty = func_ty.fnReturnType(zcu);
+
+    // Fast path: skip functions that never touch any `z_move_only` or `z_noescape` type.
+    var relevant = isMoveOnly(ret_ty, zcu) or isNoEscape(ret_ty, zcu);
+    const inst_count = air.instructions.len;
+    if (!relevant) {
+        const tags = air.instructions.items(.tag);
+        for (tags, 0..) |tag, i| {
+            switch (tag) {
+                .arg, .alloc, .load, .call, .call_always_tail, .call_never_tail, .call_never_inline, .aggregate_init, .union_init => {
+                    const ty = air.typeOfIndex(@enumFromInt(i), ip);
+                    const check_ty = if (tag == .alloc) ty.childType(zcu) else ty;
+                    if (isMoveOnly(check_ty, zcu) or isNoEscape(check_ty, zcu)) {
+                        relevant = true;
+                        break;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    if (!relevant) return;
+
+    const local_root = try gpa.alloc(?u32, inst_count);
+    defer gpa.free(local_root);
+    @memset(local_root, null);
+
+    const is_ret_ptr = try gpa.alloc(bool, inst_count);
+    defer gpa.free(is_ret_ptr);
+    @memset(is_ret_ptr, false);
+
+    const move_alias = try gpa.alloc(?u32, inst_count);
+    defer gpa.free(move_alias);
+    @memset(move_alias, null);
+
+    var state = try FlowState.init(gpa, inst_count);
+    defer state.deinit(gpa);
+
+    var checker = Checker{
+        .gpa = gpa,
+        .sema = sema,
+        .block = block,
+        .zcu = zcu,
+        .ip = ip,
+        .air = air,
+        .ret_ty = ret_ty,
+        .ret_is_noescape = isNoEscape(ret_ty, zcu),
+        .inst_count = inst_count,
+        .local_root = local_root,
+        .is_ret_ptr = is_ret_ptr,
+        .move_alias = move_alias,
+    };
+    defer {
+        for (checker.block_merges.items) |bm| if (bm.merged) |m| m.deinit(gpa);
+        checker.block_merges.deinit(gpa);
+        for (checker.loop_merges.items) |lm| if (lm.repeat_state) |rs| rs.deinit(gpa);
+        checker.loop_merges.deinit(gpa);
+    }
+
+    _ = try checker.checkBody(air.getMainBody(), &state);
+}

@@ -109,3 +109,67 @@ pub export fn riscv64EncodePte(phys_frame: u64, is_user: bool, policy: u8) u64 {
 pub export fn creditConsume(sender_credits: u64) u64 {
     return if (sender_credits > 0) sender_credits - 1 else 0;
 }
+
+/// Rule 3 (`z_strict_switch`): closed outcome of exclusive Owner capability transfer.
+/// Wildcard `else` is forbidden by `lang/Z`; every branch must be handled explicitly.
+pub const TransferStatus = enum(u8) {
+    pub const z_strict_switch = true;
+    transferred = 0,
+    rejected = 1,
+    pending_ack = 2,
+};
+
+/// Rule 1 + Rule 3: Owner capability transfer transition returning the sole active holder
+/// (`recipient` on transfer, `sender` on rejection, `0` while awaiting confirmation).
+pub export fn ownerNextHolder(sender: u64, recipient: u64, outcome: TransferStatus) u64 {
+    return switch (outcome) {
+        .transferred => recipient,
+        .rejected => sender,
+        .pending_ack => 0,
+    };
+}
+
+/// Rule 2: Temporary ring-buffer read guarded by both slot generation (`slot_gen == active_gen`)
+/// and buffer bounds (`offset < slot_len`). Never dereferences stale or out-of-bounds slots.
+pub export fn ringSlotReadByte(
+    buf: [*]const u8,
+    slot_len: u64,
+    offset: u64,
+    slot_gen: u64,
+    active_gen: u64,
+) u8 {
+    if (slot_gen != active_gen) return 0;
+    if (offset >= slot_len) return 0;
+    return buf[offset];
+}
+
+/// Rule 3 (`z_strict_switch`): closed Detonation replicated-KV command set.
+/// Matches `platform/detonation/src/cluster/replicated_kv.nz`.
+pub const DetonationCmd = enum(u8) {
+    pub const z_strict_switch = true;
+    put = 1,
+    get = 2,
+    mosaic_publish = 3,
+    config_publish = 4,
+    config_set = 5,
+    insert_document = 7,
+    mosaic_group = 8,
+    security = 9,
+    mosaic_delete = 10,
+};
+
+/// Rule 3: Strict exhaustive classification of Detonation commands (mutation vs read-only).
+pub export fn detonationCmdMutates(cmd: DetonationCmd) bool {
+    return switch (cmd) {
+        .get => false,
+        .put,
+        .mosaic_publish,
+        .config_publish,
+        .config_set,
+        .insert_document,
+        .mosaic_group,
+        .security,
+        .mosaic_delete,
+        => true,
+    };
+}

@@ -1,5 +1,5 @@
 const std = @import("std");
-const z = @import("root.zig");
+const z = @import("root.nz");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();

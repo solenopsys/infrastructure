@@ -1,0 +1,385 @@
+//! Static exhaustiveness checker for `.sz` / `.xz` / `.cz` scripts (`Z_RUST_MINIMUM.md`, Rule 3).
+//!
+//! Ensures every `match` over a closed `enum` or `union` handles ALL variants explicitly
+//! without allowing a wildcard `else` branch to silently swallow newly added commands or outcomes.
+const std = @import("std");
+const ast = @import("ast.nz");
+
+pub const CheckError = error{
+    NonExhaustiveMatch,
+    WildcardElseOnClosedType,
+    UnknownVariant,
+    DuplicateVariant,
+    OutOfMemory,
+};
+
+pub const Diagnostic = struct {
+    line: u32 = 0,
+    col: u32 = 0,
+    message: []const u8 = "",
+};
+
+const Binding = struct {
+    name: []const u8,
+    ty: []const u8,
+};
+
+const RecordFields = std.StringHashMap([]const u8);
+
+pub const Checker = struct {
+    allocator: std.mem.Allocator,
+    closed_types: std.StringHashMap([]const []const u8),
+    fn_returns: std.StringHashMap([]const u8),
+    records: std.StringHashMap(RecordFields),
+    env: std.ArrayList(Binding) = .empty,
+    diag: Diagnostic = .{},
+
+    pub fn init(allocator: std.mem.Allocator) Checker {
+        return .{
+            .allocator = allocator,
+            .closed_types = std.StringHashMap([]const []const u8).init(allocator),
+            .fn_returns = std.StringHashMap([]const u8).init(allocator),
+            .records = std.StringHashMap(RecordFields).init(allocator),
+        };
+    }
+
+    fn fail(self: *Checker, err: CheckError, span: ast.Span, comptime fmt: []const u8, args: anytype) CheckError {
+        self.diag = .{
+            .line = span.line,
+            .col = span.col,
+            .message = std.fmt.allocPrint(self.allocator, fmt, args) catch "exhaustive match error",
+        };
+        return err;
+    }
+
+    pub fn check(self: *Checker, prog: ast.Program) CheckError!void {
+        // Pre-pass: index closed `enum`, `union`, `type` records, and `fn` return types.
+        for (prog.items) |stmt| {
+            switch (stmt.kind) {
+                .enum_decl => |ed| {
+                    const names = try self.allocator.alloc([]const u8, ed.variants.len);
+                    for (ed.variants, 0..) |v, i| names[i] = v.name;
+                    try self.closed_types.put(ed.name, names);
+                },
+                .union_decl => |ud| {
+                    const names = try self.allocator.alloc([]const u8, ud.variants.len);
+                    for (ud.variants, 0..) |v, i| names[i] = v.name;
+                    try self.closed_types.put(ud.name, names);
+                },
+                .type_decl => |td| {
+                    if (td.body == .record) {
+                        var fields = RecordFields.init(self.allocator);
+                        for (td.body.record) |f| {
+                            if (f.ty.* == .named) {
+                                try fields.put(f.name, f.ty.named);
+                            }
+                        }
+                        try self.records.put(td.name, fields);
+                    }
+                },
+                .fn_decl => |fd| {
+                    if (fd.ret_ty) |rt| {
+                        if (rt.* == .named) {
+                            try self.fn_returns.put(fd.name, rt.named);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        if (self.closed_types.count() == 0) return;
+
+        for (prog.items) |stmt| {
+            try self.checkStmt(stmt);
+        }
+    }
+
+    fn lookupVar(self: *const Checker, name: []const u8) ?[]const u8 {
+        var i = self.env.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.env.items[i].name, name)) return self.env.items[i].ty;
+        }
+        return null;
+    }
+
+    fn inferExprType(self: *const Checker, expr: *const ast.Expr) ?[]const u8 {
+        return switch (expr.kind) {
+            .ident => |name| self.lookupVar(name),
+            .field_access => |fa| {
+                if (fa.obj.kind == .ident) {
+                    if (self.closed_types.contains(fa.obj.kind.ident)) {
+                        return fa.obj.kind.ident;
+                    }
+                }
+                const obj_ty = self.inferExprType(fa.obj) orelse return null;
+                const rec = self.records.get(obj_ty) orelse return null;
+                return rec.get(fa.field);
+            },
+            .struct_lit => |sl| switch (sl.type_expr.kind) {
+                .ident => |n| n,
+                .field_access => |fa| if (fa.obj.kind == .ident) fa.obj.kind.ident else null,
+                else => null,
+            },
+            .call => |c| switch (c.callee.kind) {
+                .ident => |name| self.fn_returns.get(name),
+                .field_access => |fa| if (fa.obj.kind == .ident and self.closed_types.contains(fa.obj.kind.ident))
+                    fa.obj.kind.ident
+                else
+                    null,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    fn checkStmt(self: *Checker, stmt: ast.Stmt) CheckError!void {
+        switch (stmt.kind) {
+            .fn_decl => |fd| {
+                const mark = self.env.items.len;
+                defer self.env.items.len = mark;
+                for (fd.params) |p| {
+                    if (p.ty) |t| {
+                        if (t.* == .named) {
+                            try self.env.append(self.allocator, .{ .name = p.name, .ty = t.named });
+                        }
+                    }
+                }
+                for (fd.body) |s| try self.checkStmt(s);
+            },
+            .var_decl => |vd| {
+                try self.checkExpr(vd.init);
+                const inferred: ?[]const u8 = if (vd.ty) |t|
+                    (if (t.* == .named) t.named else null)
+                else
+                    self.inferExprType(vd.init);
+                if (inferred) |ty_name| {
+                    if (vd.pattern == .ident) {
+                        try self.env.append(self.allocator, .{ .name = vd.pattern.ident, .ty = ty_name });
+                    }
+                }
+            },
+            .if_stmt => |is| {
+                try self.checkExpr(is.cond);
+                const m1 = self.env.items.len;
+                for (is.then_body) |s| try self.checkStmt(s);
+                self.env.items.len = m1;
+                if (is.else_body) |eb| {
+                    const m2 = self.env.items.len;
+                    for (eb) |s| try self.checkStmt(s);
+                    self.env.items.len = m2;
+                }
+            },
+            .for_range => |fr| {
+                try self.checkExpr(fr.start);
+                try self.checkExpr(fr.end);
+                const m = self.env.items.len;
+                for (fr.body) |s| try self.checkStmt(s);
+                self.env.items.len = m;
+            },
+            .for_iter => |fi| {
+                try self.checkExpr(fi.iterable);
+                const m = self.env.items.len;
+                for (fi.body) |s| try self.checkStmt(s);
+                self.env.items.len = m;
+            },
+            .while_stmt => |ws| {
+                try self.checkExpr(ws.cond);
+                const m = self.env.items.len;
+                for (ws.body) |s| try self.checkStmt(s);
+                self.env.items.len = m;
+            },
+            .try_catch_stmt => |tc| {
+                const m1 = self.env.items.len;
+                for (tc.body) |s| try self.checkStmt(s);
+                self.env.items.len = m1;
+                if (tc.handler) |h| {
+                    const m2 = self.env.items.len;
+                    for (h) |s| try self.checkStmt(s);
+                    self.env.items.len = m2;
+                }
+                if (tc.finalizer) |f| {
+                    const m3 = self.env.items.len;
+                    for (f) |s| try self.checkStmt(s);
+                    self.env.items.len = m3;
+                }
+            },
+            .throw_stmt => |e| try self.checkExpr(e),
+            .return_stmt => |opt_e| if (opt_e) |e| try self.checkExpr(e),
+            .assign_stmt => |a| {
+                try self.checkExpr(a.lhs);
+                try self.checkExpr(a.rhs);
+            },
+            .expr_stmt => |e| try self.checkExpr(e),
+            else => {},
+        }
+    }
+
+    fn checkMatchBody(self: *Checker, body: ast.MatchBody) CheckError!void {
+        switch (body) {
+            .expr => |e| try self.checkExpr(e),
+            .block => |stmts| {
+                const mark = self.env.items.len;
+                defer self.env.items.len = mark;
+                for (stmts) |s| try self.checkStmt(s);
+            },
+        }
+    }
+
+    fn checkMatchArms(self: *Checker, span: ast.Span, subject: *const ast.Expr, arms: []const ast.MatchArm) CheckError!void {
+        // Resolve subject's closed enum/union type (if any).
+        var target_type_name: ?[]const u8 = null;
+        if (self.inferExprType(subject)) |ty_name| {
+            if (self.closed_types.contains(ty_name)) {
+                target_type_name = ty_name;
+            }
+        }
+
+        if (target_type_name) |type_name| {
+            const variants = self.closed_types.get(type_name).?;
+            const seen = try self.allocator.alloc(bool, variants.len);
+            defer self.allocator.free(seen);
+            @memset(seen, false);
+
+            for (arms) |arm| {
+                switch (arm.pattern) {
+                    .wildcard_else => {
+                        return self.fail(
+                            error.WildcardElseOnClosedType,
+                            span,
+                            "closed type '{s}' forbids wildcard 'else' in match; list every variant explicitly",
+                            .{type_name},
+                        );
+                    },
+                    .variant => |vp| {
+                        var found: ?usize = null;
+                        for (variants, 0..) |vname, idx| {
+                            if (std.mem.eql(u8, vname, vp.name)) {
+                                found = idx;
+                                break;
+                            }
+                        }
+                        const idx = found orelse {
+                            return self.fail(
+                                error.UnknownVariant,
+                                span,
+                                "unknown variant '.{s}' for closed type '{s}'",
+                                .{ vp.name, type_name },
+                            );
+                        };
+                        if (seen[idx]) {
+                            return self.fail(
+                                error.DuplicateVariant,
+                                span,
+                                "duplicate match arm '.{s}' for closed type '{s}'",
+                                .{ vp.name, type_name },
+                            );
+                        }
+                        seen[idx] = true;
+                    },
+                    else => {},
+                }
+            }
+
+            for (variants, 0..) |vname, idx| {
+                if (!seen[idx]) {
+                    return self.fail(
+                        error.NonExhaustiveMatch,
+                        span,
+                        "non-exhaustive match on '{s}': missing variant '.{s}'",
+                        .{ type_name, vname },
+                    );
+                }
+            }
+        }
+    }
+
+    fn checkExpr(self: *Checker, expr: *const ast.Expr) CheckError!void {
+        switch (expr.kind) {
+            .match_expr => |me| {
+                try self.checkExpr(me.subject);
+                try self.checkMatchArms(expr.span, me.subject, me.arms);
+                for (me.arms) |arm| {
+                    try self.checkMatchBody(arm.body);
+                }
+            },
+            .unary => |u| try self.checkExpr(u.operand),
+            .binary => |b| {
+                try self.checkExpr(b.lhs);
+                try self.checkExpr(b.rhs);
+            },
+            .orelse_expr => |oe| {
+                try self.checkExpr(oe.lhs);
+                try self.checkExpr(oe.rhs);
+            },
+            .try_expr => |e| try self.checkExpr(e),
+            .await_expr => |e| try self.checkExpr(e),
+            .catch_expr => |ce| {
+                try self.checkExpr(ce.lhs);
+                try self.checkMatchBody(ce.rhs);
+            },
+            .if_expr => |ie| {
+                try self.checkExpr(ie.cond);
+                try self.checkExpr(ie.then_expr);
+                try self.checkExpr(ie.else_expr);
+            },
+            .fn_expr => |fe| {
+                const mark = self.env.items.len;
+                defer self.env.items.len = mark;
+                for (fe.params) |p| {
+                    if (p.ty) |t| {
+                        if (t.* == .named) {
+                            try self.env.append(self.allocator, .{ .name = p.name, .ty = t.named });
+                        }
+                    }
+                }
+                try self.checkMatchBody(fe.body);
+            },
+            .field_access => |fa| try self.checkExpr(fa.obj),
+            .opt_field_access => |fa| try self.checkExpr(fa.obj),
+            .index_access => |ia| {
+                try self.checkExpr(ia.obj);
+                try self.checkExpr(ia.index);
+            },
+            .call => |c| {
+                try self.checkExpr(c.callee);
+                for (c.args) |a| switch (a) {
+                    .expr => |e| try self.checkExpr(e),
+                    .spread => |e| try self.checkExpr(e),
+                };
+            },
+            .new_expr => |n| {
+                try self.checkExpr(n.callee);
+                for (n.args) |a| switch (a) {
+                    .expr => |e| try self.checkExpr(e),
+                    .spread => |e| try self.checkExpr(e),
+                };
+            },
+            .array_lit => |elems| {
+                for (elems) |el| switch (el) {
+                    .expr => |e| try self.checkExpr(e),
+                    .spread => |e| try self.checkExpr(e),
+                };
+            },
+            .object_lit => |fields| {
+                for (fields) |f| switch (f) {
+                    .pair => |p| try self.checkExpr(p.value),
+                    .spread => |e| try self.checkExpr(e),
+                    .shorthand => {},
+                };
+            },
+            .struct_lit => |sl| {
+                try self.checkExpr(sl.type_expr);
+                for (sl.fields) |f| try self.checkExpr(f.value);
+            },
+            .template_lit => |parts| {
+                for (parts) |p| switch (p) {
+                    .expr => |e| try self.checkExpr(e),
+                    .text => {},
+                };
+            },
+            else => {},
+        }
+    }
+};

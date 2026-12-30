@@ -429,6 +429,11 @@ pub fn build(b) {
             "Refinement.MemLoop.rvs1HeaderMagicValid_short_no_deref",
             "Refinement.MemLoop.rvs1HeaderMagicValid_exact",
             "Refinement.MemLoop.boundedEpochAdvance_exact",
+            "Refinement.RustMinimum.ownerNextHolder_exclusive_conservation",
+            "Refinement.RustMinimum.ringSlotReadByte_stale_gen_no_deref",
+            "Refinement.RustMinimum.ringSlotReadByte_oob_no_deref",
+            "Refinement.RustMinimum.ringSlotReadByte_live_exact",
+            "Refinement.RustMinimum.detonationCmdMutates_exhaustive",
         ],
     })
     b.step("verify", "Emit Lean 4 AIR + x86-64/ARM64/RISC-V 64 bytes and check formal proofs + axioms").dependOn(verify_core)

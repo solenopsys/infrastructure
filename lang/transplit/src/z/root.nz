@@ -1,9 +1,9 @@
 const std = @import("std");
-pub const lexer = @import("lexer.zig");
-pub const ast = @import("ast.zig");
-pub const parser = @import("parser.zig");
-pub const check = @import("check.zig");
-pub const emit_js = @import("emit_js.zig");
+pub const lexer = @import("lexer.nz");
+pub const ast = @import("ast.nz");
+pub const parser = @import("parser.nz");
+pub const check = @import("check.nz");
+pub const emit_js = @import("emit_js.nz");
 
 pub const Profile = ast.Profile;
 pub const EmitOptions = emit_js.EmitOptions;
