@@ -1,0 +1,72 @@
+//! Revolution OS formally verified core primitives (`.nz` source of truth).
+//! Compiled both to native machine code AND directly to Lean 4 AIR via:
+//!   `./lang/Z/z emit-lean platform/revolution/src/verified_core.nz verification/src/generated/RevolutionCore.lean Generated.RevolutionCore`
+//!
+//! Policy encoding for 4 KiB hardware page descriptors (`policy: u8`):
+//!   0 => readOnly
+//!   1 => readWrite
+//!   2 => readExecute
+//!   _ => readOnly (safe fallback, never W+X)
+
+const FRAME36_MASK: u64 = 0x0000_000F_FFFF_FFFF;
+
+/// RVS1 replay-fencing check: accepts a signed frame strictly if `incoming > current`.
+export fn rvs1EpochAccept(current_epoch: u64, incoming_epoch: u64) bool {
+    return incoming_epoch > current_epoch;
+}
+
+/// RVS1 monotonic epoch transition: never regresses `current_epoch`.
+export fn rvs1NextEpoch(current_epoch: u64, incoming_epoch: u64) u64 {
+    return if (incoming_epoch > current_epoch) incoming_epoch else current_epoch;
+}
+
+/// Revolution Owner x86-64 4 KiB PageEntry encoder (Ring 0/3 + hardware W^X via NX bit 63).
+export fn x86EncodePageEntry(phys_frame: u64, is_user: bool, policy: u8) u64 {
+    const addr: u64 = (phys_frame & FRAME36_MASK) << 12;
+    const priv: u64 = if (is_user) 4 else 0;
+    const nx_bit: u64 = @as(u64, 1) << 63;
+    const perm: u64 = switch (policy) {
+        0 => 1 | nx_bit,
+        1 => 1 | 2 | nx_bit,
+        2 => 1,
+        else => 1 | nx_bit,
+    };
+    return addr | priv | perm;
+}
+
+/// Revolution Owner ARMv8 Stage-1 4 KiB descriptor encoder (Orange Pi 5 / Graviton / Ampere).
+/// User pages unconditionally set PXN (bit 53) so EL1 kernel cannot execute user memory.
+export fn arm64EncodePageDesc(phys_frame: u64, is_user: bool, policy: u8) u64 {
+    const addr: u64 = (phys_frame & FRAME36_MASK) << 12;
+    const base: u64 = 3 | (@as(u64, 1) << 10); // valid 4 KiB page (0b11) | AF (bit 10)
+    const pxn_bit: u64 = @as(u64, 1) << 53;
+    const uxn_bit: u64 = @as(u64, 1) << 54;
+    const ap_user: u64 = @as(u64, 1) << 6;
+    const ap_ro: u64 = @as(u64, 1) << 7;
+    const priv: u64 = if (is_user) (ap_user | pxn_bit) else uxn_bit;
+    const perm: u64 = switch (policy) {
+        0 => ap_ro | uxn_bit | pxn_bit,
+        1 => uxn_bit | pxn_bit,
+        2 => ap_ro,
+        else => ap_ro | uxn_bit | pxn_bit,
+    };
+    return addr | base | priv | perm;
+}
+
+/// Revolution Owner RISC-V Sv39/Sv48 4 KiB leaf PTE encoder (Orange Pi RV / RV2 / SG2042).
+export fn riscv64EncodePte(phys_frame: u64, is_user: bool, policy: u8) u64 {
+    const ppn: u64 = (phys_frame & FRAME36_MASK) << 10;
+    const priv: u64 = if (is_user) 16 else 0; // bit 4: U
+    const perm: u64 = switch (policy) {
+        0 => 1 | 2 | 64,           // V | R | A
+        1 => 1 | 2 | 4 | 64 | 128, // V | R | W | A | D
+        2 => 1 | 2 | 8 | 64,       // V | R | X | A
+        else => 1 | 2 | 64,        // safe RO fallback
+    };
+    return ppn | priv | perm;
+}
+
+/// Credit-based ring flow control: checked credit consumption (never underflows).
+export fn creditConsume(sender_credits: u64) u64 {
+    return if (sender_credits > 0) sender_credits - 1 else 0;
+}

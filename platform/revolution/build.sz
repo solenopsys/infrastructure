@@ -365,4 +365,22 @@ pub fn build(b) {
     b.step("bench-reactor", "Benchmark native Revolution reactor throughput").dependOn(
         b.runArtifact(b.exe("bench-reactor", { root_module: bench_mod }))
     )
+
+    // Formal Lean 4 verification step (`.nz` -> AIR + x86-64 bytes -> Lean proofs + axiom audit)
+    const verify_core = b.verify("verify-revolution-core", {
+        source: "src/verified_core.nz",
+        output: "../../verification/src/generated/RevolutionCore.lean",
+        namespace: "Generated.RevolutionCore",
+        proof: "refinement.X86TranslationValidation",
+        theorems: [
+            "Refinement.RevolutionCore.creditConsume_no_ub",
+            "Refinement.RevolutionCore.rvs1NextEpoch_monotonic",
+            "Refinement.RevolutionCore.x86EncodePageEntry_hw_wx_and_isolation",
+            "Refinement.RevolutionCore.arm64EncodePageDesc_hw_wx_and_pxn",
+            "Refinement.RevolutionCore.riscv64EncodePte_hw_security",
+            "Refinement.X86TV.rvs1EpochAccept_translation_valid",
+            "Refinement.X86TV.rvs1NextEpoch_translation_valid",
+        ],
+    })
+    b.step("verify", "Emit Lean 4 AIR + x86-64 bytes and check formal proofs + axioms").dependOn(verify_core)
 }

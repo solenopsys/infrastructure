@@ -1,0 +1,7 @@
+# Formal semantics of lang/Z AIR (Analyzed Intermediate Representation) in Lean 4.
+# Subject-independent compiler layer: knows nothing about Revolution/Detonation/Buddy.
+name = "z_air"
+defaultTargets = ["ZAir"]
+
+[[lean_lib]]
+name = "ZAir"

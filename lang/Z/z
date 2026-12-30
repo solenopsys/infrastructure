@@ -14,6 +14,59 @@ if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.py" -nt "$compiler" ] |
 fi
 case ${1:-} in
     bootstrap) exit 0 ;;
+    emit-lean)
+        shift
+        src_file=${1:?usage: z emit-lean <src.nz> <out.lean> [Namespace]}
+        out_lean=${2:?usage: z emit-lean <src.nz> <out.lean> [Namespace]}
+        lean_ns=${3:-Generated}
+        mkdir -p "$(dirname "$out_lean")"
+        Z_EMIT_LEAN="$out_lean" Z_EMIT_LEAN_NS="$lean_ns" \
+            "$compiler" build-obj "$src_file" -fno-llvm -fno-lld -OReleaseFast -femit-bin="$host/emit-lean.o"
+        rm -f "$host/emit-lean.o"
+        echo "Z emit-lean -> $out_lean (namespace $lean_ns)"
+        exit 0
+        ;;
+    verify)
+        shift
+        src_file=${1:?usage: z verify <src.nz> <out.lean> <Namespace> <proof_module> <verification_dir> [theorems...]}
+        out_lean=${2:?missing out.lean}
+        lean_ns=${3:?missing Namespace}
+        proof_mod=${4:?missing proof_module}
+        ver_dir=${5:?missing verification_dir}
+        shift 5
+        mkdir -p "$(dirname "$out_lean")"
+        Z_EMIT_LEAN="$out_lean" Z_EMIT_LEAN_NS="$lean_ns" \
+            "$compiler" build-obj "$src_file" -fno-llvm -fno-lld -OReleaseFast -femit-bin="$host/emit-lean.o"
+        rm -f "$host/emit-lean.o"
+        echo "[z verify] emitted AIR + machine bytes -> $out_lean"
+        lake_bin=$(command -v lake || echo "$HOME/.elan/bin/lake")
+        if [ ! -x "$lake_bin" ]; then
+            echo "[z verify] ERROR: lake not found on PATH or $HOME/.elan/bin/lake" >&2
+            exit 1
+        fi
+        "$lake_bin" -d "$ver_dir" build --wfail "$proof_mod"
+        echo "[z verify] Lean proof check (--wfail, 0 sorry) PASS: $proof_mod"
+        if [ "$#" -gt 0 ]; then
+            audit_script="import $proof_mod"
+            for thm in "$@"; do
+                audit_script="$audit_script
+#print axioms $thm"
+            done
+            audit_out=$(printf '%s\n' "$audit_script" | "$lake_bin" -d "$ver_dir" env lean --stdin)
+            printf '%s\n' "$audit_out"
+            if printf '%s\n' "$audit_out" | grep -q "sorryAx"; then
+                echo "[z verify] FAIL: sorryAx detected in verified theorem!" >&2
+                exit 1
+            fi
+            bad_axioms=$(printf '%s\n' "$audit_out" | grep -oE '\[[^]]+\]' | tr -d '[],' | tr ' ' '\n' | grep -vE '^(|propext|Classical\.choice|Quot\.sound)$' || true)
+            if [ -n "$bad_axioms" ]; then
+                echo "[z verify] FAIL: unexpected axioms detected: $bad_axioms" >&2
+                exit 1
+            fi
+            echo "[z verify] axiom audit PASS (standard axioms only, $# theorems audited)"
+        fi
+        exit 0
+        ;;
     vm|vm-build|emit)
         action=$1
         shift

@@ -2,6 +2,8 @@ import proofs.security.Isolation
 import proofs.security.EncryptedBlocks
 import proofs.security.X86Paging
 import proofs.security.MultiArchPaging
+import refinement.RevolutionCoreProofs
+import refinement.X86TranslationValidation
 import proofs.efficiency.BlockReplication
 import proofs.efficiency.BlockDelivery
 import proofs.efficiency.WorkConservation

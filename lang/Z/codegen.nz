@@ -23,6 +23,7 @@ const Alignment = InternPool.Alignment;
 const dev = @import("dev.nz");
 
 pub const aarch64 = @import("codegen/aarch64.nz");
+pub const lean = @import("codegen/lean.nz");
 
 pub const Error = link.Error;
 
@@ -157,6 +158,7 @@ pub fn generateFunction(
     air: *const Air,
     liveness: *const ?Air.Liveness,
 ) Error!AnyMir {
+    lean.maybeEmit(pt, func_index, air);
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const target = &zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result;
@@ -215,6 +217,14 @@ pub fn emitFunction(
         => |backend| {
             dev.check(devFeatureForBackend(backend));
             const mir = &@field(any_mir, AnyMir.tag(backend));
+            if (lean.isEnabled(pt)) {
+                var capture: std.Io.Writer.Allocating = .init(zcu.gpa);
+                defer capture.deinit();
+                try mir.emit(lf, pt, func_index, atom_id, &capture.writer, debug_output);
+                const emitted = capture.written();
+                lean.maybeEmitBytes(pt, func_index, target.cpu.arch, emitted);
+                return w.writeAll(emitted);
+            }
             return mir.emit(lf, pt, func_index, atom_id, w, debug_output);
         },
     }

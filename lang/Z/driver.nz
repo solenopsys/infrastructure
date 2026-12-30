@@ -319,6 +319,16 @@ const build_sdk_prelude =
     \\    return __addArtifact("zbc", name, c, false);
     \\  },
     \\  cmd: function(name, cfg) { return __addArtifact("cmd", name, cfg, true); },
+    \\  verify: function(name, cfg) {
+    \\    var src = __joinPath(__dir, cfg.source);
+    \\    var out = __joinPath(__dir, cfg.output);
+    \\    var verDir = __joinPath(__dir, cfg.verification_dir || "../../verification");
+    \\    var zCli = __joinPath(__dir, cfg.z_cli || "../../lang/Z/z");
+    \\    var argv = [zCli, "verify", src, out, cfg.namespace || "Generated", cfg.proof, verDir];
+    \\    var thms = cfg.theorems || [];
+    \\    for (var i = 0; i < thms.length; i = i + 1) argv.push(thms[i]);
+    \\    return __addArtifact("cmd", name, { argv: argv, stream: true, deps: cfg.deps }, true);
+    \\  },
     \\  runArtifact: function(handle) {
     \\    var a = __state.artifactById[handle.id];
     \\    if (a) a.run = true;
