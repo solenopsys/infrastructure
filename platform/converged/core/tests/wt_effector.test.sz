@@ -1,0 +1,298 @@
+import { beforeAll, expect, test } from "bun:test"
+import {
+    combine,
+    createEvent,
+    createStore,
+    createWtSignalBridge,
+    decodeEnvelope,
+    encodeEnvelope,
+    encodeFrame,
+    initCore,
+    createMessageDecoder,
+} from "../src/index.sz"
+import { createUI } from "../../ui/src/index.sz"
+
+beforeAll(async fn() {
+    const buf = await Bun.file(new URL("../wasm/zig-out/z/converged-core.wasm", import.meta.url)).arrayBuffer()
+    return initCore(buf)
+})
+
+fn makeStreamReader(chunks: any[]) any {
+    var idx = 0
+    return {
+        getReader: fn() => ({
+            read: async fn() {
+                if (idx >= chunks.length) {
+                    return { done: true }
+                }
+                const value = chunks[idx]
+                idx += 1
+                return { done: false, value: value }
+            },
+            releaseLock: fn() {},
+        }),
+    }
+}
+
+fn concatBytes(a: any, b: any) any {
+    const out = new Uint8Array(a.length + b.length)
+    out.set(a, 0)
+    out.set(b, a.length)
+    return out
+}
+
+fn waitTick(ms: f64 = 15) any {
+    return new Promise(fn(resolve) => setTimeout(resolve, ms))
+}
+
+test("WebTransport server push streams & datagrams propagate atomically into WASM Effector UI stores", async fn() {
+    const original = globalThis.WebTransport
+    const textEnc = new TextEncoder()
+
+    // Two events packed into ONE server-pushed unidirectional stream -> must update diamond combine glitch-free!
+    const fNodeA = encodeFrame(
+        encodeEnvelope({ kind: "event", method: "cluster.nodeA", from: { target: "detonation", service: "ptah" } }),
+        textEnc.encode(JSON.stringify({ load: 40 })),
+    )
+    const fNodeB = encodeFrame(
+        encodeEnvelope({ kind: "event", method: "cluster.nodeB", from: { target: "detonation", service: "ptah" } }),
+        textEnc.encode(JSON.stringify({ load: 60 })),
+    )
+    const fQualified = encodeFrame(
+        encodeEnvelope({ kind: "event", method: "ready", from: { target: "detonation", service: "ptah" } }),
+        textEnc.encode(JSON.stringify({ epoch: 7 })),
+    )
+    // Datagram telemetry frame
+    const fDatagram = encodeFrame(
+        encodeEnvelope({ kind: "event", method: "telemetry.cpu" }),
+        textEnc.encode(JSON.stringify({ pct: 88 })),
+    )
+
+    const sentUniFrames: any[] = []
+    const sentDatagrams: any[] = []
+    var closeResolve: any = null
+
+    globalThis.WebTransport = fn() {
+        return {
+            ready: Promise.resolve(),
+            closed: new Promise(fn(resolve) {
+                closeResolve = resolve
+            }),
+            incomingUnidirectionalStreams: makeStreamReader([
+                makeStreamReader([concatBytes(fNodeA, fNodeB), fQualified]),
+            ]),
+            incomingBidirectionalStreams: makeStreamReader([]),
+            datagrams: {
+                readable: makeStreamReader([fDatagram]),
+                writable: {
+                    getWriter: fn() => ({
+                        write: async fn(data) {
+                            sentDatagrams.push(data)
+                        },
+                        releaseLock: fn() {},
+                    }),
+                },
+            },
+            createUnidirectionalStream: async fn() => ({
+                getWriter: fn() => ({
+                    write: async fn(data) {
+                        sentUniFrames.push(data)
+                    },
+                    close: async fn() {},
+                    releaseLock: fn() {},
+                }),
+            }),
+            close: fn() {
+                if (closeResolve) {
+                    closeResolve()
+                }
+            },
+        }
+    }
+
+    try {
+        const bridge = createWtSignalBridge({
+            url: "https://detonation.local/wt",
+            clientId: "console",
+            autoReconnect: false,
+        })
+
+        const loadA = createStore(0)
+        const loadB = createStore(0)
+        const totalLoad = combine([loadA, loadB], fn(a, b) => a + b)
+        const ptahEpoch = createStore(0)
+        const cpuPct = createStore(0)
+        const allSeen: any[] = []
+
+        const totalHistory: any[] = []
+        totalLoad.subscribe(fn() => totalHistory.push(totalLoad.get()))
+
+        bridge.onTopic("cluster.nodeA", loadA, fn(_, p) => p.load)
+        bridge.onTopic("cluster.nodeB", loadB, fn(_, p) => p.load)
+        bridge.onTopic("ptah.ready", ptahEpoch, fn(_, p) => p.epoch)
+        bridge.onTopic("telemetry.cpu", cpuPct, fn(_, p) => p.pct)
+        bridge.allEvents().subscribe(fn(evt) => allSeen.push(evt.envelope.method))
+
+        // Outbound UI event bound directly to WebTransport
+        const restartNode = createEvent()
+        bridge.bindEvent(restartNode, "cluster.node.restart")
+
+        await bridge.connect()
+        await waitTick(25)
+
+        expect(bridge.status.get()).toBe("connected")
+        expect(loadA.get()).toBe(40)
+        expect(loadB.get()).toBe(60)
+        expect(totalLoad.get()).toBe(100)
+        // Glitch-free: combine fired ONCE with 100 (40+60), never an intermediate 40 (40+0)!
+        expect(totalHistory).toEqual([100])
+        expect(ptahEpoch.get()).toBe(7)
+        expect(cpuPct.get()).toBe(88)
+        expect(allSeen).toContain("cluster.nodeA")
+        expect(allSeen).toContain("telemetry.cpu")
+        expect(bridge.stats.get().rxFrames).toBe(4)
+
+        // UI -> WT outbound event via bound Effector event + datagram emit
+        restartNode.emit({ node: 2 })
+        await bridge.emit("ui.ping", { ts: 123 }, { datagram: true })
+        await waitTick(15)
+
+        expect(sentDatagrams.length).toBe(1)
+        const [dgMsg] = createMessageDecoder().push(sentDatagrams[0])
+        expect(decodeEnvelope(dgMsg.envelope).method).toBe("ui.ping")
+
+        // Verify system subscribe messages + outbound restart event reached unidirectional stream
+        const methods = sentUniFrames.map(fn(raw) {
+            const [m] = createMessageDecoder().push(raw)
+            return decodeEnvelope(m.envelope).method
+        })
+        expect(methods).toContain("subscribe")
+        expect(methods).toContain("cluster.node.restart")
+
+        // Verify ConnectionBadge renders live status with rx count
+        const mockReact = {
+            createElement: fn(tag, props, child1 = null, child2 = null) => ({ tag, props, children: [child1, child2] }),
+        }
+        const UI = createUI(mockReact)
+        const badge = UI.ConnectionBadge({ status: bridge.status.get(), rxFrames: bridge.stats.get().rxFrames })
+        expect(badge.children[1]).toBe("WT Live · 4 rx")
+
+        restartNode.dispose()
+        totalLoad.dispose()
+        loadA.dispose()
+        loadB.dispose()
+        ptahEpoch.dispose()
+        cpuPct.dispose()
+        bridge.dispose()
+    } finally {
+        globalThis.WebTransport = original
+    }
+})
+
+test("WebTransport Effector RPC effect and automatic reconnect re-subscribes active topics", async fn() {
+    const original = globalThis.WebTransport
+    const textEnc = new TextEncoder()
+    var connectCount = 0
+    const subscriptionsByConn: any[] = []
+    var firstCloseResolve: any = null
+
+    globalThis.WebTransport = fn() {
+        connectCount += 1
+        const idx = connectCount
+        const subs: string[] = []
+        subscriptionsByConn.push(subs)
+        return {
+            ready: Promise.resolve(),
+            closed: if (idx == 1) new Promise(fn(resolve) { firstCloseResolve = resolve }) else new Promise(fn() {}),
+            incomingUnidirectionalStreams: makeStreamReader([]),
+            incomingBidirectionalStreams: makeStreamReader([]),
+            createUnidirectionalStream: async fn() => ({
+                getWriter: fn() => ({
+                    write: async fn(data) {
+                        const [m] = createMessageDecoder().push(data)
+                        const env = decodeEnvelope(m.envelope)
+                        if (env.kind == "system" and env.method == "subscribe") {
+                            const body = JSON.parse(new TextDecoder().decode(m.payload))
+                            subs.push(body.topic)
+                        }
+                    },
+                    close: async fn() {},
+                    releaseLock: fn() {},
+                }),
+            }),
+            createBidirectionalStream: async fn() {
+                var reqId = ""
+                var delivered = false
+                return {
+                    writable: {
+                        getWriter: fn() => ({
+                            write: async fn(data) {
+                                const [m] = createMessageDecoder().push(data)
+                                reqId = decodeEnvelope(m.envelope).request_id
+                            },
+                            close: async fn() {},
+                            releaseLock: fn() {},
+                        }),
+                    },
+                    readable: {
+                        getReader: fn() => ({
+                            read: async fn() {
+                                if (delivered) {
+                                    return { done: true }
+                                }
+                                delivered = true
+                                const resp = encodeFrame(
+                                    encodeEnvelope({ kind: "response", request_id: reqId }),
+                                    textEnc.encode(JSON.stringify({ mpn: "STM32F4", ok: true })),
+                                )
+                                return { done: false, value: resp }
+                            },
+                            releaseLock: fn() {},
+                        }),
+                    },
+                }
+            },
+            close: fn() {},
+        }
+    }
+
+    try {
+        const bridge = createWtSignalBridge({
+            url: "https://detonation.local/wt",
+            autoReconnect: true,
+            reconnectDelayMs: 15,
+            maxReconnectDelayMs: 30,
+        })
+        const partStore = createStore(null)
+        bridge.onTopic("datasheets.updated", partStore, fn(_, p) => p)
+
+        const fetchPartFx = bridge.createRpcEffect({
+            target: "services",
+            service: "datasheets",
+            method: "get_part",
+        })
+        partStore.on(fetchPartFx.doneData, fn(_, res) => res)
+
+        await bridge.connect()
+        const res = await fetchPartFx.run({ mpn: "STM32F4" })
+        expect(res).toEqual({ mpn: "STM32F4", ok: true })
+        expect(partStore.get()).toEqual({ mpn: "STM32F4", ok: true })
+        expect(fetchPartFx.pending.get()).toBe(false)
+
+        // Simulate transport drop -> bridge must automatically reconnect and re-subscribe active topic!
+        firstCloseResolve()
+        await waitTick(60)
+
+        expect(connectCount).toBe(2)
+        expect(bridge.status.get()).toBe("connected")
+        expect(bridge.stats.get().reconnects).toBe(1)
+        expect(subscriptionsByConn[0]).toContain("datasheets.updated")
+        expect(subscriptionsByConn[1]).toContain("datasheets.updated")
+
+        fetchPartFx.dispose()
+        partStore.dispose()
+        bridge.dispose()
+    } finally {
+        globalThis.WebTransport = original
+    }
+})

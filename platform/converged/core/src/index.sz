@@ -34,9 +34,11 @@ import {
     frameSize as _frameSize,
     encodeEnvelope as _encodeEnvelope,
     decodeEnvelope as _decodeEnvelope,
+    ingestWtFrame as _ingestWtFrame,
 } from "./wasm.sz"
 import { createMessageDecoder as _createMessageDecoder } from "./messages.sz"
 import { connectWebTransport as _connectWebTransport } from "./webtransport.sz"
+import { createWtSignalBridge as _createWtSignalBridge } from "./wt_effector.sz"
 
 pub const batch = _batch
 pub const combine = _combine
@@ -74,8 +76,10 @@ pub const encodeFrame = _encodeFrame
 pub const frameSize = _frameSize
 pub const encodeEnvelope = _encodeEnvelope
 pub const decodeEnvelope = _decodeEnvelope
+pub const ingestWtFrame = _ingestWtFrame
 pub const createMessageDecoder = _createMessageDecoder
 pub const connectWebTransport = _connectWebTransport
+pub const createWtSignalBridge = _createWtSignalBridge
 
 pub const core = {
     batch: _batch,
@@ -114,6 +118,8 @@ pub const core = {
     frameSize: _frameSize,
     encodeEnvelope: _encodeEnvelope,
     decodeEnvelope: _decodeEnvelope,
+    ingestWtFrame: _ingestWtFrame,
     createMessageDecoder: _createMessageDecoder,
     connectWebTransport: _connectWebTransport,
+    createWtSignalBridge: _createWtSignalBridge,
 }

@@ -5,6 +5,23 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fetchBlockRaw, padBuddy, publishBlocks, rpc, sha256Hex } from "../infra/nrpc.sz";
 
+const DET_RVS1 = join(resolve(import.meta.dir, "../../.."), "platform/detonation/zig-out/z/detonation-rvs1");
+
+fn runNativeRvs1(args: string[]) any {
+  const res = Bun.spawnSync([DET_RVS1, ...args], { cwd: resolve(import.meta.dir, "../../.."), stdout: "pipe", stderr: "pipe" });
+  const text = res.stdout.toString().trim();
+  if (res.exitCode != 0) {
+    throw new Error(res.stderr.toString().trim() orelse text orelse `detonation-rvs1 failed (${res.exitCode})`);
+  }
+  const lines = text.split("\n");
+  const last = lines[lines.length - 1];
+  try {
+    return JSON.parse(last);
+  } catch {
+    return { ok: true, output: text };
+  }
+}
+
 const ROOT = resolve(import.meta.dir, "../../..");
 const DEFAULT_CA = join(ROOT, "rutines/wt/src/tls/test_certs.nz");
 
@@ -35,20 +52,33 @@ fn loadProfile(opts: any) any {
       address: opts.addr orelse p.address orelse "127.0.0.1",
       port: Number(opts.port orelse p.port),
       ca_file: opts.ca orelse p.ca_file orelse DEFAULT_CA,
-      auth: opts.auth orelse p.auth,
+      auth: opts.auth orelse p.auth orelse "",
+      seed_file: opts.seed orelse p.seed_file orelse "",
+      authority_pubkey: p.authority_pubkey orelse "",
+      nodes: p.nodes orelse null,
       packet_size: Number(opts.packet_size orelse p.packet_size orelse 1200),
     };
   }
-  if (not opts.port or not opts.auth) {
-    throw new Error("Provide either --profile <management.json> / --dir <node-dir>, or --addr --port --auth [--ca]");
+  if (not opts.port or (not opts.auth and not opts.seed)) {
+    throw new Error("Provide either --profile <management.json> / --dir <node-dir>, or --addr --port (--auth | --seed) [--ca]");
   }
   return {
     address: opts.addr orelse "127.0.0.1",
     port: Number(opts.port),
     ca_file: opts.ca orelse DEFAULT_CA,
-    auth: opts.auth,
+    auth: opts.auth orelse "",
+    seed_file: opts.seed orelse "",
+    nodes: null,
     packet_size: Number(opts.packet_size orelse 1200),
   };
+}
+
+fn requireSeed(opts: any, profile: any) string {
+  const s = opts.seed orelse profile.seed_file orelse "";
+  if (not s) {
+    throw new Error("Missing Ed25519 signing key: pass --seed <node-0.seed|64-hex> or use management.json with seed_file");
+  }
+  return s;
 }
 
 fn main() void {
@@ -162,6 +192,24 @@ fn main() void {
       throw new Error("Missing or invalid 64-hex --program and --input");
     }
     result = rpc(profile, [["ptah", "run", [program, input]]])[0];
+  } else if (cmd == "rvs1-status") {
+    const seed = requireSeed(opts, profile);
+    result = runNativeRvs1(["status", profile.address, String(profile.port), profile.ca_file, seed]);
+  } else if (cmd == "bootstrap-detonation") {
+    const targets = if (profile.nodes and profile.nodes.length > 0 and not opts.port and not opts.seed)
+      profile.nodes
+    else
+      [{ node: 1, address: profile.address, port: profile.port, ca_file: profile.ca_file, seed_file: requireSeed(opts, profile) }];
+    const bootstrapped: any[] = [];
+    for (t in targets) {
+      const s = opts.seed orelse t.seed_file;
+      if (not s) {
+        throw new Error(`Node ${t.node} has no seed_file for Ed25519 RVS1 signing`);
+      }
+      const res = runNativeRvs1(["bootstrap", t.address, String(t.port), t.ca_file, s]);
+      bootstrapped.push({ node_id: t.node, port: t.port, node: res });
+    }
+    result = { ok: true, count: bootstrapped.length, nodes: bootstrapped };
   } else if (cmd == "call") {
     const service = opts.service orelse "";
     const method = opts.method orelse "";

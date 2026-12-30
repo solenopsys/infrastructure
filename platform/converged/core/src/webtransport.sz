@@ -1,7 +1,106 @@
 import { createMessageDecoder } from "./messages.sz"
 import { encodeFrame, encodeEnvelope, decodeEnvelope } from "./wasm.sz"
 
-/// One Detonation NRPC frame per bidirectional WebTransport stream.
+const textEncoder = new TextEncoder()
+
+fn encodePayload(payload: any) any {
+    if (payload == undefined or payload == null) {
+        return new Uint8Array(0)
+    }
+    if (ArrayBuffer.isView(payload)) {
+        return new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)
+    }
+    if (typeof payload == "string") {
+        return textEncoder.encode(payload)
+    }
+    return textEncoder.encode(JSON.stringify(payload))
+}
+
+async fn pumpReadableFrames(readable: any, onFrame: any, onError: any) {
+    if (not readable or typeof readable.getReader != "function") {
+        return
+    }
+    const reader = readable.getReader()
+    const decoder = createMessageDecoder()
+    try {
+        while (true) {
+            const { done, value } = await reader.read()
+            if (done) {
+                decoder.finish()
+                break
+            }
+            if (value and value.length > 0) {
+                const messages = decoder.push(value)
+                if (messages.length > 0) {
+                    onFrame(messages)
+                }
+            }
+        }
+    } catch |err| {
+        if (onError) {
+            onError(err)
+        }
+    } finally {
+        reader.releaseLock()
+    }
+}
+
+async fn pumpDatagrams(readable: any, onFrame: any, onError: any) {
+    if (not readable or typeof readable.getReader != "function") {
+        return
+    }
+    const reader = readable.getReader()
+    try {
+        while (true) {
+            const { done, value } = await reader.read()
+            if (done) {
+                break
+            }
+            if (value and value.length >= 8) {
+                const decoder = createMessageDecoder()
+                const messages = decoder.push(value)
+                decoder.finish()
+                if (messages.length > 0) {
+                    onFrame(messages)
+                }
+            }
+        }
+    } catch |err| {
+        if (onError) {
+            onError(err)
+        }
+    } finally {
+        reader.releaseLock()
+    }
+}
+
+async fn pumpIncomingStreams(streamsReadable: any, extractReadable: any, onFrame: any, onError: any) {
+    if (not streamsReadable or typeof streamsReadable.getReader != "function") {
+        return
+    }
+    const reader = streamsReadable.getReader()
+    try {
+        while (true) {
+            const { done, value } = await reader.read()
+            if (done) {
+                break
+            }
+            const readable = extractReadable(value)
+            pumpReadableFrames(readable, onFrame, onError)
+        }
+    } catch |err| {
+        if (onError) {
+            onError(err)
+        }
+    } finally {
+        reader.releaseLock()
+    }
+}
+
+/// Detonation NRPC over WebTransport:
+/// - `call(request, payload)`: one bidirectional stream per RPC request/response.
+/// - `sendEvent(envelope, payload, opts?)`: unidirectional stream (or datagram) for push events/signals.
+/// - `listen(onMessages, onError?)`: consumes server-pushed unidirectional streams, bidirectional streams, and datagrams.
 pub async fn connectWebTransport(url: string, options: any = undefined) any {
     const WT = globalThis.WebTransport
     if (not WT) {
@@ -9,6 +108,9 @@ pub async fn connectWebTransport(url: string, options: any = undefined) any {
     }
     const transport = new WT(url, options)
     await transport.ready
+
+    var listening = false
+
     return {
         call: async fn(request: any, payload: any) {
             if (request.kind != "request" or not request.request_id) {
@@ -17,7 +119,7 @@ pub async fn connectWebTransport(url: string, options: any = undefined) any {
             const stream = await transport.createBidirectionalStream()
             const writer = stream.writable.getWriter()
             try {
-                await writer.write(encodeFrame(encodeEnvelope(request), payload))
+                await writer.write(encodeFrame(encodeEnvelope(request), encodePayload(payload)))
                 await writer.close()
             } finally {
                 writer.releaseLock()
@@ -50,6 +152,53 @@ pub async fn connectWebTransport(url: string, options: any = undefined) any {
             }
             return result
         },
+
+        sendEvent: async fn(envelope: any, payload: any = null, sendOpts: any = undefined) {
+            const frame = encodeFrame(encodeEnvelope(envelope), encodePayload(payload))
+            if (sendOpts and sendOpts.datagram and transport.datagrams and transport.datagrams.writable) {
+                const writer = transport.datagrams.writable.getWriter()
+                try {
+                    await writer.write(frame)
+                } finally {
+                    writer.releaseLock()
+                }
+                return frame.length
+            }
+            if (typeof transport.createUnidirectionalStream == "function") {
+                const writable = await transport.createUnidirectionalStream()
+                const writer = writable.getWriter()
+                try {
+                    await writer.write(frame)
+                    await writer.close()
+                } finally {
+                    writer.releaseLock()
+                }
+                return frame.length
+            }
+            // Fallback to bidirectional stream when unidirectional streams are unavailable.
+            const stream = await transport.createBidirectionalStream()
+            const writer = stream.writable.getWriter()
+            try {
+                await writer.write(frame)
+                await writer.close()
+            } finally {
+                writer.releaseLock()
+            }
+            return frame.length
+        },
+
+        listen: fn(onMessages: any, onError: any = undefined) {
+            if (listening) {
+                return
+            }
+            listening = true
+            pumpIncomingStreams(transport.incomingUnidirectionalStreams, fn(s) => s, onMessages, onError)
+            pumpIncomingStreams(transport.incomingBidirectionalStreams, fn(s) => s.readable, onMessages, onError)
+            if (transport.datagrams and transport.datagrams.readable) {
+                pumpDatagrams(transport.datagrams.readable, onMessages, onError)
+            }
+        },
+
         close: fn() {
             transport.close()
         },

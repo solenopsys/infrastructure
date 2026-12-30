@@ -1,0 +1,536 @@
+//! Native Z Ed25519-signed Revolution (`RVS1`) CLI & live KVM bare-node bootstrapper.
+//! Zero JS, zero Bun: directly reuses `platform/revolution/src/node_state.nz` and
+//! `rutines/quic-transport` (`libdetonation_gateway.so`) over WT/QUIC NRPC.
+const std = @import("std");
+const linux = std.os.linux;
+const rt = @import("rutineset");
+const ns = rt.node_state;
+const hs = rt.hash_set;
+const sec = rt.security;
+
+const Call = extern struct {
+    service: [*:0]const u8,
+    method: [*:0]const u8,
+    payload: [*]const u8,
+    length: usize,
+    raw: bool,
+    output: [*]u8,
+    capacity: usize,
+    written: usize,
+};
+
+const BatchFn = *const fn ([*:0]const u8, u16, [*:0]const u8, [*:0]const u8, [*]Call, usize, u16) callconv(.c) isize;
+
+const RTLD_NOW: c_int = 2;
+extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
+extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+
+var g_batch_fn: ?BatchFn = null;
+
+fn toCstr(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(allocator, "{s}", .{s}, 0);
+}
+
+fn loadGateway(allocator: std.mem.Allocator, io: std.Io) !BatchFn {
+    if (g_batch_fn) |f| return f;
+    const candidates = [_][]const u8{
+        "rutines/quic-transport/zig-out/lib/libdetonation_gateway.so",
+        "../../rutines/quic-transport/zig-out/lib/libdetonation_gateway.so",
+    };
+    for (candidates) |rel| {
+        const abs = std.Io.Dir.cwd().realPathFileAlloc(io, rel, allocator) catch continue;
+        defer allocator.free(abs);
+        const cpath = try toCstr(allocator, abs);
+        defer allocator.free(cpath);
+        if (dlopen(cpath, RTLD_NOW)) |handle| {
+            if (dlsym(handle, "detonation_nrpc_batch")) |sym| {
+                const f: BatchFn = @ptrCast(@alignCast(sym));
+                g_batch_fn = f;
+                return f;
+            }
+        }
+    }
+    return error.GatewayLibraryNotFound;
+}
+
+fn outPrint(comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    _ = linux.write(1, s.ptr, s.len);
+}
+
+const RpcError = struct {
+    code: []u8,
+};
+
+const RpcResult = union(enum) {
+    ok: []u8,
+    err: []u8,
+};
+
+fn callNrpc(
+    allocator: std.mem.Allocator,
+    batch_fn: BatchFn,
+    addr: []const u8,
+    port: u16,
+    ca_file: []const u8,
+    auth: []const u8,
+    service: []const u8,
+    method: []const u8,
+    payload: []const u8,
+    raw: bool,
+    packet_size: u16,
+) !RpcResult {
+    const c_addr = try toCstr(allocator, addr);
+    defer allocator.free(c_addr);
+    const c_ca = try toCstr(allocator, ca_file);
+    defer allocator.free(c_ca);
+    const c_auth = try toCstr(allocator, auth);
+    defer allocator.free(c_auth);
+    const c_svc = try toCstr(allocator, service);
+    defer allocator.free(c_svc);
+    const c_meth = try toCstr(allocator, method);
+    defer allocator.free(c_meth);
+
+    const out_buf = try allocator.alloc(u8, 128 * 1024);
+    errdefer allocator.free(out_buf);
+
+    var dummy: [1]u8 = .{0};
+    var calls = [1]Call{.{
+        .service = c_svc,
+        .method = c_meth,
+        .payload = if (payload.len > 0) payload.ptr else &dummy,
+        .length = payload.len,
+        .raw = raw,
+        .output = out_buf.ptr,
+        .capacity = out_buf.len,
+        .written = 0,
+    }};
+
+    const rc = batch_fn(c_addr, port, c_ca, c_auth, &calls, 1, packet_size);
+    if (rc < 0) {
+        allocator.free(out_buf);
+        return error.QuicTransportFailed;
+    }
+    const result = try allocator.dupe(u8, out_buf[0..calls[0].written]);
+    allocator.free(out_buf);
+    if (rc > 0) return .{ .err = result };
+    return .{ .ok = result };
+}
+
+fn sendSignedRvs1(
+    allocator: std.mem.Allocator,
+    batch_fn: BatchFn,
+    addr: []const u8,
+    port: u16,
+    ca_file: []const u8,
+    frame: []const u8,
+    packet_size: u16,
+) !RpcResult {
+    // Empty auth "" proves authorization relies strictly on the Ed25519 signature inside RVS1!
+    return callNrpc(allocator, batch_fn, addr, port, ca_file, "", "node", "rvs1", frame, true, packet_size);
+}
+
+fn loadSeed(io: std.Io, path_or_hex: []const u8) ![32]u8 {
+    if (path_or_hex.len == 64) {
+        var out: [32]u8 = undefined;
+        if (std.fmt.hexToBytes(&out, path_or_hex)) |_| return out else |_| {}
+    }
+    const f = try std.Io.Dir.cwd().openFile(io, path_or_hex, .{});
+    defer f.close(io);
+    var seed: [32]u8 = undefined;
+    const n = try f.readPositionalAll(io, &seed, 0);
+    if (n != 32) return error.InvalidSeedFile;
+    return seed;
+}
+
+fn parseEpoch(json_bytes: []const u8) u64 {
+    const key = "\"epoch\":";
+    const pos = std.mem.indexOf(u8, json_bytes, key) orelse return 0;
+    var rest = json_bytes[pos + key.len ..];
+    var end: usize = 0;
+    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch 0;
+}
+
+fn buildCodePage(magic: *const [4]u8, label: []const u8) hs.Page {
+    var page: hs.Page = @splat(0);
+    page[0..4].* = magic.*;
+    const n = @min(label.len, page.len - 4);
+    @memcpy(page[4..][0..n], label[0..n]);
+    return page;
+}
+
+fn buildManifest(members: []const hs.Member) hs.Page {
+    var page: hs.Page = @splat(0);
+    var m: *hs.Manifest = @ptrCast(&page);
+    m.magic = "RST1".*;
+    m.count = @intCast(members.len);
+    m.reserved = @splat(0);
+    for (members, 0..) |mem, i| m.members[i] = mem;
+    return page;
+}
+
+const Stage = struct {
+    name: []const u8,
+    set_id: rt.SetId,
+    base_endpoint: rt.Endpoint,
+    codes: []const *const [4]u8,
+    quota: ns.Quota,
+};
+
+const detonation_stages = [_]Stage{
+    .{ .name = "detonation.replica", .set_id = 2, .base_endpoint = 10, .codes = &.{"DETR"}, .quota = .{ .cpu_mask = 1, .ram_pages = 256, .cpu_weight = 4 } },
+    .{ .name = "detonation.ptah", .set_id = 11, .base_endpoint = 11, .codes = &.{"DETP"}, .quota = .{ .cpu_mask = 1, .ram_pages = 64, .cpu_weight = 2 } },
+    .{ .name = "detonation.mosaic", .set_id = 25, .base_endpoint = 25, .codes = &.{"DETM"}, .quota = .{ .cpu_mask = 1, .ram_pages = 128, .cpu_weight = 3 } },
+    .{ .name = "detonation.zrun", .set_id = 26, .base_endpoint = 26, .codes = &.{ "DETZ", "DETD" }, .quota = .{ .cpu_mask = 1, .ram_pages = 128, .cpu_weight = 2 } },
+};
+
+fn expectOk(res: RpcResult, label: []const u8) ![]u8 {
+    return switch (res) {
+        .ok => |b| b,
+        .err => |e| {
+            outPrint("ERROR [{s}]: {s}\n", .{ label, e });
+            return error.RpcFailed;
+        },
+    };
+}
+
+fn bootstrapNode(
+    allocator: std.mem.Allocator,
+    batch_fn: BatchFn,
+    addr: []const u8,
+    port: u16,
+    ca_file: []const u8,
+    kp: sec.PrivateKey,
+    packet_size: u16,
+) !struct { final_epoch: u64, last_json: []u8 } {
+    var frame_buf: [ns.header_size + 32 + 4096]u8 = undefined;
+
+    const q_frame = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+    const q_json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, q_frame, packet_size), "query_status");
+    defer allocator.free(q_json);
+    var epoch = parseEpoch(q_json);
+
+    // Upload shared zero config page
+    const empty_cfg: hs.Page = @splat(0);
+    const cfg_hash = hs.digest(&empty_cfg);
+    epoch += 1;
+    const cfg_put = try ns.encodePutBlock(&frame_buf, epoch, cfg_hash, &empty_cfg, kp);
+    const cfg_res = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, cfg_put, packet_size), "put_block(cfg)");
+    allocator.free(cfg_res);
+
+    var last_json: []u8 = &.{};
+    for (detonation_stages) |st| {
+        var members: [4]hs.Member = undefined;
+        for (st.codes, 0..) |magic, i| {
+            const page = buildCodePage(magic, st.name);
+            const h = hs.digest(&page);
+            epoch += 1;
+            const pf = try ns.encodePutBlock(&frame_buf, epoch, h, &page, kp);
+            const pr = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, pf, packet_size), st.name);
+            allocator.free(pr);
+            members[i] = .{ .code = h, .config = cfg_hash };
+        }
+        const manifest_page = buildManifest(members[0..st.codes.len]);
+        const manifest_hash = hs.digest(&manifest_page);
+        epoch += 1;
+        const mf = try ns.encodePutBlock(&frame_buf, epoch, manifest_hash, &manifest_page, kp);
+        const mr = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, mf, packet_size), "put_block(manifest)");
+        allocator.free(mr);
+
+        epoch += 1;
+        const sf = try ns.encodeStartByHash(&frame_buf, epoch, .{
+            .set_id = st.set_id,
+            .base_endpoint = st.base_endpoint,
+            .desired_running = true,
+            .manifest_hash = manifest_hash,
+            .quota = st.quota,
+        }, kp);
+        if (last_json.len > 0) allocator.free(last_json);
+        last_json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, sf, packet_size), st.name);
+        outPrint("  + deployed {s} (set={d}, ep={d}, epoch={d})\n", .{ st.name, st.set_id, st.base_endpoint, epoch });
+    }
+    return .{ .final_epoch = epoch, .last_json = last_json };
+}
+
+fn sleepMs(ms: u64) void {
+    var req: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = linux.nanosleep(&req, null);
+}
+
+fn runVerifyE2e(allocator: std.mem.Allocator, io: std.Io, batch_fn: BatchFn) !void {
+    const node_dir = "/tmp/revolution-bare-native-e2e";
+    std.Io.Dir.cwd().deleteTree(io, node_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, node_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, node_dir) catch {};
+
+    const port: u16 = 14489;
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("DETONATION_BARE", "1");
+    try env_map.put("DETONATION_KVM_NODES", "1");
+    try env_map.put("DETONATION_QEMU_RAM_MIB", "384");
+    try env_map.put("DETONATION_QEMU_DISK_MIB", "512");
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "platform/detonation/zig-out/z/detonation-kvm",
+            "platform/detonation/zig-out/z/detonation-kernel",
+            "platform/revolution/zig-out/z/disk-owner.mcb",
+            "platform/revolution/zig-out/z/virtio-blk.mcb",
+            "platform/revolution/zig-out/z/virtio-net.mcb",
+            "platform/revolution/zig-out/z/hw.mcb",
+            "rutines/wt/src/tls/test_certs.nz",
+            "platform/detonation/zig-out/z/eth-bridge",
+            node_dir,
+            "14489",
+        },
+        .environ_map = &env_map,
+    });
+    defer child.kill(io);
+
+    const prof_path = node_dir ++ "/management.json";
+    var waited: u64 = 0;
+    while (waited < 15_000) : (waited += 200) {
+        if (std.Io.Dir.cwd().openFile(io, prof_path, .{})) |f| {
+            f.close(io);
+            break;
+        } else |_| {}
+        sleepMs(200);
+    }
+
+    const ca_path = node_dir ++ "/test-ca.pem";
+    const seed_path = node_dir ++ "/node-0.seed";
+    const seed = try loadSeed(io, seed_path);
+    const kp = try sec.PrivateKey.generateDeterministic(seed);
+
+    // Derive legacy gate auth for verifying ptah/config/mosaic after bootstrap
+    var auth_hash: [32]u8 = undefined;
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update("detonation-gates/v1");
+    sha.update(&seed);
+    sha.final(&auth_hash);
+    const gate_auth = std.fmt.bytesToHex(auth_hash, .lower);
+
+    var frame_buf: [ns.header_size + 32 + 4096]u8 = undefined;
+
+    // 1. Wait for bare Revolution RVS1 online (auth="", Ed25519-only)
+    var bare_json: []u8 = &.{};
+    waited = 0;
+    while (waited < 25_000) : (waited += 250) {
+        const qf = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+        if (sendSignedRvs1(allocator, batch_fn, "127.0.0.1", port, ca_path, qf, 1200)) |res| {
+            switch (res) {
+                .ok => |b| {
+                    bare_json = b;
+                    break;
+                },
+                .err => |e| allocator.free(e),
+            }
+        } else |_| {}
+        sleepMs(250);
+    }
+    if (bare_json.len == 0) return error.BareNodeTimeout;
+    defer allocator.free(bare_json);
+
+    outPrint("[1/7] Bare Revolution online (auth=\"\", Ed25519-only): {s}\n", .{bare_json});
+    if (std.mem.indexOf(u8, bare_json, "\"bare_mode\":true") == null) return error.ExpectedBareMode;
+    if (std.mem.indexOf(u8, bare_json, "\"cluster_ready\":false") == null) return error.ExpectedClusterNotReady;
+    if (std.mem.indexOf(u8, bare_json, "\"scripts_ready\":false") == null) return error.ExpectedScriptsNotReady;
+
+    // 2. Wrong Ed25519 key & tampered signature MUST return access_denied
+    const wrong_kp = try sec.PrivateKey.generateDeterministic(@splat(0x11));
+    const bad_f = try ns.encodeQueryStatus(&frame_buf, 0, wrong_kp);
+    const r_wrong = try sendSignedRvs1(allocator, batch_fn, "127.0.0.1", port, ca_path, bad_f, 1200);
+    switch (r_wrong) {
+        .ok => return error.WrongKeyAccepted,
+        .err => |e| {
+            defer allocator.free(e);
+            if (!std.mem.eql(u8, e, "access_denied")) return error.UnexpectedErrorCode;
+        },
+    }
+    const ok_f = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+    var tampered: [ns.header_size]u8 = undefined;
+    @memcpy(&tampered, ok_f);
+    tampered[20] ^= 0xff;
+    const r_tamp = try sendSignedRvs1(allocator, batch_fn, "127.0.0.1", port, ca_path, &tampered, 1200);
+    switch (r_tamp) {
+        .ok => return error.TamperedFrameAccepted,
+        .err => |e| {
+            defer allocator.free(e);
+            if (!std.mem.eql(u8, e, "access_denied")) return error.UnexpectedErrorCode;
+        },
+    }
+    outPrint("[2/7] Ed25519 enforcement OK: wrong key -> access_denied, tampered frame -> access_denied\n", .{});
+
+    // 3. Before bootstrap, ptah & config MUST return service_stopped
+    const r_ptah_pre = try callNrpc(allocator, batch_fn, "127.0.0.1", port, ca_path, &gate_auth, "ptah", "list_workloads", "[]", false, 1200);
+    switch (r_ptah_pre) {
+        .ok => return error.PtahShouldBeStopped,
+        .err => |e| {
+            defer allocator.free(e);
+            if (!std.mem.eql(u8, e, "service_stopped")) return error.UnexpectedErrorCode;
+        },
+    }
+    outPrint("[3/7] Bare isolation OK: ptah returns service_stopped before bootstrap\n", .{});
+
+    // 4. start_by_hash without blocks -> missing_block
+    const miss_f = try ns.encodeStartByHash(&frame_buf, 1, .{
+        .set_id = 2,
+        .base_endpoint = 10,
+        .desired_running = true,
+        .manifest_hash = @splat(0xaa),
+        .quota = .{ .cpu_mask = 1, .ram_pages = 64, .cpu_weight = 1 },
+    }, kp);
+    const r_miss = try sendSignedRvs1(allocator, batch_fn, "127.0.0.1", port, ca_path, miss_f, 1200);
+    switch (r_miss) {
+        .ok => return error.MissingBlockAccepted,
+        .err => |e| {
+            defer allocator.free(e);
+            if (!std.mem.eql(u8, e, "missing_block")) return error.UnexpectedErrorCode;
+        },
+    }
+    outPrint("[4/7] Content-addressed block check OK: start_by_hash without blocks -> missing_block\n", .{});
+
+    // 5. Sequential signed Ed25519 bootstrap: replica -> ptah -> mosaic -> zrun (auth="")
+    outPrint("[5/7] Sequentially deploying Detonation via signed Ed25519 RVS1 calls (auth=\"\")...\n", .{});
+    const boot = try bootstrapNode(allocator, batch_fn, "127.0.0.1", port, ca_path, kp, 1200);
+    defer allocator.free(boot.last_json);
+    if (std.mem.indexOf(u8, boot.last_json, "\"cluster_ready\":true") == null) return error.ClusterNotReady;
+    if (std.mem.indexOf(u8, boot.last_json, "\"scripts_ready\":true") == null) return error.ScriptsNotReady;
+
+    // 6. Replay fencing (stale_epoch) + live signed set_quota
+    const stale_f = try ns.encodeSetQuota(&frame_buf, 1, 11, .{ .cpu_mask = 1, .ram_pages = 96, .cpu_weight = 3 }, kp);
+    const r_stale = try sendSignedRvs1(allocator, batch_fn, "127.0.0.1", port, ca_path, stale_f, 1200);
+    switch (r_stale) {
+        .ok => return error.StaleEpochAccepted,
+        .err => |e| {
+            defer allocator.free(e);
+            if (!std.mem.eql(u8, e, "stale_epoch")) return error.UnexpectedErrorCode;
+        },
+    }
+    const q_upd = try ns.encodeSetQuota(&frame_buf, boot.final_epoch + 1, 11, .{ .cpu_mask = 1, .ram_pages = 96, .cpu_weight = 3 }, kp);
+    const q_upd_json = try expectOk(try sendSignedRvs1(allocator, batch_fn, "127.0.0.1", port, ca_path, q_upd, 1200), "set_quota");
+    defer allocator.free(q_upd_json);
+    if (std.mem.indexOf(u8, q_upd_json, "\"ram_pages\":96") == null) return error.QuotaNotUpdated;
+    outPrint("[6/7] Replay fencing (stale_epoch) & live signed set_quota OK\n", .{});
+
+    // 7. Verify live Detonation services (Ptah + Mosaic BuddyBlocks + Behemoth config)
+    const ptah_live = try expectOk(try callNrpc(allocator, batch_fn, "127.0.0.1", port, ca_path, &gate_auth, "ptah", "list_workloads", "[]", false, 1200), "ptah.list_workloads");
+    defer allocator.free(ptah_live);
+    if (std.mem.indexOf(u8, ptah_live, "\"ok\":true") == null) return error.PtahNotLive;
+
+    var put_payload: [1 + 4096]u8 = @splat(0);
+    put_payload[0] = 1; // replicas=1
+    const msg_text = "Bare Revolution -> Native Z Ed25519 RVS1 -> Detonation LIVE!";
+    @memcpy(put_payload[1..][0..msg_text.len], msg_text);
+    const block_hash = hs.digest(put_payload[1..4097]);
+    const mosaic_put = try expectOk(try callNrpc(allocator, batch_fn, "127.0.0.1", port, ca_path, &gate_auth, "mosaic", "put_raw", &put_payload, true, 1200), "mosaic.put_raw");
+    defer allocator.free(mosaic_put);
+    const hash_hex = std.fmt.bytesToHex(block_hash, .lower);
+    if (std.mem.indexOf(u8, mosaic_put, &hash_hex) == null) return error.MosaicHashMismatch;
+
+    const cfg_set = try expectOk(try callNrpc(allocator, batch_fn, "127.0.0.1", port, ca_path, &gate_auth, "config", "set", "[\"/bootstrap/mode\",{\"mode\":\"BARE0001\",\"signed\":\"Ed25519\"}]", false, 1200), "config.set");
+    defer allocator.free(cfg_set);
+    const cfg_get = try expectOk(try callNrpc(allocator, batch_fn, "127.0.0.1", port, ca_path, &gate_auth, "config", "get", "[\"/bootstrap/mode\"]", false, 1200), "config.get");
+    defer allocator.free(cfg_get);
+    if (std.mem.indexOf(u8, cfg_get, "BARE0001") == null) return error.ConfigMismatch;
+
+    outPrint("[7/7] Live Detonation services OK: Ptah + Mosaic SHA-256 + Behemoth config ALL PASS!\n", .{});
+    outPrint("ALL 7/7 NATIVE Z BARE-REVOLUTION SIGNED-API BOOTSTRAP CHECKS PASSED!\n", .{});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(allocator);
+    if (args.len < 2) {
+        outPrint("usage: detonation-rvs1 <status|put-block|start|stop|quota|bootstrap|verify-e2e> [args...]\n", .{});
+        return;
+    }
+
+    const batch_fn = try loadGateway(allocator, io);
+    const cmd = args[1];
+
+    if (std.mem.eql(u8, cmd, "verify-e2e")) {
+        try runVerifyE2e(allocator, io, batch_fn);
+        return;
+    }
+    if (args.len < 6) {
+        outPrint("usage: detonation-rvs1 {s} <addr> <port> <ca_file> <seed_file> ...\n", .{cmd});
+        return error.InvalidArguments;
+    }
+    const addr = args[2];
+    const port = try std.fmt.parseInt(u16, args[3], 10);
+    const ca_file = args[4];
+    const seed = try loadSeed(io, args[5]);
+    const kp = try sec.PrivateKey.generateDeterministic(seed);
+
+    var frame_buf: [ns.header_size + 32 + 4096]u8 = undefined;
+
+    if (std.mem.eql(u8, cmd, "status")) {
+        const qf = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+        const json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, qf, 1200), "status");
+        outPrint("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "put-block")) {
+        if (args.len < 7) return error.InvalidArguments;
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, args[6], allocator, .limited(4096));
+        var page: hs.Page = @splat(0);
+        @memcpy(page[0..raw.len], raw);
+        const hash = hs.digest(&page);
+        const qf = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+        const cur = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, qf, 1200), "status");
+        const epoch = parseEpoch(cur) + 1;
+        const pf = try ns.encodePutBlock(&frame_buf, epoch, hash, &page, kp);
+        const json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, pf, 1200), "put-block");
+        const hhex = std.fmt.bytesToHex(hash, .lower);
+        outPrint("{{\"ok\":true,\"hash\":\"{s}\",\"epoch\":{d},\"node\":{s}}}\n", .{ hhex, epoch, json });
+    } else if (std.mem.eql(u8, cmd, "start")) {
+        if (args.len < 9) return error.InvalidArguments;
+        const set_id = try std.fmt.parseInt(u16, args[6], 10);
+        const base_ep = try std.fmt.parseInt(u16, args[7], 10);
+        var mhash: hs.Hash = undefined;
+        _ = try std.fmt.hexToBytes(&mhash, args[8]);
+        const ram_pages: u32 = if (args.len >= 10) try std.fmt.parseInt(u32, args[9], 10) else 64;
+        const qf = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+        const cur = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, qf, 1200), "status");
+        const epoch = parseEpoch(cur) + 1;
+        const sf = try ns.encodeStartByHash(&frame_buf, epoch, .{
+            .set_id = set_id,
+            .base_endpoint = base_ep,
+            .desired_running = true,
+            .manifest_hash = mhash,
+            .quota = .{ .cpu_mask = 1, .ram_pages = ram_pages, .cpu_weight = 1 },
+        }, kp);
+        const json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, sf, 1200), "start");
+        outPrint("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "stop")) {
+        if (args.len < 7) return error.InvalidArguments;
+        const set_id = try std.fmt.parseInt(u16, args[6], 10);
+        const qf = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+        const cur = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, qf, 1200), "status");
+        const epoch = parseEpoch(cur) + 1;
+        const sf = try ns.encodeStopSet(&frame_buf, epoch, set_id, kp);
+        const json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, sf, 1200), "stop");
+        outPrint("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "quota")) {
+        if (args.len < 10) return error.InvalidArguments;
+        const set_id = try std.fmt.parseInt(u16, args[6], 10);
+        const cpu_mask = try std.fmt.parseInt(u64, args[7], 10);
+        const ram_pages = try std.fmt.parseInt(u32, args[8], 10);
+        const weight = try std.fmt.parseInt(u8, args[9], 10);
+        const qf = try ns.encodeQueryStatus(&frame_buf, 0, kp);
+        const cur = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, qf, 1200), "status");
+        const epoch = parseEpoch(cur) + 1;
+        const q_upd = try ns.encodeSetQuota(&frame_buf, epoch, set_id, .{ .cpu_mask = cpu_mask, .ram_pages = ram_pages, .cpu_weight = weight }, kp);
+        const json = try expectOk(try sendSignedRvs1(allocator, batch_fn, addr, port, ca_file, q_upd, 1200), "quota");
+        outPrint("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "bootstrap")) {
+        const res = try bootstrapNode(allocator, batch_fn, addr, port, ca_file, kp, 1200);
+        outPrint("{s}\n", .{res.last_json});
+    } else {
+        outPrint("unknown command: {s}\n", .{cmd});
+        return error.InvalidArguments;
+    }
+}

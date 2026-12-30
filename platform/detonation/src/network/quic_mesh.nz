@@ -32,7 +32,8 @@ pub fn accepts(config: *const [48]u8) bool {
     return cluster.enabled and (std.mem.eql(u8, mode, "PTAH0001") or
         std.mem.eql(u8, mode, "MGMT0001") or std.mem.eql(u8, mode, "MGMTEST1") or
         std.mem.eql(u8, mode, "NODE0001") or std.mem.eql(u8, mode, "EBSNODE1") or
-        std.mem.eql(u8, mode, "NODEHTTP"));
+        std.mem.eql(u8, mode, "NODEHTTP") or std.mem.eql(u8, mode, "BARE0001") or
+        std.mem.eql(u8, mode, "BARM0001"));
 }
 
 const port: u16 = 4433;
@@ -52,6 +53,23 @@ var ext_mac: [6]u8 = .{ 0x52, 0x54, 0x00, 0x44, 0x54, management_peer };
 var ext_ip: [4]u8 = .{ 10, 44, 0, management_peer };
 var ext_local_ip: [4]u8 = .{ 10, 44, 0, 1 };
 var gate_enabled = false;
+var bare_mode = false;
+var cluster_initialized = false;
+var scripts_installed = false;
+var node_exec_ready = false;
+var node_domains: rt.domains.Tree = undefined;
+var node_exec: rt.node_state.Executor = undefined;
+var node_authority_pk: [32]u8 = @splat(0);
+const PendingClusterInit = struct {
+    nonce: u128 = 1,
+    epoch: u64 = 0,
+    device: ?SectorDevice = null,
+    blocks: ?storage.BlockStore = null,
+    heap: ?[]u8 = null,
+    api_test: bool = false,
+    kv_test: bool = false,
+};
+var pending_cluster_init: PendingClusterInit = .{};
 var http_enabled = false;
 var http_ready = false;
 var http_state: hw_http.State = undefined;
@@ -553,9 +571,15 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
     if (cluster.enabled and cluster.pinned and http_enabled) return error.InsecureTransport;
     const standalone_wt = cluster.enabled and (std.mem.eql(u8, config[0..8], "NODE0001") or
-        std.mem.eql(u8, config[0..8], "EBSNODE1"));
+        std.mem.eql(u8, config[0..8], "EBSNODE1") or
+        std.mem.eql(u8, config[0..8], "BARE0001"));
+    bare_mode = cluster.enabled and (std.mem.eql(u8, config[0..8], "BARE0001") or
+        std.mem.eql(u8, config[0..8], "BARM0001"));
+    cluster_initialized = false;
+    scripts_installed = false;
+    node_exec_ready = false;
     const standalone = standalone_wt or http_enabled;
-    gate_enabled = cluster.enabled and (standalone_wt or test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
+    gate_enabled = cluster.enabled and (standalone_wt or bare_mode or test_management or std.mem.eql(u8, config[0..8], "MGMT0001"));
     member_count = if (standalone) 1 else net.mesh_nodes;
     bus = network;
     local = if (standalone)
@@ -573,6 +597,12 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         sha.final(&hash);
         break :blk std.fmt.bytesToHex(hash, .lower);
     } else undefined;
+    if (gate_enabled) {
+        const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(config[8..40].*);
+        node_authority_pk = kp.public_key.toBytes();
+    } else {
+        node_authority_pk = @splat(0);
+    }
     // The management seed survives a service restart. QUIC randomness and
     // the VSR replica nonce must still change for every boot.
     var boot_seed: [32]u8 = undefined;
@@ -651,7 +681,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         index += 1;
     }
     sets[0] = .{ .id = 1, .routines = routines[0..index], .autostart = true };
-    if (cluster.enabled) {
+    if (cluster.enabled and !bare_mode) {
         sets[1] = .{ .id = 2, .routines = &replica_routines, .autostart = true };
         sets[2] = .{ .id = ptah_endpoint, .routines = &.{.{ .endpoint = ptah_endpoint, .handle = cluster.handlePtah, .manages_sets = true }}, .autostart = true };
         sets[3] = .{ .id = mosaic_endpoint, .routines = &mosaic_routines, .autostart = true };
@@ -711,13 +741,42 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         };
         ext_local_ip = ip(local);
         http1 = .{ .engine = &http_engine };
-        gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate };
-        if (cluster.enabled) sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
+        gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate, .manages_sets = true };
+        if (cluster.enabled) {
+            if (bare_mode) {
+                sets[1] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
+            } else {
+                sets[4] = .{ .id = gates_endpoint, .routines = &gate_routines, .autostart = true };
+            }
+        }
     }
-    const count = if (cluster.enabled and !gate_enabled) sets.len - 1 else sets.len;
+    const count: usize = if (bare_mode)
+        2
+    else if (cluster.enabled and !gate_enabled)
+        sets.len - 1
+    else
+        sets.len;
     const user_data: *anyopaque = if (http_enabled) &http_state else network;
     try runtime.init(sets[0..count], .trusted, user_data);
-    if (cluster.enabled and gate_enabled) try runtime.install(&.{.{
+    if (gate_enabled) {
+        if (blocks) |bstore| {
+            node_domains = try rt.domains.Tree.init(.{
+                .cpus = std.math.maxInt(u64),
+                .first_page = 1,
+                .pages = 65536,
+                .rights = rt.domains.Grant.all,
+                .delegate = rt.domains.Grant.all,
+            });
+            node_exec = .{
+                .authority = node_authority_pk,
+                .store = bstore,
+                .resolver = resolveDetonationRoutine,
+                .domains = &node_domains,
+            };
+            node_exec_ready = true;
+        }
+    }
+    if (cluster.enabled and gate_enabled and !bare_mode) try runtime.install(&.{.{
         .id = cluster.script_service.vm_endpoint,
         .autostart = true,
         .routines = &.{
@@ -741,38 +800,45 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             const peer_context: rt.Context = .{ .runtime = &runtime, .routine = &routines[if (id < local) id else id - 1] };
             for (0..Application.shared_count) |slot| {
                 try peer_context.registerBlock(Application.blockId(peer.id, .inbound, slot), &peer.application.inbound_blocks[slot].bytes);
-                try replicaContext().registerBlock(Application.blockId(peer.id, .outbound, slot), &peer.application.outbound_blocks[slot].bytes);
+                if (!bare_mode) {
+                    try replicaContext().registerBlock(Application.blockId(peer.id, .outbound, slot), &peer.application.outbound_blocks[slot].bytes);
+                }
             }
         }
     }
     if (cluster.enabled) {
         var nonce: [16]u8 = undefined;
         random.fill(&nonce);
-        try cluster.init(.{
-            .index = local - 1,
-            .count = member_count,
+        pending_cluster_init = .{
             .nonce = std.mem.readInt(u128, &nonce, .little) | 1,
             .epoch = @intCast(epoch),
-            .now = @intCast(wt_monotonic_ns()),
-            .device = device orelse return error.MissingStorage,
-            .blocks = blocks orelse return error.MissingBuddy,
-            .memory = heap orelse return error.MissingClusterMemory,
-            .send = sendWire,
+            .device = device,
+            .blocks = blocks,
+            .heap = heap,
             .api_test = test_management or std.mem.eql(u8, config[0..8], "PTAH0001"),
             .kv_test = std.mem.eql(u8, config[0..8], "QMSH0001"),
-        });
-        if (gate_enabled) {
-            try cluster.installScripts(gateContext());
-            std.log.warn("[detonation] GATES + HTTP3 READY port={d} mac={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
+        };
+        if (bare_mode) {
+            std.log.warn("[revolution] BARE NODE READY (RVS1 Ed25519) port={d} mac={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
                 gates.port,
                 bus.local_mac[0], bus.local_mac[1], bus.local_mac[2],
                 bus.local_mac[3], bus.local_mac[4], bus.local_mac[5],
             });
-        }
-        if (http_enabled) {
-            http_state.bus = network;
-            http_state.length = try cluster.readHw(&http_state.data);
-            try runtime.start(hw_http.endpoint);
+        } else {
+            try ensureClusterInitialized();
+            if (gate_enabled) {
+                try ensureScriptsInstalled();
+                std.log.warn("[detonation] GATES + HTTP3 READY port={d} mac={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
+                    gates.port,
+                    bus.local_mac[0], bus.local_mac[1], bus.local_mac[2],
+                    bus.local_mac[3], bus.local_mac[4], bus.local_mac[5],
+                });
+            }
+            if (http_enabled) {
+                http_state.bus = network;
+                http_state.length = try cluster.readHw(&http_state.data);
+                try runtime.start(hw_http.endpoint);
+            }
         }
     }
 }
@@ -816,14 +882,16 @@ pub fn tick() !bool {
             scheduleTransmitBuffer(context, peer.endpoint(), peer.txBlock());
     }
     if (cluster.enabled and poll) {
-        try scheduleTick(context, replica_endpoint);
-        try scheduleTick(context, ptah_endpoint);
-        if (gate_enabled and cluster.script.vm_retry != null) try scheduleTick(context, cluster.script_service.vm_endpoint);
-        if (gate_enabled and (cluster.script.pending != null or cluster.script.db_retry != null)) try scheduleTick(context, cluster.script_service.db_endpoint);
+        if (cluster_initialized and runtime.isRunning(2)) try scheduleTick(context, replica_endpoint);
+        if (cluster_initialized and runtime.isRunning(ptah_endpoint)) try scheduleTick(context, ptah_endpoint);
+        if (gate_enabled and scripts_installed and runtime.isRunning(cluster.script_service.vm_endpoint)) {
+            if (cluster.script.vm_retry != null) try scheduleTick(context, cluster.script_service.vm_endpoint);
+            if (cluster.script.pending != null or cluster.script.db_retry != null) try scheduleTick(context, cluster.script_service.db_endpoint);
+        }
     }
-    if (cluster.enabled and gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null) {
-        try scheduleTick(context, replica_endpoint);
-        try scheduleTick(context, mosaic_endpoint);
+    if (cluster.enabled and cluster_initialized and gate_enabled and mosaic_rpc.id != null and mosaic_rpc.result == null) {
+        if (runtime.isRunning(2)) try scheduleTick(context, replica_endpoint);
+        if (runtime.isRunning(mosaic_endpoint)) try scheduleTick(context, mosaic_endpoint);
     }
     if (poll and http_enabled) try schedule(context, hw_http.endpoint, hw_http.tick);
     if (gate_enabled) {
@@ -966,6 +1034,7 @@ fn gatewaySnapshot(writer: *std.Io.Writer) anyerror!void {
 
 fn gatewayCluster(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
+    if (!cluster_initialized or !runtime.isRunning(2)) return "service_stopped";
     return cluster.clusterRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
@@ -1075,8 +1144,104 @@ fn ingressRequest(id: u64, owner: http_app.OwnerTag, request: http_app.Request) 
     return external_calls.poll(id, request, wt_monotonic_ns());
 }
 
+fn resolveDetonationRoutine(code_page: *const rt.hash_set.Page, endpoint: rt.Endpoint) anyerror!rt.Routine {
+    if (comptime !cluster.enabled) return error.Unsupported;
+    if (std.mem.eql(u8, code_page[0..4], "DETR")) {
+        return .{ .endpoint = endpoint, .handle = replicaHandler };
+    }
+    if (std.mem.eql(u8, code_page[0..4], "DETP")) {
+        return .{ .endpoint = endpoint, .handle = cluster.handlePtah, .manages_sets = true };
+    }
+    if (std.mem.eql(u8, code_page[0..4], "DETM")) {
+        return .{ .endpoint = endpoint, .handle = mosaicHandler };
+    }
+    if (std.mem.eql(u8, code_page[0..4], "DETZ")) {
+        return .{ .endpoint = endpoint, .handle = cluster.script_service.Service.run, .user_data = &cluster.script };
+    }
+    if (std.mem.eql(u8, code_page[0..4], "DETD")) {
+        return .{ .endpoint = endpoint, .handle = cluster.script_service.Service.database, .user_data = &cluster.script };
+    }
+    return error.UnknownCode;
+}
+
+fn ensureClusterInitialized() !void {
+    if (comptime !cluster.enabled) return;
+    if (cluster_initialized) return;
+    if (bare_mode) {
+        for (1..@as(usize, member_count) + 1) |id| {
+            if (id == local) continue;
+            const peer = &peers[id - 1];
+            for (0..Application.shared_count) |slot| {
+                try replicaContext().registerBlock(Application.blockId(peer.id, .outbound, slot), &peer.application.outbound_blocks[slot].bytes);
+            }
+        }
+    }
+    try cluster.init(.{
+        .index = local - 1,
+        .count = member_count,
+        .nonce = pending_cluster_init.nonce,
+        .epoch = pending_cluster_init.epoch,
+        .now = @intCast(wt_monotonic_ns()),
+        .device = pending_cluster_init.device orelse return error.MissingStorage,
+        .blocks = pending_cluster_init.blocks orelse return error.MissingBuddy,
+        .memory = pending_cluster_init.heap orelse return error.MissingClusterMemory,
+        .send = sendWire,
+        .api_test = pending_cluster_init.api_test,
+        .kv_test = pending_cluster_init.kv_test,
+        .preserve_buddy = bare_mode,
+    });
+    cluster_initialized = true;
+}
+
+fn ensureScriptsInstalled() !void {
+    if (comptime !cluster.enabled) return;
+    if (scripts_installed or !cluster_initialized) return;
+    try cluster.installScripts(gateContext());
+    scripts_installed = true;
+}
+
+fn writeNodeStatusJson(writer: *std.Io.Writer) anyerror!void {
+    var rows: [16]rt.Runtime.SetStats = undefined;
+    const sets_view = runtime.snapshot(&rows);
+    const pk_hex = std.fmt.bytesToHex(node_authority_pk, .lower);
+    try writer.print("{{\"ok\":true,\"bare_mode\":{},\"cluster_ready\":{},\"scripts_ready\":{},\"epoch\":{d},\"authority_pubkey\":\"{s}\",\"sets\":[", .{
+        bare_mode,
+        cluster_initialized,
+        scripts_installed,
+        if (node_exec_ready) node_exec.current_epoch else 0,
+        pk_hex,
+    });
+    for (sets_view, 0..) |row, i| {
+        if (i > 0) try writer.writeByte(',');
+        var q = getNodeQuota(row.id);
+        if (node_exec_ready) {
+            const st = node_exec.snapshotStatus(gateContext());
+            for (st.items()) |se| {
+                if (se.set_id == row.id) {
+                    q = se.quota;
+                    break;
+                }
+            }
+        }
+        try std.json.Stringify.value(.{
+            .id = row.id,
+            .routines = row.routine_count,
+            .running = row.running,
+            .handled = row.handled,
+            .handler_ticks = row.handler_ticks,
+            .quota = .{
+                .cpu_mask = q.cpu_mask,
+                .ram_pages = q.ram_pages,
+                .cpu_weight = q.cpu_weight,
+            },
+        }, .{}, writer);
+    }
+    try writer.writeAll("]}");
+}
+
 fn gatewayPtah(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
+    if (!cluster_initialized or !runtime.isRunning(ptah_endpoint)) return "service_stopped";
     return cluster.ptahRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
@@ -1104,27 +1269,29 @@ fn setNodeQuota(set_id: rt.SetId, quota: rt.node_state.Quota) bool {
 }
 
 fn gatewayNodeState(_: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
-    if (std.mem.eql(u8, method, "status")) {
-        var rows: [16]rt.Runtime.SetStats = undefined;
-        const sets_view = runtime.snapshot(&rows);
-        try writer.writeAll("{\"ok\":true,\"sets\":[");
-        for (sets_view, 0..) |row, i| {
-            if (i > 0) try writer.writeByte(',');
-            const q = getNodeQuota(row.id);
-            try std.json.Stringify.value(.{
-                .id = row.id,
-                .routines = row.routine_count,
-                .running = row.running,
-                .handled = row.handled,
-                .handler_ticks = row.handler_ticks,
-                .quota = .{
-                    .cpu_mask = q.cpu_mask,
-                    .ram_pages = q.ram_pages,
-                    .cpu_weight = q.cpu_weight,
-                },
-            }, .{}, writer);
+    if (std.mem.eql(u8, method, "rvs1")) {
+        if (!node_exec_ready) return "unavailable";
+        const status = node_exec.handleWireFrame(gateContext(), body);
+        if (status != .ok) return @tagName(status);
+        if (cluster.enabled) {
+            if (!cluster_initialized and runtime.isRunning(2)) {
+                ensureClusterInitialized() catch |err| {
+                    std.log.err("ensureClusterInitialized failed: {s}", .{@errorName(err)});
+                    return "storage_error";
+                };
+            }
+            if (cluster_initialized and !scripts_installed and runtime.isRunning(cluster.script_service.vm_endpoint)) {
+                ensureScriptsInstalled() catch |err| {
+                    std.log.err("ensureScriptsInstalled failed: {s}", .{@errorName(err)});
+                    return "storage_error";
+                };
+            }
         }
-        try writer.writeAll("]}");
+        try writeNodeStatusJson(writer);
+        return "";
+    }
+    if (std.mem.eql(u8, method, "status")) {
+        try writeNodeStatusJson(writer);
         return "";
     }
     if (std.mem.eql(u8, method, "set_quota")) {
@@ -1163,10 +1330,13 @@ fn gatewayNodeState(_: u64, method: []const u8, body: []const u8, writer: *std.I
 
 fn gatewayConfig(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
+    if (!cluster_initialized or !runtime.isRunning(2)) return "service_stopped";
     return cluster.configRequest(id, method, body, @intCast(wt_monotonic_ns()), writer);
 }
 
 fn gatewayMosaic(id: u64, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
+    if (comptime !cluster.enabled) return "unavailable";
+    if (!cluster_initialized or !runtime.isRunning(mosaic_endpoint)) return "service_stopped";
     if (mosaic_rpc.id != id) {
         if (method.len > mosaic_rpc.method.len) return "unknown_method";
         if (body.len > mosaic_rpc.body.len) return "invalid_arguments";
@@ -1221,6 +1391,7 @@ fn gateHandler(ctx: rt.Context, m: rt.Message) rt.Error!void {
 }
 fn gatewayScripts(id: u64, service: []const u8, method: []const u8, body: []const u8, writer: *std.Io.Writer) anyerror!?[]const u8 {
     if (comptime !cluster.enabled) return "unavailable";
+    if (!scripts_installed or !runtime.isRunning(cluster.script_service.vm_endpoint)) return "service_stopped";
     // Consult live HostRouter (`cluster_router`) for cross-node service forwarding when a
     // matching Tier-1 workload is hosted on a healthy remote peer.
     if (cluster.tryForwardService(id, service, method, body, @intCast(wt_monotonic_ns()), writer)) |forwarded| {

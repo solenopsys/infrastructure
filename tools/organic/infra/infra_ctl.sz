@@ -10,6 +10,7 @@ const GATE_SCRIPT = join(ROOT, "tools/organic/infra/gate.sz");
 
 const DET_KERNEL = join(ROOT, "platform/detonation/zig-out/z/detonation-kernel");
 const DET_KVM = join(ROOT, "platform/detonation/zig-out/z/detonation-kvm");
+const DET_RVS1 = join(ROOT, "platform/detonation/zig-out/z/detonation-rvs1");
 const ETH_BRIDGE = join(ROOT, "platform/detonation/zig-out/z/eth-bridge");
 const OWNER_MCB = join(ROOT, "platform/revolution/zig-out/z/disk-owner.mcb");
 const BLK_MCB = join(ROOT, "platform/revolution/zig-out/z/virtio-blk.mcb");
@@ -95,6 +96,24 @@ async fn waitFile(path: string, timeoutMs: f64) Promise<void> {
   throw new Error(`Timeout waiting for file ${path}`);
 }
 
+async fn waitRvs1Bootstrap(prof: any, timeoutMs: f64) Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  var lastErr = "";
+  while (Date.now() < deadline) {
+    const res = Bun.spawnSync([DET_RVS1, "bootstrap", prof.address, String(prof.port), prof.ca_file, prof.seed_file], {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (res.exitCode == 0) {
+      return;
+    }
+    lastErr = res.stderr.toString() orelse res.stdout.toString();
+    await sleepMs(300);
+  }
+  throw new Error(`Timeout bootstrapping bare Revolution via native detonation-rvs1 on ${prof.address}:${prof.port} (${lastErr})`);
+}
+
 fn ensureArtifacts() void {
   const required = [DET_KERNEL, DET_KVM, ETH_BRIDGE, OWNER_MCB, BLK_MCB, NET_MCB, HW_MCB];
   var missing = false;
@@ -177,7 +196,8 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
   );
   await waitHttpOk(`${gateUrl}/health`, 10000);
 
-  // 3. Start 3 isolated Detonation KVM clusters in parallel
+  // 3. Start 3 isolated bare Revolution KVM nodes in parallel (`DETONATION_BARE=1` by default)
+  const bareMode = topo.bare != false and process.env.DETONATION_BARE != "0";
   const clusterEntries: any[] = [];
   for (c in topo.clusters) {
     const nodeDir = join(baseDir, c.name);
@@ -198,6 +218,7 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
       ],
       logFile,
       {
+        DETONATION_BARE: if (bareMode) "1" else "0",
         DETONATION_KVM_NODES: "1",
         DETONATION_QEMU_RAM_MIB: String(c.ramMib orelse 256),
         DETONATION_QEMU_DISK_MIB: String(c.diskMib orelse 512),
@@ -208,6 +229,7 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
       name: c.name,
       region: c.region,
       port: c.port,
+      bareMode,
       nodeDir,
       profilePath: join(nodeDir, "management.json"),
       logFile,
@@ -215,11 +237,14 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
     });
   }
 
-  // 4. Wait for all Detonation clusters to boot and register them in Expansion
+  // 4. Wait for all nodes; in bare mode sequentially deploy Detonation via Ed25519-signed RVS1 API, then register in Expansion
   for (entry in clusterEntries) {
     await waitFile(entry.profilePath, 20000);
-    await waitHttpOk(`http://127.0.0.1:${entry.port}/hw`, 30000);
     const prof = JSON.parse(readFileSync(entry.profilePath, "utf8"));
+    if (bareMode) {
+      await waitRvs1Bootstrap(prof, 30000);
+    }
+    await waitHttpOk(`http://127.0.0.1:${entry.port}/hw`, 30000);
     const regRes = await fetch(`${expUrl}/clusters/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -232,6 +257,8 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
         packet_size: prof.packet_size orelse 1200,
         ca_file: prof.ca_file,
         auth: prof.auth,
+        authority_pubkey: prof.authority_pubkey,
+        seed_file: prof.seed_file,
       }),
     });
     if (not regRes.ok) {

@@ -228,6 +228,7 @@ pub const Gateway = struct {
         var writer = std.Io.Writer.fixed(&response_payload_buf);
         const security = self.authorize != null and std.mem.eql(u8, env.to.service, "security");
         const challenge = security and std.mem.eql(u8, env.method, "challenge");
+        const signed_rvs1 = std.mem.eql(u8, env.to.service, "node") and std.mem.eql(u8, env.method, "rvs1") and self.node_state != null;
         // A pending asynchronous call retains its challenge only on this stream.
         const code: []const u8 = if (challenge) blk: {
             var nonce: rt.security.Key = undefined;
@@ -239,7 +240,9 @@ pub const Gateway = struct {
             if (!self.submit_security.?(request.message.payload)) break :blk "rejected";
             try writer.writeAll("{\"queued\":true}");
             break :blk "";
-        } else if (if (self.authorize) |check|
+        } else if (signed_rvs1)
+            (try self.node_state.?(call_id, env.method, request.message.payload, &writer)) orelse return false
+        else if (if (self.authorize) |check|
             self.challenge == null or !check(self.challenge.?, env.to.service, env.method, env.request_id, request.message.payload, env.auth)
         else
             env.auth.len != self.key.len or !std.crypto.timing_safe.eql([64]u8, env.auth[0..64].*, self.key))

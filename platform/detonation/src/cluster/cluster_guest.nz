@@ -126,6 +126,7 @@ pub fn init(options: struct {
     send: WireSend,
     api_test: bool,
     kv_test: bool,
+    preserve_buddy: bool = false,
 }) !void {
     if (options.count == 0 or options.count > max_replicas or options.index >= options.count)
         return error.InvalidClusterMembership;
@@ -199,11 +200,13 @@ pub fn init(options: struct {
     });
     client = .init(&node, .{ .context = @constCast(&{}), .send = onSend });
     if (fresh) {
-        // Mark the fresh Buddy extent before committing the disk header.
-        // An unwritten EBS extent may not read as a zero-filled Buddy root.
-        const empty_buddy_root: [storage.min_block_size]u8 = @splat(0);
-        try device.write(device.context, block_layout.buddy_offset, &empty_buddy_root);
-        try device.flush(device.context);
+        // Mark the fresh Buddy extent before committing the disk header unless bare Revolution
+        // has already initialized Buddy with signed RVS1 blocks.
+        if (!options.preserve_buddy) {
+            const empty_buddy_root: [storage.min_block_size]u8 = @splat(0);
+            try device.write(device.context, block_layout.buddy_offset, &empty_buddy_root);
+            try device.flush(device.context);
+        }
         @memcpy(header[0..8], disk_magic);
         header[8] = index;
         header[9] = replica_count;

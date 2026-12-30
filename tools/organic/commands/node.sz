@@ -45,6 +45,10 @@ fn appendTargetArgs(args: string[], input: any) void {
   if (ca) {
     args.push("--ca", ca);
   }
+  const seed = optionalString(input, "seed");
+  if (seed) {
+    args.push("--seed", seed);
+  }
 }
 
 fn formatOutput(result: any) any {
@@ -258,6 +262,32 @@ const call = {
   formatResult: formatOutput,
 };
 
+const rvs1Status = {
+  name: "rvs1-status",
+  description: "Query bare Revolution node status via native detonation-rvs1 Ed25519 call (no bearer token).",
+  usage: "organic node rvs1-status '{\"dir\":\"...\",\"seed\":\"...\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["rvs1-status"];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
+const bootstrapDetonation = {
+  name: "bootstrap-detonation",
+  description: "Sequentially deploy Detonation (replica -> ptah -> mosaic -> zrun) onto bare Revolution node(s) via native detonation-rvs1.",
+  usage: "organic node bootstrap-detonation '{\"dir\":\"...\"}'",
+  execute: fn(input: any) {
+    const root = optionalString(input, "root") orelse ".";
+    const args: string[] = ["bootstrap-detonation"];
+    appendTargetArgs(args, input);
+    return runNodeCtl(args, root);
+  },
+  formatResult: formatOutput,
+};
+
 pub fn createSection() any {
-  return createCommandProcessor("node", [status, startSet, stopSet, setQuota, putBlock, getBlock, deleteBlock, members, joinWorker, promote, demote, call]);
+  return createCommandProcessor("node", [status, startSet, stopSet, setQuota, putBlock, getBlock, deleteBlock, members, joinWorker, promote, demote, rvs1Status, bootstrapDetonation, call]);
 }

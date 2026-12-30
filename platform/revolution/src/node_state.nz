@@ -476,8 +476,15 @@ pub const Executor = struct {
         const already_known = slot.installed or context.isRunning(slot.set_id) or hasSet(context.runtime, slot.set_id);
         if (!already_known) {
             if (!self.allBlocksPresent(slot.manifest_hash)) return .missing_block;
+            const avail_cpus = self.domains.availableCpus(self.parent_domain);
+            const grant_cpus: u64 = if ((avail_cpus & slot.quota.cpu_mask) == slot.quota.cpu_mask)
+                slot.quota.cpu_mask
+            else if (avail_cpus != 0)
+                avail_cpus & (~avail_cpus +% 1)
+            else
+                return .capacity_exceeded;
             const grant: rt.domains.Grant = .{
-                .cpus = slot.quota.cpu_mask,
+                .cpus = grant_cpus,
                 .first_page = self.next_page_base,
                 .pages = slot.quota.ram_pages,
             };

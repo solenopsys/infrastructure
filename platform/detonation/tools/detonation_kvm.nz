@@ -120,8 +120,12 @@ pub fn main(init: std.process.Init) !void {
     const disk_mib = envInt(init.environ_map, "DETONATION_QEMU_DISK_MIB", 2048);
     const raw_nodes = envInt(init.environ_map, "DETONATION_KVM_NODES", 1);
     const num_nodes: usize = if (raw_nodes >= 3) 3 else 1;
+    const bare_mode = envInt(init.environ_map, "DETONATION_BARE", 0) != 0;
     const base_port: u16 = if (cli_port != 0) cli_port else @intCast(envInt(init.environ_map, "DETONATION_WT_PORT", 4434));
-    const mode: [8]u8 = if (num_nodes == 3) "MGMT0001".* else "NODE0001".*;
+    const mode: [8]u8 = if (bare_mode)
+        (if (num_nodes == 3) "BARM0001".* else "BARE0001".*)
+    else
+        (if (num_nodes == 3) "MGMT0001".* else "NODE0001".*);
     const use_slirp = num_nodes == 1;
     const packet_size: u16 = if (use_slirp) 1200 else 8192;
 
@@ -193,6 +197,8 @@ pub fn main(init: std.process.Init) !void {
     const epoch_ns: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
 
     var auths: [max_nodes][64]u8 = undefined;
+    var pubkeys: [max_nodes][64]u8 = undefined;
+    var seed_abs_paths: [max_nodes][]u8 = undefined;
     var children: [max_nodes]?std.process.Child = @splat(null);
     defer for (&children) |*c| {
         if (c.*) |*child| child.kill(io);
@@ -206,6 +212,7 @@ pub fn main(init: std.process.Init) !void {
         const seed_path = try std.fmt.allocPrint(allocator, "{s}/node-{d}.seed", .{ node_dir, i });
         defer allocator.free(seed_path);
         const seed = try loadOrCreateSeed(io, seed_path);
+        seed_abs_paths[i] = try std.Io.Dir.cwd().realPathFileAlloc(io, seed_path, allocator);
 
         var hash: [32]u8 = undefined;
         var sha = std.crypto.hash.sha2.Sha256.init(.{});
@@ -213,6 +220,9 @@ pub fn main(init: std.process.Init) !void {
         sha.update(&seed);
         sha.final(&hash);
         auths[i] = std.fmt.bytesToHex(hash, .lower);
+
+        const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        pubkeys[i] = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
 
         var handoff: Handoff = .{};
         handoff.images[0] = .{ .addr = owner_addr, .size = owner_sz };
@@ -278,16 +288,16 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Write management.json profile.
-    var prof_buf: [4096]u8 = undefined;
+    var prof_buf: [8192]u8 = undefined;
     var pw = std.Io.Writer.fixed(&prof_buf);
     try pw.writeAll("{\n");
-    try pw.print("  \"address\": \"127.0.0.1\",\n  \"port\": {d},\n  \"packet_size\": {d},\n  \"ca_file\": \"{s}\",\n  \"auth\": \"{s}\",\n  \"nodes\": [\n", .{
-        fwd_ports[0], packet_size, ca_abs, auths[0][0..],
+    try pw.print("  \"bare_mode\": {},\n  \"address\": \"127.0.0.1\",\n  \"port\": {d},\n  \"packet_size\": {d},\n  \"ca_file\": \"{s}\",\n  \"auth\": \"{s}\",\n  \"authority_pubkey\": \"{s}\",\n  \"seed_file\": \"{s}\",\n  \"nodes\": [\n", .{
+        bare_mode, fwd_ports[0], packet_size, ca_abs, auths[0][0..], pubkeys[0][0..], seed_abs_paths[0],
     });
     for (0..num_nodes) |i| {
         const comma: []const u8 = if (i + 1 < num_nodes) "," else "";
-        try pw.print("    {{\"node\": {d}, \"address\": \"127.0.0.1\", \"port\": {d}, \"packet_size\": {d}, \"ca_file\": \"{s}\", \"auth\": \"{s}\"}}{s}\n", .{
-            i + 1, fwd_ports[i], packet_size, ca_abs, auths[i][0..], comma,
+        try pw.print("    {{\"node\": {d}, \"address\": \"127.0.0.1\", \"port\": {d}, \"packet_size\": {d}, \"ca_file\": \"{s}\", \"auth\": \"{s}\", \"authority_pubkey\": \"{s}\", \"seed_file\": \"{s}\"}}{s}\n", .{
+            i + 1, fwd_ports[i], packet_size, ca_abs, auths[i][0..], pubkeys[i][0..], seed_abs_paths[i], comma,
         });
     }
     try pw.writeAll("  ]\n}\n");

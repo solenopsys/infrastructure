@@ -245,6 +245,22 @@ pub fn createUI(runtime: any) any {
         )
     }
 
+    /// Live WebTransport connection indicator bound to `bridge.status` (or explicit string status).
+    const ConnectionBadge = fn(props: any) {
+        const { id, status, label, rxFrames, className } = props
+        const s = status orelse "disconnected"
+        const tone = if (s == "connected") "ok" else if (s == "connecting" or s == "reconnecting") "warn" else if (s == "closed") "neutral" else "danger"
+        const text = label orelse (
+            if (s == "connected") "WT Live"
+            else if (s == "connecting") "WT Connecting…"
+            else if (s == "reconnecting") "WT Reconnecting…"
+            else if (s == "closed") "WT Closed"
+            else "WT Offline"
+        )
+        const suffix = if (rxFrames != undefined and rxFrames > 0) ` · ${rxFrames} rx` else ""
+        return Badge({ id: id, tone: tone, dot: true, className: className, children: `${text}${suffix}` })
+    }
+
     /// Metric / counter card (extracted from Tube & front-core StatisticCard).
     const StatCard = fn(props: any) {
         const { label, value, hint, tone, className } = props
@@ -642,6 +658,7 @@ pub fn createUI(runtime: any) any {
         Textarea: Textarea,
         Select: Select,
         Badge: Badge,
+        ConnectionBadge: ConnectionBadge,
         StatCard: StatCard,
         ProgressBar: ProgressBar,
         Breadcrumbs: Breadcrumbs,

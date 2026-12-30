@@ -384,3 +384,90 @@ export fn envelope_decode(ptr: [*]const u8, len: usize) u32 {
     output.appendSlice(a, text) catch return 0;
     return 1;
 }
+
+/// Ingest a complete Detonation NRPC frame arriving over WebTransport directly inside WASM:
+/// decodes the Cap'n Proto Envelope and dispatches `.event` / `.stream_chunk` / `.system`
+/// payloads onto the WASM Effector signal bus inside an atomic batch transaction.
+export fn wt_ingest_frame(ptr: [*]const u8, len: usize) u32 {
+    if (len < 8) return 0;
+    const env_len = std.mem.readInt(u32, ptr[0..4], .big);
+    const body_len = std.mem.readInt(u32, ptr[4..8], .big);
+    if (env_len > 65536 or body_len > 2 * 1024 * 1024) return 0;
+    const total: usize = 8 + @as(usize, env_len) + @as(usize, body_len);
+    if (len < total) return 0;
+
+    const env_bytes = ptr[8..][0..env_len];
+    const body = ptr[8 + env_len ..][0..body_len];
+    const env = envelope.decode(env_bytes) catch return 0;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const g = arena.allocator();
+
+    const json_payload: []const u8 = if (body.len == 0)
+        "null"
+    else if (env.codec == .json)
+        body
+    else
+        (std.fmt.allocPrint(g, "{{\"raw_bytes\":{d}}}", .{body.len}) catch return 0);
+
+    var delivered: u32 = 0;
+    _ = batch_begin();
+    defer _ = batch_end();
+
+    if (env.kind == .event or env.kind == .stream_chunk or env.kind == .system) {
+        if (env.method.len > 0) {
+            const res = signal_emit(env.method.ptr, env.method.len, json_payload.ptr, json_payload.len);
+            if (res == 0) return 0;
+            delivered += res - 1;
+
+            if (env.from.service.len > 0 and std.mem.indexOfScalar(u8, env.method, '.') == null) {
+                const qualified = std.fmt.allocPrint(g, "{s}.{s}", .{ env.from.service, env.method }) catch return 0;
+                const qres = signal_emit(qualified.ptr, qualified.len, json_payload.ptr, json_payload.len);
+                if (qres == 0) return 0;
+                delivered += qres - 1;
+            }
+        }
+
+        // Wildcard "*" subscribers receive the full signal envelope + payload (for inspectors/loggers).
+        var has_wildcard = false;
+        for (topic_subs.items) |sub| {
+            if (sub.live and sub.topic.len == 1 and sub.topic[0] == '*') {
+                has_wildcard = true;
+                break;
+            }
+        }
+        if (has_wildcard) {
+            const env_json = std.json.Stringify.valueAlloc(g, env, .{}) catch return 0;
+            const wrapped = std.fmt.allocPrint(g, "{{\"envelope\":{s},\"payload\":{s}}}", .{ env_json, json_payload }) catch return 0;
+            const wres = signal_emit("*".ptr, 1, wrapped.ptr, wrapped.len);
+            if (wres == 0) return 0;
+            delivered += wres - 1;
+        }
+    }
+
+    const Summary = struct {
+        kind: envelope.Kind,
+        method: []const u8,
+        request_id: []const u8,
+        scope: []const u8,
+        seq: u32,
+        fin: bool,
+        error_code: []const u8,
+        delivered: u32,
+    };
+    const summary_json = std.json.Stringify.valueAlloc(g, Summary{
+        .kind = env.kind,
+        .method = env.method,
+        .request_id = env.request_id,
+        .scope = env.scope,
+        .seq = env.seq,
+        .fin = env.fin,
+        .error_code = env.error_code,
+        .delivered = delivered,
+    }, .{}) catch return 0;
+
+    output.clearRetainingCapacity();
+    output.appendSlice(a, summary_json) catch return 0;
+    return 1;
+}

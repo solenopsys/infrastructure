@@ -1,11 +1,12 @@
 import React from "react";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import {
   createEffect,
   createEvent,
   createStore,
   createUI,
+  createWtSignalBridge,
   initCore,
   injectTheme,
   sample,
@@ -19,9 +20,17 @@ const {
   Button,
   Input,
   Badge,
+  ConnectionBadge,
   JsonInspector,
   useUnit,
 } = createUI(React);
+
+fn defaultWtUrl() string {
+  if (typeof window != "undefined" and window.location) {
+    return `https://${window.location.host}/wt`;
+  }
+  return "https://127.0.0.1:4433/wt";
+}
 
 fn createConsoleModel() any {
   const tokenChanged = createEvent();
@@ -29,12 +38,28 @@ fn createConsoleModel() any {
   const verifyClicked = createEvent();
   const refreshClicked = createEvent();
   const inspectClicked = createEvent();
+  const wtConnectClicked = createEvent();
 
   const tokenStore = createStore("").on(tokenChanged, fn(_, v) => v);
   const hashStore = createStore("").on(hashChanged, fn(_, v) => v);
   const authStateStore = createStore({ authorized: false, label: "Locked", output: "Not verified" });
-  const clusterOutStore = createStore("Click Refresh");
+  const clusterOutStore = createStore("Click Refresh or receive live WT cluster.state signal");
   const blockOutStore = createStore("Enter a block hash");
+  const liveFeedStore = createStore([]);
+
+  // WebTransport -> WASM Effector signal bridge: server pushes flow directly into UI stores!
+  const wt = createWtSignalBridge({
+    url: defaultWtUrl(),
+    clientId: "console",
+    autoReconnect: true,
+  });
+
+  // Live server push topics -> WASM Effector stores
+  wt.onTopic("cluster.state", clusterOutStore, fn(_, payload) => payload);
+  wt.onTopic("*", liveFeedStore, fn(prev, msg) => [msg, ...prev].slice(0, 20), { localOnly: true });
+
+  // Forward UI refresh intent over WebTransport when connected
+  wt.bindEvent(refreshClicked, "console.refresh");
 
   const verifyFx = createEffect(async fn(token: string) {
     const trimmed = token.trim();
@@ -90,21 +115,39 @@ fn createConsoleModel() any {
   sample({ clock: verifyClicked, source: tokenStore, target: verifyFx });
   sample({ clock: refreshClicked, source: authStateStore, fn: fn(a) => a.token or "", target: refreshClusterFx });
   sample({ clock: inspectClicked, source: hashStore, target: inspectBlockFx });
+  wtConnectClicked.subscribe(fn() {
+    wt.connect().catch(fn() {});
+  });
 
   return {
+    wt,
     tokenStore,
     hashStore,
     authStateStore,
     clusterOutStore,
     blockOutStore,
+    liveFeedStore,
     tokenChanged,
     hashChanged,
     verifyClicked,
     refreshClicked,
     inspectClicked,
+    wtConnectClicked,
     verifyFx,
     refreshClusterFx,
     inspectBlockFx,
+    dispose: fn() {
+      wt.dispose();
+      verifyFx.dispose();
+      refreshClusterFx.dispose();
+      inspectBlockFx.dispose();
+      tokenStore.dispose();
+      hashStore.dispose();
+      authStateStore.dispose();
+      clusterOutStore.dispose();
+      blockOutStore.dispose();
+      liveFeedStore.dispose();
+    },
   };
 }
 
@@ -115,17 +158,32 @@ fn App() {
   const auth = useUnit(model.authStateStore);
   const clusterOut = useUnit(model.clusterOutStore);
   const blockOut = useUnit(model.blockOutStore);
+  const liveFeed = useUnit(model.liveFeedStore);
+  const wtStatus = useUnit(model.wt.status);
+  const wtStats = useUnit(model.wt.stats);
   const verifying = useUnit(model.verifyFx.pending);
   const refreshing = useUnit(model.refreshClusterFx.pending);
   const inspecting = useUnit(model.inspectBlockFx.pending);
+
+  useEffect(fn() {
+    if (typeof globalThis.WebTransport == "function") {
+      model.wt.connect().catch(fn() {});
+    }
+    return fn() => model.dispose();
+  }, [model]);
 
   return (
     <AppShell maxWidth="max-w-[960px]">
       <TopBar
         eyebrow="CONVERGED / CONSOLE"
         title="Solenopsys Converged Console"
-        subtitle="Cluster access, node state & BuddyBlocks SHA-256 inspector"
-        actions={<Badge id="auth-badge" tone={if (auth.authorized) "ok" else "warn"} dot={true}>{auth.label}</Badge>}
+        subtitle="WebTransport -> WASM Effector live signals & BuddyBlocks SHA-256 inspector"
+        actions={
+          <Row>
+            <ConnectionBadge id="wt-badge" status={wtStatus} rxFrames={wtStats.rxFrames} />
+            <Badge id="auth-badge" tone={if (auth.authorized) "ok" else "warn"} dot={true}>{auth.label}</Badge>
+          </Row>
+        }
       />
 
       <Panel title="Cluster Access Token" subtitle="Token-gated health & auth">
@@ -147,13 +205,26 @@ fn App() {
 
       <Panel
         title="Cluster & Node State"
+        subtitle="Updated via HTTP Refresh or live WT `cluster.state` push"
         actions={
-          <Button id="refresh-btn" size="sm" loading={refreshing} onClick={fn() => model.refreshClicked.emit(null)}>
-            Refresh Cluster State
-          </Button>
+          <Row gap="gap-1.5">
+            <Button id="wt-btn" size="sm" variant="ghost" onClick={fn() => model.wtConnectClicked.emit(null)}>
+              Reconnect WT
+            </Button>
+            <Button id="refresh-btn" size="sm" loading={refreshing} onClick={fn() => model.refreshClicked.emit(null)}>
+              Refresh Cluster State
+            </Button>
+          </Row>
         }
       >
         <JsonInspector data={clusterOut} />
+      </Panel>
+
+      <Panel title="Live WebTransport Signal Bus (*)" subtitle={`${wtStats.rxFrames} rx / ${wtStats.txFrames} tx`}>
+        <JsonInspector
+          data={if (liveFeed.length > 0) liveFeed else null}
+          emptyText="Waiting for WebTransport NRPC push events…"
+        />
       </Panel>
 
       <Panel title="BuddyBlocks SHA-256 Inspector" subtitle="Client-side SHA-256 verification">

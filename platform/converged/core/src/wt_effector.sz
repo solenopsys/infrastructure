@@ -1,0 +1,349 @@
+import {
+    batch,
+    createEffect,
+    createEvent,
+    createSignalChannel,
+    createStore,
+} from "./state.sz"
+import { encodeFrame, ingestWtFrame } from "./wasm.sz"
+import { connectWebTransport } from "./webtransport.sz"
+
+const textDecoder = new TextDecoder("utf-8")
+
+fn makeRequestId(prefix: string, seq: u32) string {
+    return `${prefix}:${Date.now()}:${seq}`
+}
+
+/// Reactive bridge connecting Detonation WebTransport (NRPC over QUIC/H3)
+/// directly to the WASM Effector signal engine & UI stores.
+///
+/// Inbound server pushes (unidirectional streams, bidirectional streams, datagrams)
+/// are decoded inside `converged-core.wasm` via `wt_ingest_frame` and dispatched
+/// atomically (`batch`) onto the WASM Signal Bus so every subscribed UI store updates
+/// glitch-free in a single render pass.
+pub fn createWtSignalBridge(config: any) any {
+    const url = config.url
+    const wtOptions = config.options
+    const autoReconnect = if (config.autoReconnect == undefined) true else Boolean(config.autoReconnect)
+    const baseDelayMs = config.reconnectDelayMs orelse 500
+    const maxDelayMs = config.maxReconnectDelayMs orelse 10000
+    const authToken = config.auth orelse ""
+    const scope = config.scope orelse ""
+    const clientFrom = config.from orelse { target: "converged", service: config.clientId orelse "ui" }
+
+    // Reactive WASM Effector state stores (bindable directly via `useUnit(...)`).
+    const status = createStore("disconnected")
+    const lastError = createStore(null)
+    const stats = createStore({
+        rxFrames: 0,
+        txFrames: 0,
+        rxDelivered: 0,
+        reconnects: 0,
+    })
+
+    // Lifecycle & raw frame Effector events.
+    const connected = createEvent()
+    const disconnected = createEvent()
+    const frameReceived = createEvent()
+
+    var transport: any = null
+    var closedByUser = false
+    var reconnectTimer: any = null
+    var reconnectAttempt = 0
+    var reqSeq: u32 = 0
+    var disposed = false
+
+    const subscribedTopics = new Set()
+    const ownedChannels: any[] = []
+    const boundUnsubs: any[] = []
+
+    const bumpStats = fn(patch: any) {
+        const cur = stats.get()
+        stats.set({
+            rxFrames: cur.rxFrames + (patch.rxFrames orelse 0),
+            txFrames: cur.txFrames + (patch.txFrames orelse 0),
+            rxDelivered: cur.rxDelivered + (patch.rxDelivered orelse 0),
+            reconnects: cur.reconnects + (patch.reconnects orelse 0),
+        })
+    }
+
+    const ingestFrameBytes = fn(frameBytes: any) {
+        const summary = ingestWtFrame(frameBytes)
+        bumpStats({ rxFrames: 1, rxDelivered: summary.delivered orelse 0 })
+        frameReceived.emit(summary)
+        return summary
+    }
+
+    const ingestDecodedMessages = fn(messages: any[]) {
+        if (disposed or not messages or messages.length == 0) {
+            return
+        }
+        // Ingest an entire WebTransport read chunk in ONE atomic WASM batch transaction!
+        batch(fn() {
+            for (msg in messages) {
+                const rawFrame = encodeFrame(msg.envelope, msg.payload)
+                ingestFrameBytes(rawFrame)
+            }
+        })
+    }
+
+    const sendSystemSubscribe = async fn(topicName: string) {
+        if (not transport) {
+            return
+        }
+        try {
+            await transport.sendEvent({
+                kind: "system",
+                method: "subscribe",
+                from: clientFrom,
+                scope: scope,
+                auth: authToken,
+            }, { topic: topicName })
+            bumpStats({ txFrames: 1 })
+        } catch |err| {
+            lastError.set(if (err and err.message) err.message else String(err))
+        }
+    }
+
+    const scheduleReconnect = fn() {
+        if (closedByUser or disposed or not autoReconnect) {
+            return
+        }
+        if (reconnectTimer != null) {
+            return
+        }
+        const delay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, reconnectAttempt))
+        reconnectAttempt += 1
+        status.set("reconnecting")
+        reconnectTimer = setTimeout(fn() {
+            reconnectTimer = null
+            bumpStats({ reconnects: 1 })
+            connect().catch(fn() {})
+        }, delay)
+    }
+
+    const connect = async fn() {
+        if (disposed) {
+            throw new Error("WT signal bridge has been disposed")
+        }
+        if (transport) {
+            return transport
+        }
+        closedByUser = false
+        status.set("connecting")
+        lastError.set(null)
+        try {
+            const conn = await connectWebTransport(url, wtOptions)
+            if (closedByUser or disposed) {
+                conn.close()
+                return null
+            }
+            transport = conn
+            reconnectAttempt = 0
+            status.set("connected")
+            connected.emit({ url: url })
+
+            conn.listen(
+                fn(messages) => ingestDecodedMessages(messages),
+                fn(err) {
+                    if (not closedByUser and not disposed) {
+                        lastError.set(if (err and err.message) err.message else String(err))
+                    }
+                },
+            )
+
+            // Re-announce all active UI topic subscriptions to the server.
+            for (topicName in subscribedTopics) {
+                sendSystemSubscribe(topicName)
+            }
+
+            if (conn.closed and typeof conn.closed.then == "function") {
+                conn.closed
+                    .then(fn() {
+                        if (transport == conn) {
+                            transport = null
+                            disconnected.emit({ reason: "closed" })
+                            if (closedByUser) {
+                                status.set("closed")
+                            } else {
+                                status.set("disconnected")
+                                scheduleReconnect()
+                            }
+                        }
+                    })
+                    .catch(fn(err) {
+                        if (transport == conn) {
+                            transport = null
+                            const msg = if (err and err.message) err.message else String(err)
+                            lastError.set(msg)
+                            disconnected.emit({ reason: msg })
+                            if (closedByUser) {
+                                status.set("closed")
+                            } else {
+                                status.set("disconnected")
+                                scheduleReconnect()
+                            }
+                        }
+                    })
+            }
+
+            return conn
+        } catch |err| {
+            const msg = if (err and err.message) err.message else String(err)
+            lastError.set(msg)
+            status.set("disconnected")
+            scheduleReconnect()
+            throw err
+        }
+    }
+
+    const disconnect = fn() {
+        closedByUser = true
+        if (reconnectTimer != null) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        if (transport) {
+            const conn = transport
+            transport = null
+            conn.close()
+        }
+        status.set("closed")
+    }
+
+    /// Subscribe to a server-pushed WT topic as a WASM Effector signal channel.
+    const topic = fn(name: string, opts: any = undefined) any {
+        const ch = createSignalChannel(name)
+        ownedChannels.push(ch)
+        if (not (opts and opts.localOnly)) {
+            subscribedTopics.add(name)
+            if (transport) {
+                sendSystemSubscribe(name)
+            }
+        }
+        return ch
+    }
+
+    /// Bind a server-pushed WT topic directly to a WASM Effector store reducer.
+    const onTopic = fn(name: string, store: any, reducer: any, opts: any = undefined) any {
+        const ch = topic(name, opts)
+        store.on(ch.event, reducer)
+        return ch
+    }
+
+    /// Wildcard signal channel receiving every inbound WT signal (`"*"`).
+    const allEvents = fn() any {
+        return topic("*", { localOnly: true })
+    }
+
+    /// Emit a UI signal/event over WebTransport (`kind: "event"`, unidirectional stream or datagram).
+    const emit = async fn(topicName: string, payload: any = null, sendOpts: any = undefined) {
+        if (not transport) {
+            throw new Error(`WebTransport is not connected; cannot emit '${topicName}'`)
+        }
+        const env: any = {
+            kind: "event",
+            method: topicName,
+            from: clientFrom,
+            scope: scope,
+            auth: authToken,
+            codec: "json",
+        }
+        if (sendOpts and sendOpts.to) {
+            env.to = sendOpts.to
+        }
+        const bytes = await transport.sendEvent(env, payload, sendOpts)
+        bumpStats({ txFrames: 1 })
+        return bytes
+    }
+
+    /// Automatically forward any UI Effector event to WebTransport on the given topic.
+    const bindEvent = fn(event: any, topicName: string, sendOpts: any = undefined) any {
+        const unsub = event.subscribe(fn(payload) {
+            if (transport) {
+                emit(topicName, payload, sendOpts).catch(fn(err) {
+                    lastError.set(if (err and err.message) err.message else String(err))
+                })
+            }
+        })
+        boundUnsubs.push(unsub)
+        return unsub
+    }
+
+    /// Create a WASM Effector async effect backed by a Detonation NRPC WebTransport RPC call.
+    const createRpcEffect = fn(rpcConfig: any) any {
+        const to = rpcConfig.to orelse { target: rpcConfig.target orelse "services", service: rpcConfig.service }
+        const method = rpcConfig.method
+        const deadlineMs = rpcConfig.deadlineMs orelse 5000
+        const parseJson = if (rpcConfig.json == undefined) true else Boolean(rpcConfig.json)
+
+        return createEffect(async fn(params: any = null) {
+            if (not transport) {
+                throw new Error(`WebTransport is not connected; cannot call '${method}'`)
+            }
+            reqSeq += 1
+            const req: any = {
+                kind: "request",
+                request_id: makeRequestId(method, reqSeq),
+                to: to,
+                from: clientFrom,
+                method: method,
+                scope: scope,
+                auth: authToken,
+                codec: "json",
+                deadline_ms: deadlineMs,
+            }
+            const res = await transport.call(req, params)
+            bumpStats({ txFrames: 1, rxFrames: 1 })
+            if (not parseJson) {
+                return res.payload
+            }
+            if (not res.payload or res.payload.length == 0) {
+                return null
+            }
+            return JSON.parse(textDecoder.decode(res.payload))
+        })
+    }
+
+    const dispose = fn() {
+        if (disposed) {
+            return
+        }
+        disposed = true
+        disconnect()
+        for (unsub in boundUnsubs) {
+            unsub()
+        }
+        boundUnsubs.length = 0
+        for (ch in ownedChannels) {
+            ch.dispose()
+        }
+        ownedChannels.length = 0
+        subscribedTopics.clear()
+        status.dispose()
+        lastError.dispose()
+        stats.dispose()
+        connected.dispose()
+        disconnected.dispose()
+        frameReceived.dispose()
+    }
+
+    return {
+        status: status,
+        lastError: lastError,
+        stats: stats,
+        connected: connected,
+        disconnected: disconnected,
+        frameReceived: frameReceived,
+        connect: connect,
+        disconnect: disconnect,
+        topic: topic,
+        onTopic: onTopic,
+        allEvents: allEvents,
+        emit: emit,
+        bindEvent: bindEvent,
+        createRpcEffect: createRpcEffect,
+        ingestFrame: ingestFrameBytes,
+        dispose: dispose,
+    }
+}

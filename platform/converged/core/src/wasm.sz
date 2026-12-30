@@ -268,3 +268,23 @@ pub fn decodeEnvelope(bytes: any) Envelope {
         return JSON.parse(decoder.decode(new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len())))
     })
 }
+
+/// Ingest a complete Detonation NRPC frame inside WASM, decoding its Cap'n Proto envelope
+/// and dispatching server push signals directly onto the WASM Effector signal bus.
+pub fn ingestWtFrame(frameBytes: any) any {
+    writes += 1
+    var summary: any = undefined
+    try {
+        summary = withBytes(frameBytes, fn(p, n) {
+            const c = getExports()
+            if (not c.wt_ingest_frame(p, n)) {
+                throw new Error("Invalid WebTransport NRPC frame")
+            }
+            return JSON.parse(decoder.decode(new Uint8Array(c.memory.buffer, c.result_ptr(), c.result_len())))
+        })
+    } finally {
+        writes -= 1
+    }
+    flushCallbackError()
+    return summary
+}

@@ -7,8 +7,10 @@ import {
     createRegistry as _createRegistry,
     createSignalChannel as _createSignalChannel,
     createStore as _createStore,
+    createWtSignalBridge as _createWtSignalBridge,
     defineSurface as _defineSurface,
     generateCSS as _generateCSS,
+    ingestWtFrame as _ingestWtFrame,
     initCore as _initCore,
     isCoreReady as _isCoreReady,
     merge as _merge,
@@ -45,6 +47,8 @@ pub const createEffect = _createEffect
 pub const createEvent = _createEvent
 pub const createSignalChannel = _createSignalChannel
 pub const createStore = _createStore
+pub const createWtSignalBridge = _createWtSignalBridge
+pub const ingestWtFrame = _ingestWtFrame
 pub const merge = _merge
 pub const sample = _sample
 pub const createInfinity = _createInfinity
@@ -71,6 +75,8 @@ pub const ui = {
     createEvent: _createEvent,
     createSignalChannel: _createSignalChannel,
     createStore: _createStore,
+    createWtSignalBridge: _createWtSignalBridge,
+    ingestWtFrame: _ingestWtFrame,
     merge: _merge,
     sample: _sample,
     createInfinity: _createInfinity,
