@@ -1,0 +1,250 @@
+//! Minimal OS kernel API exposed to Organic .sz script modules (zero domain logic).
+const std = @import("std");
+const Conn = @import("connector.nz");
+const linux = std.os.linux;
+const cwd = std.Io.Dir.cwd();
+const Str = []const u8;
+const Value = std.json.Value;
+
+fn parse(comptime T: type, a: std.mem.Allocator, payload: Value) !T {
+    return std.json.parseFromValueLeaky(T, a, payload, .{ .ignore_unknown_fields = true });
+}
+fn okPath(path: Str) !Str {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    return path;
+}
+fn json(a: std.mem.Allocator, v: anytype) !Str {
+    return std.json.Stringify.valueAlloc(a, v, .{});
+}
+
+// --- Filesystem primitives ---
+
+fn fsResolve(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const parts = try parse([]const Str, ctx.allocator, p);
+    if (parts.len == 1 and !std.fs.path.isAbsolute(parts[0])) {
+        return json(ctx.allocator, try cwd.realPathFileAlloc(ctx.io, parts[0], ctx.allocator));
+    }
+    return json(ctx.allocator, try std.fs.path.resolveAlloc(ctx.allocator, parts));
+}
+fn fsExists(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str }, ctx.allocator, p);
+    cwd.access(ctx.io, try okPath(req.path), .{}) catch |e| switch (e) {
+        error.FileNotFound => return ctx.allocator.dupe(u8, "false"),
+        else => return e,
+    };
+    return ctx.allocator.dupe(u8, "true");
+}
+fn fsStat(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str }, ctx.allocator, p);
+    const f = cwd.openFile(ctx.io, try okPath(req.path), .{ .mode = .read_only }) catch |e| switch (e) {
+        error.FileNotFound => return json(ctx.allocator, .{ .exists = false, .size = @as(u64, 0), .sizeMiB = @as(u64, 0) }),
+        else => return e,
+    };
+    defer f.close(ctx.io);
+    const st = try f.stat(ctx.io);
+    return json(ctx.allocator, .{ .exists = true, .size = st.size, .sizeMiB = st.size >> 20 });
+}
+fn fsRead(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str }, ctx.allocator, p);
+    const bytes = try cwd.readFileAlloc(ctx.io, try okPath(req.path), ctx.allocator, .limited(16 << 20));
+    defer ctx.allocator.free(bytes);
+    if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+    return json(ctx.allocator, bytes);
+}
+fn fsWrite(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str, data: Str }, ctx.allocator, p);
+    const path = try okPath(req.path);
+    if (std.fs.path.dirname(path)) |parent| _ = try cwd.createDirPathStatus(ctx.io, parent, .fromMode(0o700));
+    var f = try cwd.createFileAtomic(ctx.io, path, .{ .replace = true, .permissions = .fromMode(0o600) });
+    defer f.deinit(ctx.io);
+    try f.file.writeStreamingAll(ctx.io, req.data);
+    try f.file.sync(ctx.io);
+    try f.replace(ctx.io);
+    return ctx.allocator.dupe(u8, "null");
+}
+fn fsAppend(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str, data: Str }, ctx.allocator, p);
+    const path = try okPath(req.path);
+    if (std.fs.path.dirname(path)) |parent| _ = try cwd.createDirPathStatus(ctx.io, parent, .fromMode(0o700));
+    const f = try cwd.createFile(ctx.io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+    defer f.close(ctx.io);
+    _ = linux.lseek(f.handle, 0, 2);
+    try f.writeStreamingAll(ctx.io, req.data);
+    return ctx.allocator.dupe(u8, "null");
+}
+fn fsMkdir(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str }, ctx.allocator, p);
+    _ = try cwd.createDirPathStatus(ctx.io, try okPath(req.path), .fromMode(0o700));
+    return ctx.allocator.dupe(u8, "null");
+}
+fn fsUnlink(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str, recursive: bool = false }, ctx.allocator, p);
+    const path = try okPath(req.path);
+    if (req.recursive) try cwd.deleteTree(ctx.io, path) else cwd.deleteFile(ctx.io, path) catch |e| if (e != error.FileNotFound) return e;
+    return ctx.allocator.dupe(u8, "null");
+}
+fn fsAllocRaw(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str, sizeMiB: u64, preallocate: bool = false }, ctx.allocator, p);
+    const path = try okPath(req.path);
+    const size_bytes = req.sizeMiB << 20;
+    if (std.fs.path.dirname(path)) |parent| _ = try cwd.createDirPathStatus(ctx.io, parent, .fromMode(0o700));
+    const f = try cwd.createFile(ctx.io, path, .{ .read = true, .truncate = true, .permissions = .fromMode(0o600) });
+    defer f.close(ctx.io);
+    if (!req.preallocate or linux.fallocate(f.handle, 0, 0, @intCast(size_bytes)) != 0) try f.setLength(ctx.io, size_bytes);
+    try f.sync(ctx.io);
+    return json(ctx.allocator, .{ .ok = true, .sizeMiB = req.sizeMiB });
+}
+fn dirSize(a: std.mem.Allocator, io: std.Io, path: Str) u64 {
+    const d = cwd.openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var total: u64 = 0;
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        const sub = std.fs.path.join(a, &.{ path, e.name }) catch continue;
+        if (e.kind == .directory) total += dirSize(a, io, sub) else if (e.kind == .file) {
+            const f = cwd.openFile(io, sub, .{ .mode = .read_only }) catch continue;
+            defer f.close(io);
+            total += (f.stat(io) catch continue).size;
+        }
+    }
+    return total;
+}
+fn fsDirSize(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { path: Str }, ctx.allocator, p);
+    return json(ctx.allocator, dirSize(ctx.allocator, ctx.io, try okPath(req.path)));
+}
+
+// --- Process, System, Network, Stdio primitives ---
+
+fn procAlive(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const pid = try parse(i32, ctx.allocator, p);
+    const alive = pid > 1 and linux.syscall2(.kill, @bitCast(@as(isize, pid)), 0) == 0;
+    return ctx.allocator.dupe(u8, if (alive) "true" else "false");
+}
+fn procKill(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { pid: i32, force: bool = false }, ctx.allocator, p);
+    if (req.pid > 1) _ = linux.kill(req.pid, if (req.force) .KILL else .TERM);
+    return ctx.allocator.dupe(u8, "null");
+}
+fn readRss(a: std.mem.Allocator, io: std.Io, pid: i32) u64 {
+    const text = cwd.readFileAlloc(io, std.fmt.allocPrint(a, "/proc/{d}/status", .{pid}) catch return 0, a, .limited(65536)) catch return 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "VmRSS:")) {
+        var it = std.mem.tokenizeAny(u8, line["VmRSS:".len..], " \t");
+        if (it.next()) |tok| return std.fmt.parseInt(u64, tok, 10) catch 0;
+    };
+    return 0;
+}
+fn procRss(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const pid = try parse(i32, ctx.allocator, p);
+    if (pid <= 1) return ctx.allocator.dupe(u8, "0");
+    var total = readRss(ctx.allocator, ctx.io, pid);
+    const children = cwd.readFileAlloc(ctx.io, try std.fmt.allocPrint(ctx.allocator, "/proc/{d}/task/{d}/children", .{ pid, pid }), ctx.allocator, .limited(4096)) catch "";
+    var it = std.mem.tokenizeAny(u8, children, " \t\r\n");
+    while (it.next()) |tok| if (std.fmt.parseInt(i32, tok, 10)) |c| {
+        total += readRss(ctx.allocator, ctx.io, c);
+    } else |_| {};
+    return json(ctx.allocator, total);
+}
+fn procSelf(_: *anyopaque, ctx: Conn.CallContext, _: Value) !Str {
+    return json(ctx.allocator, try std.process.executablePathAlloc(ctx.io, ctx.allocator));
+}
+fn sysNow(_: *anyopaque, ctx: Conn.CallContext, _: Value) !Str {
+    return json(ctx.allocator, std.Io.Timestamp.now(ctx.io, .awake).toMilliseconds());
+}
+fn sysSleep(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    try std.Io.sleep(ctx.io, .fromMilliseconds(try parse(u32, ctx.allocator, p)), .awake);
+    return ctx.allocator.dupe(u8, "null");
+}
+fn sysUuid(_: *anyopaque, ctx: Conn.CallContext, _: Value) !Str {
+    var b: [16]u8 = undefined;
+    ctx.io.random(&b);
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    const h = std.fmt.bytesToHex(b, .lower);
+    return json(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "{s}-{s}-{s}-{s}-{s}", .{ h[0..8], h[8..12], h[12..16], h[16..20], h[20..32] }));
+}
+fn sysKvmCheck(_: *anyopaque, ctx: Conn.CallContext, _: Value) !Str {
+    const f = cwd.openFile(ctx.io, "/dev/kvm", .{ .mode = .read_write }) catch return ctx.allocator.dupe(u8, "false");
+    f.close(ctx.io);
+    return ctx.allocator.dupe(u8, "true");
+}
+fn sysCgroup(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { op: Str, name: Str, memoryMiB: u32 = 0, cpuBudget: u32 = 0, pid: i32 = 0 }, ctx.allocator, p);
+    const dir = try std.fmt.allocPrint(ctx.allocator, "/sys/fs/cgroup/organic-{s}", .{req.name});
+    if (std.mem.eql(u8, req.op, "setup")) {
+        cwd.createDir(ctx.io, dir, .default_dir) catch |e| if (e != error.PathAlreadyExists) return json(ctx.allocator, "unprivileged-skipped");
+        cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.allocator, "{s}/memory.max", .{dir}), .data = try std.fmt.allocPrint(ctx.allocator, "{d}\n", .{@as(u64, req.memoryMiB) << 20}) }) catch {};
+        cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.allocator, "{s}/cpu.max", .{dir}), .data = try std.fmt.allocPrint(ctx.allocator, "{d} 100000\n", .{@as(u64, req.cpuBudget) * 100_000}) }) catch {};
+        return json(ctx.allocator, "active");
+    }
+    if (std.mem.eql(u8, req.op, "attach")) {
+        cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.allocator, "{s}/cgroup.procs", .{dir}), .data = try std.fmt.allocPrint(ctx.allocator, "{d}\n", .{req.pid}) }) catch {};
+    } else if (std.mem.eql(u8, req.op, "cleanup")) {
+        cwd.deleteDir(ctx.io, dir) catch {};
+    }
+    return ctx.allocator.dupe(u8, "null");
+}
+fn netHttpProbe(_: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const req = try parse(struct { port: u16, path: Str = "/hw" }, ctx.allocator, p);
+    const stream = (std.Io.net.IpAddress{ .ip4 = .loopback(req.port) }).connect(ctx.io, .{ .mode = .stream }) catch return ctx.allocator.dupe(u8, "false");
+    defer stream.close(ctx.io);
+    const msg = try std.fmt.allocPrint(ctx.allocator, "GET {s} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{req.path});
+    if (linux.sendto(stream.socket.handle, msg.ptr, msg.len, linux.MSG.NOSIGNAL, null, 0) != msg.len) return ctx.allocator.dupe(u8, "false");
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&fds, 2000) catch 0) == 0) return ctx.allocator.dupe(u8, "false");
+    var buf: [256]u8 = undefined;
+    const n = std.posix.read(stream.socket.handle, &buf) catch return ctx.allocator.dupe(u8, "false");
+    return ctx.allocator.dupe(u8, if (n > 0 and std.mem.indexOf(u8, buf[0..n], " 200 ") != null) "true" else "false");
+}
+fn stdioReadLine(_: *anyopaque, ctx: Conn.CallContext, _: Value) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(0, &byte) catch return ctx.allocator.dupe(u8, "null");
+        if (n == 0) return if (out.items.len == 0) ctx.allocator.dupe(u8, "null") else json(ctx.allocator, out.items);
+        if (byte[0] == '\n') return json(ctx.allocator, out.items);
+        if (byte[0] != '\r') try out.append(ctx.allocator, byte[0]);
+    }
+}
+fn stdioWrite(ptr: *anyopaque, ctx: Conn.CallContext, p: Value) !Str {
+    const rendered: *bool = @ptrCast(@alignCast(ptr));
+    rendered.* = true;
+    const text = try parse(Str, ctx.allocator, p);
+    var rest = text;
+    while (rest.len > 0) {
+        const n = linux.write(1, rest.ptr, rest.len);
+        if (n == 0 or n > rest.len) break;
+        rest = rest[n..];
+    }
+    return ctx.allocator.dupe(u8, "null");
+}
+
+const methods = [_]Conn.MethodEntry{
+    .{ .name = "resolve", .handler = fsResolve },
+    .{ .name = "exists", .handler = fsExists },
+    .{ .name = "stat", .handler = fsStat },
+    .{ .name = "read", .handler = fsRead },
+    .{ .name = "write", .handler = fsWrite },
+    .{ .name = "append", .handler = fsAppend },
+    .{ .name = "mkdir", .handler = fsMkdir },
+    .{ .name = "unlink", .handler = fsUnlink },
+    .{ .name = "allocRaw", .handler = fsAllocRaw },
+    .{ .name = "dirSize", .handler = fsDirSize },
+    .{ .name = "alive", .handler = procAlive },
+    .{ .name = "kill", .handler = procKill },
+    .{ .name = "rss", .handler = procRss },
+    .{ .name = "self", .handler = procSelf },
+    .{ .name = "now", .handler = sysNow },
+    .{ .name = "sleep", .handler = sysSleep },
+    .{ .name = "uuid", .handler = sysUuid },
+    .{ .name = "kvmCheck", .handler = sysKvmCheck },
+    .{ .name = "cgroup", .handler = sysCgroup },
+    .{ .name = "httpProbe", .handler = netHttpProbe },
+    .{ .name = "readLine", .handler = stdioReadLine },
+    .{ .name = "writeStdout", .handler = stdioWrite },
+};
+
+pub fn connector(rendered: *bool) Conn.Connector {
+    return Conn.table("host", &methods, rendered);
+}

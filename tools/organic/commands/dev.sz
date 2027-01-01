@@ -1,11 +1,9 @@
-// Organic `dev` section: declarative CLI descriptor table wired to the native `dev` connector.
-import {
-  createCommandProcessor,
-  hostContext,
-  plugin,
-} from "../base.sz";
+// Organic `dev` command section: thin CLI descriptor table over modular `.sz` scripts.
+import { createCommandProcessor, hostContext } from "../base.sz";
+import { ops } from "../modules/dev/stand.sz";
+import { serveMcp } from "../modules/dev/mcp.sz";
 
-const FLAG_SCHEMA: any = {
+const FLAGS: any = {
   "--node": { key: "node", type: "string" },
   "--group": { key: "group", type: "string" },
   "--source": { key: "source", type: "string" },
@@ -20,12 +18,9 @@ const FLAG_SCHEMA: any = {
   "--json": { key: "json", type: "bool", value: true },
   "--yes": { key: "confirm", type: "bool", value: true },
   "--confirm": { key: "confirm", type: "bool", value: true },
+  "--writable": { key: "writable", type: "bool", value: true },
   "--no-wait": { key: "waitReady", type: "bool", value: false },
 };
-
-fn endsWith(text: string, suffix: string) bool {
-  return text.length >= suffix.length and text.slice(text.length - suffix.length) == suffix;
-}
 
 fn parseCli() any {
   const ctx = hostContext();
@@ -33,17 +28,10 @@ fn parseCli() any {
   const parsed: any = { raw: params, positional: [], flags: {} };
   var i = 0;
   while (i < params.length) {
-    const spec = FLAG_SCHEMA[params[i]];
-    if (spec and spec.type == "bool") {
-      parsed.flags[spec.key] = spec.value;
-      i += 1;
-    } else if (spec and i + 1 < params.length) {
-      parsed.flags[spec.key] = if (spec.type == "number") Number(params[i + 1]) else params[i + 1];
-      i += 2;
-    } else {
-      parsed.positional.push(params[i]);
-      i += 1;
-    }
+    const spec = FLAGS[params[i]];
+    if (spec and spec.type == "bool") { parsed.flags[spec.key] = spec.value; i += 1; }
+    else if (spec and i + 1 < params.length) { parsed.flags[spec.key] = if (spec.type == "number") Number(params[i + 1]) else params[i + 1]; i += 2; }
+    else { parsed.positional.push(params[i]); i += 1; }
   }
   return parsed;
 }
@@ -51,152 +39,69 @@ fn parseCli() any {
 fn buildPayload(spec: any, input: any) any {
   const cli = parseCli();
   const payload: any = Object.assign({ root: "." }, cli.flags, input);
-  for (i in 0..(spec.positionals orelse []).length) {
-    const key = spec.positionals[i];
-    if (payload[key] == undefined and cli.positional[i] != undefined) {
-      payload[key] = cli.positional[i];
-    }
+  const pos = spec.positionals orelse [];
+  for (i in 0..pos.length) {
+    if (payload[pos[i]] == undefined and i < cli.positional.length) { payload[pos[i]] = cli.positional[i]; }
   }
-  if (spec.positionals and spec.positionals.length == 1 and payload[spec.positionals[0]] == undefined and input._args) {
-    payload[spec.positionals[0]] = input._args;
-  }
-  if (spec.prepare) {
-    return spec.prepare(payload, input, cli);
-  }
-  for (reqKey in (spec.required orelse [])) {
-    if (not payload[reqKey]) {
-      throw new Error(`Missing '${reqKey}'. Usage: ${spec.usage}`);
-    }
+  if (pos.length == 1 and payload[pos[0]] == undefined and input._args) { payload[pos[0]] = input._args; }
+  if (spec.prepare) { return spec.prepare(payload, input, cli); }
+  for (k in (spec.required orelse [])) {
+    if (not payload[k]) { throw new Error("Missing '" + k + "'. Usage: " + spec.usage); }
   }
   return payload;
 }
 
-fn makeCommand(spec: any) any {
+const SPECS = [
+  {
+    name: "up", op: "up", description: "Start a local Solenopsys dev stand from dev.json.", usage: "organic dev up dev.json", positionals: ["config"],
+    prepare: fn(p: any, input: any, cli: any) {
+      if (input.name and input.groups) {
+        p.configObj = input;
+        p.config = if (cli.raw.length == 1 and cli.raw[0].length >= 5 and cli.raw[0].slice(cli.raw[0].length - 5) == ".json") cli.raw[0] else undefined;
+      } else if (not p.config) { p.config = "tools/organic/dev.json"; }
+      return p;
+    },
+  },
+  { name: "status", op: "status", description: "Show groups, node states, IPs, disks, and RAM.", usage: "organic dev status <stand>", positionals: ["stand"], required: ["stand"] },
+  { name: "topology", op: "topology", description: "Show resolved topology, IPs, MACs, ports, and links.", usage: "organic dev topology <stand>", positionals: ["stand"], required: ["stand"] },
+  { name: "logs", op: "logs", description: "Query unified QEMU and Revolution logs.", usage: "organic dev logs <stand> [--node N] [--group G] [--level L] [--last 5m] [--limit 200]", positionals: ["stand"], required: ["stand"] },
+  { name: "metrics", op: "metrics", description: "Show RAM, disk, and log consumption vs budgets.", usage: "organic dev metrics <stand>", positionals: ["stand"], required: ["stand"] },
+  { name: "stop", op: "stop", description: "Gracefully stop one node keeping its disk.", usage: "organic dev stop <stand> <node>", positionals: ["stand", "node"], required: ["stand", "node"] },
+  { name: "restart", op: "restart", description: "Restart one node keeping its disk and identity.", usage: "organic dev restart <stand> <node>", positionals: ["stand", "node"], required: ["stand", "node"] },
+  { name: "down", op: "down", description: "Stop all nodes (preserves disks, state, logs).", usage: "organic dev down <stand>", positionals: ["stand"], required: ["stand"] },
+  { name: "purge", op: "purge", description: "Delete a stopped stand and its disks (requires --yes).", usage: "organic dev purge <stand> --yes", positionals: ["stand"], required: ["stand"] },
+  { name: "list", op: "list", description: "List registered local dev stands.", usage: "organic dev list" },
+  { name: "workload", op: "run_workload", description: "Run smoke workload checks across active nodes.", usage: "organic dev workload <stand>", positionals: ["stand"], required: ["stand"] },
+  { name: "test-results", op: "test_results", description: "Read latest persisted workload results.", usage: "organic dev test-results <stand>", positionals: ["stand"], required: ["stand"] },
+];
+
+fn makeCmd(spec: any) any {
   return {
     name: spec.name,
     description: spec.description,
     usage: spec.usage,
     execute: fn(input: any) {
-      if (not spec.method) { return { ok: true, usage: spec.usage }; }
-      return plugin("dev").command(spec.method, buildPayload(spec, input));
+      const handler = ops[spec.op];
+      return handler(buildPayload(spec, input));
     },
   };
 }
 
-const COMMAND_SPECS = [
-  {
-    name: "up",
-    method: "up",
-    description: "Start a local Solenopsys dev stand from a dev.json topology.",
-    usage: "organic dev up dev.json",
-    positionals: ["config"],
-    prepare: fn(payload: any, input: any, cli: any) {
-      if (input.name and input.groups) {
-        payload.configObj = input;
-        payload.config = if (cli.raw.length == 1 and endsWith(cli.raw[0], ".json")) cli.raw[0] else undefined;
-      } else if (not payload.config) {
-        payload.config = "tools/organic/dev.json";
-      }
-      return payload;
-    },
-  },
-  {
-    name: "status",
-    method: "status",
-    description: "Show groups, node states, IPs, persistent disks, and RAM usage of a stand.",
-    usage: "organic dev status <stand>",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "topology",
-    method: "topology",
-    description: "Show resolved group topology, IPs, MACs, ports, and links for a stand.",
-    usage: "organic dev topology <stand>",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "logs",
-    method: "logs",
-    description: "Query unified QEMU and Revolution logs for a stand with filters.",
-    usage: "organic dev logs <stand> [--node <name>] [--group <group>] [--level error] [--last 5m] [--limit 200] [--json]",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "metrics",
-    method: "metrics",
-    description: "Show actual RAM, disk, and log consumption against stand budgets.",
-    usage: "organic dev metrics <stand> [--json]",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "stop",
-    method: "stop",
-    description: "Gracefully stop a single node in a stand while preserving its disk.",
-    usage: "organic dev stop <stand> <node>",
-    positionals: ["stand", "node"],
-    required: ["stand", "node"],
-  },
-  {
-    name: "restart",
-    method: "restart",
-    description: "Restart a single node in a stand while preserving its persistent disk and identity.",
-    usage: "organic dev restart <stand> <node>",
-    positionals: ["stand", "node"],
-    required: ["stand", "node"],
-  },
-  {
-    name: "down",
-    method: "down",
-    description: "Stop all running nodes and temporary resources of a stand (preserves disks, state, logs).",
-    usage: "organic dev down <stand>",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "purge",
-    method: "purge",
-    description: "Permanently delete a stopped stand, its persistent disks, and logs (requires --yes).",
-    usage: "organic dev purge <stand> --yes",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "list",
-    method: "list",
-    description: "List registered local dev stands.",
-    usage: "organic dev list",
-  },
-  {
-    name: "workload",
-    method: "run_workload",
-    description: "Run connectivity/smoke workload checks across active stand nodes.",
-    usage: "organic dev workload <stand> [--workload <name>]",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "test-results",
-    method: "test_results",
-    description: "Read the latest persisted workload/test results for a stand.",
-    usage: "organic dev test-results <stand>",
-    positionals: ["stand"],
-    required: ["stand"],
-  },
-  {
-    name: "mcp",
-    description: "Start the stdio JSON-RPC 2.0 MCP server for a stand (read-only by default; pass --writable to allow mutations).",
-    usage: "organic dev mcp <stand> [--writable]",
-  },
-];
-
 pub fn createSection() any {
-  const commands: any[] = [];
-  for (spec in COMMAND_SPECS) {
-    commands.push(makeCommand(spec));
+  const cmds: any[] = [];
+  for (spec in SPECS) {
+    cmds.push(makeCmd(spec));
   }
-  return createCommandProcessor("dev", commands);
+  cmds.push({
+    name: "mcp",
+    description: "Run stdio JSON-RPC 2.0 MCP server for a stand (read-only by default; pass --writable).",
+    usage: "organic dev mcp <stand> [--writable]",
+    silent: true,
+    execute: fn(input: any) {
+      const p = buildPayload({ positionals: ["stand"], required: ["stand"], usage: "organic dev mcp <stand> [--writable]" }, input);
+      serveMcp({ stand: p.stand, root: p.root, writable: Boolean(p.writable) });
+      return null;
+    },
+  });
+  return createCommandProcessor("dev", cmds);
 }

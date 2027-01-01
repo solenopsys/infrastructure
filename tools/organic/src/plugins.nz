@@ -5,10 +5,9 @@ const buddy = @import("buddy");
 const zrun = @import("zrun");
 const cli_ui = @import("cli-ui");
 const Conn = @import("connector.nz");
-const Host = @import("host.nz");
+const Kernel = @import("kernel.nz");
 const Boot = @import("boot/control.nz");
 const Execute = @import("execute.nz");
-const DevStand = @import("dev/stand.nz");
 const Str = []const u8;
 const Value = std.json.Value;
 
@@ -22,6 +21,20 @@ pub const NrpcConfig = struct {
     service_target: Str = "services",
     timeout_ms: u32 = 5_000,
     service: Str = "",
+
+    pub fn fromEnv(env: std.process.Environ) NrpcConfig {
+        return .{
+            .address = env.getPosix("NRPC_ADDRESS") orelse "127.0.0.1",
+            .port = if (env.getPosix("NRPC_PORT")) |s| std.fmt.parseInt(u16, s, 10) catch 4434 else 4434,
+            .server_name = env.getPosix("NRPC_SERVER_NAME") orelse "localhost",
+            .ca_file = env.getPosix("NRPC_CA_FILE") orelse "ca.crt",
+            .alpn = env.getPosix("NRPC_ALPN") orelse "solenopsys-rpc/1",
+            .identity = env.getPosix("NRPC_IDENTITY") orelse "organic",
+            .service_target = env.getPosix("NRPC_TARGET") orelse "services",
+            .timeout_ms = if (env.getPosix("NRPC_TIMEOUT_MS")) |s| std.fmt.parseInt(u32, s, 10) catch 5_000 else 5_000,
+            .service = env.getPosix("NRPC_SERVICE") orelse "",
+        };
+    }
 };
 
 const SharedLibConnector = struct {
@@ -33,14 +46,10 @@ const SharedLibConnector = struct {
         return .{
             .name = std.mem.span(self.descriptor.name),
             .ptr = self,
-            .vtable = &vtable,
+            .call = callImpl,
+            .deinit = deinitImpl,
         };
     }
-
-    const vtable = Conn.Connector.VTable{
-        .call = callImpl,
-        .deinit = deinitImpl,
-    };
 
     fn callImpl(ptr: *anyopaque, ctx: Conn.CallContext, _: Str, _: Value) anyerror!Str {
         const self: *SharedLibConnector = @ptrCast(@alignCast(ptr));
@@ -66,17 +75,13 @@ pub const Context = struct {
     buddy_path: Str,
     allocator: std.mem.Allocator,
     nrpc: NrpcConfig = .{},
-    registry: Conn.Registry,
-    dev_backends: DevStand.StandManager.DefaultBackends = .{},
-    dev_manager: DevStand.StandManager = undefined,
+    registry: Conn.Registry = undefined,
 
     pub fn init(self: *Context) !void {
-        self.registry = Conn.Registry.init(self.allocator);
-        self.dev_manager = self.dev_backends.manager();
+        self.registry = .{ .allocator = self.allocator };
         const builtins = [_]Conn.Connector{
-            Host.connector(),
+            Kernel.connector(&self.rendered),
             bootConnector(),
-            devConnector(&self.dev_manager),
             executeConnector(),
             cliUiConnector(self),
             wtConnector(),
@@ -163,17 +168,7 @@ fn bootConnector() Conn.Connector {
             return Boot.call(ctx.allocator, ctx.io, method, payload);
         }
     };
-    return .{ .name = "boot", .ptr = &unit_state, .vtable = &.{ .call = Impl.callFn } };
-}
-
-fn devConnector(manager: *DevStand.StandManager) Conn.Connector {
-    const Impl = struct {
-        fn callFn(ptr: *anyopaque, ctx: Conn.CallContext, method: Str, payload: Value) anyerror!Str {
-            const mgr: *const DevStand.StandManager = @ptrCast(@alignCast(ptr));
-            return mgr.dispatch(ctx.allocator, ctx.io, ctx.environ, method, payload);
-        }
-    };
-    return .{ .name = "dev", .ptr = manager, .vtable = &.{ .call = Impl.callFn } };
+    return .{ .name = "boot", .ptr = &unit_state, .call = Impl.callFn };
 }
 
 fn executeConnector() Conn.Connector {
@@ -184,7 +179,7 @@ fn executeConnector() Conn.Connector {
             }
         }.f },
     };
-    return Conn.tableConnector("execute", &methods, &unit_state);
+    return Conn.table("execute", &methods, &unit_state);
 }
 
 fn cliUiConnector(ctx_ptr: *Context) Conn.Connector {
@@ -197,12 +192,12 @@ fn cliUiConnector(ctx_ptr: *Context) Conn.Connector {
             }
         }.f },
     };
-    return Conn.tableConnector("cli-ui", &methods, ctx_ptr);
+    return Conn.table("cli-ui", &methods, ctx_ptr);
 }
 
 fn wtConnector() Conn.Connector {
     const methods = [_]Conn.MethodEntry{.{ .name = "parseLocator", .handler = wtParseLocator }};
-    return Conn.tableConnector("wt", &methods, &unit_state);
+    return Conn.table("wt", &methods, &unit_state);
 }
 
 fn buddyConnector(ctx_ptr: *Context) Conn.Connector {
@@ -212,12 +207,12 @@ fn buddyConnector(ctx_ptr: *Context) Conn.Connector {
         .{ .name = "delete", .handler = buddyDelete },
         .{ .name = "flush", .handler = buddyFlush },
     };
-    return Conn.tableConnector("buddy", &methods, ctx_ptr);
+    return Conn.table("buddy", &methods, ctx_ptr);
 }
 
 fn nrpcConnector(ctx_ptr: *Context) Conn.Connector {
     const methods = [_]Conn.MethodEntry{.{ .name = "call", .handler = nrpcInvoke }};
-    return Conn.tableConnector("nrpc", &methods, ctx_ptr);
+    return Conn.table("nrpc", &methods, ctx_ptr);
 }
 
 fn bytecodeConnector() Conn.Connector {
@@ -225,7 +220,7 @@ fn bytecodeConnector() Conn.Connector {
         .{ .name = "compile", .handler = bytecodeCompile },
         .{ .name = "service", .handler = bytecodeService },
     };
-    return Conn.tableConnector("bytecode", &methods, &unit_state);
+    return Conn.table("bytecode", &methods, &unit_state);
 }
 
 fn lz4Connector() Conn.Connector {
@@ -234,7 +229,7 @@ fn lz4Connector() Conn.Connector {
         .{ .name = "decompress", .handler = lz4Decompress },
         .{ .name = "compressBatch", .handler = lz4CompressBatch },
     };
-    return Conn.tableConnector("lz4", &methods, &unit_state);
+    return Conn.table("lz4", &methods, &unit_state);
 }
 
 // --- Shared Library C ABI ---

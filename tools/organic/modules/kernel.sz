@@ -1,0 +1,43 @@
+// Clean Script Z facade over Organic's native kernel API (`host` + `execute`).
+import { plugin, runCommand } from "../base.sz";
+
+fn h(method: string, payload: any) any {
+  return plugin("host").command(method, payload);
+}
+
+pub const fs = {
+  resolve: fn(parts: string[]) string { return h("resolve", parts); },
+  exists: fn(path: string) bool { return h("exists", { path }); },
+  stat: fn(path: string) any { return h("stat", { path }); },
+  read: fn(path: string) string { return h("read", { path }); },
+  readJson: fn(path: string) any { return JSON.parse(h("read", { path })); },
+  write: fn(path: string, data: string) void { h("write", { path, data }); },
+  writeJson: fn(path: string, value: any) void { h("write", { path, data: JSON.stringify(value, null, 2) + "\n" }); },
+  append: fn(path: string, data: string) void { h("append", { path, data }); },
+  mkdir: fn(path: string) void { h("mkdir", { path }); },
+  unlink: fn(path: string, recursive: bool) void { h("unlink", { path, recursive }); },
+  allocRaw: fn(path: string, sizeMiB: f64, preallocate: bool) any { return h("allocRaw", { path, sizeMiB, preallocate }); },
+  dirSize: fn(path: string) f64 { return h("dirSize", { path }); },
+};
+
+pub const proc = {
+  run: fn(req: any) any { return runCommand(req); },
+  alive: fn(pid: any) bool { return pid != null and pid > 1 and h("alive", pid); },
+  kill: fn(pid: any, force: bool) void { if (pid != null and pid > 1) { h("kill", { pid, force }); } },
+  rss: fn(pid: any) f64 { return if (pid != null and pid > 1) h("rss", pid) else 0; },
+  self: fn() string { return h("self", {}); },
+};
+
+pub const sys = {
+  now: fn() f64 { return h("now", {}); },
+  sleep: fn(ms: f64) void { h("sleep", ms); },
+  uuid: fn() string { return h("uuid", {}); },
+  kvmCheck: fn() bool { return h("kvmCheck", {}); },
+  cgroup: fn(req: any) any { return h("cgroup", req); },
+  httpProbe: fn(port: f64, path: string) bool { return h("httpProbe", { port, path }); },
+};
+
+pub const stdio = {
+  readLine: fn() any { return h("readLine", {}); },
+  write: fn(text: string) void { h("writeStdout", text); },
+};

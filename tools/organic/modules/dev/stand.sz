@@ -1,0 +1,320 @@
+// Local dev-stand lifecycle, logs, metrics, and smoke workloads in pure Script Z.
+import { fs, proc, sys } from "../kernel.sz";
+import { loadRegistry, loadStand, missingArtifacts, prepareDisks, reconcile, saveStand, unregisterStand } from "./state.sz";
+
+const MIB = 1048576;
+const START_ORDER = ["expansion", "evolution", "gates", "users"];
+
+fn divInt(a: f64, b: f64) f64 { return (a - (a % b)) / b; }
+fn minNum(a: f64, b: f64) f64 { return if (a < b) a else b; }
+
+fn logEvent(node: any, source: string, level: string, message: string) void {
+  const line = JSON.stringify({
+    hostTime: sys.now(),
+    group: node.group,
+    node: node.name,
+    source,
+    level,
+    runId: node.runId orelse "",
+    message,
+  });
+  fs.append(fs.resolve([node.logDir, "events.jsonl"]), line + "\n");
+}
+
+fn stopPid(pid: any) void {
+  if (not proc.alive(pid)) { return; }
+  proc.kill(pid, false);
+  const until = sys.now() + 8000;
+  while (proc.alive(pid) and sys.now() < until) { sys.sleep(100); }
+  if (proc.alive(pid)) {
+    proc.kill(pid, true);
+    sys.sleep(150);
+  }
+}
+
+fn bootStatus(node: any) any {
+  const p = fs.resolve([node.nodeDir, "boot", "status.json"]);
+  if (not fs.exists(p)) { return null; }
+  try { return fs.readJson(p); } catch { return null; }
+}
+
+fn startNode(state: any, node: any, timeoutSec: f64, windowSec: f64) void {
+  if (proc.alive(node.pid)) { return; }
+  fs.mkdir(node.nodeDir);
+  fs.mkdir(node.logDir);
+  node.runId = sys.uuid();
+  const res = proc.run({
+    command: proc.self(),
+    args: ["--supervise", node.nodeDir, String(node.port), "--timeout", String(timeoutSec), "--window", String(windowSec)],
+    cwd: state.workspaceRoot,
+    background: true,
+    log: fs.resolve([node.logDir, "supervisor.log"]),
+    env: {
+      DETONATION_BARE: if (state.bare) "1" else "0",
+      DETONATION_KVM_NODES: "1",
+      DETONATION_QEMU_RAM_MIB: String(node.memoryMiB),
+      DETONATION_QEMU_DISK_MIB: String(node.diskMiB),
+      DETONATION_QEMU_VCPU: String(node.vcpu),
+      DETONATION_DISK_PATH: node.diskPath,
+      DETONATION_NET_MAC: node.mac,
+      DETONATION_EXTERNAL_ACCESS: if (state.network.externalAccess) "1" else "0",
+    },
+  });
+  if (not res.pid) { throw new Error(res.stderr orelse "SupervisorSpawnFailed"); }
+  node.pid = res.pid;
+  sys.cgroup({ op: "attach", name: state.name, pid: node.pid });
+  logEvent(node, "qemu", "info", "supervisor started pid=" + String(node.pid) + " port=" + String(node.port) + " ip=" + node.ip);
+}
+
+fn waitReady(node: any, timeoutMs: f64) void {
+  const until = sys.now() + timeoutMs;
+  while (sys.now() < until) {
+    if (not proc.alive(node.pid)) { throw new Error("NodeExitedDuringBoot:" + node.name); }
+    const st = bootStatus(node);
+    if (st and st.supervisor == node.pid) {
+      if (st.stage == "ready") { logEvent(node, "qemu", "info", "node reached ready stage"); return; }
+      if (st.stage == "failed") { logEvent(node, "qemu", "error", st.error orelse "boot failed"); throw new Error("NodeBootFailed:" + node.name); }
+    }
+    sys.sleep(200);
+  }
+  logEvent(node, "qemu", "error", "boot timeout");
+  throw new Error("NodeBootTimeout:" + node.name);
+}
+
+fn classifyLevel(msg: string) string {
+  for (w in ["ERROR", "error", "FAIL", "panic"]) { if (msg.indexOf(w) >= 0) { return "error"; } }
+  for (w in ["WARN", "warn"]) { if (msg.indexOf(w) >= 0) { return "warn"; } }
+  return "info";
+}
+
+fn parseDurationMs(text: any) any {
+  if (not text or text.length < 2) { return null; }
+  const unit = text.slice(text.length - 1);
+  const n = Number(text.slice(0, text.length - 1));
+  if (not (n > 0)) { return null; }
+  const mult: any = { s: 1000, m: 60000, h: 3600000 };
+  return if (mult[unit]) n * mult[unit] else null;
+}
+
+pub const ops: any = {
+  list: fn(req: any) {
+    const root = fs.resolve([req.root orelse "."]);
+    return { ok: true, stands: loadRegistry(root).stands };
+  },
+
+  up: fn(req: any) {
+    if (not sys.kvmCheck()) { throw new Error("KvmUnavailable"); }
+    const root = fs.resolve([req.root orelse "."]);
+    var cfg: any = req.configObj;
+    var cfgPath: any = req.config;
+    if (not cfg) {
+      cfgPath = fs.resolve([root, req.config orelse "tools/organic/dev.json"]);
+      cfg = fs.readJson(cfgPath);
+    }
+    const missing = missingArtifacts(root, cfg.defaults and cfg.defaults.image);
+    if (missing.length > 0) {
+      return { ok: false, error: "MissingArtifacts", missing, hint: "Build artifacts first (lang/Z/z build platform/detonation vm && lang/Z/z build tools/organic kvm)" };
+    }
+    const rec = reconcile(root, cfgPath, cfg);
+    const state = rec.state;
+    prepareDisks(state, rec.prevNames);
+    const cgroup = sys.cgroup({ op: "setup", name: state.name, memoryMiB: state.resources.memoryMiB, cpuBudget: state.resources.cpuBudget });
+
+    const started: any[] = [];
+    const timeoutSec = req.timeoutSec orelse 60;
+    const windowSec = req.windowSec orelse 3;
+    try {
+      for (n in state.nodes) {
+        if (not n.active and proc.alive(n.pid)) { stopPid(n.pid); n.pid = null; }
+      }
+      for (grp in START_ORDER) {
+        for (n in state.nodes) {
+          if (not n.active or n.group != grp or proc.alive(n.pid)) { continue; }
+          startNode(state, n, timeoutSec, windowSec);
+          started.push(n);
+        }
+      }
+      if (req.waitReady != false) {
+        for (n in started) { waitReady(n, (timeoutSec + 15) * 1000); }
+      }
+    } catch |err| {
+      for (n in started) { stopPid(n.pid); n.pid = null; }
+      throw err;
+    }
+    state.updatedAtMs = sys.now();
+    saveStand(state);
+    return { ok: true, stand: state.name, storageDir: state.storageDir, cgroup, networkMode: if (state.network.externalAccess) "user-nat" else "isolated-loopback", budget: state.budget, nodes: state.nodes };
+  },
+
+  topology: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    return { ok: true, stand: state.name, storageDir: state.storageDir, network: state.network, resources: state.resources, budget: state.budget, nodes: state.nodes };
+  },
+
+  status: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    var running = 0;
+    var totalRss = 0;
+    const nodes: any[] = [];
+    for (n in state.nodes) {
+      const alive = proc.alive(n.pid);
+      if (alive) { running += 1; }
+      const rss = proc.rss(n.pid);
+      totalRss += rss;
+      const boot = bootStatus(n);
+      const disk = fs.stat(n.diskPath);
+      nodes.push({
+        id: n.id, name: n.name, group: n.group, active: n.active, ip: n.ip, mac: n.mac, port: n.port,
+        pid: if (alive) n.pid else null,
+        running: alive, stage: if (not alive) "stopped" else ((boot and boot.stage) orelse "starting"),
+        httpReady: alive and sys.httpProbe(n.port, "/hw"),
+        diskPath: n.diskPath, diskExists: disk.exists, diskBytes: disk.size,
+        rssMiB: divInt(rss, 1024), workloads: n.workloads,
+      });
+    }
+    return { ok: true, stand: state.name, storageDir: state.storageDir, runningNodes: running, activeNodes: state.budget.activeNodes, totalRssMiB: divInt(totalRss, 1024), budget: state.budget, nodes };
+  },
+
+  metrics: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    var totalRss = 0;
+    var totalDiskMiB = 0;
+    var totalLogs = 0;
+    const nodes: any[] = [];
+    for (n in state.nodes) {
+      const rss = proc.rss(n.pid);
+      const diskSt = fs.stat(n.diskPath);
+      const logB = fs.dirSize(n.logDir) + fs.stat(fs.resolve([n.nodeDir, "boot", "console.log"])).size;
+      totalRss += rss; totalDiskMiB += diskSt.sizeMiB; totalLogs += logB;
+      nodes.push({ name: n.name, group: n.group, running: proc.alive(n.pid), vcpu: n.vcpu, memoryLimitMiB: n.memoryMiB, rssKiB: rss, diskMiB: diskSt.sizeMiB, logBytes: logB });
+    }
+    const logBudget = state.logging.maxTotalMiB * MIB;
+    return { ok: true, stand: state.name, timestampMs: sys.now(), budget: state.budget, totalRssMiB: divInt(totalRss, 1024), totalDiskMiB, totalLogBytes: totalLogs, logBudgetBytes: logBudget, logOverflow: totalLogs > logBudget, nodes };
+  },
+
+  logs: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    const now = sys.now();
+    const dur = parseDurationMs(req.last);
+    const cutoff = if (dur != null) now - dur else null;
+    const all: any[] = [];
+    for (n in state.nodes) {
+      if (req.node and n.name != req.node) { continue; }
+      if (req.group and n.group != req.group) { continue; }
+      if (not req.source or req.source == "qemu") {
+        const p = fs.resolve([n.logDir, "events.jsonl"]);
+        if (fs.exists(p)) {
+          for (line in fs.read(p).split("\n")) {
+            const t = line.trim();
+            if (not t) { continue; }
+            try {
+              const e = JSON.parse(t);
+              if (req.level and e.level != req.level) { continue; }
+              if (cutoff != null and e.hostTime < cutoff) { continue; }
+              all.push(e);
+            } catch {}
+          }
+        }
+      }
+      if (not req.source or req.source == "revolution") {
+        const p = fs.resolve([n.nodeDir, "boot", "console.log"]);
+        if (fs.exists(p)) {
+          for (line in fs.read(p).split("\n")) {
+            const t = line.trim();
+            if (not t) { continue; }
+            const lv = classifyLevel(t);
+            if (req.level and lv != req.level) { continue; }
+            if (cutoff != null and now < cutoff) { continue; }
+            all.push({ hostTime: now, group: n.group, node: n.name, source: "revolution", level: lv, runId: n.runId orelse "", message: t });
+          }
+        }
+      }
+    }
+    const start = minNum(Number(req.cursor orelse 0), all.length);
+    const limit = minNum(Number(req.limit orelse 200), 2000);
+    const end = minNum(start + limit, all.length);
+    return { ok: true, stand: state.name, total: all.length, cursor: start, nextCursor: if (end < all.length) end else null, entries: all.slice(start, end) };
+  },
+
+  stop: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    for (n in state.nodes) {
+      if (n.name != req.node) { continue; }
+      stopPid(n.pid);
+      n.pid = null;
+      logEvent(n, "qemu", "info", "node stopped");
+      state.updatedAtMs = sys.now();
+      saveStand(state);
+      return { ok: true, stand: state.name, node: n.name, status: "stopped" };
+    }
+    throw new Error("NodeNotFound");
+  },
+
+  restart: fn(req: any) {
+    if (not sys.kvmCheck()) { throw new Error("KvmUnavailable"); }
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    const timeoutSec = req.timeoutSec orelse 60;
+    const windowSec = req.windowSec orelse 3;
+    for (n in state.nodes) {
+      if (n.name != req.node) { continue; }
+      if (not fs.exists(n.diskPath)) { throw new Error("MissingRegisteredDisk"); }
+      stopPid(n.pid);
+      n.pid = null;
+      startNode(state, n, timeoutSec, windowSec);
+      if (req.waitReady != false) { waitReady(n, (timeoutSec + 15) * 1000); }
+      logEvent(n, "qemu", "info", "node restarted");
+      state.updatedAtMs = sys.now();
+      saveStand(state);
+      return { ok: true, stand: state.name, node: n.name, pid: n.pid, diskPath: n.diskPath, status: "restarted" };
+    }
+    throw new Error("NodeNotFound");
+  },
+
+  down: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    var stopped = 0;
+    for (n in state.nodes) {
+      if (proc.alive(n.pid)) { stopPid(n.pid); stopped += 1; logEvent(n, "qemu", "info", "node stopped by dev down"); }
+      n.pid = null;
+    }
+    sys.cgroup({ op: "cleanup", name: state.name });
+    state.updatedAtMs = sys.now();
+    saveStand(state);
+    return { ok: true, stand: state.name, stopped, disksPreserved: true, storageDir: state.storageDir };
+  },
+
+  purge: fn(req: any) {
+    if (not req.confirm) { throw new Error("ConfirmationRequired"); }
+    const root = fs.resolve([req.root orelse "."]);
+    const state = loadStand(root, req.stand);
+    for (n in state.nodes) { if (proc.alive(n.pid)) { throw new Error("StandStillRunning"); } }
+    const organicRoot = fs.resolve([root, ".organic"]);
+    if (state.storageDir.indexOf(organicRoot) != 0) { throw new Error("UnsafePurgePath"); }
+    fs.unlink(state.storageDir, true);
+    unregisterStand(root, state.name);
+    return { ok: true, stand: state.name, purged: state.storageDir };
+  },
+
+  run_workload: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    var passed = 0;
+    var failed = 0;
+    const checks: any[] = [];
+    for (n in state.nodes) {
+      if (not n.active) { continue; }
+      const alive = proc.alive(n.pid);
+      const httpOk = alive and sys.httpProbe(n.port, "/hw");
+      if (httpOk) { passed += 1; } else { failed += 1; }
+      checks.push({ node: n.name, group: n.group, port: n.port, httpOk, alive });
+    }
+    const report = { ok: failed == 0 and passed > 0, stand: state.name, workload: req.workload orelse "connectivity-smoke", timestampMs: sys.now(), passed, failed, checks };
+    fs.writeJson(fs.resolve([state.storageDir, "logs", "test-results.json"]), report);
+    return report;
+  },
+
+  test_results: fn(req: any) {
+    const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
+    const p = fs.resolve([state.storageDir, "logs", "test-results.json"]);
+    return if (fs.exists(p)) fs.readJson(p) else { ok: true, stand: state.name, results: null };
+  },
+};

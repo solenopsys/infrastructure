@@ -1,0 +1,75 @@
+// Stdio JSON-RPC 2.0 MCP server module written purely in Script Z on top of Organic's kernel API.
+import { stdio } from "../kernel.sz";
+import { ops } from "./stand.sz";
+
+const TOOLS: any = {
+  get_topology: { op: "topology", ro: true, desc: "Groups, nodes, IPs, links, and budgets.", schema: { type: "object", properties: {} } },
+  get_status: { op: "status", ro: true, desc: "Live node, disk, and workload status.", schema: { type: "object", properties: {} } },
+  query_logs: { op: "logs", ro: true, desc: "Filtered, paginated logs.", schema: { type: "object", properties: { node: { type: "string" }, group: { type: "string" }, source: { type: "string" }, level: { type: "string" }, last: { type: "string" }, limit: { type: "integer" }, cursor: { type: "integer" } } } },
+  get_metrics: { op: "metrics", ro: true, desc: "Actual RAM, disk, and log consumption.", schema: { type: "object", properties: {} } },
+  restart_node: { op: "restart", ro: false, desc: "Restart one node keeping its disk (requires --writable).", schema: { type: "object", properties: { node: { type: "string" } }, required: ["node"] } },
+  run_workload: { op: "run_workload", ro: false, desc: "Run smoke workload (requires --writable).", schema: { type: "object", properties: { workload: { type: "string" } } } },
+  get_test_results: { op: "test_results", ro: true, desc: "Latest persisted test results.", schema: { type: "object", properties: {} } },
+};
+
+fn ok(id: any, result: any) string {
+  return JSON.stringify({ jsonrpc: "2.0", id, result });
+}
+
+fn err(id: any, code: f64, message: string) string {
+  return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+fn toolText(value: any, isError: bool) any {
+  return { content: [{ type: "text", text: JSON.stringify(value) }], isError };
+}
+
+fn listTools() any[] {
+  const out: any[] = [];
+  for (name in Object.keys(TOOLS)) {
+    const t = TOOLS[name];
+    out.push({ name, description: t.desc, inputSchema: t.schema });
+  }
+  return out;
+}
+
+const RPC: any = {
+  initialize: fn(id: any, _params: any, _cfg: any) {
+    return ok(id, { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "organic-dev-mcp", version: "0.1.0" } });
+  },
+  ping: fn(id: any, _params: any, _cfg: any) { return ok(id, {}); },
+  "tools/list": fn(id: any, _params: any, _cfg: any) { return ok(id, { tools: listTools() }); },
+  "tools/call": fn(id: any, params: any, cfg: any) {
+    const spec = TOOLS[params and params.name];
+    if (not spec) { return err(id, -32601, "Unknown tool"); }
+    if (not spec.ro and not cfg.writable) {
+      return ok(id, toolText({ ok: false, error: "ReadOnlyMode", hint: "Pass --writable to permit mutations" }, true));
+    }
+    const req = Object.assign({ root: cfg.root, stand: cfg.stand }, (params and params.arguments) orelse {});
+    try {
+      const res = ops[spec.op](req);
+      return ok(id, toolText(res, res and res.ok == false));
+    } catch |e| {
+      return ok(id, toolText({ ok: false, error: String(e.message orelse e) }, true));
+    }
+  },
+};
+
+pub fn handleLine(line: string, cfg: any) any {
+  const t = line.trim();
+  if (not t) { return null; }
+  var msg: any = null;
+  try { msg = JSON.parse(t); } catch { return err(null, -32700, "Parse error"); }
+  if (not msg or msg.id == undefined) { return null; }
+  const handler = RPC[msg.method];
+  return if (handler) handler(msg.id, msg.params, cfg) else err(msg.id, -32601, "Method not found");
+}
+
+pub fn serveMcp(cfg: any) void {
+  while (true) {
+    const line = stdio.readLine();
+    if (line == null) { break; }
+    const reply = handleLine(line, cfg);
+    if (reply != null) { stdio.write(reply + "\n"); }
+  }
+}

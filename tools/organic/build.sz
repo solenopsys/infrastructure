@@ -8,7 +8,7 @@ pub const package = {
         plugin_abi: { path: "../../libs/plugin-abi" },
         organic_ui: { path: "../organic-ui" },
     },
-    paths: ["build.sz", "src", "commands", "scripts", "infra", "base.sz", "organic.json", "README.md", "LICENSE"],
+    paths: ["build.sz", "src", "modules", "commands", "scripts", "infra", "base.sz", "organic.json", "README.md", "LICENSE"],
 }
 
 pub fn build(b) {
@@ -68,11 +68,6 @@ pub fn build(b) {
     }))
     test_step.dependOn(b.test("organic-execute-tests", {
         root: "src/execute.nz",
-        target: target,
-        optimize: optimize,
-    }))
-    test_step.dependOn(b.test("organic-dev-tests", {
-        root: "src/dev/check.nz",
         target: target,
         optimize: optimize,
     }))

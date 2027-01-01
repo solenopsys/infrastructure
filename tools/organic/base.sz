@@ -97,6 +97,9 @@ fn errorMessage(err: any) string {
   if (err and err.message) {
     return String(err.message);
   }
+  if (err and typeof err == "object") {
+    try { return JSON.stringify(err); } catch {}
+  }
   return String(err);
 }
 
@@ -164,6 +167,7 @@ fn dispatchCommand(section: string, commands: any[], command: string, param: any
 
   try {
     const result = entry.execute(input);
+    if (entry.silent) { return; }
     const model = if (entry.formatResult) entry.formatResult(result) else { view: "json", value: result };
     display(model);
   } catch |err| {

@@ -1,0 +1,265 @@
+// Topology reconciliation, resource budgets, persistent RAW disks, and atomic stand state.
+import { fs, sys } from "../kernel.sz";
+
+const MIB = 1048576;
+const SUPERVISOR_MIB = 16;
+const GROUPS = ["gates", "evolution", "expansion", "users"];
+
+fn pad2(n: f64) string {
+  const s = String(n);
+  return if (s.length < 2) "0" + s else s;
+}
+
+fn hex2(n: f64) string {
+  const chars = "0123456789abcdef";
+  const v = n % 256;
+  const hi = (v - (v % 16)) / 16;
+  const lo = v % 16;
+  return chars.slice(hi, hi + 1) + chars.slice(lo, lo + 1);
+}
+
+fn endsWith(s: string, suffix: string) bool {
+  return s.length >= suffix.length and s.slice(s.length - suffix.length) == suffix;
+}
+
+fn validName(name: string) bool {
+  if (not name or name.length > 64) { return false; }
+  for (i in 0..name.length) {
+    const c = name.charCodeAt(i);
+    const ok = c == 45 or c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+    if (not ok) { return false; }
+  }
+  return true;
+}
+
+fn parseSubnet(subnet: string) any {
+  const parts = subnet.split("/");
+  if (parts.length != 2) { throw new Error("InvalidSubnet"); }
+  const octets = parts[0].split(".");
+  if (octets.length != 4) { throw new Error("InvalidSubnet"); }
+  return { prefix: octets[0] + "." + octets[1] + "." + octets[2] };
+}
+
+fn nextSlot(nodes: any[], basePort: f64) any {
+  var host = 10;
+  var port = basePort;
+  while (host < 250) {
+    var used = false;
+    for (n in nodes) {
+      const octets = n.ip.split(".");
+      if (Number(octets[3]) == host) { used = true; }
+      if (n.port >= port) { port = n.port + 1; }
+    }
+    if (not used) { return { host, port }; }
+    host += 1;
+  }
+  throw new Error("SubnetExhausted");
+}
+
+pub fn loadRegistry(root: string) any {
+  const path = fs.resolve([root, ".organic", "stands.json"]);
+  if (not fs.exists(path)) { return { stands: [] }; }
+  return fs.readJson(path);
+}
+
+pub fn saveRegistry(root: string, stands: any[]) void {
+  fs.writeJson(fs.resolve([root, ".organic", "stands.json"]), { stands });
+}
+
+pub fn registerStand(root: string, name: string, storageDir: string) void {
+  const reg = loadRegistry(root);
+  const next: any[] = [];
+  var found = false;
+  for (s in (reg.stands orelse [])) {
+    if (s.name == name) { next.push({ name, storageDir }); found = true; }
+    else { next.push(s); }
+  }
+  if (not found) { next.push({ name, storageDir }); }
+  saveRegistry(root, next);
+}
+
+pub fn unregisterStand(root: string, name: string) void {
+  const reg = loadRegistry(root);
+  const next: any[] = [];
+  for (s in (reg.stands orelse [])) {
+    if (s.name != name) { next.push(s); }
+  }
+  saveRegistry(root, next);
+}
+
+pub fn resolveStandDir(root: string, name: string) string {
+  const reg = loadRegistry(root);
+  for (s in (reg.stands orelse [])) {
+    if (s.name == name) { return s.storageDir; }
+  }
+  const fallback = fs.resolve([root, ".organic", name]);
+  if (fs.exists(fs.resolve([fallback, "state.json"]))) { return fallback; }
+  throw new Error("StandNotFound");
+}
+
+pub fn loadStand(root: string, name: string) any {
+  const dir = resolveStandDir(root, name);
+  return fs.readJson(fs.resolve([dir, "state.json"]));
+}
+
+pub fn saveStand(state: any) void {
+  fs.writeJson(fs.resolve([state.storageDir, "state.json"]), state);
+  fs.writeJson(fs.resolve([state.storageDir, "topology.json"]), {
+    stand: state.name,
+    network: state.network,
+    nodes: state.nodes,
+  });
+  registerStand(state.workspaceRoot, state.name, state.storageDir);
+}
+
+pub fn missingArtifacts(root: string, customImage: any) string[] {
+  const kernel = if (customImage and not endsWith(customImage, ".img")) customImage else "platform/detonation/zig-out/z/detonation-kernel";
+  const required = [
+    kernel,
+    "platform/revolution/zig-out/z/disk-owner.mcb",
+    "platform/revolution/zig-out/z/virtio-blk.mcb",
+    "platform/revolution/zig-out/z/virtio-net.mcb",
+    "platform/revolution/zig-out/z/hw.mcb",
+    "tools/organic/zig-out/z/detonation-kvm",
+    "tools/organic/zig-out/z/eth-bridge",
+    "rutines/wt/src/tls/test_certs.nz",
+  ];
+  const missing: string[] = [];
+  for (rel in required) {
+    if (not fs.exists(fs.resolve([root, rel]))) { missing.push(rel); }
+  }
+  return missing;
+}
+
+pub fn reconcile(root: string, configPath: any, cfg: any) any {
+  if (not validName(cfg.name)) { throw new Error("InvalidStandName"); }
+  const storage = Object.assign({ directory: "./.organic/" + cfg.name, format: "raw", preallocate: true }, cfg.storage orelse {});
+  if (storage.format != "raw") { throw new Error("UnsupportedDiskFormat"); }
+  const resources = Object.assign({ memoryMiB: 8192, cpuBudget: 4, storageMiB: 20480 }, cfg.resources orelse {});
+  if (resources.cpuBudget <= 0) { throw new Error("InvalidCpuBudget"); }
+  const logging = Object.assign({ maxTotalMiB: 512 }, cfg.logging orelse {});
+  const network = Object.assign({ subnet: "10.100.0.0/24", hostAddress: "10.100.0.1", externalAccess: false }, cfg.network orelse {});
+  const defaults = Object.assign({ image: "platform/detonation/zig-out/z/detonation-kernel", vcpu: 1, memoryMiB: 512, diskMiB: 1024, bare: true, basePort: 15430 }, cfg.defaults orelse {});
+  const sub = parseSubnet(network.subnet);
+  const storageDir = fs.resolve([root, storage.directory]);
+  const statePath = fs.resolve([storageDir, "state.json"]);
+  const prev = if (fs.exists(statePath)) fs.readJson(statePath) else null;
+
+  const nodes: any[] = [];
+  const prevNames: any = {};
+  if (prev) {
+    if (prev.name != cfg.name) { throw new Error("StandNameMismatch"); }
+    for (n in (prev.nodes orelse [])) {
+      prevNames[n.name] = true;
+      nodes.push(Object.assign({}, n, { active: false }));
+    }
+  }
+
+  var activeCount = 0;
+  var allocRam = 0;
+  for (grp in GROUPS) {
+    const gc = (cfg.groups orelse {})[grp];
+    if (not gc or not gc.count) { continue; }
+    const vcpu = gc.vcpu orelse defaults.vcpu;
+    const ram = gc.memoryMiB orelse defaults.memoryMiB;
+    const disk = gc.diskMiB orelse defaults.diskMiB;
+    if (vcpu < 1 or ram < 64 or disk < 64) { throw new Error("InvalidNodeResources"); }
+
+    for (idx in 1..(gc.count + 1)) {
+      const nodeName = grp + "-" + pad2(idx);
+      activeCount += 1;
+      allocRam += ram;
+      var existing: any = null;
+      for (n in nodes) { if (n.name == nodeName) { existing = n; } }
+      if (existing) {
+        if (existing.diskMiB != disk) { throw new Error("DiskResizeRequiresExplicitOperation"); }
+        existing.active = true;
+        existing.vcpu = vcpu;
+        existing.memoryMiB = ram;
+        existing.config = gc.config orelse null;
+        existing.connectTo = gc.connectTo orelse [];
+        existing.workloads = gc.workloads orelse [];
+      } else {
+        const slot = nextSlot(nodes, defaults.basePort);
+        nodes.push({
+          id: sys.uuid(),
+          name: nodeName,
+          group: grp,
+          index: idx,
+          active: true,
+          ip: sub.prefix + "." + String(slot.host),
+          mac: "52:54:00:44:54:" + hex2(slot.host),
+          port: slot.port,
+          vcpu,
+          memoryMiB: ram,
+          diskMiB: disk,
+          diskPath: fs.resolve([storageDir, "disks", nodeName + ".raw"]),
+          nodeDir: fs.resolve([storageDir, "nodes", nodeName]),
+          logDir: fs.resolve([storageDir, "logs", nodeName]),
+          config: gc.config orelse null,
+          connectTo: gc.connectTo orelse [],
+          workloads: gc.workloads orelse [],
+          pid: null,
+          runId: null,
+        });
+      }
+    }
+  }
+
+  if (activeCount == 0) { throw new Error("EmptyTopology"); }
+  const supRam = activeCount * SUPERVISOR_MIB;
+  if (allocRam + supRam > resources.memoryMiB) { throw new Error("MemoryBudgetExceeded"); }
+  var totalDisk = 0;
+  for (n in nodes) { totalDisk += n.diskMiB; }
+  if (totalDisk + logging.maxTotalMiB > resources.storageMiB) { throw new Error("StorageBudgetExceeded"); }
+
+  return {
+    state: {
+      version: 1,
+      name: cfg.name,
+      workspaceRoot: root,
+      configPath: configPath orelse null,
+      storageDir,
+      preallocate: Boolean(storage.preallocate),
+      bare: defaults.bare != false,
+      resources,
+      logging,
+      network,
+      budget: {
+        activeNodes: activeCount,
+        totalNodes: nodes.length,
+        allocatedMemoryMiB: allocRam,
+        supervisorMemoryMiB: supRam,
+        memoryBudgetMiB: resources.memoryMiB,
+        cpuBudget: resources.cpuBudget,
+        allocatedDiskMiB: totalDisk,
+        logReserveMiB: logging.maxTotalMiB,
+        storageBudgetMiB: resources.storageMiB,
+      },
+      nodes,
+      updatedAtMs: sys.now(),
+    },
+    prevNames,
+  };
+}
+
+pub fn prepareDisks(state: any, prevNames: any) void {
+  fs.mkdir(state.storageDir);
+  fs.mkdir(fs.resolve([state.storageDir, "disks"]));
+  for (n in state.nodes) {
+    const st = fs.stat(n.diskPath);
+    if (prevNames[n.name]) {
+      if (not st.exists) { throw new Error("MissingRegisteredDisk:" + n.name); }
+      if (st.sizeMiB != n.diskMiB) { throw new Error("DiskSizeMismatch:" + n.name); }
+      continue;
+    }
+    if (not n.active) { continue; }
+    fs.mkdir(n.nodeDir);
+    fs.mkdir(n.logDir);
+    if (st.exists) {
+      if (st.sizeMiB != n.diskMiB) { throw new Error("DiskSizeMismatch:" + n.name); }
+      continue;
+    }
+    fs.allocRaw(n.diskPath, n.diskMiB, state.preallocate);
+  }
+}
