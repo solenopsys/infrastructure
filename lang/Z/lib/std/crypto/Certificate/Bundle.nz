@@ -66,7 +66,7 @@ pub fn deinit(cb: *Bundle, gpa: Allocator) void {
     cb.* = undefined;
 }
 
-pub const RescanError = RescanLinuxError || RescanMacError || RescanWithPathError || RescanWindowsError;
+pub const RescanError = RescanLinuxError;
 
 /// Clears the set of certificates and then scans the host operating system
 /// file system standard locations for certificates.
@@ -75,21 +75,9 @@ pub const RescanError = RescanLinuxError || RescanMacError || RescanWithPathErro
 pub fn rescan(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp) RescanError!void {
     switch (builtin.os.tag) {
         .linux => return rescanLinux(cb, gpa, io, now),
-        .maccatalyst, .macos => return rescanMac(cb, gpa, io, now),
-        .freebsd, .openbsd => return rescanWithPath(cb, gpa, io, now, "/etc/ssl/cert.pem"),
-        .netbsd => return rescanWithPath(cb, gpa, io, now, "/etc/openssl/certs/ca-certificates.crt"),
-        .dragonfly => return rescanWithPath(cb, gpa, io, now, "/usr/local/etc/ssl/cert.pem"),
-        .illumos => return rescanWithPath(cb, gpa, io, now, "/etc/ssl/cacert.pem"),
-        .haiku => return rescanWithPath(cb, gpa, io, now, "/boot/system/data/ssl/CARootCertificates.pem"),
-        // https://github.com/SerenityOS/serenity/blob/222acc9d389bc6b490d4c39539761b043a4bfcb0/Ports/ca-certificates/package.sh#L19
-        .serenity => return rescanWithPath(cb, gpa, io, now, "/etc/ssl/certs/ca-certificates.crt"),
-        .windows => return rescanWindows(cb, gpa, io, now),
         else => {},
     }
 }
-
-const rescanMac = @import("Bundle/macos.nz").rescanMac;
-const RescanMacError = @import("Bundle/macos.nz").RescanMacError;
 
 const RescanLinuxError = AddCertsFromFilePathError || AddCertsFromDirPathError;
 
@@ -132,44 +120,6 @@ fn rescanLinux(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp) RescanLin
         }
     }
 
-    cb.bytes.shrinkAndFree(gpa, cb.bytes.items.len);
-}
-
-const RescanWithPathError = AddCertsFromFilePathError;
-
-fn rescanWithPath(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp, cert_file_path: []const u8) RescanWithPathError!void {
-    cb.bytes.clearRetainingCapacity();
-    cb.map.clearRetainingCapacity();
-    try addCertsFromFilePathAbsolute(cb, gpa, io, now, cert_file_path);
-    cb.bytes.shrinkAndFree(gpa, cb.bytes.items.len);
-}
-
-const RescanWindowsError = Allocator.Error || ParseCertError || std.posix.UnexpectedError || error{FileNotFound};
-
-fn rescanWindows(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp) RescanWindowsError!void {
-    cb.bytes.clearRetainingCapacity();
-    cb.map.clearRetainingCapacity();
-
-    _ = io;
-
-    const w = std.os.windows;
-    const GetLastError = w.GetLastError;
-    const root = [4:0]u16{ 'R', 'O', 'O', 'T' };
-    const store = w.crypt32.CertOpenSystemStoreW(.NULL, &root) orelse switch (GetLastError()) {
-        .FILE_NOT_FOUND => return error.FileNotFound,
-        else => |err| return w.unexpectedError(err),
-    };
-    defer assert(w.crypt32.CertCloseStore(store, .{ .CHECK = std.debug.runtime_safety }).toBool());
-
-    const now_sec = now.toSeconds();
-
-    var ctx = w.crypt32.CertEnumCertificatesInStore(store, null);
-    while (ctx) |context| : (ctx = w.crypt32.CertEnumCertificatesInStore(store, ctx)) {
-        const decoded_start = @as(u32, @intCast(cb.bytes.items.len));
-        const encoded_cert = context.pbCertEncoded[0..context.cbCertEncoded];
-        try cb.bytes.appendSlice(gpa, encoded_cert);
-        try cb.parseCert(gpa, decoded_start, now_sec);
-    }
     cb.bytes.shrinkAndFree(gpa, cb.bytes.items.len);
 }
 

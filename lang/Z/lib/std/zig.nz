@@ -36,7 +36,6 @@ pub const system = @import("zig/system.nz");
 pub const BuiltinFn = @import("zig/BuiltinFn.nz");
 pub const AstRlAnnotate = @import("zig/AstRlAnnotate.nz");
 pub const LibCInstallation = @import("zig/LibCInstallation.nz");
-pub const WindowsSdk = @import("zig/WindowsSdk.nz");
 pub const LibCDirs = @import("zig/LibCDirs.nz");
 pub const PkgConfig = @import("zig/PkgConfig.nz");
 pub const target = @import("zig/target.nz");
@@ -1899,7 +1898,6 @@ test {
     _ = LibCInstallation;
     _ = Server;
     _ = TokenSmith;
-    _ = WindowsSdk;
     _ = number_literal;
     _ = primitives;
     _ = string_literal;

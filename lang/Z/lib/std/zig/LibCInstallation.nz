@@ -186,47 +186,9 @@ pub const FindNativeOptions = struct {
 pub fn findNative(gpa: Allocator, io: Io, args: FindNativeOptions) FindError!LibCInstallation {
     var self: LibCInstallation = .{};
 
-    if (is_darwin and args.target.os.tag.isDarwin()) {
-        if (!std.zig.system.darwin.isSdkInstalled(gpa, io))
-            return error.DarwinSdkNotFound;
-        self.darwin_sdk_dir = std.zig.system.darwin.getSdk(gpa, io, args.target) orelse
-            return error.DarwinSdkNotFound;
-
-        const sdk = self.darwin_sdk_dir.?;
-        self.include_dir = try fs.path.join(gpa, &.{ sdk, "usr/include" });
-        self.sys_include_dir = try fs.path.join(gpa, &.{ sdk, "usr/include" });
-        self.crt_dir = try fs.path.join(gpa, &.{ sdk, "usr/lib" });
-        return self;
-    } else if (is_windows) {
-        const sdk = std.zig.WindowsSdk.find(gpa, io, args.target.cpu.arch, args.environ_map) catch |err| switch (err) {
-            error.NotFound => return error.WindowsSdkNotFound,
-            error.PathTooLong => return error.WindowsSdkNotFound,
-            error.OutOfMemory => |e| return e,
-        };
-        defer sdk.free(gpa);
-
-        try self.findNativeMsvcIncludeDir(gpa, io, sdk);
-        try self.findNativeMsvcLibDir(gpa, sdk);
-        try self.findNativeKernel32LibDir(gpa, io, args, sdk);
-        try self.findNativeIncludeDirWindows(gpa, io, sdk);
-        try self.findNativeCrtDirWindows(gpa, io, args.target, sdk);
-    } else if (is_haiku) {
-        try self.findNativeIncludeDirPosix(gpa, io, args);
-        try self.findNativeGccDirPosix(gpa, io, args);
-        self.crt_dir = try gpa.dupe(u8, "/system/develop/lib");
-    } else if (is_serenity) {
-        try self.findNativeIncludeDirPosix(gpa, io, args);
-        try self.findNativeGccDirPosix(gpa, io, args);
-        self.crt_dir = try gpa.dupe(u8, "/usr/lib");
-    } else if (builtin.target.os.tag == .illumos) {
-        // There is only one libc, and its headers/libraries are always in the same spot.
-        self.include_dir = try gpa.dupe(u8, "/usr/include");
-        self.sys_include_dir = try gpa.dupe(u8, "/usr/include");
-        self.crt_dir = try gpa.dupe(u8, "/usr/lib/64");
-    } else if (std.process.can_spawn) {
+    if (std.process.can_spawn) {
         try self.findNativeIncludeDirPosix(gpa, io, args);
         switch (builtin.target.os.tag) {
-            .freebsd, .netbsd, .openbsd, .dragonfly => self.crt_dir = try gpa.dupe(u8, "/usr/lib"),
             .linux => {
                 try self.findNativeCrtDirPosix(gpa, io, args);
                 try self.findNativeGccDirPosix(gpa, io, args);
@@ -372,90 +334,6 @@ fn findNativeIncludeDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, ar
     return error.LibCStdLibHeaderNotFound;
 }
 
-fn findNativeIncludeDirWindows(
-    self: *LibCInstallation,
-    gpa: Allocator,
-    io: Io,
-    sdk: std.zig.WindowsSdk,
-) FindError!void {
-    var install_buf: [2]std.zig.WindowsSdk.Installation = undefined;
-    const installs = fillInstallations(&install_buf, sdk);
-
-    var result_buf = std.array_list.Managed(u8).init(gpa);
-    defer result_buf.deinit();
-
-    for (installs) |install| {
-        result_buf.shrinkAndFree(0);
-        try result_buf.print("{s}\\Include\\{s}\\ucrt", .{ install.path, install.version });
-
-        var dir = Io.Dir.cwd().openDir(io, result_buf.items, .{}) catch |err| switch (err) {
-            error.FileNotFound,
-            error.NotDir,
-            error.NoDevice,
-            => continue,
-
-            else => return error.FileSystem,
-        };
-        defer dir.close(io);
-
-        dir.access(io, "stdlib.h", .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return error.FileSystem,
-        };
-
-        self.include_dir = try result_buf.toOwnedSlice();
-        return;
-    }
-
-    return error.LibCStdLibHeaderNotFound;
-}
-
-fn findNativeCrtDirWindows(
-    self: *LibCInstallation,
-    gpa: Allocator,
-    io: Io,
-    target: *const std.Target,
-    sdk: std.zig.WindowsSdk,
-) FindError!void {
-    var install_buf: [2]std.zig.WindowsSdk.Installation = undefined;
-    const installs = fillInstallations(&install_buf, sdk);
-
-    var result_buf = std.array_list.Managed(u8).init(gpa);
-    defer result_buf.deinit();
-
-    const arch_sub_dir = switch (target.cpu.arch) {
-        .x86 => "x86",
-        .x86_64 => "x64",
-        .thumb => "arm",
-        .aarch64 => "arm64",
-        else => return error.UnsupportedArchitecture,
-    };
-
-    for (installs) |install| {
-        result_buf.shrinkAndFree(0);
-        try result_buf.print("{s}\\Lib\\{s}\\ucrt\\{s}", .{ install.path, install.version, arch_sub_dir });
-
-        var dir = Io.Dir.cwd().openDir(io, result_buf.items, .{}) catch |err| switch (err) {
-            error.FileNotFound,
-            error.NotDir,
-            error.NoDevice,
-            => continue,
-
-            else => return error.FileSystem,
-        };
-        defer dir.close(io);
-
-        dir.access(io, "ucrt.lib", .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return error.FileSystem,
-        };
-
-        self.crt_dir = try result_buf.toOwnedSlice();
-        return;
-    }
-    return error.LibCRuntimeNotFound;
-}
-
 fn findNativeCrtDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, args: FindNativeOptions) FindError!void {
     self.crt_dir = try ccPrintFileName(gpa, io, .{
         .environ_map = args.environ_map,
@@ -475,92 +353,6 @@ fn findNativeGccDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, args: 
         .want_dirname = .only_dir,
         .verbose = args.verbose,
     });
-}
-
-fn findNativeKernel32LibDir(
-    self: *LibCInstallation,
-    gpa: Allocator,
-    io: Io,
-    args: FindNativeOptions,
-    sdk: std.zig.WindowsSdk,
-) FindError!void {
-    var install_buf: [2]std.zig.WindowsSdk.Installation = undefined;
-    const installs = fillInstallations(&install_buf, sdk);
-
-    var result_buf = std.array_list.Managed(u8).init(gpa);
-    defer result_buf.deinit();
-
-    const arch_sub_dir = switch (args.target.cpu.arch) {
-        .x86 => "x86",
-        .x86_64 => "x64",
-        .thumb => "arm",
-        .aarch64 => "arm64",
-        else => return error.UnsupportedArchitecture,
-    };
-
-    for (installs) |install| {
-        result_buf.shrinkAndFree(0);
-        try result_buf.print("{s}\\Lib\\{s}\\um\\{s}", .{ install.path, install.version, arch_sub_dir });
-
-        var dir = Io.Dir.cwd().openDir(io, result_buf.items, .{}) catch |err| switch (err) {
-            error.FileNotFound,
-            error.NotDir,
-            error.NoDevice,
-            => continue,
-
-            else => return error.FileSystem,
-        };
-        defer dir.close(io);
-
-        dir.access(io, "kernel32.lib", .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return error.FileSystem,
-        };
-
-        self.kernel32_lib_dir = try result_buf.toOwnedSlice();
-        return;
-    }
-    return error.LibCKernel32LibNotFound;
-}
-
-fn findNativeMsvcIncludeDir(
-    self: *LibCInstallation,
-    gpa: Allocator,
-    io: Io,
-    sdk: std.zig.WindowsSdk,
-) FindError!void {
-    const msvc_lib_dir = sdk.msvc_lib_dir orelse return error.LibCStdLibHeaderNotFound;
-    const up1 = fs.path.dirname(msvc_lib_dir) orelse return error.LibCStdLibHeaderNotFound;
-    const up2 = fs.path.dirname(up1) orelse return error.LibCStdLibHeaderNotFound;
-
-    const dir_path = try fs.path.join(gpa, &[_][]const u8{ up2, "include" });
-    errdefer gpa.free(dir_path);
-
-    var dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch |err| switch (err) {
-        error.FileNotFound,
-        error.NotDir,
-        error.NoDevice,
-        => return error.LibCStdLibHeaderNotFound,
-
-        else => return error.FileSystem,
-    };
-    defer dir.close(io);
-
-    dir.access(io, "vcruntime.h", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.LibCStdLibHeaderNotFound,
-        else => return error.FileSystem,
-    };
-
-    self.sys_include_dir = dir_path;
-}
-
-fn findNativeMsvcLibDir(
-    self: *LibCInstallation,
-    gpa: Allocator,
-    sdk: std.zig.WindowsSdk,
-) FindError!void {
-    const msvc_lib_dir = sdk.msvc_lib_dir orelse return error.LibCRuntimeNotFound;
-    self.msvc_lib_dir = try gpa.dupe(u8, msvc_lib_dir);
 }
 
 pub const CCPrintFileNameOptions = struct {
@@ -660,22 +452,6 @@ fn printVerboseInvocation(
     if (stderr) |s| {
         std.debug.print("Output:\n==========\n{s}\n==========\n", .{s});
     }
-}
-
-fn fillInstallations(
-    installs: *[2]std.zig.WindowsSdk.Installation,
-    sdk: std.zig.WindowsSdk,
-) []std.zig.WindowsSdk.Installation {
-    var installs_len: usize = 0;
-    if (sdk.windows10sdk) |windows10sdk| {
-        installs[installs_len] = windows10sdk;
-        installs_len += 1;
-    }
-    if (sdk.windows81sdk) |windows81sdk| {
-        installs[installs_len] = windows81sdk;
-        installs_len += 1;
-    }
-    return installs[0..installs_len];
 }
 
 const inf_loop_env_key = "ZIG_IS_DETECTING_LIBC_PATHS";

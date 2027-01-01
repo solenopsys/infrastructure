@@ -73,10 +73,6 @@ const normal_usage =
     \\
     \\Commands:
     \\
-    \\  build            Build project from build.zig
-    \\  fetch            Copy a package into global cache and print its hash
-    \\  init             Initialize a Zig package in the current directory
-    \\
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
     \\  build-obj        Create object from source or object files
@@ -86,20 +82,14 @@ const normal_usage =
     \\
     \\  ast-check        Look for simple compile errors in any set of files
     \\  fmt              Reformat Zig source into canonical form
-    \\  reduce           Minimize a bug report
     \\
     \\  ar               Combine object files into static archive
     \\  dlltool          Use Zig as a drop-in dlltool.exe
     \\  lib              Use Zig as a drop-in lib.exe
-    \\  objcopy          Manipulate executables and relocatables
-    \\  objdump          Print information about executables and relocatables
     \\  ranlib           Use Zig as a drop-in ranlib
     \\
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
-    \\  cache-cat        Print a zig-cache manifest file as zon
-    \\  std              View standard library documentation in a browser
-    \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
     \\  version          Print version number and exit
     \\  zen              Print Zen of Zig and exit
@@ -232,24 +222,14 @@ const Cmd = enum {
     lib,
     ar,
 
-    build,
-    @"cache-cat",
-    fetch,
-    init,
-    libc,
-
     @"ld.lld",
     @"lld-link",
     @"wasm-ld",
 
     fmt,
-    objcopy,
-    objdump,
-    std,
     targets,
     version,
     env,
-    reduce,
     zen,
     @"ast-check",
 
@@ -302,43 +282,10 @@ fn mainArgs(
             dev.check(.ar_command);
             return process.exit(try llvmArMain(arena, args));
         },
-        .build, .fetch, .init, .libc, .@"cache-cat" => {
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "maker",
-                .root_src_path = "Maker.nz",
-                .prepend_cmd = cmd,
-                .prepend_zig_lib_dir_path = true,
-                .prepend_global_cache_path = true,
-                .prepend_zig_exe_path = true,
-                .prepend_seed = true,
-                .release_mode = .safe,
-            });
-        },
         .@"ld.lld", .@"lld-link", .@"wasm-ld" => fatal("LLD is disabled", .{}),
         .fmt => {
             dev.check(.fmt_command);
             return @import("fmt.nz").run(gpa, arena, io, cmd_args);
-        },
-        .objcopy => {
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "objcopy",
-                .root_src_path = "objcopy.nz",
-            });
-        },
-        .objdump => {
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "objdump",
-                .root_src_path = "objdump.nz",
-            });
-        },
-        .std => {
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "std",
-                .root_src_path = "std-docs.nz",
-                .prepend_zig_lib_dir_path = true,
-                .prepend_zig_exe_path = true,
-                .prepend_global_cache_path = true,
-            });
         },
         .targets => {
             dev.check(.targets_command);
@@ -402,12 +349,6 @@ fn mainArgs(
                 self_exe_path,
             );
             return stdout_writer.interface.flush();
-        },
-        .reduce => {
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "reduce",
-                .root_src_path = "reduce.nz",
-            });
         },
         .zen => {
             dev.check(.zen_command);
@@ -3047,242 +2988,6 @@ fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) 
         };
         return error.CompileErrorsReported;
     }
-}
-
-const JitCmdOptions = struct {
-    cmd_name: []const u8,
-    root_src_path: []const u8,
-    prepend_cmd: ?[]const u8 = null,
-    prepend_zig_lib_dir_path: bool = false,
-    prepend_global_cache_path: bool = false,
-    prepend_zig_exe_path: bool = false,
-    prepend_seed: bool = false,
-    capture: ?*[]u8 = null,
-    /// Send error bundles via std.zig.Server over stdout
-    server: bool = false,
-    release_mode: std.lang.Optimize = .fast,
-};
-
-fn jitCmd(
-    gpa: Allocator,
-    arena: Allocator,
-    io: Io,
-    args: []const []const u8,
-    environ_map: *const process.Environ.Map,
-    options: JitCmdOptions,
-) !void {
-    dev.check(.jit_command);
-
-    const color = Color.settingFromEnvironment(environ_map);
-
-    const root_prog_node = std.Progress.start(io, .{
-        .disable_printing = (color == .off),
-        .root_name = try arena.print("Compiling {s} (first time setup)", .{options.cmd_name}),
-    });
-    defer root_prog_node.end();
-
-    const thread_limit = @min(
-        @max(std.Thread.getCpuCount() catch 1, 1),
-        std.math.maxInt(Zcu.PerThread.IdBacking),
-    );
-    try setThreadLimit(arena, thread_limit);
-
-    return jitCmdInner(gpa, arena, io, args, environ_map, root_prog_node, thread_limit, options);
-}
-
-fn jitCmdInner(
-    gpa: Allocator,
-    arena: Allocator,
-    io: Io,
-    args: []const []const u8,
-    environ_map: *const process.Environ.Map,
-    root_prog_node: std.Progress.Node,
-    thread_limit: usize,
-    options: JitCmdOptions,
-) !void {
-    if (!std.process.can_spawn) {
-        fatal("The {s} command cannot be executed ({t} does not support spawning a child process)", .{
-            options.cmd_name, native_os,
-        });
-    }
-
-    const target_query: std.Target.Query = .{};
-    const resolved_target: Module.ResolvedTarget = .{
-        .result = std.zig.resolveTargetQueryOrFatal(io, target_query),
-        .is_native_os = true,
-        .is_native_abi = true,
-        .is_explicit_dynamic_linker = false,
-    };
-
-    const self_exe_path = process.executablePathAlloc(io, arena) catch |err|
-        fatal("unable to find self exe path: {t}", .{err});
-
-    const optimize_mode: std.lang.Optimize = if (EnvVar.ZIG_DEBUG_CMD.isSet(environ_map))
-        .debug
-    else
-        options.release_mode;
-    const strip = optimize_mode != .debug;
-    var override_lib_dir: ?[]const u8 = EnvVar.ZIG_LIB_DIR.get(environ_map);
-    const override_global_cache_dir: ?[]const u8 = EnvVar.ZIG_GLOBAL_CACHE_DIR.get(environ_map);
-
-    // Special case: if first arg starts with --zig-lib= then it is handled here.
-    var args_i: usize = 0;
-    if (args.len - args_i != 0) {
-        if (mem.cutPrefix(u8, args[args_i], "--zig-lib=")) |rest| {
-            override_lib_dir = rest;
-            args_i += 1;
-        }
-    }
-
-    const cwd_path = try std.zig.getResolvedCwd(io, arena);
-
-    // This `init` calls `fatal` on error.
-    var dirs: std.zig.Directories = .init(arena, io, .{
-        .override_zig_lib = override_lib_dir,
-        .override_global_cache = override_global_cache_dir,
-        .build_root = null,
-        .local_cache_strat = .global,
-        .preopens = preopens,
-        .self_exe_path = self_exe_path,
-        .environ_map = environ_map,
-        .cwd = cwd_path,
-    });
-    defer dirs.deinit(io);
-
-    var child_argv: std.ArrayList([]const u8) = .empty;
-    try child_argv.ensureUnusedCapacity(arena, (args.len - args_i) + 6);
-
-    // We want to release all the locks before executing the child process, so we make a nice
-    // big block here to ensure the cleanup gets run when we extract out our argv.
-    {
-        const main_mod_paths: Module.CreateOptions.Paths = .{
-            .root = try .fromRoot(arena, dirs, .zig_lib, "compiler"),
-            .root_src_path = options.root_src_path,
-        };
-
-        const config = try Compilation.Config.resolve(.{
-            .output_mode = .Exe,
-            .root_strip = strip,
-            .root_optimize_mode = optimize_mode,
-            .resolved_target = resolved_target,
-            .have_zcu = true,
-            .emit_bin = true,
-            .is_test = false,
-        });
-
-        const root_mod = try Module.create(arena, .{
-            .paths = main_mod_paths,
-            .fully_qualified_name = "root",
-            .inherited = .{
-                .resolved_target = resolved_target,
-                .optimize_mode = optimize_mode,
-                .strip = strip,
-            },
-            .global = config,
-            .parent = null,
-        });
-
-        var create_diag: Compilation.CreateDiagnostic = undefined;
-        const comp = Compilation.create(gpa, arena, io, &create_diag, .{
-            .dirs = dirs,
-            .root_name = options.cmd_name,
-            .config = config,
-            .root_mod = root_mod,
-            .main_mod = root_mod,
-            .emit_bin = .yes_cache,
-            .self_exe_path = self_exe_path,
-            .thread_limit = thread_limit,
-            .cache_mode = .whole,
-            .environ_map = environ_map,
-        }) catch |err| switch (err) {
-            error.CreateFail => fatal("failed to create compilation: {f}", .{create_diag}),
-            else => fatal("failed to create compilation: {t}", .{err}),
-        };
-        defer comp.destroy();
-
-        if (options.server) {
-            var stdout_writer = Io.File.stdout().writer(io, &stdout_buffer);
-            var server: std.zig.Server = .{
-                .out = &stdout_writer.interface,
-                .in = undefined, // won't be receiving messages
-            };
-
-            try comp.update(root_prog_node);
-
-            var error_bundle = try comp.getAllErrorsAlloc();
-            defer error_bundle.deinit(comp.gpa);
-            if (error_bundle.errorMessageCount() > 0) {
-                try server.serveErrorBundle(.error_bundle, error_bundle);
-                process.exit(2);
-            }
-        } else {
-            const color = Color.settingFromEnvironment(environ_map);
-            updateModule(comp, color, root_prog_node) catch |err| switch (err) {
-                error.CompileErrorsReported => process.exit(2),
-                else => |e| return e,
-            };
-        }
-
-        const exe_path = try dirs.global_cache.join(arena, &.{
-            "o",
-            &Cache.binToHex(comp.digest.?),
-            comp.emit_bin.?,
-        });
-        child_argv.appendAssumeCapacity(exe_path);
-    }
-
-    if (options.prepend_cmd) |cmd|
-        child_argv.appendAssumeCapacity(cmd);
-    if (options.prepend_zig_lib_dir_path)
-        child_argv.appendAssumeCapacity(try arena.print("--zig-lib={s}", .{dirs.zig_lib.path orelse "."}));
-    if (options.prepend_zig_exe_path)
-        child_argv.appendAssumeCapacity(try arena.print("--zig={s}", .{self_exe_path}));
-    if (options.prepend_global_cache_path)
-        child_argv.appendAssumeCapacity(try arena.print("--global-cache={s}", .{dirs.global_cache.path orelse "."}));
-    if (options.prepend_seed)
-        child_argv.appendAssumeCapacity(try arena.print("--seed=0x{x}", .{randInt(io, u32)}));
-
-    child_argv.appendSliceAssumeCapacity(args[args_i..]);
-
-    if (EnvVar.ZIG_VERBOSE_CMD.isSet(environ_map)) {
-        const cmd: std.zig.SubprocessCommand = .{
-            .argv = child_argv.items,
-        };
-        std.log.info("{f}", .{cmd});
-    }
-
-    if (process.can_replace and options.capture == null) {
-        _ = try io.lockStderr(&.{}, .no_color);
-        const err = process.replace(io, .{ .argv = child_argv.items, .environ_map = environ_map });
-        const cmd = try std.mem.join(arena, " ", child_argv.items);
-        fatal("the following command failed to execve with {t}:\n{s}", .{ err, cmd });
-    }
-
-    const term = t: {
-        _ = try io.lockStderr(&.{}, .no_color);
-        defer io.unlockStderr();
-
-        var child = std.process.spawn(io, .{
-            .argv = child_argv.items,
-            .stdin = .inherit,
-            .stdout = if (options.capture == null) .inherit else .pipe,
-            .stderr = .inherit,
-        }) catch |err| fatal("failed to spawn {s}: {t}", .{ child_argv.items[0], err });
-        defer child.kill(io);
-
-        if (options.capture) |ptr| {
-            var stdout_reader = child.stdout.?.readerStreaming(io, &.{});
-            ptr.* = try stdout_reader.interface.allocRemaining(arena, .limited(std.math.maxInt(u32)));
-        }
-
-        break :t try child.wait(io);
-    };
-    if (term.success()) {
-        if (options.capture != null) return;
-        return cleanExit(io);
-    }
-    const cmd = try std.mem.join(arena, " ", child_argv.items);
-    fatal("the following build command {f}:\n{s}", .{ term, cmd });
 }
 
 const info_zen =

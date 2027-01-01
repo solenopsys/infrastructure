@@ -12,12 +12,7 @@ const Io = std.Io;
 
 pub const NativePaths = @import("system/NativePaths.nz");
 
-pub const darwin = @import("system/darwin.nz");
-pub const freebsd = @import("system/freebsd.nz");
 pub const linux = @import("system/linux.nz");
-pub const netbsd = @import("system/netbsd.nz");
-pub const openbsd = @import("system/openbsd.nz");
-pub const windows = @import("system/windows.nz");
 
 pub const Executor = union(enum) {
     native,
@@ -219,7 +214,7 @@ pub fn resolveTargetQuery(io: Io, query: Target.Query) DetectError!Target {
     var os = query_os_tag.defaultVersionRange(query_cpu_arch, query_abi);
     if (query.os_tag == null) {
         switch (builtin.target.os.tag) {
-            .linux, .illumos => {
+            .linux => {
                 const uts = posix.uname();
                 const release = mem.sliceTo(&uts.release, 0);
                 // The release field sometimes has a weird format,
@@ -233,97 +228,6 @@ pub fn resolveTargetQuery(io: Io, query: Target.Query) DetectError!Target {
                 } else |err| switch (err) {
                     error.Overflow => {},
                     error.InvalidVersion => {},
-                }
-            },
-            .windows => {
-                const detected_version = windows.detectRuntimeVersion();
-                os.version_range.windows.min = detected_version;
-                os.version_range.windows.max = detected_version;
-            },
-            .macos => try darwin.macos.detect(io, &os),
-            .freebsd, .netbsd, .dragonfly => {
-                const key = switch (builtin.target.os.tag) {
-                    .freebsd => "kern.osreldate",
-                    .netbsd, .dragonfly => "kern.osrevision",
-                    else => unreachable,
-                };
-                var value: u32 = undefined;
-                var len: usize = @sizeOf(@TypeOf(value));
-
-                switch (posix.errno(posix.system.sysctlbyname(key, &value, &len, null, 0))) {
-                    .SUCCESS => {},
-                    .FAULT => unreachable,
-                    .PERM => unreachable, // only when setting values,
-                    .NOMEM => unreachable, // memory already on the stack
-                    .NOENT => unreachable, // constant, known good value
-                    else => return error.OSVersionDetectionFail,
-                }
-
-                switch (builtin.target.os.tag) {
-                    .freebsd => {
-                        // https://www.freebsd.org/doc/en_US.ISO8859-1/books/porters-handbook/versions.html
-                        // Major * 100,000 has been convention since FreeBSD 2.2 (1997)
-                        // Minor * 1(0),000 summed has been convention since FreeBSD 2.2 (1997)
-                        // e.g. 492101 = 4.11-STABLE = 4.(9+2)
-                        const major = value / 100_000;
-                        const minor1 = value % 100_000 / 10_000; // usually 0 since 5.1
-                        const minor2 = value % 10_000 / 1_000; // 0 before 5.1, minor version since
-                        const patch = value % 1_000;
-                        os.version_range.semver.min = .{ .major = major, .minor = minor1 + minor2, .patch = patch };
-                        os.version_range.semver.max = os.version_range.semver.min;
-                    },
-                    .netbsd => {
-                        // #define __NetBSD_Version__ MMmmrrpp00
-                        //
-                        // M = major version
-                        // m = minor version; a minor number of 99 indicates current.
-                        // r = 0 (*)
-                        // p = patchlevel
-                        const major = value / 100_000_000;
-                        const minor = value % 100_000_000 / 1_000_000;
-                        const patch = value % 10_000 / 100;
-                        os.version_range.semver.min = .{ .major = major, .minor = minor, .patch = patch };
-                        os.version_range.semver.max = os.version_range.semver.min;
-                    },
-                    .dragonfly => {
-                        // https://github.com/DragonFlyBSD/DragonFlyBSD/blob/cb2cde83771754aeef9bb3251ee48959138dec87/Makefile.inc1#L15-L17
-                        // flat base10 format: Mmmmpp
-                        //   M = major
-                        //   m = minor; odd-numbers indicate current dev branch
-                        //   p = patch
-                        const major = value / 100_000;
-                        const minor = value % 100_000 / 100;
-                        const patch = value % 100;
-                        os.version_range.semver.min = .{ .major = major, .minor = minor, .patch = patch };
-                        os.version_range.semver.max = os.version_range.semver.min;
-                    },
-                    else => unreachable,
-                }
-            },
-            .openbsd => {
-                const mib: [2]c_int = [_]c_int{
-                    posix.CTL.KERN,
-                    posix.KERN.OSRELEASE,
-                };
-                var buf: [64:0]u8 = undefined;
-                // consider that sysctl result includes null-termination
-                var len: usize = buf.len + 1;
-
-                posix.sysctl(&mib, &buf, &len, null, 0) catch |err| switch (err) {
-                    error.NameTooLong => unreachable, // constant, known good value
-                    error.PermissionDenied => unreachable, // only when setting values,
-                    error.SystemResources => unreachable, // memory already on the stack
-                    error.UnknownName => unreachable, // constant, known good value
-                    error.Unexpected => return error.OSVersionDetectionFail,
-                };
-
-                if (Target.Query.parseVersion(buf[0 .. len - 1 :0])) |ver| {
-                    assert(ver.build == null);
-                    assert(ver.pre == null);
-                    os.version_range.semver.min = ver;
-                    os.version_range.semver.max = ver;
-                } else |_| {
-                    return error.OSVersionDetectionFail;
                 }
             },
             else => {
@@ -526,12 +430,7 @@ fn detectNativeCpuAndFeatures(io: Io, cpu_arch: Target.Cpu.Arch) ?Target.Cpu {
     }
 
     switch (builtin.os.tag) {
-        .freebsd => return freebsd.detectNativeCpuAndFeatures(),
         .linux => return linux.detectNativeCpuAndFeatures(io),
-        .macos => return darwin.macos.detectNativeCpuAndFeatures(),
-        .netbsd => return netbsd.detectNativeCpuAndFeatures(),
-        .openbsd => return openbsd.detectNativeCpuAndFeatures(),
-        .windows => return windows.detectNativeCpuAndFeatures(),
         else => {},
     }
 
@@ -1190,10 +1089,5 @@ fn detectAndroidApiLevel(io: Io) !u32 {
 test {
     _ = NativePaths;
 
-    _ = darwin;
-    _ = freebsd;
     _ = linux;
-    _ = netbsd;
-    _ = openbsd;
-    _ = windows;
 }

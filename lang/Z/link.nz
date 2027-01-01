@@ -2446,130 +2446,15 @@ fn resolveFrameworkInput(
     framework_directory: Directory,
     framework_query: UnresolvedInput.FrameworkQuery,
 ) Allocator.Error!ResolveLibInputResult {
-    try resolved_inputs.ensureUnusedCapacity(gpa, 1);
-    try archive_dedup.ensureUnusedCapacity(gpa, 1);
-
-    const sep = std.fs.path.sep_str;
-
-    tbd: {
-        const test_path: Path = .{
-            .root_dir = framework_directory,
-            .sub_path = try std.fmt.allocPrint(
-                arena,
-                "{s}.framework" ++ sep ++ "{s}.tbd",
-                .{ framework_query.name, framework_query.name },
-            ),
-        };
-        try checked_paths.print(gpa, "\n  {f}", .{test_path});
-        var file = test_path.root_dir.handle.openFile(io, test_path.sub_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :tbd,
-            else => |e| fatal("unable to search for tbd library {qf}: {t}", .{ test_path, e }),
-        };
-        errdefer file.close(io);
-        resolved_inputs.appendAssumeCapacity(.{ .tbd = .{
-            .path = test_path,
-            .file = file,
-            .needed = framework_query.needed,
-            .weak = framework_query.weak,
-            .reexport = false,
-        } });
-        return .ok;
-    }
-
-    dylib: {
-        const test_path: Path = .{
-            .root_dir = framework_directory,
-            .sub_path = try std.fmt.allocPrint(
-                arena,
-                "{s}.framework" ++ sep ++ "{s}.dylib",
-                .{ framework_query.name, framework_query.name },
-            ),
-        };
-        try checked_paths.print(gpa, "\n  {f}", .{test_path});
-        var file = test_path.root_dir.handle.openFile(io, test_path.sub_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :dylib,
-            else => |e| fatal("unable to search for dynamic library {qf}: {t}", .{ test_path, e }),
-        };
-        errdefer file.close(io);
-        resolved_inputs.appendAssumeCapacity(.{ .dso = .{
-            .path = test_path,
-            .file = file,
-            .needed = framework_query.needed,
-            .weak = framework_query.weak,
-            .reexport = false,
-            .fallback_soname = .basename,
-        } });
-        return .ok;
-    }
-
-    ambiguous: {
-        const test_path: Path = .{
-            .root_dir = framework_directory,
-            .sub_path = try std.fmt.allocPrint(
-                arena,
-                "{s}.framework" ++ sep ++ "{s}",
-                .{ framework_query.name, framework_query.name },
-            ),
-        };
-        try checked_paths.print(gpa, "\n  {f}", .{test_path});
-        var file = test_path.root_dir.handle.openFile(io, test_path.sub_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :ambiguous,
-            else => |e| fatal("unable to search for framework library {qf}: {t}", .{ test_path, e }),
-        };
-        errdefer file.close(io);
-
-        const macho_magics: []const [4]u8 = &.{
-            @bitCast(std.macho.MH_MAGIC),
-            @bitCast(std.macho.MH_CIGAM),
-            @bitCast(std.macho.MH_MAGIC_64),
-            @bitCast(std.macho.MH_CIGAM_64),
-            @bitCast(std.macho.FAT_MAGIC),
-            @bitCast(std.macho.FAT_CIGAM),
-            @bitCast(std.macho.FAT_MAGIC_64),
-            @bitCast(std.macho.FAT_CIGAM_64),
-        };
-        try ld_script_bytes.resize(gpa, @max(4, std.macho.ARMAG.len));
-        const n = file.readPositionalAll(io, ld_script_bytes.items, 0) catch |err|
-            fatal("failed to read {qf}: {t}", .{ test_path, err });
-        const buf = ld_script_bytes.items[0..n];
-
-        for (macho_magics) |*macho_magic| {
-            if (mem.startsWith(u8, buf, macho_magic)) {
-                // Appears to be a Mach-O file, so a dylib.
-                resolved_inputs.appendAssumeCapacity(.{ .dso = .{
-                    .path = test_path,
-                    .file = file,
-                    .needed = framework_query.needed,
-                    .weak = framework_query.weak,
-                    .reexport = false,
-                    .fallback_soname = .basename,
-                } });
-                return .ok;
-            }
-        }
-
-        if (mem.startsWith(u8, buf, std.macho.ARMAG)) {
-            // Appears to be an archive file.
-            addResolvedStaticLibInput(io, resolved_inputs, archive_dedup, .{
-                .path = test_path,
-                .file = file,
-                .must_link = false,
-                .hidden = false,
-            });
-            return .ok;
-        }
-
-        // It doesn't look like a dylib or archive, so assume it's a tbd.
-        resolved_inputs.appendAssumeCapacity(.{ .tbd = .{
-            .path = test_path,
-            .file = file,
-            .needed = framework_query.needed,
-            .weak = framework_query.weak,
-            .reexport = false,
-        } });
-        return .ok;
-    }
-
+    _ = gpa;
+    _ = arena;
+    _ = io;
+    _ = resolved_inputs;
+    _ = checked_paths;
+    _ = ld_script_bytes;
+    _ = archive_dedup;
+    _ = framework_directory;
+    _ = framework_query;
     return .no_match;
 }
 

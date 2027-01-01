@@ -15,11 +15,9 @@ const assert = std.debug.assert;
 const Coverage = std.debug.Coverage;
 const SourceLocation = std.debug.Coverage.SourceLocation;
 const ElfFile = std.debug.ElfFile;
-const MachOFile = std.debug.MachOFile;
 
 impl: union(enum) {
     elf: ElfFile,
-    macho: MachOFile,
 },
 /// Externally managed, outlives this `Info` instance.
 coverage: *Coverage,
@@ -27,7 +25,7 @@ coverage: *Coverage,
 pub const LoadError = error{
     MissingDebugInfo,
     UnsupportedDebugInfo,
-} || Io.File.OpenError || ElfFile.LoadError || MachOFile.Error || std.debug.Dwarf.ScanError;
+} || Io.File.OpenError || ElfFile.LoadError || std.debug.Dwarf.ScanError;
 
 pub fn load(
     gpa: Allocator,
@@ -37,6 +35,7 @@ pub fn load(
     format: std.Target.ObjectFormat,
     arch: std.Target.Cpu.Arch,
 ) LoadError!Info {
+    _ = arch;
     switch (format) {
         .elf => {
             var file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
@@ -54,18 +53,6 @@ pub fn load(
                 .coverage = coverage,
             };
         },
-        .macho => {
-            const path_str = try path.toString(gpa);
-            defer gpa.free(path_str);
-
-            var macho_file: MachOFile = try .load(gpa, io, path_str, arch);
-            errdefer macho_file.deinit(gpa);
-
-            return .{
-                .impl = .{ .macho = macho_file },
-                .coverage = coverage,
-            };
-        },
         else => return error.UnsupportedDebugInfo,
     }
 }
@@ -73,7 +60,6 @@ pub fn load(
 pub fn deinit(info: *Info, gpa: Allocator) void {
     switch (info.impl) {
         .elf => |*ef| ef.deinit(gpa),
-        .macho => |*mf| mf.deinit(gpa),
     }
     info.* = undefined;
 }
@@ -94,30 +80,5 @@ pub fn resolveAddresses(
     assert(sorted_pc_addrs.len == output.len);
     switch (info.impl) {
         .elf => |*ef| return info.coverage.resolveAddressesDwarf(gpa, io, ef.endian, sorted_pc_addrs, output, &ef.dwarf.?),
-        .macho => |*mf| {
-            // Resolving all of the addresses at once unfortunately isn't so easy in Mach-O binaries
-            // due to split debug information. For now, we'll just resolve the addreses one by one.
-            for (sorted_pc_addrs, output) |pc_addr, *src_loc| {
-                const dwarf, const dwarf_pc_addr = mf.getDwarfForAddress(gpa, io, pc_addr) catch |err| switch (err) {
-                    error.MissingDebugInfo => {
-                        src_loc.* = .invalid;
-                        continue;
-                    },
-                    error.InvalidMachO, error.InvalidDwarf => return error.InvalidDebugInfo,
-                    else => |e| return e,
-                };
-                if (dwarf.ranges.items.len == 0) {
-                    dwarf.populateRanges(gpa, .little) catch |err| switch (err) {
-                        error.EndOfStream,
-                        error.Overflow,
-                        error.StreamTooLong,
-                        error.ReadFailed,
-                        => return error.InvalidDebugInfo,
-                        else => |e| return e,
-                    };
-                }
-                try info.coverage.resolveAddressesDwarf(gpa, io, .little, &.{dwarf_pc_addr}, src_loc[0..1], dwarf);
-            }
-        },
     }
 }

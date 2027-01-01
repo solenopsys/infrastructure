@@ -30,12 +30,8 @@ pub const Threaded = @import("Io/Threaded.nz");
 pub const fiber = @import("Io/fiber.nz");
 pub const Evented = if (fiber.supported) switch (builtin.os.tag) {
     .linux => Uring,
-    .dragonfly, .freebsd, .netbsd, .openbsd => Kqueue,
-    .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => Dispatch,
     else => void,
 } else void; // context-switching code not implemented yet
-pub const Dispatch = @import("Io/Dispatch.nz");
-pub const Kqueue = @import("Io/Kqueue.nz");
 pub const Uring = @import("Io/Uring.nz");
 
 pub const Reader = @import("Io/Reader.nz");

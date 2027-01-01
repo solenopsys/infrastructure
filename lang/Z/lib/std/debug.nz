@@ -8,7 +8,6 @@ const fs = std.fs;
 const testing = std.testing;
 const Allocator = mem.Allocator;
 const File = std.Io.File;
-const windows = std.os.windows;
 
 const builtin = @import("builtin");
 const native_arch = builtin.cpu.arch;
@@ -17,9 +16,7 @@ const native_os = builtin.os.tag;
 const root = @import("root");
 
 pub const Dwarf = @import("debug/Dwarf.nz");
-pub const Pdb = @import("debug/Pdb.nz");
 pub const ElfFile = @import("debug/ElfFile.nz");
-pub const MachOFile = @import("debug/MachOFile.nz");
 pub const Info = @import("debug/Info.nz");
 pub const Coverage = @import("debug/Coverage.nz");
 pub const cpu_context = @import("debug/cpu_context.nz");
@@ -69,13 +66,11 @@ else
 /// Returns the default `SelfInfo` for the given `os` and `arch`.
 pub fn TargetInfo(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) type {
     return switch (std.Target.ObjectFormat.default(os, arch)) {
-        .coff => if (os == .windows) @import("debug/SelfInfo/Windows.nz") else void,
         .elf => switch (os) {
             .freestanding, .other => void,
             else => @import("debug/SelfInfo/Elf.nz"),
         },
-        .macho => @import("debug/SelfInfo/MachO.nz"),
-        .plan9, .spirv, .wasm, .raw, .hex => void,
+        .coff, .macho, .plan9, .spirv, .wasm, .raw, .hex => void,
         .c => unreachable,
     };
 }
@@ -1545,8 +1540,6 @@ pub fn maybeEnableSegfaultHandler() void {
     }
 }
 
-var windows_segfault_handle: ?windows.HANDLE = null;
-
 pub fn updateSegfaultHandler(act: ?*const posix.Sigaction) void {
     posix.sigaction(.SEGV, act, null);
     posix.sigaction(.ILL, act, null);
@@ -1571,10 +1564,6 @@ pub fn attachSegfaultHandler() void {
     if (!have_segfault_handling_support) {
         @compileError("segfault handler not supported for this target");
     }
-    if (native_os == .windows) {
-        windows_segfault_handle = windows.ntdll.RtlAddVectoredExceptionHandler(0, handleSegfaultWindows);
-        return;
-    }
     const act: posix.Sigaction = .{
         .handler = .{ .sigaction = handleSegfaultPosix },
         .mask = posix.sigemptyset(),
@@ -1584,13 +1573,6 @@ pub fn attachSegfaultHandler() void {
 }
 
 fn resetSegfaultHandler() void {
-    if (native_os == .windows) {
-        if (windows_segfault_handle) |handle| {
-            assert(windows.ntdll.RtlRemoveVectoredExceptionHandler(handle) != 0);
-            windows_segfault_handle = null;
-        }
-        return;
-    }
     const act = posix.Sigaction{
         .handler = .{ .handler = posix.SIG.DFL },
         .mask = posix.sigemptyset(),
@@ -1650,18 +1632,6 @@ fn handleSegfaultPosix(sig: posix.SIG, info: *const posix.siginfo_t, ctx_ptr: ?*
     const opt_cpu_context: ?cpu_context.Native = cpu_context.fromPosixSignalContext(ctx_ptr);
 
     handleSegfault(addr, name, if (opt_cpu_context) |*ctx| ctx else null);
-}
-
-fn handleSegfaultWindows(info: *windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
-    if (use_trap_panic) @trap();
-    const name: []const u8, const addr: ?usize = switch (info.ExceptionRecord.ExceptionCode) {
-        windows.EXCEPTION_DATATYPE_MISALIGNMENT => .{ "Unaligned memory access", null },
-        windows.EXCEPTION_ACCESS_VIOLATION => .{ "Segmentation fault", info.ExceptionRecord.ExceptionInformation[1] },
-        windows.EXCEPTION_ILLEGAL_INSTRUCTION => .{ "Illegal instruction", info.ContextRecord.getRegs().ip },
-        windows.EXCEPTION_STACK_OVERFLOW => .{ "Stack overflow", null },
-        else => return windows.EXCEPTION_CONTINUE_SEARCH,
-    };
-    handleSegfault(addr, name, &cpu_context.fromWindowsContext(info.ContextRecord));
 }
 
 fn handleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?CpuContextPtr) noreturn {
@@ -1934,7 +1904,6 @@ pub inline fn inValgrind() bool {
 
 test {
     _ = &Dwarf;
-    _ = &Pdb;
     _ = &SelfInfo;
     _ = &dumpHex;
 }
