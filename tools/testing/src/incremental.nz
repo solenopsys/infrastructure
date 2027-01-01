@@ -1,0 +1,989 @@
+//! Utility 1: Incremental Checking (Выбор повторных проверок).
+//!
+//! Builds a content-addressed input manifest block for every verification job
+//! (Lean proof check, Routine test, RoutineSet model check), hashes it as the
+//! Behemoth cache lookup key, propagates changes through the build dependency
+//! graph, executes uncached ready jobs via a Revolution Owner RoutineSet
+//! (Coordinator + Worker Routines), and reports the exact changed dependency
+//! for every re-executed job.
+
+const std = @import("std");
+const rt = @import("rutineset");
+const bs = @import("block_store.nz");
+
+pub const Allocator = std.mem.Allocator;
+pub const Hash = bs.Hash;
+pub const Store = bs.Store;
+
+pub const Arch = enum(u8) {
+    any = 0,
+    x86_64 = 1,
+    aarch64 = 2,
+    riscv64 = 3,
+
+    pub fn name(self: Arch) []const u8 {
+        return switch (self) {
+            .any => "any",
+            .x86_64 => "x86_64",
+            .aarch64 => "aarch64",
+            .riscv64 => "riscv64",
+        };
+    }
+};
+
+pub const JobKind = enum(u8) {
+    lean_proof = 1,
+    routine_test = 2,
+    model_check = 3,
+
+    pub fn name(self: JobKind) []const u8 {
+        return switch (self) {
+            .lean_proof => "lean_proof",
+            .routine_test => "routine_test",
+            .model_check => "model_check",
+        };
+    }
+};
+
+pub const InputRef = struct {
+    name: []const u8,
+    hash: Hash,
+};
+
+pub const LeanProofInputs = struct {
+    statement: Hash,
+    proof: Hash,
+    definitions: []const Hash,
+    assumptions: []const Hash,
+    validator: Hash,
+
+    pub fn toRefs(self: LeanProofInputs, allocator: Allocator) ![]InputRef {
+        var list: std.ArrayList(InputRef) = .empty;
+        errdefer list.deinit(allocator);
+        try list.append(allocator, .{ .name = "statement", .hash = self.statement });
+        try list.append(allocator, .{ .name = "proof", .hash = self.proof });
+        for (self.definitions, 0..) |h, i| {
+            const label = try std.fmt.allocPrint(allocator, "definition[{d}]", .{i});
+            try list.append(allocator, .{ .name = label, .hash = h });
+        }
+        for (self.assumptions, 0..) |h, i| {
+            const label = try std.fmt.allocPrint(allocator, "assumption[{d}]", .{i});
+            try list.append(allocator, .{ .name = label, .hash = h });
+        }
+        try list.append(allocator, .{ .name = "validator", .hash = self.validator });
+        return list.toOwnedSlice(allocator);
+    }
+};
+
+pub const RoutineTestInputs = struct {
+    binary: Hash,
+    target_arch: Arch,
+    inputs: Hash,
+    env: Hash,
+    property: Hash,
+
+    pub fn toRefs(self: RoutineTestInputs, allocator: Allocator) ![]InputRef {
+        const refs = try allocator.alloc(InputRef, 5);
+        refs[0] = .{ .name = "binary", .hash = self.binary };
+        refs[1] = .{ .name = "target_arch", .hash = bs.hashBytes(self.target_arch.name()) };
+        refs[2] = .{ .name = "inputs", .hash = self.inputs };
+        refs[3] = .{ .name = "env", .hash = self.env };
+        refs[4] = .{ .name = "property", .hash = self.property };
+        return refs;
+    }
+};
+
+pub const ModelCheckInputs = struct {
+    topology: Hash,
+    transitions: Hash,
+    properties: Hash,
+    bounds: Hash,
+    checker: Hash,
+
+    pub fn toRefs(self: ModelCheckInputs, allocator: Allocator) ![]InputRef {
+        const refs = try allocator.alloc(InputRef, 5);
+        refs[0] = .{ .name = "topology", .hash = self.topology };
+        refs[1] = .{ .name = "transitions", .hash = self.transitions };
+        refs[2] = .{ .name = "properties", .hash = self.properties };
+        refs[3] = .{ .name = "bounds", .hash = self.bounds };
+        refs[4] = .{ .name = "checker", .hash = self.checker };
+        return refs;
+    }
+};
+
+/// Build and persist a canonical input manifest block in Behemoth.
+/// Returns the content hash of that block, which is the cache key in Behemoth.
+pub fn buildInputBlock(
+    store: *Store,
+    allocator: Allocator,
+    kind: JobKind,
+    arch: Arch,
+    refs: []const InputRef,
+) !Hash {
+    // Sort a shallow copy by dependency name for canonical, order-independent hashing.
+    const sorted = try allocator.dupe(InputRef, refs);
+    defer allocator.free(sorted);
+    std.mem.sort(InputRef, sorted, {}, struct {
+        fn lt(_: void, a: InputRef, b: InputRef) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lt);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.append(allocator, @backingInt(kind));
+    try buf.append(allocator, @backingInt(arch));
+    var count_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &count_bytes, @intCast(sorted.len), .little);
+    try buf.appendSlice(allocator, &count_bytes);
+
+    for (sorted) |ref| {
+        var name_len: [2]u8 = undefined;
+        std.mem.writeInt(u16, &name_len, @intCast(ref.name.len), .little);
+        try buf.appendSlice(allocator, &name_len);
+        try buf.appendSlice(allocator, ref.name);
+        try buf.appendSlice(allocator, &ref.hash);
+    }
+
+    return bs.putTagged(store, .input_manifest, buf.items);
+}
+
+pub const DecodedManifest = struct {
+    kind: JobKind,
+    arch: Arch,
+    refs: []InputRef,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *DecodedManifest) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn loadInputBlock(store: *Store, allocator: Allocator, hash: Hash) !DecodedManifest {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const raw = try bs.readTagged(store, aa, .input_manifest, hash);
+    if (raw.len < 6) return error.InvalidInputManifest;
+    const kind: JobKind = @enumFromInt(raw[0]);
+    const arch: Arch = @enumFromInt(raw[1]);
+    const count = std.mem.readInt(u32, raw[2..6], .little);
+    const refs = try aa.alloc(InputRef, count);
+    var pos: usize = 6;
+    for (0..count) |i| {
+        if (pos + 2 > raw.len) return error.InvalidInputManifest;
+        const nlen = std.mem.readInt(u16, raw[pos..][0..2], .little);
+        pos += 2;
+        if (pos + nlen + 32 > raw.len) return error.InvalidInputManifest;
+        const name = raw[pos..][0..nlen];
+        pos += nlen;
+        const ref_hash: Hash = raw[pos..][0..32].*;
+        pos += 32;
+        refs[i] = .{ .name = name, .hash = ref_hash };
+    }
+    return .{ .kind = kind, .arch = arch, .refs = refs, .arena = arena };
+}
+
+/// Compare two sets of InputRefs and return the names of dependencies that changed,
+/// were added, or were removed.
+pub fn diffInputs(
+    allocator: Allocator,
+    previous: []const InputRef,
+    current: []const InputRef,
+) ![][]const u8 {
+    var changed: std.ArrayList([]const u8) = .empty;
+    errdefer changed.deinit(allocator);
+
+    for (current) |cur| {
+        var found = false;
+        for (previous) |prev| {
+            if (std.mem.eql(u8, prev.name, cur.name)) {
+                found = true;
+                if (!bs.hashEqual(prev.hash, cur.hash)) {
+                    try changed.append(allocator, try allocator.dupe(u8, cur.name));
+                }
+                break;
+            }
+        }
+        if (!found) {
+            try changed.append(allocator, try allocator.dupe(u8, cur.name));
+        }
+    }
+    for (previous) |prev| {
+        var found = false;
+        for (current) |cur| {
+            if (std.mem.eql(u8, prev.name, cur.name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try changed.append(allocator, try allocator.dupe(u8, prev.name));
+        }
+    }
+    return changed.toOwnedSlice(allocator);
+}
+
+pub const Outcome = enum(u8) {
+    passed = 1,
+    failed = 2,
+    interrupted = 3,
+    blocked_by_dep = 4,
+
+    pub fn isCacheable(self: Outcome) bool {
+        // Interrupted or blocked runs are NEVER cached as valid results.
+        return self == .passed or self == .failed;
+    }
+};
+
+pub const RerunReason = enum {
+    cache_hit,
+    cold_cache,
+    dependency_changed,
+    incomplete_dependencies,
+    forced_clean,
+};
+
+pub const CheckResult = struct {
+    outcome: Outcome,
+    failure_block_hash: Hash = bs.zero_hash,
+    duration_ns: u64 = 0,
+    summary: []const u8 = "",
+};
+
+pub fn storeResult(store: *Store, allocator: Allocator, result: CheckResult) !Hash {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.append(allocator, @backingInt(result.outcome));
+    try buf.appendSlice(allocator, &result.failure_block_hash);
+    var dur: [8]u8 = undefined;
+    std.mem.writeInt(u64, &dur, result.duration_ns, .little);
+    try buf.appendSlice(allocator, &dur);
+    var slen: [4]u8 = undefined;
+    std.mem.writeInt(u32, &slen, @intCast(result.summary.len), .little);
+    try buf.appendSlice(allocator, &slen);
+    try buf.appendSlice(allocator, result.summary);
+    return bs.putTagged(store, .check_result, buf.items);
+}
+
+pub fn loadResult(store: *Store, allocator: Allocator, hash: Hash) !CheckResult {
+    const raw = try bs.readTagged(store, allocator, .check_result, hash);
+    defer allocator.free(raw);
+    if (raw.len < 1 + 32 + 8 + 4) return error.InvalidCheckResult;
+    const outcome: Outcome = @enumFromInt(raw[0]);
+    const failure_hash: Hash = raw[1..33].*;
+    const duration_ns = std.mem.readInt(u64, raw[33..41], .little);
+    const slen = std.mem.readInt(u32, raw[41..45], .little);
+    if (raw.len != 45 + slen) return error.InvalidCheckResult;
+    const summary = try allocator.dupe(u8, raw[45..][0..slen]);
+    return .{
+        .outcome = outcome,
+        .failure_block_hash = failure_hash,
+        .duration_ns = duration_ns,
+        .summary = summary,
+    };
+}
+
+pub const JobSpec = struct {
+    id: []const u8,
+    kind: JobKind,
+    arch: Arch = .any,
+    inputs: []const InputRef,
+    /// Indices into the graph's job list that must pass before this job runs.
+    deps: []const usize = &.{},
+    /// When false, dependency discovery was incomplete so cache MUST be bypassed.
+    dependencies_complete: bool = true,
+    /// Saved regression tests run first after a fix.
+    is_regression: bool = false,
+    /// Execution callback invoked by a Worker Routine when cache misses.
+    exec_context: ?*anyopaque = null,
+    exec_fn: *const fn (?*anyopaque, *const JobSpec) CheckResult,
+};
+
+pub const JobReport = struct {
+    id: []const u8,
+    kind: JobKind,
+    arch: Arch,
+    input_hash: Hash,
+    result_hash: Hash,
+    outcome: Outcome,
+    reason: RerunReason,
+    executed: bool,
+    from_cache: bool,
+    is_regression: bool,
+    changed_deps: [][]const u8,
+    failure_block_hash: Hash,
+    duration_ns: u64,
+};
+
+pub const RunReport = struct {
+    allocator: Allocator,
+    jobs: []JobReport,
+    total_jobs: usize,
+    executed_jobs: usize,
+    cached_jobs: usize,
+    passed_jobs: usize,
+    failed_jobs: usize,
+    interrupted_jobs: usize,
+    elapsed_ns: u64,
+    first_failure_hash: Hash,
+    execution_order: [][]const u8,
+
+    pub fn deinit(self: *RunReport) void {
+        for (self.jobs) |j| {
+            for (j.changed_deps) |d| self.allocator.free(d);
+            self.allocator.free(j.changed_deps);
+        }
+        self.allocator.free(self.jobs);
+        for (self.execution_order) |name| self.allocator.free(name);
+        self.allocator.free(self.execution_order);
+        self.* = undefined;
+    }
+};
+
+/// Build dependency graph parsed from `lang/Z/z plan` JSON output or constructed
+/// programmatically. Maps code block hashes to transitively affected jobs.
+pub const BuildGraph = struct {
+    allocator: Allocator,
+    jobs: std.ArrayList(JobSpec) = .empty,
+    /// Maps a job index to the source/backend block hashes it depends on (for graph impact queries).
+    code_deps: std.ArrayList([]const Hash) = .empty,
+
+    pub fn init(allocator: Allocator) BuildGraph {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *BuildGraph) void {
+        self.jobs.deinit(self.allocator);
+        self.code_deps.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn addJob(self: *BuildGraph, job: JobSpec, source_blocks: []const Hash) !usize {
+        const idx = self.jobs.items.len;
+        try self.jobs.append(self.allocator, job);
+        try self.code_deps.append(self.allocator, source_blocks);
+        return idx;
+    }
+
+    /// Return indices of all jobs transitively affected by `changed_block_hash`.
+    pub fn affectedByBlock(self: *const BuildGraph, allocator: Allocator, changed_block_hash: Hash) ![]usize {
+        const n = self.jobs.items.len;
+        const marked = try allocator.alloc(bool, n);
+        defer allocator.free(marked);
+        @memset(marked, false);
+
+        for (self.code_deps.items, 0..) |blocks, i| {
+            for (blocks) |h| {
+                if (bs.hashEqual(h, changed_block_hash)) {
+                    marked[i] = true;
+                    break;
+                }
+            }
+            if (!marked[i]) {
+                for (self.jobs.items[i].inputs) |ref| {
+                    if (bs.hashEqual(ref.hash, changed_block_hash)) {
+                        marked[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Propagate downstream across job dependency edges until fixed point.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.jobs.items, 0..) |job, i| {
+                if (marked[i]) continue;
+                for (job.deps) |dep_idx| {
+                    if (dep_idx < n and marked[dep_idx]) {
+                        marked[i] = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        var result: std.ArrayList(usize) = .empty;
+        for (marked, 0..) |m, i| {
+            if (m) try result.append(allocator, i);
+        }
+        return result.toOwnedSlice(allocator);
+    }
+};
+
+/// Parsed summary of `lang/Z/z plan` JSON output so the incremental checker can
+/// inspect real Revolution Z packages directly.
+pub const ZPlanArtifact = struct {
+    id: []const u8,
+    kind: []const u8,
+    name: []const u8,
+    module: []const u8,
+    deps: [][]const u8,
+};
+
+pub const ZPlanSummary = struct {
+    arena: std.heap.ArenaAllocator,
+    package_name: []const u8,
+    artifacts: []ZPlanArtifact,
+
+    pub fn deinit(self: *ZPlanSummary) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn parseZPlanJson(allocator: Allocator, json_bytes: []const u8) !ZPlanSummary {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, aa, json_bytes, .{ .allocate = .alloc_always });
+    const root = parsed.value;
+    if (root != .object) return error.InvalidZPlan;
+
+    const pkg_name = if (root.object.get("package")) |pkg|
+        if (pkg == .object)
+            if (pkg.object.get("name")) |n| (if (n == .string) n.string else "unknown") else "unknown"
+        else
+            "unknown"
+    else
+        "unknown";
+
+    var list: std.ArrayList(ZPlanArtifact) = .empty;
+    if (root.object.get("artifacts")) |arts| {
+        if (arts == .array) {
+            for (arts.array.items) |item| {
+                if (item != .object) continue;
+                const id = if (item.object.get("id")) |v| (if (v == .string) v.string else "") else "";
+                const kind = if (item.object.get("kind")) |v| (if (v == .string) v.string else "") else "";
+                const name = if (item.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                const module = if (item.object.get("module")) |v| (if (v == .string) v.string else "") else "";
+                var deps: std.ArrayList([]const u8) = .empty;
+                if (item.object.get("deps")) |dv| {
+                    if (dv == .array) {
+                        for (dv.array.items) |d| {
+                            if (d == .string) try deps.append(aa, d.string);
+                        }
+                    }
+                }
+                try list.append(aa, .{
+                    .id = id,
+                    .kind = kind,
+                    .name = name,
+                    .module = module,
+                    .deps = try deps.toOwnedSlice(aa),
+                });
+            }
+        }
+    }
+
+    return .{
+        .arena = arena,
+        .package_name = pkg_name,
+        .artifacts = try list.toOwnedSlice(aa),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Revolution Owner RoutineSet execution for Incremental Checking
+// ---------------------------------------------------------------------------
+
+pub const coordinator_endpoint: rt.Endpoint = 10;
+pub const first_worker_endpoint: rt.Endpoint = 11;
+pub const max_workers: usize = 8;
+
+pub const MsgKind = enum(u16) {
+    dispatch_job = 0x7301,
+    job_done = 0x7302,
+};
+
+pub const RunOptions = struct {
+    workers: usize = 4,
+    /// When true, bypasses Behemoth cache (clean build) while still computing input hashes.
+    clean: bool = false,
+};
+
+/// Persistent incremental checker holding Behemoth cache & last input hashes per job ID
+/// so subsequent builds can explain the exact changed dependency for every re-run.
+pub const IncrementalChecker = struct {
+    allocator: Allocator,
+    store: *Store,
+    cache: bs.CacheIndex,
+    /// Last seen input manifest hash per job ID (for dependency diff reporting).
+    last_inputs: std.StringHashMapUnmanaged(Hash) = .empty,
+
+    pub fn init(allocator: Allocator, store: *Store) IncrementalChecker {
+        return .{
+            .allocator = allocator,
+            .store = store,
+            .cache = bs.CacheIndex.init(allocator, store),
+        };
+    }
+
+    pub fn deinit(self: *IncrementalChecker) void {
+        self.cache.deinit();
+        var it = self.last_inputs.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.last_inputs.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Execute the build graph via a Revolution test RoutineSet (Coordinator + N Workers).
+    /// Regression jobs are scheduled first; ready independent jobs fan out to free workers.
+    pub fn run(self: *IncrementalChecker, jobs: []const JobSpec, opts: RunOptions) !RunReport {
+        const start_ns = bs.nowNs();
+        const n = jobs.len;
+        const worker_count = @max(1, @min(opts.workers, max_workers));
+
+        const reports = try self.allocator.alloc(JobReport, n);
+        errdefer self.allocator.free(reports);
+
+        // Precompute canonical input block hashes & diff against previous run.
+        const input_hashes = try self.allocator.alloc(Hash, n);
+        defer self.allocator.free(input_hashes);
+        const reasons = try self.allocator.alloc(RerunReason, n);
+        defer self.allocator.free(reasons);
+        const diffs = try self.allocator.alloc([][]const u8, n);
+        defer self.allocator.free(diffs);
+
+        for (jobs, 0..) |job, i| {
+            input_hashes[i] = try buildInputBlock(self.store, self.allocator, job.kind, job.arch, job.inputs);
+            diffs[i] = &.{};
+
+            if (opts.clean) {
+                reasons[i] = .forced_clean;
+            } else if (!job.dependencies_complete) {
+                reasons[i] = .incomplete_dependencies;
+            } else if (self.cache.get(input_hashes[i])) |_| {
+                reasons[i] = .cache_hit;
+            } else if (self.last_inputs.get(job.id)) |prev_hash| {
+                if (!bs.hashEqual(prev_hash, input_hashes[i])) {
+                    var prev_manifest = try loadInputBlock(self.store, self.allocator, prev_hash);
+                    defer prev_manifest.deinit();
+                    diffs[i] = try diffInputs(self.allocator, prev_manifest.refs, job.inputs);
+                    reasons[i] = .dependency_changed;
+                } else {
+                    reasons[i] = .cold_cache;
+                }
+            } else {
+                reasons[i] = .cold_cache;
+            }
+
+            reports[i] = .{
+                .id = job.id,
+                .kind = job.kind,
+                .arch = job.arch,
+                .input_hash = input_hashes[i],
+                .result_hash = bs.zero_hash,
+                .outcome = .interrupted,
+                .reason = reasons[i],
+                .executed = false,
+                .from_cache = false,
+                .is_regression = job.is_regression,
+                .changed_deps = diffs[i],
+                .failure_block_hash = bs.zero_hash,
+                .duration_ns = 0,
+            };
+        }
+
+        // Set up shared state for the Owner RoutineSet (Coordinator + Workers).
+        const done = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(done);
+        @memset(done, false);
+        const dispatched = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(dispatched);
+        @memset(dispatched, false);
+        var exec_order: std.ArrayList([]const u8) = .empty;
+        errdefer exec_order.deinit(self.allocator);
+
+        var state = RoutineState{
+            .checker = self,
+            .jobs = jobs,
+            .input_hashes = input_hashes,
+            .reports = reports,
+            .done = done,
+            .dispatched = dispatched,
+            .worker_busy = @splat(false),
+            .worker_count = worker_count,
+            .exec_order = &exec_order,
+            .completed_count = 0,
+            .first_failure_hash = bs.zero_hash,
+        };
+
+        // Install Coordinator + Worker Routines in a fresh Revolution Owner Runtime.
+        var owner: rt.Runtime = .{};
+        var routines_buf: [1 + max_workers]rt.Routine = undefined;
+        routines_buf[0] = .{
+            .endpoint = coordinator_endpoint,
+            .handle = coordinatorHandle,
+            .notify_start = true,
+        };
+        for (0..worker_count) |w| {
+            routines_buf[1 + w] = .{
+                .endpoint = @intCast(first_worker_endpoint + w),
+                .handle = workerHandle,
+            };
+        }
+        try owner.init(&.{.{
+            .id = 1,
+            .autostart = true,
+            .routines = routines_buf[0 .. 1 + worker_count],
+        }}, .trusted, &state);
+
+        // Drive Owner cooperative scheduler until all jobs reach terminal status.
+        var guard: usize = 0;
+        const max_ticks = (n + 4) * 32;
+        while (state.completed_count < n and guard < max_ticks) : (guard += 1) {
+            _ = try owner.tickBatch(rt.Runtime.default_batch_budget);
+        }
+
+        // Update last_inputs and aggregate metrics.
+        var executed_jobs: usize = 0;
+        var cached_jobs: usize = 0;
+        var passed_jobs: usize = 0;
+        var failed_jobs: usize = 0;
+        var interrupted_jobs: usize = 0;
+
+        for (reports, 0..) |rep, i| {
+            if (rep.executed) executed_jobs += 1;
+            if (rep.from_cache) cached_jobs += 1;
+            switch (rep.outcome) {
+                .passed => passed_jobs += 1,
+                .failed => failed_jobs += 1,
+                .interrupted, .blocked_by_dep => interrupted_jobs += 1,
+            }
+            if (!opts.clean) {
+                if (self.last_inputs.getPtr(jobs[i].id)) |ptr| {
+                    ptr.* = input_hashes[i];
+                } else {
+                    const key = try self.allocator.dupe(u8, jobs[i].id);
+                    try self.last_inputs.put(self.allocator, key, input_hashes[i]);
+                }
+            }
+        }
+
+        return .{
+            .allocator = self.allocator,
+            .jobs = reports,
+            .total_jobs = n,
+            .executed_jobs = executed_jobs,
+            .cached_jobs = cached_jobs,
+            .passed_jobs = passed_jobs,
+            .failed_jobs = failed_jobs,
+            .interrupted_jobs = interrupted_jobs,
+            .elapsed_ns = bs.nowNs() - start_ns,
+            .first_failure_hash = state.first_failure_hash,
+            .execution_order = try exec_order.toOwnedSlice(self.allocator),
+        };
+    }
+
+    const RoutineState = struct {
+        checker: *IncrementalChecker,
+        jobs: []const JobSpec,
+        input_hashes: []const Hash,
+        reports: []JobReport,
+        done: []bool,
+        dispatched: []bool,
+        worker_busy: [max_workers]bool,
+        worker_count: usize,
+        exec_order: *std.ArrayList([]const u8),
+        completed_count: usize,
+        first_failure_hash: Hash,
+    };
+
+    fn coordinatorHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+        const s = ctx.data(RoutineState);
+
+        if (msg.kind == @backingInt(MsgKind.job_done)) {
+            const job_idx: usize = msg.request_id;
+            const worker_slot: usize = msg.source - first_worker_endpoint;
+            if (worker_slot < s.worker_count) s.worker_busy[worker_slot] = false;
+            if (job_idx < s.jobs.len and !s.done[job_idx]) {
+                s.done[job_idx] = true;
+                s.completed_count += 1;
+                const rep = &s.reports[job_idx];
+                if (rep.outcome == .failed and bs.isZeroHash(s.first_failure_hash)) {
+                    s.first_failure_hash = rep.failure_block_hash;
+                }
+                // Cache ONLY terminal cacheable outcomes when dependency list is complete.
+                if (rep.outcome.isCacheable() and s.jobs[job_idx].dependencies_complete and rep.reason != .forced_clean) {
+                    const res_hash = storeResult(s.checker.store, s.checker.allocator, .{
+                        .outcome = rep.outcome,
+                        .failure_block_hash = rep.failure_block_hash,
+                        .duration_ns = rep.duration_ns,
+                    }) catch bs.zero_hash;
+                    rep.result_hash = res_hash;
+                    if (!bs.isZeroHash(res_hash)) {
+                        s.checker.cache.put(s.input_hashes[job_idx], res_hash) catch {};
+                    }
+                }
+            }
+        }
+
+        // First resolve any ready jobs that hit cache or are blocked by a failed prerequisite.
+        var progressed = true;
+        while (progressed) {
+            progressed = false;
+            // Priority pass 0: regression jobs; pass 1: normal jobs.
+            for (0..2) |pass| {
+                const want_regression = (pass == 0);
+                for (s.jobs, 0..) |job, i| {
+                    if (s.done[i] or s.dispatched[i]) continue;
+                    if (job.is_regression != want_regression) continue;
+
+                    // Check prerequisites.
+                    var deps_ready = true;
+                    var dep_failed = false;
+                    for (job.deps) |dep_idx| {
+                        if (dep_idx >= s.jobs.len) continue;
+                        if (!s.done[dep_idx]) {
+                            deps_ready = false;
+                            break;
+                        }
+                        if (s.reports[dep_idx].outcome != .passed) {
+                            dep_failed = true;
+                        }
+                    }
+                    if (!deps_ready) continue;
+
+                    if (dep_failed) {
+                        s.reports[i].outcome = .blocked_by_dep;
+                        s.done[i] = true;
+                        s.completed_count += 1;
+                        progressed = true;
+                        continue;
+                    }
+
+                    // Cache hit path: read stored result from Behemoth immediately.
+                    if (s.reports[i].reason == .cache_hit) {
+                        if (s.checker.cache.get(s.input_hashes[i])) |res_hash| {
+                            if (loadResult(s.checker.store, s.checker.allocator, res_hash)) |cached| {
+                                defer s.checker.allocator.free(cached.summary);
+                                if (cached.outcome.isCacheable()) {
+                                    s.reports[i].outcome = cached.outcome;
+                                    s.reports[i].result_hash = res_hash;
+                                    s.reports[i].failure_block_hash = cached.failure_block_hash;
+                                    s.reports[i].from_cache = true;
+                                    s.reports[i].executed = false;
+                                    s.done[i] = true;
+                                    s.completed_count += 1;
+                                    progressed = true;
+                                    if (cached.outcome == .failed and bs.isZeroHash(s.first_failure_hash)) {
+                                        s.first_failure_hash = cached.failure_block_hash;
+                                    }
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                        s.reports[i].reason = .cold_cache;
+                    }
+
+                    // Dispatch to first free worker routine via Owner IPC.
+                    for (0..s.worker_count) |slot| {
+                        if (s.worker_busy[slot]) continue;
+                        s.worker_busy[slot] = true;
+                        s.dispatched[i] = true;
+                        const dup_name = s.checker.allocator.dupe(u8, job.id) catch null;
+                        if (dup_name) |dn| s.exec_order.append(s.checker.allocator, dn) catch {};
+                        try ctx.send(.{
+                            .target = @intCast(first_worker_endpoint + slot),
+                            .kind = @backingInt(MsgKind.dispatch_job),
+                            .request_id = @intCast(i),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn workerHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+        if (msg.kind != @backingInt(MsgKind.dispatch_job)) return;
+        const s = ctx.data(RoutineState);
+        const job_idx: usize = msg.request_id;
+        if (job_idx >= s.jobs.len) return;
+
+        const job = &s.jobs[job_idx];
+        const t0 = bs.nowNs();
+        const result = job.exec_fn(job.exec_context, job);
+        const dt = bs.nowNs() - t0;
+
+        s.reports[job_idx].outcome = result.outcome;
+        s.reports[job_idx].failure_block_hash = result.failure_block_hash;
+        s.reports[job_idx].duration_ns = if (result.duration_ns > 0) result.duration_ns else dt;
+        s.reports[job_idx].executed = true;
+        s.reports[job_idx].from_cache = false;
+
+        try ctx.send(.{
+            .target = coordinator_endpoint,
+            .kind = @backingInt(MsgKind.job_done),
+            .request_id = @intCast(job_idx),
+            .status = @backingInt(result.outcome),
+        });
+    }
+};
+
+test "incremental checker reuses x86_64/riscv64/lean when only aarch64 backend changes" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+
+    var checker = IncrementalChecker.init(t.allocator, &store);
+    defer checker.deinit();
+
+    const Counter = struct {
+        runs: usize = 0,
+        fn exec(ctx: ?*anyopaque, _: *const JobSpec) CheckResult {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.runs += 1;
+            return .{ .outcome = .passed };
+        }
+    };
+    var counter = Counter{};
+
+    const h_lean_stmt = bs.hashBytes("lean:buddy_non_overlap_stmt");
+    const h_lean_proof = bs.hashBytes("lean:buddy_non_overlap_proof");
+    const h_lean_val = bs.hashBytes("lean:validator_v1");
+    const h_x86_bin = bs.hashBytes("bin:x86_64:v1");
+    const h_arm_bin_v1 = bs.hashBytes("bin:aarch64:v1");
+    const h_arm_bin_v2 = bs.hashBytes("bin:aarch64:v2");
+    const h_rv_bin = bs.hashBytes("bin:riscv64:v1");
+    const h_inputs = bs.hashBytes("inputs:buddy_suite");
+    const h_env = bs.hashBytes("env:revolution_test_v1");
+    const h_prop = bs.hashBytes("prop:no_overlap");
+
+    const lean_refs = try (LeanProofInputs{
+        .statement = h_lean_stmt,
+        .proof = h_lean_proof,
+        .definitions = &.{bs.hashBytes("def:BuddyBlocks")},
+        .assumptions = &.{},
+        .validator = h_lean_val,
+    }).toRefs(t.allocator);
+    defer {
+        for (lean_refs) |r| if (std.mem.startsWith(u8, r.name, "definition[")) t.allocator.free(r.name);
+        t.allocator.free(lean_refs);
+    }
+
+    const x86_refs = try (RoutineTestInputs{ .binary = h_x86_bin, .target_arch = .x86_64, .inputs = h_inputs, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(x86_refs);
+    const arm_refs_v1 = try (RoutineTestInputs{ .binary = h_arm_bin_v1, .target_arch = .aarch64, .inputs = h_inputs, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(arm_refs_v1);
+    const rv_refs = try (RoutineTestInputs{ .binary = h_rv_bin, .target_arch = .riscv64, .inputs = h_inputs, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(rv_refs);
+
+    const jobs_v1 = [_]JobSpec{
+        .{ .id = "lean:buddy_proof", .kind = .lean_proof, .arch = .any, .inputs = lean_refs, .exec_context = &counter, .exec_fn = Counter.exec },
+        .{ .id = "test:buddy:x86_64", .kind = .routine_test, .arch = .x86_64, .inputs = x86_refs, .exec_context = &counter, .exec_fn = Counter.exec },
+        .{ .id = "test:buddy:aarch64", .kind = .routine_test, .arch = .aarch64, .inputs = arm_refs_v1, .exec_context = &counter, .exec_fn = Counter.exec },
+        .{ .id = "test:buddy:riscv64", .kind = .routine_test, .arch = .riscv64, .inputs = rv_refs, .exec_context = &counter, .exec_fn = Counter.exec },
+    };
+
+    // First build: all 4 jobs execute.
+    var r1 = try checker.run(&jobs_v1, .{ .workers = 4 });
+    defer r1.deinit();
+    try t.expectEqual(@as(usize, 4), r1.executed_jobs);
+    try t.expectEqual(@as(usize, 0), r1.cached_jobs);
+    try t.expectEqual(@as(usize, 4), r1.passed_jobs);
+
+    // Second build with identical inputs: 100% cache hit.
+    var r2 = try checker.run(&jobs_v1, .{ .workers = 4 });
+    defer r2.deinit();
+    try t.expectEqual(@as(usize, 0), r2.executed_jobs);
+    try t.expectEqual(@as(usize, 4), r2.cached_jobs);
+
+    // Change ONLY ARM64 binary -> only test:buddy:aarch64 re-runs, and changed_deps reports "binary"!
+    const arm_refs_v2 = try (RoutineTestInputs{ .binary = h_arm_bin_v2, .target_arch = .aarch64, .inputs = h_inputs, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(arm_refs_v2);
+    var jobs_v2 = jobs_v1;
+    jobs_v2[2].inputs = arm_refs_v2;
+
+    var r3 = try checker.run(&jobs_v2, .{ .workers = 4 });
+    defer r3.deinit();
+    try t.expectEqual(@as(usize, 1), r3.executed_jobs);
+    try t.expectEqual(@as(usize, 3), r3.cached_jobs);
+    try t.expect(r3.jobs[2].executed);
+    try t.expectEqual(RerunReason.dependency_changed, r3.jobs[2].reason);
+    try t.expectEqual(@as(usize, 1), r3.jobs[2].changed_deps.len);
+    try t.expectEqualStrings("binary", r3.jobs[2].changed_deps[0]);
+    try t.expect(r3.jobs[0].from_cache);
+    try t.expect(r3.jobs[1].from_cache);
+    try t.expect(r3.jobs[3].from_cache);
+}
+
+test "incomplete dependency list forces rerun and interrupted runs are never cached" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var checker = IncrementalChecker.init(t.allocator, &store);
+    defer checker.deinit();
+
+    const Flaky = struct {
+        attempt: usize = 0,
+        fn interruptedFirst(ctx: ?*anyopaque, _: *const JobSpec) CheckResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.attempt += 1;
+            return .{ .outcome = if (self.attempt == 1) .interrupted else .passed };
+        }
+        fn alwaysPass(_: ?*anyopaque, _: *const JobSpec) CheckResult {
+            return .{ .outcome = .passed };
+        }
+    };
+    var flaky = Flaky{};
+    const refs = [_]InputRef{.{ .name = "binary", .hash = bs.hashBytes("bin:1") }};
+
+    const jobs = [_]JobSpec{
+        .{ .id = "incomplete-deps", .kind = .routine_test, .inputs = &refs, .dependencies_complete = false, .exec_fn = Flaky.alwaysPass },
+        .{ .id = "interrupted-job", .kind = .routine_test, .inputs = &refs, .dependencies_complete = true, .exec_context = &flaky, .exec_fn = Flaky.interruptedFirst },
+    };
+
+    var r1 = try checker.run(&jobs, .{ .workers = 2 });
+    defer r1.deinit();
+    try t.expectEqual(Outcome.passed, r1.jobs[0].outcome);
+    try t.expectEqual(RerunReason.incomplete_dependencies, r1.jobs[0].reason);
+    try t.expectEqual(Outcome.interrupted, r1.jobs[1].outcome);
+
+    // Second run: incomplete-deps MUST re-run, interrupted-job MUST NOT be cached and now passes.
+    var r2 = try checker.run(&jobs, .{ .workers = 2 });
+    defer r2.deinit();
+    try t.expect(r2.jobs[0].executed);
+    try t.expectEqual(RerunReason.incomplete_dependencies, r2.jobs[0].reason);
+    try t.expect(r2.jobs[1].executed);
+    try t.expectEqual(Outcome.passed, r2.jobs[1].outcome);
+
+    // Third run: interrupted-job is now cached, incomplete-deps STILL re-runs.
+    var r3 = try checker.run(&jobs, .{ .workers = 2 });
+    defer r3.deinit();
+    try t.expect(r3.jobs[0].executed);
+    try t.expect(r3.jobs[1].from_cache);
+}
+
+test "regression tests are scheduled before regular jobs" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    var checker = IncrementalChecker.init(t.allocator, &store);
+    defer checker.deinit();
+
+    const Pass = struct {
+        fn exec(_: ?*anyopaque, _: *const JobSpec) CheckResult {
+            return .{ .outcome = .passed };
+        }
+    };
+    const r0 = [_]InputRef{.{ .name = "a", .hash = bs.hashBytes("0") }};
+    const r1 = [_]InputRef{.{ .name = "a", .hash = bs.hashBytes("1") }};
+    const jobs = [_]JobSpec{
+        .{ .id = "regular-suite", .kind = .routine_test, .inputs = &r0, .is_regression = false, .exec_fn = Pass.exec },
+        .{ .id = "saved-regression", .kind = .routine_test, .inputs = &r1, .is_regression = true, .exec_fn = Pass.exec },
+    };
+
+    var rep = try checker.run(&jobs, .{ .workers = 1 });
+    defer rep.deinit();
+    try t.expectEqual(@as(usize, 2), rep.execution_order.len);
+    try t.expectEqualStrings("saved-regression", rep.execution_order[0]);
+    try t.expectEqualStrings("regular-suite", rep.execution_order[1]);
+}

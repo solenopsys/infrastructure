@@ -1,0 +1,171 @@
+//! Acceptance tests directly implementing every criterion in `work/testing-tools.md`:
+//!
+//! 1. Repeated build with identical inputs reuses Behemoth results; ARM64-only
+//!    change re-runs only ARM64 jobs and names the changed dependency.
+//! 2. Clean vs incremental builds produce identical check verdicts on identical
+//!    inputs, reporting wall-clock times and executed job counts.
+//! 3. End-to-end Buddy bug test: finds active block overlap on buggy Buddy,
+//!    minimizes a noisy sequence with extra commands, emits LLM report, saves
+//!    regression test, runs it FIRST after fix, confirms fix, and measures
+//!    incremental re-check time.
+//! 4. Model checking on RoutineSet with known deadlock returns the exact
+//!    counterexample event sequence and replays it on real Revolution Owner.
+
+const std = @import("std");
+const buddy = @import("buddy");
+const bs = @import("block_store.nz");
+const inc = @import("incremental.nz");
+const pt = @import("proptest.nz");
+const sh = @import("shrinker.nz");
+const mc = @import("modelcheck.nz");
+const routines = @import("routines.nz");
+
+test "acceptance 1 & 2: clean vs incremental equivalence, cache reuse, and changed-dependency reporting" {
+    const t = std.testing;
+    var store = bs.Store.init(t.allocator);
+    defer store.deinit();
+    var checker = inc.IncrementalChecker.init(t.allocator, &store);
+    defer checker.deinit();
+
+    // Non-trivial deterministic workload so timing comparison is meaningful.
+    const Work = struct {
+        fn run(_: ?*anyopaque, job: *const inc.JobSpec) inc.CheckResult {
+            var acc: u64 = 0x9e3779b97f4a7c15;
+            for (0..20_000) |k| {
+                acc = (acc *% 6364136223846793005) +% k +% job.id.len;
+            }
+            std.mem.doNotOptimizeAway(acc);
+            return .{ .outcome = .passed };
+        }
+    };
+
+    const h_env = bs.hashBytes("env:rev_v1");
+    const h_in = bs.hashBytes("inputs:suite_v1");
+    const h_prop = bs.hashBytes("prop:buddy_no_overlap");
+
+    const lean_refs = [_]inc.InputRef{
+        .{ .name = "statement", .hash = bs.hashBytes("lean:stmt") },
+        .{ .name = "proof", .hash = bs.hashBytes("lean:proof") },
+        .{ .name = "validator", .hash = bs.hashBytes("lean:val") },
+    };
+    const x86_refs = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:x86:1"), .target_arch = .x86_64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(x86_refs);
+    const arm_refs_v1 = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:arm:1"), .target_arch = .aarch64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(arm_refs_v1);
+    const rv_refs = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:rv64:1"), .target_arch = .riscv64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(rv_refs);
+    const mc_refs = try (inc.ModelCheckInputs{
+        .topology = bs.hashBytes("mc:topo:1"),
+        .transitions = bs.hashBytes("mc:trans:1"),
+        .properties = bs.hashBytes("mc:prop:1"),
+        .bounds = bs.hashBytes("mc:bounds:1"),
+        .checker = bs.hashBytes("mc:checker:1"),
+    }).toRefs(t.allocator);
+    defer t.allocator.free(mc_refs);
+
+    var jobs = [_]inc.JobSpec{
+        .{ .id = "lean:core", .kind = .lean_proof, .arch = .any, .inputs = &lean_refs, .exec_fn = Work.run },
+        .{ .id = "test:x86_64", .kind = .routine_test, .arch = .x86_64, .inputs = x86_refs, .exec_fn = Work.run },
+        .{ .id = "test:aarch64", .kind = .routine_test, .arch = .aarch64, .inputs = arm_refs_v1, .exec_fn = Work.run },
+        .{ .id = "test:riscv64", .kind = .routine_test, .arch = .riscv64, .inputs = rv_refs, .exec_fn = Work.run },
+        .{ .id = "model:owner", .kind = .model_check, .arch = .any, .inputs = mc_refs, .exec_fn = Work.run },
+    };
+
+    // Seed cache with initial incremental build.
+    var seed_run = try checker.run(&jobs, .{ .workers = 4 });
+    defer seed_run.deinit();
+    try t.expectEqual(@as(usize, 5), seed_run.executed_jobs);
+
+    // Compare clean vs incremental on identical inputs -> identical verdicts, 0 incremental executions!
+    const cmp_same = try routines.compareCleanVsIncremental(&checker, &jobs, 4);
+    try t.expect(cmp_same.verdicts_identical);
+    try t.expectEqual(@as(usize, 5), cmp_same.clean_executed);
+    try t.expectEqual(@as(usize, 0), cmp_same.incremental_executed);
+    try t.expectEqual(@as(usize, 5), cmp_same.incremental_cached);
+
+    // Mutate ONLY ARM64 backend binary -> compare clean vs incremental!
+    const arm_refs_v2 = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:arm:2"), .target_arch = .aarch64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(t.allocator);
+    defer t.allocator.free(arm_refs_v2);
+    jobs[2].inputs = arm_refs_v2;
+
+    const cmp_arm = try routines.compareCleanVsIncremental(&checker, &jobs, 4);
+    try t.expect(cmp_arm.verdicts_identical);
+    try t.expectEqual(@as(usize, 5), cmp_arm.clean_executed);
+    try t.expectEqual(@as(usize, 1), cmp_arm.incremental_executed);
+    try t.expectEqual(@as(usize, 4), cmp_arm.incremental_cached);
+}
+
+test "acceptance 3: end-to-end Buddy overlap discovery, shrinking, LLM report, and regression-first fix verification" {
+    const t = std.testing;
+    var suite = routines.TestingSuite.init(t.allocator);
+    defer suite.deinit();
+    suite.bind();
+
+    // Phase 1: Extended check on buggy Buddy discovers overlap, shrinks noisy 40-step
+    // sequence down to minimal reproducer, produces LLM report, and saves regression test!
+    var bug_report = try suite.runExtended(.{
+        .buddy_bug_mode = .split_overlap_bug,
+        .binary_hash_x86_64 = bs.hashBytes("buddy:buggy:v1"),
+        .random_seed = 1337,
+        .random_steps = 40,
+        .workers = 4,
+    });
+    defer bug_report.deinit();
+    try t.expect(!bug_report.all_passed);
+    try t.expect(!bs.isZeroHash(bug_report.immediate_failure_hash));
+    try t.expect(!bs.isZeroHash(bug_report.minimized_regression_hash));
+    try t.expect(bug_report.llm_report != null);
+    try t.expect(bug_report.llm_report.?.reproducible);
+    try t.expect(bug_report.llm_report.?.minimized_steps <= 4);
+    try t.expectEqual(@as(usize, 1), suite.regressions.items.len);
+
+    // Phase 2: Replay saved minimized scenario on buggy binary -> STILL fails.
+    var replay_bug = try suite.runReplayFailure(bug_report.minimized_regression_hash, .split_overlap_bug);
+    defer replay_bug.deinit();
+    try t.expect(!replay_bug.all_passed);
+
+    // Phase 3: Fix Buddy -> after_edit mode runs the saved regression test FIRST on the
+    // new binary, confirms it passes, and completes remaining checks!
+    var after_fix = try suite.runAfterEdit(.{
+        .buddy_bug_mode = .none,
+        .binary_hash_x86_64 = bs.hashBytes("buddy:fixed:v2"),
+        .workers = 4,
+    });
+    defer after_fix.deinit();
+    try t.expect(after_fix.all_passed);
+    try t.expectEqualStrings("regression:buddy", after_fix.entries[0].name);
+    try t.expectEqual(routines.TaskState.passed, after_fix.entries[0].state);
+
+    // Phase 4: Re-run after_edit with unchanged fixed binary -> 100% cache reuse from Behemoth!
+    var cached_recheck = try suite.runAfterEdit(.{
+        .buddy_bug_mode = .none,
+        .binary_hash_x86_64 = bs.hashBytes("buddy:fixed:v2"),
+        .workers = 4,
+    });
+    defer cached_recheck.deinit();
+    try t.expect(cached_recheck.all_passed);
+    try t.expectEqual(@as(usize, 0), cached_recheck.executed_jobs);
+    try t.expectEqual(@as(usize, 3), cached_recheck.cached_jobs);
+}
+
+test "acceptance 4: RoutineSet model with known deadlock returns exact event sequence and replays on Owner" {
+    const t = std.testing;
+    var suite = routines.TestingSuite.init(t.allocator);
+    defer suite.deinit();
+    suite.bind();
+
+    var ext = try suite.runExtended(.{
+        .buddy_bug_mode = .none,
+        .model_deadlock_bug = true,
+        .workers = 4,
+    });
+    defer ext.deinit();
+
+    // Owner & VSR clean models pass exhaustively; RoutineSet deadlock model catches deadlock!
+    try t.expectEqual(mc.ExplorationStatus.exhaustive, ext.model_reports[0].status);
+    try t.expectEqual(mc.ExplorationStatus.exhaustive, ext.model_reports[1].status);
+    try t.expectEqual(mc.ExplorationStatus.violation, ext.model_reports[2].status);
+    try t.expectEqualStrings("deadlock_freedom", ext.model_reports[2].violated_property);
+    try t.expect(ext.model_reports[2].counterexample.len >= 2);
+    try t.expectEqual(mc.CodeReplayStatus.confirmed_on_code, ext.model_reports[2].code_replay);
+}

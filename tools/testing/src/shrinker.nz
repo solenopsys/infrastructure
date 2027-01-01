@@ -1,0 +1,741 @@
+//! Utility 3: Failure Replay and Shrinking (Воспроизведение и сокращение сбоя).
+//!
+//! Stores content-addressed Failure Blocks in Behemoth referencing:
+//! - binary hash,
+//! - initial memory state (Buddy COW snapshot hash),
+//! - test command data hash,
+//! - recorded queue/service/timer event log hash.
+//!
+//! Replays the original failure first (marking non-reproducible failures while
+//! preserving the original record), then shrinks via delta-debugging (chunk
+//! deletion), single-command removal, and field simplification while restoring
+//! the COW snapshot on every attempt. Saves the minimized reproducer as a
+//! regression test block in Behemoth and emits a structured report for an LLM.
+
+const std = @import("std");
+const buddy = @import("buddy");
+const rt = @import("rutineset");
+const bs = @import("block_store.nz");
+const pt = @import("proptest.nz");
+
+pub const Allocator = std.mem.Allocator;
+pub const Hash = bs.Hash;
+pub const Store = bs.Store;
+
+pub const FailureBlock = struct {
+    binary_hash: Hash,
+    initial_state_hash: Hash,
+    test_data_hash: Hash,
+    event_log_hash: Hash,
+    initial_managed_bytes: u64,
+    mock_status: u32,
+    mock_aux: u32,
+    reproducible: bool = true,
+    property_name: []const u8,
+    expected: []const u8,
+    actual: []const u8,
+
+    pub fn deinit(self: *FailureBlock, allocator: Allocator) void {
+        allocator.free(self.property_name);
+        allocator.free(self.expected);
+        allocator.free(self.actual);
+        self.* = undefined;
+    }
+
+    pub fn store(self: *const FailureBlock, block_store: *Store, allocator: Allocator) !Hash {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.appendSlice(allocator, &self.binary_hash);
+        try buf.appendSlice(allocator, &self.initial_state_hash);
+        try buf.appendSlice(allocator, &self.test_data_hash);
+        try buf.appendSlice(allocator, &self.event_log_hash);
+
+        var fixed: [17]u8 = undefined;
+        std.mem.writeInt(u64, fixed[0..8], self.initial_managed_bytes, .little);
+        std.mem.writeInt(u32, fixed[8..12], self.mock_status, .little);
+        std.mem.writeInt(u32, fixed[12..16], self.mock_aux, .little);
+        fixed[16] = if (self.reproducible) 1 else 0;
+        try buf.appendSlice(allocator, &fixed);
+
+        try appendStr(allocator, &buf, self.property_name);
+        try appendStr(allocator, &buf, self.expected);
+        try appendStr(allocator, &buf, self.actual);
+
+        return bs.putTagged(block_store, .failure_block, buf.items);
+    }
+
+    pub fn load(block_store: *Store, allocator: Allocator, hash: Hash) !FailureBlock {
+        const raw = try bs.readTagged(block_store, allocator, .failure_block, hash);
+        defer allocator.free(raw);
+        if (raw.len < 128 + 17) return error.InvalidFailureBlock;
+        var pos: usize = 0;
+        const bin_h: Hash = raw[pos..][0..32].*;
+        pos += 32;
+        const state_h: Hash = raw[pos..][0..32].*;
+        pos += 32;
+        const data_h: Hash = raw[pos..][0..32].*;
+        pos += 32;
+        const log_h: Hash = raw[pos..][0..32].*;
+        pos += 32;
+        const managed = std.mem.readInt(u64, raw[pos..][0..8], .little);
+        const m_stat = std.mem.readInt(u32, raw[pos + 8 ..][0..4], .little);
+        const m_aux = std.mem.readInt(u32, raw[pos + 12 ..][0..4], .little);
+        const repro = raw[pos + 16] != 0;
+        pos += 17;
+
+        const prop = try readStr(allocator, raw, &pos);
+        errdefer allocator.free(prop);
+        const exp = try readStr(allocator, raw, &pos);
+        errdefer allocator.free(exp);
+        const act = try readStr(allocator, raw, &pos);
+        errdefer allocator.free(act);
+
+        return .{
+            .binary_hash = bin_h,
+            .initial_state_hash = state_h,
+            .test_data_hash = data_h,
+            .event_log_hash = log_h,
+            .initial_managed_bytes = managed,
+            .mock_status = m_stat,
+            .mock_aux = m_aux,
+            .reproducible = repro,
+            .property_name = prop,
+            .expected = exp,
+            .actual = act,
+        };
+    }
+};
+
+fn appendStr(allocator: Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
+    var len_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_b, @intCast(s.len), .little);
+    try buf.appendSlice(allocator, &len_b);
+    try buf.appendSlice(allocator, s);
+}
+
+fn readStr(allocator: Allocator, raw: []const u8, pos: *usize) ![]u8 {
+    if (pos.* + 4 > raw.len) return error.InvalidFailureBlock;
+    const len = std.mem.readInt(u32, raw[pos.*..][0..4], .little);
+    pos.* += 4;
+    if (pos.* + len > raw.len) return error.InvalidFailureBlock;
+    const out = try allocator.dupe(u8, raw[pos.*..][0..len]);
+    pos.* += len;
+    return out;
+}
+
+/// Capture a complete FailureBlock (with COW memory snapshot, encoded test data, and
+/// recorded event log) into Behemoth and return its hash immediately.
+pub fn recordFailure(
+    store: *Store,
+    allocator: Allocator,
+    binary_hash: Hash,
+    initial_memory: []const u8,
+    initial_managed_bytes: u64,
+    commands: []const pt.BuddyCommand,
+    event_log: *const pt.EventLog,
+    mock_status: u32,
+    mock_aux: u32,
+    violation: *const pt.PropertyViolation,
+) !Hash {
+    var snap = try bs.CowSnapshot.capture(store, allocator, initial_memory);
+    defer snap.deinit(allocator);
+
+    const encoded_cmds = try pt.encodeCommands(allocator, commands);
+    defer allocator.free(encoded_cmds);
+    const data_hash = try bs.putTagged(store, .test_data, encoded_cmds);
+    const log_hash = try event_log.storeToBehemoth(store);
+
+    const fb = FailureBlock{
+        .binary_hash = binary_hash,
+        .initial_state_hash = snap.snapshot_hash,
+        .test_data_hash = data_hash,
+        .event_log_hash = log_hash,
+        .initial_managed_bytes = initial_managed_bytes,
+        .mock_status = mock_status,
+        .mock_aux = mock_aux,
+        .reproducible = true,
+        .property_name = violation.property_name,
+        .expected = violation.expected,
+        .actual = violation.actual,
+    };
+    return fb.store(store, allocator);
+}
+
+/// Replay a saved FailureBlock or regression scenario by its Behemoth hash against
+/// a target Buddy implementation (`bug_mode` = original buggy or fixed binary).
+pub const ReplayResult = struct {
+    reproduced_failure: bool,
+    same_property: bool,
+    violation: ?pt.PropertyViolation = null,
+    steps: usize = 0,
+
+    pub fn deinit(self: *ReplayResult, allocator: Allocator) void {
+        if (self.violation) |*v| v.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+pub fn replayFailureBlock(
+    store: *Store,
+    allocator: Allocator,
+    failure_hash: Hash,
+    bug_mode: pt.BuddyBugMode,
+) !ReplayResult {
+    var fb = try FailureBlock.load(store, allocator, failure_hash);
+    defer fb.deinit(allocator);
+
+    const raw_cmds = try bs.readTagged(store, allocator, .test_data, fb.test_data_hash);
+    defer allocator.free(raw_cmds);
+    const cmds = try pt.decodeCommands(allocator, raw_cmds);
+    defer allocator.free(cmds);
+
+    var snap = try bs.CowSnapshot.load(store, allocator, fb.initial_state_hash);
+    defer snap.deinit(allocator);
+    const mem = try allocator.alloc(u8, snap.total_bytes);
+    defer allocator.free(mem);
+    try snap.restore(store, allocator, mem);
+
+    var log = pt.EventLog.init(allocator);
+    defer log.deinit();
+
+    var outcome = try pt.BuddyTestHarness.runSequence(
+        allocator,
+        bug_mode,
+        fb.initial_managed_bytes,
+        cmds,
+        &log,
+        mem,
+        fb.mock_status,
+        fb.mock_aux,
+    );
+    if (outcome.violation) |v| {
+        const same = std.mem.eql(u8, v.property_name, fb.property_name);
+        return .{
+            .reproduced_failure = true,
+            .same_property = same,
+            .violation = v,
+            .steps = cmds.len,
+        };
+    }
+    outcome.deinit(allocator);
+    return .{
+        .reproduced_failure = false,
+        .same_property = false,
+        .violation = null,
+        .steps = cmds.len,
+    };
+}
+
+/// Structured diagnostic report designed for LLM consumption.
+pub const LlmReport = struct {
+    allocator: Allocator,
+    original_failure_hash: Hash,
+    minimized_scenario_hash: Hash,
+    reproducible: bool,
+    violated_property: []u8,
+    expected: []u8,
+    actual: []u8,
+    original_steps: usize,
+    minimized_steps: usize,
+    trials_executed: usize,
+    minimized_commands: []pt.BuddyCommand,
+
+    pub fn deinit(self: *LlmReport) void {
+        self.allocator.free(self.violated_property);
+        self.allocator.free(self.expected);
+        self.allocator.free(self.actual);
+        self.allocator.free(self.minimized_commands);
+        self.* = undefined;
+    }
+
+    pub fn formatJsonAlloc(self: *const LlmReport, allocator: Allocator) ![]u8 {
+        const orig_hex = bs.hashToHexBuf(self.original_failure_hash);
+        const min_hex = bs.hashToHexBuf(self.minimized_scenario_hash);
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        var cmd_desc: std.ArrayList(u8) = .empty;
+        defer cmd_desc.deinit(allocator);
+        try cmd_desc.append(allocator, '[');
+        for (self.minimized_commands, 0..) |c, i| {
+            if (i > 0) try cmd_desc.append(allocator, ',');
+            const item = try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",\"arg0\":{d},\"arg1\":{d},\"extra_tag\":{d}}}", .{
+                @tagName(c.op), c.arg0, c.arg1, c.extra_tag,
+            });
+            defer allocator.free(item);
+            try cmd_desc.appendSlice(allocator, item);
+        }
+        try cmd_desc.append(allocator, ']');
+
+        const s = try std.fmt.allocPrint(allocator,
+            \\{{"original_failure_hash":"sha256:{s}","minimized_scenario_hash":"sha256:{s}","reproducible":{s},"violated_property":"{s}","expected":"{s}","actual":"{s}","original_steps":{d},"minimized_steps":{d},"trials_executed":{d},"commands":{s}}}
+        , .{
+            &orig_hex,
+            &min_hex,
+            if (self.reproducible) "true" else "false",
+            self.violated_property,
+            self.expected,
+            self.actual,
+            self.original_steps,
+            self.minimized_steps,
+            self.trials_executed,
+            cmd_desc.items,
+        });
+        try buf.appendSlice(allocator, s);
+        allocator.free(s);
+        return buf.toOwnedSlice(allocator);
+    }
+};
+
+/// Reproduce and shrink a recorded FailureBlock:
+/// 1. Restores initial COW snapshot & replays original failure.
+///    If not reproducible, stores an updated FailureBlock with `reproducible = false`.
+/// 2. Removes command chunks (delta debugging), individual operations, and simplifies
+///    extra command fields while restoring the COW snapshot before every trial.
+/// 3. Keeps a reduction ONLY if the exact same property violation occurs.
+/// 4. Saves the minimized reproducer as a FailureBlock / regression scenario in Behemoth
+///    and returns an `LlmReport`.
+pub fn shrinkFailure(
+    store: *Store,
+    allocator: Allocator,
+    failure_hash: Hash,
+    bug_mode: pt.BuddyBugMode,
+) !LlmReport {
+    var fb = try FailureBlock.load(store, allocator, failure_hash);
+    defer fb.deinit(allocator);
+
+    const raw_cmds = try bs.readTagged(store, allocator, .test_data, fb.test_data_hash);
+    defer allocator.free(raw_cmds);
+    const original_cmds = try pt.decodeCommands(allocator, raw_cmds);
+    defer allocator.free(original_cmds);
+
+    var snap = try bs.CowSnapshot.load(store, allocator, fb.initial_state_hash);
+    defer snap.deinit(allocator);
+    const mem = try allocator.alloc(u8, snap.total_bytes);
+    defer allocator.free(mem);
+
+    var trials: usize = 0;
+
+    // Step 1: Confirm original failure reproduces.
+    var first_check = try runTrial(store, allocator, &snap, mem, &fb, original_cmds, bug_mode);
+    trials += 1;
+    if (!first_check.matches) {
+        first_check.deinit(allocator);
+        // Preserve original record explicitly marked as non-reproducible.
+        var unrep = FailureBlock{
+            .binary_hash = fb.binary_hash,
+            .initial_state_hash = fb.initial_state_hash,
+            .test_data_hash = fb.test_data_hash,
+            .event_log_hash = fb.event_log_hash,
+            .initial_managed_bytes = fb.initial_managed_bytes,
+            .mock_status = fb.mock_status,
+            .mock_aux = fb.mock_aux,
+            .reproducible = false,
+            .property_name = fb.property_name,
+            .expected = fb.expected,
+            .actual = fb.actual,
+        };
+        const marked_hash = try unrep.store(store, allocator);
+        return .{
+            .allocator = allocator,
+            .original_failure_hash = failure_hash,
+            .minimized_scenario_hash = marked_hash,
+            .reproducible = false,
+            .violated_property = try allocator.dupe(u8, fb.property_name),
+            .expected = try allocator.dupe(u8, fb.expected),
+            .actual = try allocator.dupe(u8, fb.actual),
+            .original_steps = original_cmds.len,
+            .minimized_steps = original_cmds.len,
+            .trials_executed = trials,
+            .minimized_commands = try allocator.dupe(pt.BuddyCommand, original_cmds),
+        };
+    }
+
+    var best_expected = first_check.expected;
+    var best_actual = first_check.actual;
+    var best_log = first_check.event_log;
+    errdefer {
+        allocator.free(best_expected);
+        allocator.free(best_actual);
+        best_log.deinit();
+    }
+
+    var current = try allocator.dupe(pt.BuddyCommand, original_cmds);
+    errdefer allocator.free(current);
+
+    // Step 2A: Delta-debugging chunk removal (remove groups of commands).
+    var granularity: usize = 2;
+    while (current.len >= 2 and granularity <= current.len) {
+        const chunk_size = @max(@as(usize, 1), current.len / granularity);
+        var reduced_any = false;
+        var pos: usize = 0;
+        while (pos < current.len) {
+            const end = @min(pos + chunk_size, current.len);
+            if (end - pos >= current.len) break;
+            const cand_len = current.len - (end - pos);
+            const candidate = try allocator.alloc(pt.BuddyCommand, cand_len);
+            @memcpy(candidate[0..pos], current[0..pos]);
+            @memcpy(candidate[pos..], current[end..]);
+
+            var res = try runTrial(store, allocator, &snap, mem, &fb, candidate, bug_mode);
+            trials += 1;
+            if (res.matches) {
+                allocator.free(current);
+                current = candidate;
+                allocator.free(best_expected);
+                allocator.free(best_actual);
+                best_log.deinit();
+                best_expected = res.expected;
+                best_actual = res.actual;
+                best_log = res.event_log;
+                reduced_any = true;
+                break;
+            } else {
+                res.deinit(allocator);
+                allocator.free(candidate);
+                pos = end;
+            }
+        }
+        if (reduced_any) {
+            granularity = 2;
+        } else {
+            if (granularity == current.len) break;
+            granularity = @min(current.len, granularity * 2);
+        }
+    }
+
+    // Step 2B: Single-operation removal pass until fixed point.
+    var changed = true;
+    while (changed and current.len > 1) {
+        changed = false;
+        var idx: usize = current.len;
+        while (idx > 0) {
+            idx -= 1;
+            const candidate = try allocator.alloc(pt.BuddyCommand, current.len - 1);
+            @memcpy(candidate[0..idx], current[0..idx]);
+            @memcpy(candidate[idx..], current[idx + 1 ..]);
+
+            var res = try runTrial(store, allocator, &snap, mem, &fb, candidate, bug_mode);
+            trials += 1;
+            if (res.matches) {
+                allocator.free(current);
+                current = candidate;
+                allocator.free(best_expected);
+                allocator.free(best_actual);
+                best_log.deinit();
+                best_expected = res.expected;
+                best_actual = res.actual;
+                best_log = res.event_log;
+                changed = true;
+                break;
+            } else {
+                res.deinit(allocator);
+                allocator.free(candidate);
+            }
+        }
+    }
+
+    // Step 2C: Simplify extra fields and shrink numeric arguments toward 0.
+    for (0..current.len) |i| {
+        if (current[i].extra_tag != 0) {
+            const saved = current[i].extra_tag;
+            current[i].extra_tag = 0;
+            var res = try runTrial(store, allocator, &snap, mem, &fb, current, bug_mode);
+            trials += 1;
+            if (res.matches) {
+                allocator.free(best_expected);
+                allocator.free(best_actual);
+                best_log.deinit();
+                best_expected = res.expected;
+                best_actual = res.actual;
+                best_log = res.event_log;
+            } else {
+                res.deinit(allocator);
+                current[i].extra_tag = saved;
+            }
+        }
+        if (current[i].arg0 > 0) {
+            const saved = current[i].arg0;
+            current[i].arg0 = 0;
+            var res = try runTrial(store, allocator, &snap, mem, &fb, current, bug_mode);
+            trials += 1;
+            if (res.matches) {
+                allocator.free(best_expected);
+                allocator.free(best_actual);
+                best_log.deinit();
+                best_expected = res.expected;
+                best_actual = res.actual;
+                best_log = res.event_log;
+            } else {
+                res.deinit(allocator);
+                current[i].arg0 = saved;
+            }
+        }
+        if (current[i].arg1 > 0) {
+            const saved = current[i].arg1;
+            current[i].arg1 = 0;
+            var res = try runTrial(store, allocator, &snap, mem, &fb, current, bug_mode);
+            trials += 1;
+            if (res.matches) {
+                allocator.free(best_expected);
+                allocator.free(best_actual);
+                best_log.deinit();
+                best_expected = res.expected;
+                best_actual = res.actual;
+                best_log = res.event_log;
+            } else {
+                res.deinit(allocator);
+                current[i].arg1 = saved;
+            }
+        }
+    }
+
+    // Step 3: Persist minimized scenario as a FailureBlock / regression test in Behemoth.
+    const min_cmds_encoded = try pt.encodeCommands(allocator, current);
+    defer allocator.free(min_cmds_encoded);
+    const min_data_hash = try bs.putTagged(store, .test_data, min_cmds_encoded);
+    const min_log_hash = try best_log.storeToBehemoth(store);
+    best_log.deinit();
+
+    const min_fb = FailureBlock{
+        .binary_hash = fb.binary_hash,
+        .initial_state_hash = fb.initial_state_hash,
+        .test_data_hash = min_data_hash,
+        .event_log_hash = min_log_hash,
+        .initial_managed_bytes = fb.initial_managed_bytes,
+        .mock_status = fb.mock_status,
+        .mock_aux = fb.mock_aux,
+        .reproducible = true,
+        .property_name = fb.property_name,
+        .expected = best_expected,
+        .actual = best_actual,
+    };
+    const min_hash = try min_fb.store(store, allocator);
+
+    return .{
+        .allocator = allocator,
+        .original_failure_hash = failure_hash,
+        .minimized_scenario_hash = min_hash,
+        .reproducible = true,
+        .violated_property = try allocator.dupe(u8, fb.property_name),
+        .expected = best_expected,
+        .actual = best_actual,
+        .original_steps = original_cmds.len,
+        .minimized_steps = current.len,
+        .trials_executed = trials,
+        .minimized_commands = current,
+    };
+}
+
+const TrialResult = struct {
+    matches: bool,
+    expected: []u8,
+    actual: []u8,
+    event_log: pt.EventLog,
+
+    fn deinit(self: *TrialResult, allocator: Allocator) void {
+        if (self.expected.len > 0) allocator.free(self.expected);
+        if (self.actual.len > 0) allocator.free(self.actual);
+        self.event_log.deinit();
+    }
+};
+
+fn runTrial(
+    store: *Store,
+    allocator: Allocator,
+    snap: *const bs.CowSnapshot,
+    mem: []u8,
+    fb: *const FailureBlock,
+    candidate: []const pt.BuddyCommand,
+    bug_mode: pt.BuddyBugMode,
+) !TrialResult {
+    // Restore exact initial memory state via Buddy COW snapshot before EVERY trial!
+    try snap.restore(store, allocator, mem);
+    var log = pt.EventLog.init(allocator);
+    errdefer log.deinit();
+
+    const out = try pt.BuddyTestHarness.runSequence(
+        allocator,
+        bug_mode,
+        fb.initial_managed_bytes,
+        candidate,
+        &log,
+        mem,
+        fb.mock_status,
+        fb.mock_aux,
+    );
+    if (out.violation) |v| {
+        const same = std.mem.eql(u8, v.property_name, fb.property_name);
+        if (same) {
+            return .{
+                .matches = true,
+                .expected = @constCast(v.expected),
+                .actual = @constCast(v.actual),
+                .event_log = log,
+            };
+        }
+        allocator.free(v.expected);
+        allocator.free(v.actual);
+    }
+    return .{
+        .matches = false,
+        .expected = &.{},
+        .actual = &.{},
+        .event_log = log,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Shrinker Routine adapter for Revolution test RoutineSet
+// ---------------------------------------------------------------------------
+
+pub const shrinker_endpoint: rt.Endpoint = 41;
+pub const shrinker_caller_endpoint: rt.Endpoint = 40;
+pub const shrink_req_kind: u16 = 0x7501;
+pub const shrink_done_kind: u16 = 0x7502;
+
+pub const ShrinkRoutineState = struct {
+    allocator: Allocator,
+    store: *Store,
+    failure_hash: Hash,
+    bug_mode: pt.BuddyBugMode,
+    report: ?LlmReport = null,
+    done: bool = false,
+    failed: bool = false,
+
+    pub fn deinit(self: *ShrinkRoutineState) void {
+        if (self.report) |*r| r.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Execute failure shrinking as a Routine inside a Revolution Owner RoutineSet.
+pub fn runShrinkerRoutine(
+    allocator: Allocator,
+    store: *Store,
+    failure_hash: Hash,
+    bug_mode: pt.BuddyBugMode,
+) !LlmReport {
+    var state = ShrinkRoutineState{
+        .allocator = allocator,
+        .store = store,
+        .failure_hash = failure_hash,
+        .bug_mode = bug_mode,
+    };
+    errdefer state.deinit();
+
+    var owner: rt.Runtime = .{};
+    try owner.init(&.{.{
+        .id = 80,
+        .autostart = true,
+        .routines = &.{
+            .{ .endpoint = shrinker_caller_endpoint, .handle = callerHandle, .notify_start = true },
+            .{ .endpoint = shrinker_endpoint, .handle = shrinkerHandle },
+        },
+    }}, .trusted, &state);
+
+    var ticks: usize = 0;
+    while (!state.done and ticks < 32) : (ticks += 1) {
+        _ = try owner.tickBatch(rt.Runtime.default_batch_budget);
+    }
+    if (state.failed or state.report == null) return error.ShrinkRoutineFailed;
+    const rep = state.report.?;
+    state.report = null;
+    return rep;
+}
+
+fn callerHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+    const s = ctx.data(ShrinkRoutineState);
+    if (msg.kind == rt.started) {
+        try ctx.send(.{
+            .target = shrinker_endpoint,
+            .kind = shrink_req_kind,
+            .request_id = 1,
+        });
+    } else if (msg.kind == shrink_done_kind) {
+        s.done = true;
+        if (msg.status != 0) s.failed = true;
+    }
+}
+
+fn shrinkerHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+    if (msg.kind != shrink_req_kind) return;
+    const s = ctx.data(ShrinkRoutineState);
+    var status: u32 = 0;
+    if (shrinkFailure(s.store, s.allocator, s.failure_hash, s.bug_mode)) |rep| {
+        s.report = rep;
+    } else |_| {
+        status = 1;
+    }
+    try ctx.send(.{
+        .target = msg.source,
+        .kind = shrink_done_kind,
+        .request_id = msg.request_id,
+        .status = status,
+    });
+}
+
+test "shrinker minimizes noisy Buddy overlap sequence and marks non-reproducible failures" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+
+    // Generate a 40-step noisy sequence that triggers the split overlap bug.
+    const cmds = try pt.generateBuddySequence(t.allocator, 1337, 40);
+    defer t.allocator.free(cmds);
+
+    var initial_mem: [4096 * 4]u8 = @splat(0);
+    var work_mem = initial_mem;
+    var log = pt.EventLog.init(t.allocator);
+    defer log.deinit();
+
+    var bad = try pt.BuddyTestHarness.runSequence(t.allocator, .split_overlap_bug, buddy.format.macro_size * 2, cmds, &log, &work_mem, 0, 0x55);
+    defer bad.deinit(t.allocator);
+    try t.expect(!bad.passed);
+
+    const fail_hash = try recordFailure(
+        &store,
+        t.allocator,
+        bs.hashBytes("buddy-buggy-bin-v1"),
+        &initial_mem,
+        buddy.format.macro_size * 2,
+        cmds,
+        &log,
+        0,
+        0x55,
+        &bad.violation.?,
+    );
+
+    // Run Shrinker Routine via Revolution Owner!
+    var report = try runShrinkerRoutine(t.allocator, &store, fail_hash, .split_overlap_bug);
+    defer report.deinit();
+    try t.expect(report.reproducible);
+    try t.expect(report.minimized_steps <= 4);
+    try t.expect(report.minimized_steps < report.original_steps);
+    try t.expectEqualStrings("buddy.active_blocks_non_overlapping", report.violated_property);
+
+    // Verify minimized scenario still reproduces on buggy binary and PASSES on fixed binary!
+    var rep_bug = try replayFailureBlock(&store, t.allocator, report.minimized_scenario_hash, .split_overlap_bug);
+    defer rep_bug.deinit(t.allocator);
+    try t.expect(rep_bug.reproduced_failure);
+    try t.expect(rep_bug.same_property);
+
+    var rep_fixed = try replayFailureBlock(&store, t.allocator, report.minimized_scenario_hash, .none);
+    defer rep_fixed.deinit(t.allocator);
+    try t.expect(!rep_fixed.reproduced_failure);
+
+    // Verify LLM JSON output includes required fields.
+    const llm_json = try report.formatJsonAlloc(t.allocator);
+    defer t.allocator.free(llm_json);
+    try t.expect(std.mem.indexOf(u8, llm_json, "\"minimized_scenario_hash\":\"sha256:") != null);
+    try t.expect(std.mem.indexOf(u8, llm_json, "\"violated_property\":\"buddy.active_blocks_non_overlapping\"") != null);
+
+    // Verify non-reproducible failure preserves original record with reproducible = false.
+    var non_repro = try shrinkFailure(&store, t.allocator, fail_hash, .none);
+    defer non_repro.deinit();
+    try t.expect(!non_repro.reproducible);
+    try t.expectEqual(non_repro.original_steps, non_repro.minimized_steps);
+    var saved_unrep = try FailureBlock.load(&store, t.allocator, non_repro.minimized_scenario_hash);
+    defer saved_unrep.deinit(t.allocator);
+    try t.expect(!saved_unrep.reproducible);
+}

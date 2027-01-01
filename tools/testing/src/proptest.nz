@@ -1,0 +1,986 @@
+//! Utility 2: Property-based Testing (Генерация тестов).
+//!
+//! - Generates deterministic commands, data values, and operation sequences from
+//!   Z / Metagraph schemas and command descriptors.
+//! - Executes the Routine under test inside an isolated Revolution test
+//!   `RoutineSet` (`rt.Runtime` Owner) where external service requests are routed
+//!   to mock/stub Routines with scripted responses, leaving production Owner
+//!   configurations untouched.
+//! - Records inputs, service responses, timer events, and significant event
+//!   ordering in an `EventLog` serializable into Behemoth.
+//! - Includes the Buddy allocator non-overlap property (over real
+//!   `platform/buddy/src/allocator.nz` plus injectable bug modes for verification)
+//!   and 3-architecture (`x86_64`, `aarch64`, `riscv64`) differential execution.
+
+const std = @import("std");
+const buddy = @import("buddy");
+const rt = @import("rutineset");
+const bs = @import("block_store.nz");
+const inc = @import("incremental.nz");
+
+pub const Allocator = std.mem.Allocator;
+pub const Hash = bs.Hash;
+pub const Store = bs.Store;
+
+// ---------------------------------------------------------------------------
+// Deterministic SplitMix64 PRNG
+// ---------------------------------------------------------------------------
+
+pub const Prng = struct {
+    state: u64,
+
+    pub fn init(seed: u64) Prng {
+        return .{ .state = if (seed == 0) 0x9e3779b97f4a7c15 else seed };
+    }
+
+    pub fn fromHash(h: Hash) Prng {
+        const s = std.mem.readInt(u64, h[0..8], .little) ^ std.mem.readInt(u64, h[8..16], .little);
+        return init(s);
+    }
+
+    pub fn nextU64(self: *Prng) u64 {
+        self.state +%= 0x9e3779b97f4a7c15;
+        var z = self.state;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+
+    pub fn range(self: *Prng, max_exclusive: usize) usize {
+        if (max_exclusive <= 1) return 0;
+        return @intCast(self.nextU64() % max_exclusive);
+    }
+
+    pub fn boolean(self: *Prng) bool {
+        return (self.nextU64() & 1) == 1;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Z / Metagraph Schema-driven Data & Command Generator
+// ---------------------------------------------------------------------------
+
+/// Generates a deterministic JSON instance conforming to a Z/Metagraph schema JSON
+/// (supporting primitives `string`, `bool`, `u8`, `u16`, `u32`, `u64`, `i64`,
+/// `number`, plus `enum`, `const`, `variant`, arrays, and nested field objects).
+pub fn generateFromSchemaJson(
+    allocator: Allocator,
+    schema_json: []const u8,
+    seed: u64,
+) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, aa, schema_json, .{ .allocate = .alloc_always });
+    const root = parsed.value;
+    if (root != .object) return error.InvalidSchema;
+    const fields = root.object.get("fields") orelse return error.InvalidSchema;
+    if (fields != .object) return error.InvalidSchema;
+
+    var rng = Prng.init(seed);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try writeGeneratedObject(allocator, &out, fields.object, &rng, 0);
+    return out.toOwnedSlice(allocator);
+}
+
+fn writeGeneratedObject(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    obj: std.json.ObjectMap,
+    rng: *Prng,
+    depth: usize,
+) anyerror!void {
+    // Sort keys so generation is deterministic regardless of map iteration order.
+    const keys = try allocator.alloc([]const u8, obj.count());
+    defer allocator.free(keys);
+    var ki: usize = 0;
+    var it = obj.iterator();
+    while (it.next()) |entry| : (ki += 1) keys[ki] = entry.key_ptr.*;
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+
+    try out.append(allocator, '{');
+    for (keys, 0..) |k, idx| {
+        if (idx > 0) try out.append(allocator, ',');
+        try out.append(allocator, '"');
+        try out.appendSlice(allocator, k);
+        try out.appendSlice(allocator, "\":");
+        try writeGeneratedType(allocator, out, obj.get(k).?, rng, depth + 1);
+    }
+    try out.append(allocator, '}');
+}
+
+fn writeGeneratedType(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    spec: std.json.Value,
+    rng: *Prng,
+    depth: usize,
+) anyerror!void {
+    if (depth > 8) {
+        try out.appendSlice(allocator, "null");
+        return;
+    }
+    switch (spec) {
+        .string => |prim| {
+            var num_buf: [64]u8 = undefined;
+            if (std.mem.eql(u8, prim, "bool")) {
+                try out.appendSlice(allocator, if (rng.boolean()) "true" else "false");
+            } else if (std.mem.eql(u8, prim, "u8")) {
+                const s = try std.fmt.bufPrint(&num_buf, "{d}", .{rng.nextU64() & 0xff});
+                try out.appendSlice(allocator, s);
+            } else if (std.mem.eql(u8, prim, "u16")) {
+                const s = try std.fmt.bufPrint(&num_buf, "{d}", .{rng.nextU64() & 0xffff});
+                try out.appendSlice(allocator, s);
+            } else if (std.mem.eql(u8, prim, "u32") or std.mem.eql(u8, prim, "number")) {
+                const s = try std.fmt.bufPrint(&num_buf, "{d}", .{rng.nextU64() & 0xffff_ffff});
+                try out.appendSlice(allocator, s);
+            } else if (std.mem.eql(u8, prim, "u64")) {
+                const s = try std.fmt.bufPrint(&num_buf, "{d}", .{rng.nextU64()});
+                try out.appendSlice(allocator, s);
+            } else if (std.mem.eql(u8, prim, "i64")) {
+                const v: i64 = @bitCast(rng.nextU64());
+                const s = try std.fmt.bufPrint(&num_buf, "{d}", .{v});
+                try out.appendSlice(allocator, s);
+            } else if (std.mem.eql(u8, prim, "string")) {
+                const len = 1 + rng.range(12);
+                try out.append(allocator, '"');
+                const chars = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+                for (0..len) |_| {
+                    try out.append(allocator, chars[rng.range(chars.len)]);
+                }
+                try out.append(allocator, '"');
+            } else {
+                try out.appendSlice(allocator, "0");
+            }
+        },
+        .array => |arr| {
+            try out.append(allocator, '[');
+            if (arr.items.len > 0) {
+                const count = 1 + rng.range(3);
+                for (0..count) |i| {
+                    if (i > 0) try out.append(allocator, ',');
+                    try writeGeneratedType(allocator, out, arr.items[0], rng, depth + 1);
+                }
+            }
+            try out.append(allocator, ']');
+        },
+        .object => |obj| {
+            if (obj.get("const")) |c| {
+                const encoded = try std.json.Stringify.valueAlloc(allocator, c, .{});
+                defer allocator.free(encoded);
+                try out.appendSlice(allocator, encoded);
+            } else if (obj.get("enum")) |ev| {
+                if (ev == .array and ev.array.items.len > 0) {
+                    const pick = ev.array.items[rng.range(ev.array.items.len)];
+                    const encoded = try std.json.Stringify.valueAlloc(allocator, pick, .{});
+                    defer allocator.free(encoded);
+                    try out.appendSlice(allocator, encoded);
+                } else {
+                    try out.appendSlice(allocator, "null");
+                }
+            } else if (obj.get("variant")) |vv| {
+                if (vv == .object and vv.object.count() > 0) {
+                    const keys = try allocator.alloc([]const u8, vv.object.count());
+                    defer allocator.free(keys);
+                    var ki: usize = 0;
+                    var it = vv.object.iterator();
+                    while (it.next()) |entry| : (ki += 1) keys[ki] = entry.key_ptr.*;
+                    std.mem.sort([]const u8, keys, {}, struct {
+                        fn lt(_: void, a: []const u8, b: []const u8) bool {
+                            return std.mem.lessThan(u8, a, b);
+                        }
+                    }.lt);
+                    const chosen = keys[rng.range(keys.len)];
+                    try out.appendSlice(allocator, "{\"");
+                    try out.appendSlice(allocator, chosen);
+                    try out.appendSlice(allocator, "\":");
+                    try writeGeneratedType(allocator, out, vv.object.get(chosen).?, rng, depth + 1);
+                    try out.append(allocator, '}');
+                } else {
+                    try out.appendSlice(allocator, "{}");
+                }
+            } else if (obj.get("ref")) |_| {
+                // Reference to external or raw block: emit deterministic hex hash placeholder.
+                var hbuf: [32]u8 = undefined;
+                for (0..4) |i| {
+                    std.mem.writeInt(u64, hbuf[i * 8 ..][0..8], rng.nextU64(), .little);
+                }
+                const hex = bs.hashToHexBuf(hbuf);
+                try out.append(allocator, '"');
+                try out.appendSlice(allocator, &hex);
+                try out.append(allocator, '"');
+            } else {
+                try writeGeneratedObject(allocator, out, obj, rng, depth + 1);
+            }
+        },
+        else => try out.appendSlice(allocator, "null"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event Recording (queues, external service responses, timer events)
+// ---------------------------------------------------------------------------
+
+pub const EventKind = enum(u8) {
+    command_sent = 1,
+    command_reply = 2,
+    service_request = 3,
+    service_response = 4,
+    timer_tick = 5,
+    queue_snapshot = 6,
+};
+
+pub const RecordedEvent = struct {
+    seq: u32,
+    kind: EventKind,
+    source: rt.Endpoint,
+    target: rt.Endpoint,
+    msg_kind: u16,
+    request_id: u32,
+    status: u32,
+    aux: u32,
+    timestamp_tick: u64,
+};
+
+pub const EventLog = struct {
+    allocator: Allocator,
+    events: std.ArrayList(RecordedEvent) = .empty,
+    next_seq: u32 = 1,
+    current_tick: u64 = 0,
+
+    pub fn init(allocator: Allocator) EventLog {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *EventLog) void {
+        self.events.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *EventLog) void {
+        self.events.clearRetainingCapacity();
+        self.next_seq = 1;
+        self.current_tick = 0;
+    }
+
+    pub fn record(
+        self: *EventLog,
+        kind: EventKind,
+        source: rt.Endpoint,
+        target: rt.Endpoint,
+        msg_kind: u16,
+        request_id: u32,
+        status: u32,
+        aux: u32,
+    ) !void {
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        try self.events.append(self.allocator, .{
+            .seq = seq,
+            .kind = kind,
+            .source = source,
+            .target = target,
+            .msg_kind = msg_kind,
+            .request_id = request_id,
+            .status = status,
+            .aux = aux,
+            .timestamp_tick = self.current_tick,
+        });
+    }
+
+    pub fn advanceTimer(self: *EventLog, delta_ticks: u64) !void {
+        self.current_tick += delta_ticks;
+        try self.record(.timer_tick, 0, 0, 0, 0, 0, @truncate(delta_ticks));
+    }
+
+    pub fn storeToBehemoth(self: *const EventLog, store: *Store) !Hash {
+        const n = self.events.items.len;
+        const rec_size = 4 + 1 + 2 + 2 + 2 + 4 + 4 + 4 + 8; // 31 bytes
+        const buf = try self.allocator.alloc(u8, 4 + n * rec_size);
+        defer self.allocator.free(buf);
+        std.mem.writeInt(u32, buf[0..4], @intCast(n), .little);
+        var pos: usize = 4;
+        for (self.events.items) |ev| {
+            std.mem.writeInt(u32, buf[pos..][0..4], ev.seq, .little);
+            buf[pos + 4] = @backingInt(ev.kind);
+            std.mem.writeInt(u16, buf[pos + 5 ..][0..2], ev.source, .little);
+            std.mem.writeInt(u16, buf[pos + 7 ..][0..2], ev.target, .little);
+            std.mem.writeInt(u16, buf[pos + 9 ..][0..2], ev.msg_kind, .little);
+            std.mem.writeInt(u32, buf[pos + 11 ..][0..4], ev.request_id, .little);
+            std.mem.writeInt(u32, buf[pos + 15 ..][0..4], ev.status, .little);
+            std.mem.writeInt(u32, buf[pos + 19 ..][0..4], ev.aux, .little);
+            std.mem.writeInt(u64, buf[pos + 23 ..][0..8], ev.timestamp_tick, .little);
+            pos += rec_size;
+        }
+        return bs.putTagged(store, .event_log, buf);
+    }
+
+    pub fn loadFromBehemoth(store: *Store, allocator: Allocator, hash: Hash) !EventLog {
+        const raw = try bs.readTagged(store, allocator, .event_log, hash);
+        defer allocator.free(raw);
+        if (raw.len < 4) return error.InvalidEventLog;
+        const n = std.mem.readInt(u32, raw[0..4], .little);
+        const rec_size = 31;
+        if (raw.len != 4 + @as(usize, n) * rec_size) return error.InvalidEventLog;
+        var log = EventLog.init(allocator);
+        errdefer log.deinit();
+        var pos: usize = 4;
+        for (0..n) |_| {
+            const ev = RecordedEvent{
+                .seq = std.mem.readInt(u32, raw[pos..][0..4], .little),
+                .kind = @enumFromInt(raw[pos + 4]),
+                .source = std.mem.readInt(u16, raw[pos + 5 ..][0..2], .little),
+                .target = std.mem.readInt(u16, raw[pos + 7 ..][0..2], .little),
+                .msg_kind = std.mem.readInt(u16, raw[pos + 9 ..][0..2], .little),
+                .request_id = std.mem.readInt(u32, raw[pos + 11 ..][0..4], .little),
+                .status = std.mem.readInt(u32, raw[pos + 15 ..][0..4], .little),
+                .aux = std.mem.readInt(u32, raw[pos + 19 ..][0..4], .little),
+                .timestamp_tick = std.mem.readInt(u64, raw[pos + 23 ..][0..8], .little),
+            };
+            try log.events.append(allocator, ev);
+            if (ev.seq >= log.next_seq) log.next_seq = ev.seq + 1;
+            if (ev.timestamp_tick > log.current_tick) log.current_tick = ev.timestamp_tick;
+            pos += rec_size;
+        }
+        return log;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Buddy Command Model, Test RoutineSet Harness & Property Verification
+// ---------------------------------------------------------------------------
+
+pub const BuddyOp = enum(u8) {
+    allocate = 1,
+    release = 2,
+    reserve = 3,
+    grow = 4,
+    service_ping = 5, // External service call routed to mock routine in test RoutineSet
+};
+
+pub const BuddyCommand = struct {
+    op: BuddyOp,
+    /// Size class 0..8 for allocate/reserve; macro block count for grow; slot index for release.
+    arg0: u32 = 0,
+    /// Offset (in 4 KiB pages) for reserve; extra tag / payload field for service_ping.
+    arg1: u32 = 0,
+    /// Optional extra payload metadata (shrinker can zero/simplify unused fields).
+    extra_tag: u32 = 0,
+};
+
+pub fn encodeCommands(allocator: Allocator, cmds: []const BuddyCommand) ![]u8 {
+    const rec_size = 1 + 4 + 4 + 4; // 13 bytes
+    const buf = try allocator.alloc(u8, 4 + cmds.len * rec_size);
+    std.mem.writeInt(u32, buf[0..4], @intCast(cmds.len), .little);
+    var pos: usize = 4;
+    for (cmds) |c| {
+        buf[pos] = @backingInt(c.op);
+        std.mem.writeInt(u32, buf[pos + 1 ..][0..4], c.arg0, .little);
+        std.mem.writeInt(u32, buf[pos + 5 ..][0..4], c.arg1, .little);
+        std.mem.writeInt(u32, buf[pos + 9 ..][0..4], c.extra_tag, .little);
+        pos += rec_size;
+    }
+    return buf;
+}
+
+pub fn decodeCommands(allocator: Allocator, raw: []const u8) ![]BuddyCommand {
+    if (raw.len < 4) return error.InvalidCommandStream;
+    const n = std.mem.readInt(u32, raw[0..4], .little);
+    const rec_size = 13;
+    if (raw.len != 4 + @as(usize, n) * rec_size) return error.InvalidCommandStream;
+    const out = try allocator.alloc(BuddyCommand, n);
+    var pos: usize = 4;
+    for (0..n) |i| {
+        out[i] = .{
+            .op = @enumFromInt(raw[pos]),
+            .arg0 = std.mem.readInt(u32, raw[pos + 1 ..][0..4], .little),
+            .arg1 = std.mem.readInt(u32, raw[pos + 5 ..][0..4], .little),
+            .extra_tag = std.mem.readInt(u32, raw[pos + 9 ..][0..4], .little),
+        };
+        pos += rec_size;
+    }
+    return out;
+}
+
+pub const BuddyBugMode = enum(u8) {
+    /// Real, clean `platform/buddy/src/allocator.nz` BuddyBlocks implementation.
+    none = 0,
+    /// Injected bug: when splitting a block for class <= 2 while >= 1 block is already
+    /// active, pushes `offset` instead of `offset + child_size` onto the free list so a
+    /// subsequent allocation returns an overlapping range!
+    split_overlap_bug = 1,
+    /// Injected bug: double-inserts a freed block when releasing class 0, allowing two
+    /// concurrent allocations to share the same offset.
+    double_free_overlap_bug = 2,
+};
+
+pub const ActiveBlock = struct {
+    offset: u64,
+    size: u64,
+    class: u4,
+    cmd_index: usize,
+};
+
+pub const PropertyViolation = struct {
+    property_name: []const u8,
+    step_index: usize,
+    expected: []const u8,
+    actual: []const u8,
+    block_a: ActiveBlock,
+    block_b: ActiveBlock,
+
+    pub fn deinit(self: *PropertyViolation, allocator: Allocator) void {
+        allocator.free(self.expected);
+        allocator.free(self.actual);
+        self.* = undefined;
+    }
+};
+
+pub const BuddyRunOutcome = struct {
+    passed: bool,
+    violation: ?PropertyViolation = null,
+    active_count: usize = 0,
+    service_calls: usize = 0,
+    output_digest: Hash = bs.zero_hash,
+
+    pub fn deinit(self: *BuddyRunOutcome, allocator: Allocator) void {
+        if (self.violation) |*v| v.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+/// Isolated test RoutineSet executing Buddy commands through Revolution's Owner (`rt.Runtime`),
+/// with a Mock External Service Routine returning scripted responses and an EventLog recording
+/// all interactions.
+pub const BuddyTestHarness = struct {
+    pub const driver_ep: rt.Endpoint = 30;
+    pub const sut_ep: rt.Endpoint = 31;
+    pub const mock_service_ep: rt.Endpoint = 32;
+
+    pub const Kind = enum(u16) {
+        cmd_req = 0x7401,
+        cmd_ack = 0x7402,
+        ext_service_req = 0x7403,
+        ext_service_resp = 0x7404,
+    };
+
+    const HarnessState = struct {
+        allocator: Allocator,
+        bug_mode: BuddyBugMode,
+        buddy_alloc: buddy.allocator.BuddyBlocks,
+        active: std.ArrayList(ActiveBlock),
+        commands: []const BuddyCommand,
+        cmd_cursor: usize = 0,
+        mock_status: u32 = 0,
+        mock_aux: u32 = 0x200,
+        service_calls: usize = 0,
+        log: *EventLog,
+        /// Simulated Buddy memory backing for COW snapshot capture/restore.
+        memory: []u8,
+        /// Running hash of observable outputs for cross-arch comparison.
+        hasher: std.crypto.hash.sha2.Sha256,
+        violation: ?PropertyViolation = null,
+        finished: bool = false,
+    };
+
+    /// Run a Buddy command sequence inside an isolated Revolution test `RoutineSet`.
+    /// `initial_memory` is mutated in-place (marks allocated bytes) so callers can capture
+    /// or restore a Buddy COW snapshot around runs.
+    pub fn runSequence(
+        allocator: Allocator,
+        bug_mode: BuddyBugMode,
+        initial_managed_bytes: u64,
+        commands: []const BuddyCommand,
+        log: *EventLog,
+        memory: []u8,
+        mock_status: u32,
+        mock_aux: u32,
+    ) !BuddyRunOutcome {
+        var state = HarnessState{
+            .allocator = allocator,
+            .bug_mode = bug_mode,
+            .buddy_alloc = try buddy.allocator.BuddyBlocks.init(allocator, initial_managed_bytes),
+            .active = .empty,
+            .commands = commands,
+            .mock_status = mock_status,
+            .mock_aux = mock_aux,
+            .log = log,
+            .memory = memory,
+            .hasher = std.crypto.hash.sha2.Sha256.init(.{}),
+        };
+        defer state.buddy_alloc.deinit();
+        defer state.active.deinit(allocator);
+
+        // Fresh, isolated Owner Runtime — production Owner config is never modified.
+        var owner: rt.Runtime = .{};
+        try owner.init(&.{.{
+            .id = 70,
+            .autostart = true,
+            .routines = &.{
+                .{ .endpoint = driver_ep, .handle = driverHandle, .notify_start = true },
+                .{ .endpoint = sut_ep, .handle = sutHandle },
+                .{ .endpoint = mock_service_ep, .handle = mockServiceHandle },
+            },
+        }}, .trusted, &state);
+
+        var ticks: usize = 0;
+        const max_ticks = (commands.len + 4) * 16;
+        while (!state.finished and ticks < max_ticks) : (ticks += 1) {
+            _ = try owner.tickBatch(rt.Runtime.default_batch_budget);
+        }
+
+        var digest: Hash = undefined;
+        state.hasher.final(&digest);
+
+        return .{
+            .passed = state.violation == null,
+            .violation = state.violation,
+            .active_count = state.active.items.len,
+            .service_calls = state.service_calls,
+            .output_digest = digest,
+        };
+    }
+
+    fn driverHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+        const s = ctx.data(HarnessState);
+        if (s.finished) return;
+
+        if (msg.kind == @backingInt(Kind.cmd_ack)) {
+            s.log.record(.command_reply, msg.source, driver_ep, msg.kind, msg.request_id, msg.status, msg.aux) catch {};
+            // Check invariant immediately after each command completes.
+            if (checkActiveNoOverlap(s.allocator, s.active.items, s.buddy_alloc.managed_bytes, msg.request_id)) |v| {
+                s.violation = v;
+                s.finished = true;
+                return;
+            }
+        }
+
+        if (s.cmd_cursor >= s.commands.len) {
+            s.finished = true;
+            return;
+        }
+
+        const idx = s.cmd_cursor;
+        s.cmd_cursor += 1;
+        const cmd = s.commands[idx];
+        s.log.advanceTimer(1) catch {};
+        s.log.record(.command_sent, driver_ep, sut_ep, @backingInt(Kind.cmd_req), @intCast(idx), @backingInt(cmd.op), cmd.arg0) catch {};
+
+        try ctx.send(.{
+            .target = sut_ep,
+            .kind = @backingInt(Kind.cmd_req),
+            .request_id = @intCast(idx),
+            .status = @backingInt(cmd.op),
+            .aux = cmd.arg0,
+            .connection_id = cmd.arg1,
+        });
+    }
+
+    fn sutHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+        const s = ctx.data(HarnessState);
+
+        if (msg.kind == @backingInt(Kind.ext_service_resp)) {
+            s.log.record(.service_response, msg.source, sut_ep, msg.kind, msg.request_id, msg.status, msg.aux) catch {};
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], msg.status, .little);
+            std.mem.writeInt(u32, buf[4..8], msg.aux, .little);
+            s.hasher.update(&buf);
+            try ctx.send(.{
+                .target = driver_ep,
+                .kind = @backingInt(Kind.cmd_ack),
+                .request_id = msg.request_id,
+                .status = msg.status,
+                .aux = msg.aux,
+            });
+            return;
+        }
+
+        if (msg.kind != @backingInt(Kind.cmd_req)) return;
+        const op: BuddyOp = @enumFromInt(@as(u8, @truncate(msg.status)));
+        const step_idx: usize = msg.request_id;
+        var reply_status: u32 = 0;
+        var reply_aux: u32 = 0;
+
+        switch (op) {
+            .allocate => {
+                const class: u4 = @intCast(msg.aux % 9);
+                const alloc_res = allocateWithMode(&s.buddy_alloc, s.bug_mode, class, s.active.items.len);
+                if (alloc_res) |offset| {
+                    const size = buddy.format.classSize(class) catch 4096;
+                    s.active.append(s.allocator, .{
+                        .offset = offset,
+                        .size = size,
+                        .class = class,
+                        .cmd_index = step_idx,
+                    }) catch {};
+                    // Stamp memory page if within COW buffer.
+                    if (offset < s.memory.len) {
+                        const span = @min(size, s.memory.len - offset);
+                        @memset(s.memory[@intCast(offset)..][0..@intCast(span)], @truncate(step_idx + 1));
+                    }
+                    reply_aux = @intCast(offset / 4096);
+                } else |_| {
+                    reply_status = 1;
+                }
+            },
+            .release => {
+                if (s.active.items.len > 0) {
+                    const slot = msg.aux % s.active.items.len;
+                    const blk = s.active.swapRemove(slot);
+                    s.buddy_alloc.release(blk.offset, blk.class) catch {
+                        reply_status = 2;
+                    };
+                    if (s.bug_mode == .double_free_overlap_bug and blk.class == 0) {
+                        // Injected bug: duplicate free entry for the same offset.
+                        s.buddy_alloc.free_by_class[0].append(s.allocator, blk.offset) catch {};
+                    }
+                    reply_aux = @intCast(blk.offset / 4096);
+                } else {
+                    reply_status = 3;
+                }
+            },
+            .reserve => {
+                const class: u4 = @intCast(msg.aux % 7);
+                const size = buddy.format.classSize(class) catch 4096;
+                const raw_off = @as(u64, msg.connection_id) * 4096;
+                const aligned = (raw_off & ~(size - 1)) % s.buddy_alloc.managed_bytes;
+                if (s.buddy_alloc.reserve(aligned, class)) |_| {
+                    s.active.append(s.allocator, .{
+                        .offset = aligned,
+                        .size = size,
+                        .class = class,
+                        .cmd_index = step_idx,
+                    }) catch {};
+                    reply_aux = @intCast(aligned / 4096);
+                } else |_| {
+                    reply_status = 4;
+                }
+            },
+            .grow => {
+                const macros = @max(@as(u64, 1), @min(@as(u64, 4), msg.aux));
+                s.buddy_alloc.grow(macros * buddy.format.macro_size) catch {
+                    reply_status = 5;
+                };
+                reply_aux = @intCast(s.buddy_alloc.managed_bytes / buddy.format.macro_size);
+            },
+            .service_ping => {
+                // Route external service request to mock routine inside the test RoutineSet!
+                s.log.record(.service_request, sut_ep, mock_service_ep, @backingInt(Kind.ext_service_req), msg.request_id, msg.aux, msg.connection_id) catch {};
+                try ctx.send(.{
+                    .target = mock_service_ep,
+                    .kind = @backingInt(Kind.ext_service_req),
+                    .request_id = msg.request_id,
+                    .aux = msg.aux,
+                    .connection_id = msg.connection_id,
+                });
+                return;
+            },
+        }
+
+        var hbuf: [12]u8 = undefined;
+        std.mem.writeInt(u32, hbuf[0..4], @backingInt(op), .little);
+        std.mem.writeInt(u32, hbuf[4..8], reply_status, .little);
+        std.mem.writeInt(u32, hbuf[8..12], reply_aux, .little);
+        s.hasher.update(&hbuf);
+
+        try ctx.send(.{
+            .target = driver_ep,
+            .kind = @backingInt(Kind.cmd_ack),
+            .request_id = msg.request_id,
+            .status = reply_status,
+            .aux = reply_aux,
+        });
+    }
+
+    fn mockServiceHandle(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+        if (msg.kind != @backingInt(Kind.ext_service_req)) return;
+        const s = ctx.data(HarnessState);
+        s.service_calls += 1;
+        try ctx.send(.{
+            .target = sut_ep,
+            .kind = @backingInt(Kind.ext_service_resp),
+            .request_id = msg.request_id,
+            .status = s.mock_status,
+            .aux = s.mock_aux ^ msg.aux,
+        });
+    }
+
+    fn allocateWithMode(
+        alloc: *buddy.allocator.BuddyBlocks,
+        bug_mode: BuddyBugMode,
+        target: u4,
+        active_len: usize,
+    ) !u64 {
+        if (bug_mode != .split_overlap_bug) {
+            return alloc.allocate(target);
+        }
+        // Injected bug: during a split for small blocks (class <= 2), mistakenly pushes
+        // `offset` instead of `offset + child_size` onto the free list so the very next
+        // allocation of that class overlaps the block just returned!
+        _ = active_len;
+        if (target > 8) return error.InvalidSizeClass;
+        var class: usize = target;
+        while (class <= 8 and alloc.free_by_class[class].items.len == 0) : (class += 1) {}
+        if (class > 8) return error.OutOfSpace;
+        for (alloc.free_by_class[target..class]) |*list| try list.ensureUnusedCapacity(alloc.allocator, 1);
+        const offset = alloc.free_by_class[class].pop().?;
+        while (class > target) {
+            class -= 1;
+            const child_size = buddy.format.classSize(@intCast(class)) catch unreachable;
+            const buggy_sibling = if (class == target)
+                offset // BUG: forgot `+ child_size` on final split!
+            else
+                offset + child_size;
+            alloc.free_by_class[class].appendAssumeCapacity(buggy_sibling);
+        }
+        return offset;
+    }
+};
+
+/// Verify that all active allocated Buddy blocks are pairwise non-overlapping,
+/// properly aligned to their size class, and within `managed_bytes`.
+pub fn checkActiveNoOverlap(
+    allocator: Allocator,
+    active: []const ActiveBlock,
+    managed_bytes: u64,
+    step_index: usize,
+) ?PropertyViolation {
+    for (active, 0..) |a, i| {
+        if (a.size == 0 or a.offset % a.size != 0 or a.offset + a.size > managed_bytes) {
+            return .{
+                .property_name = "buddy.active_blocks_valid_and_non_overlapping",
+                .step_index = step_index,
+                .expected = std.fmt.allocPrint(allocator, "aligned block within [0, {d})", .{managed_bytes}) catch return null,
+                .actual = std.fmt.allocPrint(allocator, "invalid block [{d}, {d}) class={d}", .{ a.offset, a.offset + a.size, a.class }) catch return null,
+                .block_a = a,
+                .block_b = a,
+            };
+        }
+        for (active[i + 1 ..]) |b| {
+            const a_end = a.offset + a.size;
+            const b_end = b.offset + b.size;
+            if (a.offset < b_end and b.offset < a_end) {
+                return .{
+                    .property_name = "buddy.active_blocks_non_overlapping",
+                    .step_index = step_index,
+                    .expected = std.fmt.allocPrint(allocator, "disjoint active ranges (no overlap)", .{}) catch return null,
+                    .actual = std.fmt.allocPrint(allocator, "overlap between [{d}..{d}) (step {d}) and [{d}..{d}) (step {d})", .{
+                        a.offset, a_end, a.cmd_index, b.offset, b_end, b.cmd_index,
+                    }) catch return null,
+                    .block_a = a,
+                    .block_b = b,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Generate a deterministic sequence of Buddy commands (including allocations, releases,
+/// reserves, grows, and external mock service pings) from a seed.
+pub fn generateBuddySequence(allocator: Allocator, seed: u64, length: usize) ![]BuddyCommand {
+    var rng = Prng.init(seed);
+    const cmds = try allocator.alloc(BuddyCommand, length);
+    for (0..length) |i| {
+        const roll = rng.range(100);
+        if (roll < 48) {
+            cmds[i] = .{
+                .op = .allocate,
+                .arg0 = @intCast(rng.range(6)), // classes 0..5 (4 KiB..128 KiB)
+                .arg1 = 0,
+                .extra_tag = @intCast(rng.nextU64() & 0xffff),
+            };
+        } else if (roll < 72) {
+            cmds[i] = .{
+                .op = .release,
+                .arg0 = @intCast(rng.range(16)),
+                .arg1 = 0,
+                .extra_tag = @intCast(rng.nextU64() & 0xffff),
+            };
+        } else if (roll < 84) {
+            cmds[i] = .{
+                .op = .reserve,
+                .arg0 = @intCast(rng.range(4)),
+                .arg1 = @intCast(rng.range(256)),
+                .extra_tag = @intCast(rng.nextU64() & 0xffff),
+            };
+        } else if (roll < 90) {
+            cmds[i] = .{
+                .op = .grow,
+                .arg0 = 1,
+                .arg1 = 0,
+                .extra_tag = @intCast(rng.nextU64() & 0xffff),
+            };
+        } else {
+            cmds[i] = .{
+                .op = .service_ping,
+                .arg0 = @intCast(rng.nextU64() & 0xff),
+                .arg1 = @intCast(rng.nextU64() & 0xff),
+                .extra_tag = @intCast(rng.nextU64() & 0xffff),
+            };
+        }
+    }
+    return cmds;
+}
+
+/// Short boundary sequence for `after_edit` mode (min/max classes, reserve, release, grow).
+pub fn boundaryBuddySequence(allocator: Allocator) ![]BuddyCommand {
+    const seq = [_]BuddyCommand{
+        .{ .op = .allocate, .arg0 = 0 },
+        .{ .op = .allocate, .arg0 = 0 },
+        .{ .op = .allocate, .arg0 = 8 },
+        .{ .op = .release, .arg0 = 0 },
+        .{ .op = .reserve, .arg0 = 1, .arg1 = 2 },
+        .{ .op = .service_ping, .arg0 = 7, .arg1 = 42 },
+        .{ .op = .grow, .arg0 = 1 },
+        .{ .op = .allocate, .arg0 = 8 },
+    };
+    return allocator.dupe(BuddyCommand, &seq);
+}
+
+// ---------------------------------------------------------------------------
+// 3-Architecture Differential Comparison (x86_64 vs aarch64 vs riscv64)
+// ---------------------------------------------------------------------------
+
+pub const ArchOutput = struct {
+    arch: inc.Arch,
+    passed: bool,
+    digest: Hash,
+};
+
+pub const ArchExecutor = struct {
+    context: ?*anyopaque = null,
+    run_fn: *const fn (?*anyopaque, inc.Arch, []const BuddyCommand) anyerror!ArchOutput,
+};
+
+pub const CrossArchResult = struct {
+    all_match: bool,
+    outputs: [3]ArchOutput,
+    divergent_arch: ?inc.Arch = null,
+};
+
+/// Run the exact same generated input sequence on x86_64, aarch64, and riscv64 and
+/// compare outputs that must match by specification.
+pub fn runCrossArchComparison(
+    commands: []const BuddyCommand,
+    executor: ArchExecutor,
+) !CrossArchResult {
+    const arches = [_]inc.Arch{ .x86_64, .aarch64, .riscv64 };
+    var outputs: [3]ArchOutput = undefined;
+    for (arches, 0..) |arch, i| {
+        outputs[i] = try executor.run_fn(executor.context, arch, commands);
+    }
+    var divergent: ?inc.Arch = null;
+    for (outputs[1..]) |o| {
+        if (o.passed != outputs[0].passed or !bs.hashEqual(o.digest, outputs[0].digest)) {
+            divergent = o.arch;
+            break;
+        }
+    }
+    return .{
+        .all_match = divergent == null,
+        .outputs = outputs,
+        .divergent_arch = divergent,
+    };
+}
+
+/// Default in-process reference executor running the Buddy test RoutineSet for each arch
+/// (allows injecting an arch-specific bug, e.g., on `aarch64`, to verify divergence detection).
+pub const DefaultCrossArchContext = struct {
+    allocator: Allocator,
+    bug_by_arch: [3]BuddyBugMode = .{ .none, .none, .none },
+
+    pub fn run(ctx: ?*anyopaque, arch: inc.Arch, cmds: []const BuddyCommand) !ArchOutput {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const idx: usize = switch (arch) {
+            .x86_64 => 0,
+            .aarch64 => 1,
+            .riscv64 => 2,
+            .any => 0,
+        };
+        var log = EventLog.init(self.allocator);
+        defer log.deinit();
+        var mem: [4096 * 4]u8 = @splat(0);
+        var res = try BuddyTestHarness.runSequence(
+            self.allocator,
+            self.bug_by_arch[idx],
+            buddy.format.macro_size * 2,
+            cmds,
+            &log,
+            &mem,
+            0,
+            0x200,
+        );
+        defer res.deinit(self.allocator);
+        return .{ .arch = arch, .passed = res.passed, .digest = res.output_digest };
+    }
+};
+
+test "schema generator produces deterministic valid JSON from Z/Metagraph schemas" {
+    const t = std.testing;
+    const schema =
+        \\{"name":"buddy.cmd","version":1,"fields":{"op":{"enum":["allocate","release","reserve"]},"version":{"const":1},"size_class":"u8","flags":{"variant":{"cow":"bool","direct":"u16"}},"tags":["string"]}}
+    ;
+    const a = try generateFromSchemaJson(t.allocator, schema, 42);
+    defer t.allocator.free(a);
+    const b = try generateFromSchemaJson(t.allocator, schema, 42);
+    defer t.allocator.free(b);
+    try t.expectEqualStrings(a, b);
+
+    // Must parse as valid JSON with expected fields.
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, a, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    try t.expect(parsed.value == .object);
+    try t.expectEqual(@as(i64, 1), parsed.value.object.get("version").?.integer);
+    try t.expect(parsed.value.object.get("op").? == .string);
+}
+
+test "property-based testing passes on clean Buddy and detects overlap on buggy Buddy" {
+    const t = std.testing;
+    const cmds = try generateBuddySequence(t.allocator, 1337, 40);
+    defer t.allocator.free(cmds);
+
+    // Clean Buddy passes and routes mock service pings through test RoutineSet.
+    var log_clean = EventLog.init(t.allocator);
+    defer log_clean.deinit();
+    var mem_clean: [4096 * 4]u8 = @splat(0);
+    var ok_res = try BuddyTestHarness.runSequence(t.allocator, .none, buddy.format.macro_size * 2, cmds, &log_clean, &mem_clean, 0, 0x55);
+    defer ok_res.deinit(t.allocator);
+    try t.expect(ok_res.passed);
+    try t.expect(log_clean.events.items.len > 0);
+
+    // Buggy Buddy fails with an active block overlap violation!
+    var log_bug = EventLog.init(t.allocator);
+    defer log_bug.deinit();
+    var mem_bug: [4096 * 4]u8 = @splat(0);
+    var bad_res = try BuddyTestHarness.runSequence(t.allocator, .split_overlap_bug, buddy.format.macro_size * 2, cmds, &log_bug, &mem_bug, 0, 0x55);
+    defer bad_res.deinit(t.allocator);
+    try t.expect(!bad_res.passed);
+    try t.expect(bad_res.violation != null);
+    try t.expectEqualStrings("buddy.active_blocks_non_overlapping", bad_res.violation.?.property_name);
+}
+
+test "cross-architecture differential runner matches when clean and catches aarch64 divergence" {
+    const t = std.testing;
+    const cmds = try generateBuddySequence(t.allocator, 99, 24);
+    defer t.allocator.free(cmds);
+
+    var ctx_clean = DefaultCrossArchContext{ .allocator = t.allocator };
+    const clean = try runCrossArchComparison(cmds, .{ .context = &ctx_clean, .run_fn = DefaultCrossArchContext.run });
+    try t.expect(clean.all_match);
+    try t.expect(clean.divergent_arch == null);
+
+    var ctx_arm_bug = DefaultCrossArchContext{
+        .allocator = t.allocator,
+        .bug_by_arch = .{ .none, .split_overlap_bug, .none },
+    };
+    const div = try runCrossArchComparison(cmds, .{ .context = &ctx_arm_bug, .run_fn = DefaultCrossArchContext.run });
+    try t.expect(!div.all_match);
+    try t.expectEqual(inc.Arch.aarch64, div.divergent_arch.?);
+}

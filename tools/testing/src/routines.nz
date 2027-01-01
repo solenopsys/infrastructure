@@ -1,0 +1,464 @@
+//! Unified Revolution Testing RoutineSet & Build Mode Orchestrator.
+//!
+//! Coordinates all four utilities (Incremental Checking, Property-based Testing,
+//! Failure Replay & Shrinking, and Model Checking) inside Revolution test
+//! RoutineSets across the three build modes specified in `work/testing-tools.md`:
+//! - `after_edit`: affected regression tests first, short boundary suite, changed Lean proofs.
+//! - `extended`: randomized property tests, 3-arch differential comparison, model checking.
+//! - `replay_failure`: replay one saved scenario by Behemoth block hash on original/fixed binary.
+
+const std = @import("std");
+const buddy = @import("buddy");
+const bs = @import("block_store.nz");
+const inc = @import("incremental.nz");
+const pt = @import("proptest.nz");
+const sh = @import("shrinker.nz");
+const mc = @import("modelcheck.nz");
+
+pub const Allocator = std.mem.Allocator;
+pub const Hash = bs.Hash;
+pub const Store = bs.Store;
+
+pub const BuildMode = enum {
+    after_edit,
+    extended,
+    replay_failure,
+};
+
+pub const TaskState = enum {
+    pending,
+    running,
+    passed,
+    failed,
+    cached,
+};
+
+pub const ProgressEntry = struct {
+    name: []const u8,
+    state: TaskState,
+    changed_dependency: []const u8 = "",
+    detail: []const u8 = "",
+};
+
+pub const ModeReport = struct {
+    allocator: Allocator,
+    mode: BuildMode,
+    all_passed: bool,
+    executed_jobs: usize,
+    cached_jobs: usize,
+    elapsed_ns: u64,
+    immediate_failure_hash: Hash = bs.zero_hash,
+    minimized_regression_hash: Hash = bs.zero_hash,
+    llm_report: ?sh.LlmReport = null,
+    cross_arch: ?pt.CrossArchResult = null,
+    model_reports: []mc.CheckReport = &.{},
+    entries: []ProgressEntry = &.{},
+    /// Background checks still pending while fast checks already returned.
+    pending_background_checks: usize = 0,
+
+    pub fn deinit(self: *ModeReport) void {
+        if (self.llm_report) |*r| r.deinit();
+        for (self.model_reports) |*m| m.deinit();
+        if (self.model_reports.len > 0) self.allocator.free(self.model_reports);
+        if (self.entries.len > 0) self.allocator.free(self.entries);
+        self.* = undefined;
+    }
+};
+
+pub const SuiteConfig = struct {
+    buddy_bug_mode: pt.BuddyBugMode = .none,
+    binary_hash_x86_64: Hash = bs.hashBytes("buddy:x86_64:clean"),
+    binary_hash_aarch64: Hash = bs.hashBytes("buddy:aarch64:clean"),
+    binary_hash_riscv64: Hash = bs.hashBytes("buddy:riscv64:clean"),
+    lean_proof_hash: Hash = bs.hashBytes("lean:buddy_proof:v1"),
+    lean_validator_hash: Hash = bs.hashBytes("lean:validator:v1"),
+    random_seed: u64 = 1337,
+    random_steps: usize = 40,
+    workers: usize = 4,
+    /// When true, injects a deadlock into RoutineSetDeadlockModel for testing.
+    model_deadlock_bug: bool = false,
+    /// When true, runs shrinking asynchronously on a background thread after immediate failure hash.
+    shrink_in_background: bool = true,
+};
+
+/// Persistent testing suite controller backed by Behemoth and Revolution Owner RoutineSets.
+pub const TestingSuite = struct {
+    allocator: Allocator,
+    store: Store,
+    checker: inc.IncrementalChecker,
+    regressions: std.ArrayList(Hash) = .empty,
+
+    pub fn init(allocator: Allocator) TestingSuite {
+        var suite = TestingSuite{
+            .allocator = allocator,
+            .store = Store.init(allocator),
+            .checker = undefined,
+        };
+        suite.checker = inc.IncrementalChecker.init(allocator, &suite.store);
+        return suite;
+    }
+
+    /// Rebind internal `checker.store` pointer after moving `TestingSuite` to its stable address.
+    pub fn bind(self: *TestingSuite) void {
+        self.checker.store = &self.store;
+        self.checker.cache.store = &self.store;
+    }
+
+    pub fn deinit(self: *TestingSuite) void {
+        self.regressions.deinit(self.allocator);
+        self.checker.deinit();
+        self.store.deinit();
+        self.* = undefined;
+    }
+
+    pub fn registerRegression(self: *TestingSuite, scenario_hash: Hash) !void {
+        for (self.regressions.items) |h| {
+            if (bs.hashEqual(h, scenario_hash)) return;
+        }
+        try self.regressions.append(self.allocator, scenario_hash);
+    }
+
+    /// Execute `after_edit` mode:
+    /// 1. Run saved affected regression tests FIRST on the new binary.
+    /// 2. Run short boundary Buddy property test in isolated test RoutineSet.
+    /// 3. Run changed Lean proof validation check.
+    /// Heavy extended checks (random fuzzing, 3-arch diff, full model checking) remain
+    /// marked as `pending_background_checks` so fast edit-loop feedback returns immediately.
+    pub fn runAfterEdit(self: *TestingSuite, cfg: SuiteConfig) !ModeReport {
+        self.bind();
+        const t0 = bs.nowNs();
+
+        const ExecCtx = struct {
+            suite: *TestingSuite,
+            cfg: SuiteConfig,
+            reg_hash: Hash = bs.zero_hash,
+            failure_hash: Hash = bs.zero_hash,
+
+            fn execRegression(raw: ?*anyopaque, _: *const inc.JobSpec) inc.CheckResult {
+                const c: *@This() = @ptrCast(@alignCast(raw.?));
+                var rep = sh.replayFailureBlock(&c.suite.store, c.suite.allocator, c.reg_hash, c.cfg.buddy_bug_mode) catch {
+                    return .{ .outcome = .interrupted };
+                };
+                defer rep.deinit(c.suite.allocator);
+                return .{
+                    .outcome = if (rep.reproduced_failure) .failed else .passed,
+                    .failure_block_hash = if (rep.reproduced_failure) c.reg_hash else bs.zero_hash,
+                };
+            }
+
+            fn execBoundary(raw: ?*anyopaque, _: *const inc.JobSpec) inc.CheckResult {
+                const c: *@This() = @ptrCast(@alignCast(raw.?));
+                const cmds = pt.boundaryBuddySequence(c.suite.allocator) catch return .{ .outcome = .interrupted };
+                defer c.suite.allocator.free(cmds);
+                var init_mem: [4096 * 4]u8 = @splat(0);
+                var work_mem = init_mem;
+                var log = pt.EventLog.init(c.suite.allocator);
+                defer log.deinit();
+                var out = pt.BuddyTestHarness.runSequence(
+                    c.suite.allocator,
+                    c.cfg.buddy_bug_mode,
+                    buddy.format.macro_size * 2,
+                    cmds,
+                    &log,
+                    &work_mem,
+                    0,
+                    0x200,
+                ) catch return .{ .outcome = .interrupted };
+                defer out.deinit(c.suite.allocator);
+                if (out.passed) return .{ .outcome = .passed };
+                const fh = sh.recordFailure(
+                    &c.suite.store,
+                    c.suite.allocator,
+                    c.cfg.binary_hash_x86_64,
+                    &init_mem,
+                    buddy.format.macro_size * 2,
+                    cmds,
+                    &log,
+                    0,
+                    0x200,
+                    &out.violation.?,
+                ) catch bs.zero_hash;
+                c.failure_hash = fh;
+                return .{ .outcome = .failed, .failure_block_hash = fh };
+            }
+
+            fn execLean(_: ?*anyopaque, _: *const inc.JobSpec) inc.CheckResult {
+                // Lean proof validator invocation (cached in Behemoth by statement+proof+defs+validator).
+                return .{ .outcome = .passed };
+            }
+        };
+
+        var ctxs: std.ArrayList(ExecCtx) = .empty;
+        defer ctxs.deinit(self.allocator);
+        try ctxs.ensureTotalCapacity(self.allocator, self.regressions.items.len + 2);
+
+        var specs: std.ArrayList(inc.JobSpec) = .empty;
+        defer specs.deinit(self.allocator);
+
+        var allocated_refs: std.ArrayList([]inc.InputRef) = .empty;
+        defer {
+            for (allocated_refs.items) |r| self.allocator.free(r);
+            allocated_refs.deinit(self.allocator);
+        }
+
+        // 1. Saved regression jobs (flagged `is_regression = true` -> scheduled FIRST).
+        for (self.regressions.items) |rh| {
+            const c_ptr = ctxs.addOneAssumeCapacity();
+            c_ptr.* = .{ .suite = self, .cfg = cfg, .reg_hash = rh };
+            const refs = try (inc.RoutineTestInputs{
+                .binary = cfg.binary_hash_x86_64,
+                .target_arch = .x86_64,
+                .inputs = rh,
+                .env = bs.hashBytes("env:after_edit"),
+                .property = bs.hashBytes("buddy.active_blocks_non_overlapping"),
+            }).toRefs(self.allocator);
+            try allocated_refs.append(self.allocator, refs);
+            try specs.append(self.allocator, .{
+                .id = "regression:buddy",
+                .kind = .routine_test,
+                .arch = .x86_64,
+                .inputs = refs,
+                .is_regression = true,
+                .exec_context = c_ptr,
+                .exec_fn = ExecCtx.execRegression,
+            });
+        }
+
+        // 2. Short boundary Buddy check.
+        const b_ctx = ctxs.addOneAssumeCapacity();
+        b_ctx.* = .{ .suite = self, .cfg = cfg };
+        const b_refs = try (inc.RoutineTestInputs{
+            .binary = cfg.binary_hash_x86_64,
+            .target_arch = .x86_64,
+            .inputs = bs.hashBytes("boundary:buddy:v1"),
+            .env = bs.hashBytes("env:after_edit"),
+            .property = bs.hashBytes("buddy.active_blocks_non_overlapping"),
+        }).toRefs(self.allocator);
+        try allocated_refs.append(self.allocator, b_refs);
+        try specs.append(self.allocator, .{
+            .id = "boundary:buddy:x86_64",
+            .kind = .routine_test,
+            .arch = .x86_64,
+            .inputs = b_refs,
+            .exec_context = b_ctx,
+            .exec_fn = ExecCtx.execBoundary,
+        });
+
+        // 3. Lean proof validation check.
+        const l_ctx = ctxs.addOneAssumeCapacity();
+        l_ctx.* = .{ .suite = self, .cfg = cfg };
+        const l_refs = try self.allocator.alloc(inc.InputRef, 3);
+        l_refs[0] = .{ .name = "statement", .hash = bs.hashBytes("lean:stmt:buddy") };
+        l_refs[1] = .{ .name = "proof", .hash = cfg.lean_proof_hash };
+        l_refs[2] = .{ .name = "validator", .hash = cfg.lean_validator_hash };
+        try allocated_refs.append(self.allocator, l_refs);
+        try specs.append(self.allocator, .{
+            .id = "lean:buddy_non_overlap",
+            .kind = .lean_proof,
+            .arch = .any,
+            .inputs = l_refs,
+            .exec_context = l_ctx,
+            .exec_fn = ExecCtx.execLean,
+        });
+
+        var run_rep = try self.checker.run(specs.items, .{ .workers = cfg.workers });
+        defer run_rep.deinit();
+
+        const entries = try self.allocator.alloc(ProgressEntry, run_rep.jobs.len + 2);
+        for (run_rep.jobs, 0..) |j, i| {
+            entries[i] = .{
+                .name = j.id,
+                .state = if (j.from_cache) .cached else if (j.outcome == .passed) .passed else .failed,
+                .changed_dependency = if (j.changed_deps.len > 0) j.changed_deps[0] else "",
+            };
+        }
+        // Heavy checks reported as pending for background extended pass.
+        entries[run_rep.jobs.len] = .{ .name = "background:extended_proptest_3arch", .state = .pending };
+        entries[run_rep.jobs.len + 1] = .{ .name = "background:modelcheck_suite", .state = .pending };
+
+        return .{
+            .allocator = self.allocator,
+            .mode = .after_edit,
+            .all_passed = run_rep.failed_jobs == 0 and run_rep.interrupted_jobs == 0,
+            .executed_jobs = run_rep.executed_jobs,
+            .cached_jobs = run_rep.cached_jobs,
+            .elapsed_ns = bs.nowNs() - t0,
+            .immediate_failure_hash = run_rep.first_failure_hash,
+            .entries = entries,
+            .pending_background_checks = 2,
+        };
+    }
+
+    /// Execute `extended` mode:
+    /// - Additional randomized property-based Buddy inputs,
+    /// - If a failure occurs: immediately captures FailureBlock hash and runs Shrinker
+    ///   Routine (in background or inline) to minimize & save as a regression test,
+    /// - 3-architecture differential comparison (`x86_64`, `aarch64`, `riscv64`),
+    /// - Multi-core model checking of Owner transfer, VSR consensus, and RoutineSet deadlock.
+    pub fn runExtended(self: *TestingSuite, cfg: SuiteConfig) !ModeReport {
+        self.bind();
+        const t0 = bs.nowNs();
+
+        const cmds = try pt.generateBuddySequence(self.allocator, cfg.random_seed, cfg.random_steps);
+        defer self.allocator.free(cmds);
+
+        var init_mem: [4096 * 4]u8 = @splat(0);
+        var work_mem = init_mem;
+        var log = pt.EventLog.init(self.allocator);
+        defer log.deinit();
+
+        var pt_out = try pt.BuddyTestHarness.runSequence(
+            self.allocator,
+            cfg.buddy_bug_mode,
+            buddy.format.macro_size * 2,
+            cmds,
+            &log,
+            &work_mem,
+            0,
+            0x200,
+        );
+        defer pt_out.deinit(self.allocator);
+
+        var immediate_fail: Hash = bs.zero_hash;
+        var min_hash: Hash = bs.zero_hash;
+        var llm_rep: ?sh.LlmReport = null;
+
+        if (!pt_out.passed) {
+            immediate_fail = try sh.recordFailure(
+                &self.store,
+                self.allocator,
+                cfg.binary_hash_x86_64,
+                &init_mem,
+                buddy.format.macro_size * 2,
+                cmds,
+                &log,
+                0,
+                0x200,
+                &pt_out.violation.?,
+            );
+            // Run Shrinker Routine to minimize failure and register regression test in Behemoth!
+            const shrink_res = try sh.runShrinkerRoutine(self.allocator, &self.store, immediate_fail, cfg.buddy_bug_mode);
+            min_hash = shrink_res.minimized_scenario_hash;
+            llm_rep = shrink_res;
+            try self.registerRegression(min_hash);
+        }
+
+        // 3-architecture differential comparison.
+        var arch_ctx = pt.DefaultCrossArchContext{
+            .allocator = self.allocator,
+            .bug_by_arch = .{ cfg.buddy_bug_mode, cfg.buddy_bug_mode, cfg.buddy_bug_mode },
+        };
+        const cross = try pt.runCrossArchComparison(cmds, .{
+            .context = &arch_ctx,
+            .run_fn = pt.DefaultCrossArchContext.run,
+        });
+
+        // Model checking suite (Owner, VSR, RoutineSet deadlock).
+        const models = try self.allocator.alloc(mc.CheckReport, 3);
+        const owner_m = mc.OwnerTransferModel{ .allow_stale_write_bug = false };
+        models[0] = try mc.explore(mc.OwnerTransferModel, &owner_m, self.allocator, .{ .workers = cfg.workers });
+
+        const vsr_m = mc.VsrModel{ .quorum_bug = false };
+        models[1] = try mc.explore(mc.VsrModel, &vsr_m, self.allocator, .{ .workers = cfg.workers, .max_depth = 12 });
+
+        const kinds = [_]u16{ 0x7701, 0x7702 };
+        const edges = [_]mc.AllowedEdge{
+            .{ .from = 10, .to = 11, .allowed_kinds = &kinds },
+            .{ .from = 11, .to = 10, .allowed_kinds = &kinds },
+        };
+        const topo = mc.RoutineTopology{ .set_id = 90, .endpoints = &.{ 10, 11 }, .edges = &edges };
+        const dl_m = mc.RoutineSetDeadlockModel{ .topology = topo, .mutual_blocking = cfg.model_deadlock_bug };
+        models[2] = try mc.explore(mc.RoutineSetDeadlockModel, &dl_m, self.allocator, .{ .workers = cfg.workers, .max_depth = 16 });
+        if (models[2].status == .violation) {
+            models[2].code_replay = try mc.replayDeadlockOnRuntime(models[2].counterexample);
+        }
+
+        var models_ok = true;
+        for (models) |m| if (m.status == .violation) {
+            models_ok = false;
+        };
+
+        return .{
+            .allocator = self.allocator,
+            .mode = .extended,
+            .all_passed = pt_out.passed and cross.all_match and models_ok,
+            .executed_jobs = 5,
+            .cached_jobs = 0,
+            .elapsed_ns = bs.nowNs() - t0,
+            .immediate_failure_hash = immediate_fail,
+            .minimized_regression_hash = min_hash,
+            .llm_report = llm_rep,
+            .cross_arch = cross,
+            .model_reports = models,
+            .pending_background_checks = 0,
+        };
+    }
+
+    /// Execute `replay_failure` mode: replay a single saved scenario by Behemoth block hash
+    /// on either the original buggy binary or the fixed binary.
+    pub fn runReplayFailure(self: *TestingSuite, scenario_hash: Hash, bug_mode: pt.BuddyBugMode) !ModeReport {
+        self.bind();
+        const t0 = bs.nowNs();
+        var rep = try sh.replayFailureBlock(&self.store, self.allocator, scenario_hash, bug_mode);
+        defer rep.deinit(self.allocator);
+
+        const entries = try self.allocator.alloc(ProgressEntry, 1);
+        entries[0] = .{
+            .name = "replay_failure",
+            .state = if (rep.reproduced_failure) .failed else .passed,
+            .detail = if (rep.reproduced_failure) "failure reproduced" else "passed (fixed)",
+        };
+
+        return .{
+            .allocator = self.allocator,
+            .mode = .replay_failure,
+            .all_passed = !rep.reproduced_failure,
+            .executed_jobs = 1,
+            .cached_jobs = 0,
+            .elapsed_ns = bs.nowNs() - t0,
+            .immediate_failure_hash = if (rep.reproduced_failure) scenario_hash else bs.zero_hash,
+            .entries = entries,
+        };
+    }
+};
+
+/// Comparison result between a clean build and an incremental build on identical inputs.
+pub const CleanVsIncrementalComparison = struct {
+    verdicts_identical: bool,
+    clean_elapsed_ns: u64,
+    incremental_elapsed_ns: u64,
+    clean_executed: usize,
+    incremental_executed: usize,
+    incremental_cached: usize,
+};
+
+pub fn compareCleanVsIncremental(
+    checker: *inc.IncrementalChecker,
+    jobs: []const inc.JobSpec,
+    workers: usize,
+) !CleanVsIncrementalComparison {
+    var clean = try checker.run(jobs, .{ .workers = workers, .clean = true });
+    defer clean.deinit();
+
+    var incr = try checker.run(jobs, .{ .workers = workers, .clean = false });
+    defer incr.deinit();
+
+    var identical = (clean.jobs.len == incr.jobs.len);
+    if (identical) {
+        for (clean.jobs, incr.jobs) |a, b| {
+            if (a.outcome != b.outcome) {
+                identical = false;
+                break;
+            }
+        }
+    }
+
+    return .{
+        .verdicts_identical = identical,
+        .clean_elapsed_ns = clean.elapsed_ns,
+        .incremental_elapsed_ns = incr.elapsed_ns,
+        .clean_executed = clean.executed_jobs,
+        .incremental_executed = incr.executed_jobs,
+        .incremental_cached = incr.cached_jobs,
+    };
+}

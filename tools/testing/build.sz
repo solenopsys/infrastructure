@@ -1,0 +1,55 @@
+pub const package = {
+    name: "testing",
+    version: "0.1.0",
+    dependencies: {
+        behemoth: { path: "../../platform/behemoth" },
+        buddy: { path: "../../platform/buddy" },
+        revolution: { path: "../../platform/revolution" },
+        metagraph: { path: "../metagraph" },
+    },
+    paths: ["build.sz", "src", "README.md"],
+}
+
+pub fn build(b) {
+    const target = b.target()
+    const optimize = b.optimize()
+
+    const behemoth = b.dependency("behemoth")
+    const buddy = b.dependency("buddy")
+    const revolution = b.dependency("revolution")
+    const metagraph = b.dependency("metagraph")
+
+    const testing_mod = b.module("testing", {
+        root: "src/root.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            behemoth: behemoth.module("behemoth"),
+            buddy: buddy.module("buddy"),
+            rutineset: revolution.module("rutineset"),
+            ipc_abi: revolution.module("ipc_abi"),
+            "revolution-abi": revolution.module("revolution-abi"),
+            metagraph: metagraph.module("metagraph"),
+        },
+    })
+
+    b.staticLib("testing", { root_module: testing_mod })
+
+    const cli = b.exe("testing", {
+        root: "src/main.nz",
+        target: target,
+        optimize: optimize,
+        libc: true,
+        imports: {
+            testing: testing_mod,
+            behemoth: behemoth.module("behemoth"),
+            buddy: buddy.module("buddy"),
+            rutineset: revolution.module("rutineset"),
+        },
+    })
+    b.step("cli", "Build the Revolution testing CLI executable").dependOn(cli)
+
+    const tests = b.test("testing-tests", { root_module: testing_mod })
+    b.step("test", "Run Revolution testing tools unit and acceptance tests").dependOn(tests)
+}

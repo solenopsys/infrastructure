@@ -1,0 +1,254 @@
+//! CLI entry point for Revolution build testing tools (`tools/testing`).
+//!
+//! Subcommands:
+//! - `testing demo` — runs the full end-to-end acceptance demonstration:
+//!   1. Clean vs Incremental build equivalence & ARM64-only change diff
+//!   2. Buggy Buddy overlap detection -> shrinking -> LLM report -> fix confirmation
+//!   3. Model checking (Owner exclusive transfer, VSR log agreement, RoutineSet deadlock)
+//! - `testing buddy-e2e` — runs the Buddy bug -> shrink -> fix workflow
+//! - `testing modelcheck <owner|vsr|deadlock> [--buggy] [--workers=N]`
+//! - `testing mode <after-edit|extended>`
+
+const std = @import("std");
+const testing_kit = @import("testing");
+const bs = testing_kit.block_store;
+const inc = testing_kit.incremental;
+const pt = testing_kit.proptest;
+const sh = testing_kit.shrinker;
+const mc = testing_kit.modelcheck;
+const routines = testing_kit.routines;
+
+extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
+
+fn writeStdout(bytes: []const u8) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const count = write(1, bytes.ptr + offset, bytes.len - offset);
+        if (count <= 0) return error.StdoutWriteFailed;
+        offset += @intCast(count);
+    }
+}
+
+fn printFmt(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+    const text = try std.fmt.allocPrint(allocator, fmt, args);
+    defer allocator.free(text);
+    try writeStdout(text);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer args.deinit();
+    _ = args.next();
+
+    const sub = args.next() orelse "demo";
+    if (std.mem.eql(u8, sub, "demo")) {
+        try runDemo(allocator);
+    } else if (std.mem.eql(u8, sub, "buddy-e2e")) {
+        try runBuddyE2e(allocator);
+    } else if (std.mem.eql(u8, sub, "modelcheck")) {
+        const which = args.next() orelse "deadlock";
+        var buggy = false;
+        var workers: usize = 4;
+        while (args.next()) |flag| {
+            if (std.mem.eql(u8, flag, "--buggy")) buggy = true;
+            if (std.mem.startsWith(u8, flag, "--workers=")) {
+                workers = std.fmt.parseInt(usize, flag[10..], 10) catch 4;
+            }
+        }
+        try runModelCheckCli(allocator, which, buggy, workers);
+    } else if (std.mem.eql(u8, sub, "mode")) {
+        const which = args.next() orelse "after-edit";
+        try runModeCli(allocator, which);
+    } else {
+        try writeStdout(
+            \\Usage: testing <command>
+            \\  demo                                      Run full acceptance demo (all 4 utilities)
+            \\  buddy-e2e                                 Find Buddy bug, shrink, emit LLM report, verify fix
+            \\  modelcheck <owner|vsr|deadlock> [--buggy] Run parallel RoutineSet model checker
+            \\  mode <after-edit|extended>                Run a build verification mode
+            \\
+        );
+    }
+}
+
+fn runDemo(allocator: std.mem.Allocator) !void {
+    try writeStdout("=== Revolution Build Testing Tools Demo ===\n\n");
+
+    // 1. Incremental Checking: Clean vs Incremental + ARM64-only edit
+    try writeStdout("[1] Incremental Checking (Behemoth cache + Revolution Owner RoutineSet)\n");
+    var store = bs.Store.init(allocator);
+    defer store.deinit();
+    var checker = inc.IncrementalChecker.init(allocator, &store);
+    defer checker.deinit();
+
+    const Work = struct {
+        fn run(_: ?*anyopaque, job: *const inc.JobSpec) inc.CheckResult {
+            var acc: u64 = 0x123456789abcdef0;
+            for (0..30_000) |k| acc = (acc *% 6364136223846793005) +% k +% job.id.len;
+            std.mem.doNotOptimizeAway(acc);
+            return .{ .outcome = .passed };
+        }
+    };
+
+    const h_env = bs.hashBytes("env:rev");
+    const h_in = bs.hashBytes("inputs:buddy");
+    const h_prop = bs.hashBytes("prop:no_overlap");
+    const lean_refs = [_]inc.InputRef{
+        .{ .name = "statement", .hash = bs.hashBytes("lean:stmt") },
+        .{ .name = "proof", .hash = bs.hashBytes("lean:proof") },
+        .{ .name = "validator", .hash = bs.hashBytes("lean:val") },
+    };
+    const x86_refs = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:x86:v1"), .target_arch = .x86_64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(allocator);
+    defer allocator.free(x86_refs);
+    const arm_v1 = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:arm:v1"), .target_arch = .aarch64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(allocator);
+    defer allocator.free(arm_v1);
+    const rv_refs = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:rv64:v1"), .target_arch = .riscv64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(allocator);
+    defer allocator.free(rv_refs);
+
+    var jobs = [_]inc.JobSpec{
+        .{ .id = "lean:buddy_proof", .kind = .lean_proof, .arch = .any, .inputs = &lean_refs, .exec_fn = Work.run },
+        .{ .id = "test:buddy:x86_64", .kind = .routine_test, .arch = .x86_64, .inputs = x86_refs, .exec_fn = Work.run },
+        .{ .id = "test:buddy:aarch64", .kind = .routine_test, .arch = .aarch64, .inputs = arm_v1, .exec_fn = Work.run },
+        .{ .id = "test:buddy:riscv64", .kind = .routine_test, .arch = .riscv64, .inputs = rv_refs, .exec_fn = Work.run },
+    };
+
+    var initial = try checker.run(&jobs, .{ .workers = 4 });
+    defer initial.deinit();
+
+    const arm_v2 = try (inc.RoutineTestInputs{ .binary = bs.hashBytes("bin:arm:v2"), .target_arch = .aarch64, .inputs = h_in, .env = h_env, .property = h_prop }).toRefs(allocator);
+    defer allocator.free(arm_v2);
+    jobs[2].inputs = arm_v2;
+
+    const cmp = try routines.compareCleanVsIncremental(&checker, &jobs, 4);
+    try printFmt(allocator, "  After ARM64-only change:\n", .{});
+    try printFmt(allocator, "    Clean build:       {d} executed, {d} us\n", .{ cmp.clean_executed, cmp.clean_elapsed_ns / 1000 });
+    try printFmt(allocator, "    Incremental build: {d} executed, {d} cached (Behemoth), {d} us\n", .{ cmp.incremental_executed, cmp.incremental_cached, cmp.incremental_elapsed_ns / 1000 });
+    try printFmt(allocator, "    Verdicts identical: {s}\n\n", .{if (cmp.verdicts_identical) "YES" else "NO"});
+
+    // 2. End-to-end Buddy bug detection -> shrinking -> LLM report -> fix confirmation
+    try runBuddyE2e(allocator);
+
+    // 3. Model Checking
+    try writeStdout("\n[3] Parallel RoutineSet Model Checking\n");
+    try runModelCheckCli(allocator, "owner", false, 4);
+    try runModelCheckCli(allocator, "vsr", false, 4);
+    try runModelCheckCli(allocator, "deadlock", true, 4);
+}
+
+fn runBuddyE2e(allocator: std.mem.Allocator) !void {
+    try writeStdout("[2] Buddy E2E: Property-based Testing -> COW Shrinking -> LLM Report -> Fix Verification\n");
+    var suite = routines.TestingSuite.init(allocator);
+    defer suite.deinit();
+    suite.bind();
+
+    var bug = try suite.runExtended(.{
+        .buddy_bug_mode = .split_overlap_bug,
+        .binary_hash_x86_64 = bs.hashBytes("buddy:buggy:v1"),
+        .random_seed = 1337,
+        .random_steps = 40,
+        .workers = 4,
+    });
+    defer bug.deinit();
+
+    const fail_hex = bs.hashToHexBuf(bug.immediate_failure_hash);
+    try printFmt(allocator, "  Buggy Buddy failure hash: sha256:{s}\n", .{&fail_hex});
+    if (bug.llm_report) |*rep| {
+        const json = try rep.formatJsonAlloc(allocator);
+        defer allocator.free(json);
+        try printFmt(allocator, "  Shrunk {d} -> {d} steps ({d} COW-restored trials)\n", .{
+            rep.original_steps, rep.minimized_steps, rep.trials_executed,
+        });
+        try printFmt(allocator, "  LLM Report: {s}\n", .{json});
+    }
+
+    var after_fix = try suite.runAfterEdit(.{
+        .buddy_bug_mode = .none,
+        .binary_hash_x86_64 = bs.hashBytes("buddy:fixed:v2"),
+        .workers = 4,
+    });
+    defer after_fix.deinit();
+    try printFmt(allocator, "  After fix (regression-first): passed={s}, first_job={s}, elapsed={d} us\n", .{
+        if (after_fix.all_passed) "YES" else "NO",
+        if (after_fix.entries.len > 0) after_fix.entries[0].name else "-",
+        after_fix.elapsed_ns / 1000,
+    });
+
+    var recheck = try suite.runAfterEdit(.{
+        .buddy_bug_mode = .none,
+        .binary_hash_x86_64 = bs.hashBytes("buddy:fixed:v2"),
+        .workers = 4,
+    });
+    defer recheck.deinit();
+    try printFmt(allocator, "  Repeat check (cached):        passed={s}, executed={d}, cached={d}, elapsed={d} us\n", .{
+        if (recheck.all_passed) "YES" else "NO",
+        recheck.executed_jobs,
+        recheck.cached_jobs,
+        recheck.elapsed_ns / 1000,
+    });
+}
+
+fn runModelCheckCli(allocator: std.mem.Allocator, which: []const u8, buggy: bool, workers: usize) !void {
+    var report: mc.CheckReport = undefined;
+    if (std.mem.eql(u8, which, "owner")) {
+        const m = mc.OwnerTransferModel{ .allow_stale_write_bug = buggy };
+        report = try mc.explore(mc.OwnerTransferModel, &m, allocator, .{ .workers = workers });
+        if (report.status == .violation) {
+            report.code_replay = try mc.replayOwnerTraceOnRuntime(report.counterexample);
+        }
+    } else if (std.mem.eql(u8, which, "vsr")) {
+        const m = mc.VsrModel{ .quorum_bug = buggy };
+        report = try mc.explore(mc.VsrModel, &m, allocator, .{ .workers = workers, .max_depth = 12 });
+    } else {
+        const kinds = [_]u16{ 0x7701, 0x7702 };
+        const edges = [_]mc.AllowedEdge{
+            .{ .from = 10, .to = 11, .allowed_kinds = &kinds },
+            .{ .from = 11, .to = 10, .allowed_kinds = &kinds },
+        };
+        const topo = mc.RoutineTopology{ .set_id = 90, .endpoints = &.{ 10, 11 }, .edges = &edges };
+        const m = mc.RoutineSetDeadlockModel{ .topology = topo, .mutual_blocking = buggy };
+        report = try mc.explore(mc.RoutineSetDeadlockModel, &m, allocator, .{ .workers = workers, .max_depth = 16 });
+        if (report.status == .violation) {
+            report.code_replay = try mc.replayDeadlockOnRuntime(report.counterexample);
+        }
+    }
+    defer report.deinit();
+
+    try printFmt(allocator, "  Model {s}: status={s}, states={d}, transitions={d}, depth={d}, workers={d}, code_replay={s}\n", .{
+        report.model_name,
+        @tagName(report.status),
+        report.states_explored,
+        report.transitions_explored,
+        report.max_depth_reached,
+        report.workers_used,
+        @tagName(report.code_replay),
+    });
+    if (report.counterexample.len > 0) {
+        try printFmt(allocator, "    Counterexample ({s}):\n", .{report.violated_property});
+        for (report.counterexample, 0..) |ev, i| {
+            try printFmt(allocator, "      {d}. ep={d} -> ep={d} : {s} (detail={d})\n", .{
+                i + 1, ev.actor, ev.target, ev.action, ev.detail,
+            });
+        }
+    }
+}
+
+fn runModeCli(allocator: std.mem.Allocator, which: []const u8) !void {
+    var suite = routines.TestingSuite.init(allocator);
+    defer suite.deinit();
+    suite.bind();
+
+    if (std.mem.eql(u8, which, "extended")) {
+        var rep = try suite.runExtended(.{});
+        defer rep.deinit();
+        try printFmt(allocator, "extended: passed={s}, executed={d}, elapsed={d} us\n", .{
+            if (rep.all_passed) "true" else "false", rep.executed_jobs, rep.elapsed_ns / 1000,
+        });
+    } else {
+        var rep = try suite.runAfterEdit(.{});
+        defer rep.deinit();
+        try printFmt(allocator, "after_edit: passed={s}, executed={d}, cached={d}, pending_background={d}, elapsed={d} us\n", .{
+            if (rep.all_passed) "true" else "false", rep.executed_jobs, rep.cached_jobs, rep.pending_background_checks, rep.elapsed_ns / 1000,
+        });
+    }
+}

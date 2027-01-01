@@ -1,0 +1,340 @@
+//! Content-addressed block storage over Behemoth and page-level Buddy COW snapshots.
+//!
+//! Every job input block, cached check result, failure record, regression scenario,
+//! and COW memory page is stored in `behemoth.Store` and referenced exclusively by
+//! its 32-byte SHA-256 hash.
+
+const std = @import("std");
+const db = @import("behemoth");
+
+pub const Allocator = std.mem.Allocator;
+pub const Hash = db.Hash;
+pub const Store = db.Store;
+
+pub const zero_hash: Hash = @splat(0);
+pub const cow_page_size: usize = 4096;
+
+pub fn hashBytes(bytes: []const u8) Hash {
+    @setEvalBranchQuota(100_000);
+    var digest: Hash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+pub fn hashEqual(a: Hash, b: Hash) bool {
+    return std.mem.eql(u8, &a, &b);
+}
+
+pub fn isZeroHash(h: Hash) bool {
+    return hashEqual(h, zero_hash);
+}
+
+pub fn hashToHexBuf(h: Hash) [64]u8 {
+    const alphabet = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (h, 0..) |byte, i| {
+        out[i * 2] = alphabet[byte >> 4];
+        out[i * 2 + 1] = alphabet[byte & 0x0f];
+    }
+    return out;
+}
+
+pub fn hashToHexAlloc(allocator: Allocator, h: Hash) ![]u8 {
+    const buf = hashToHexBuf(h);
+    return allocator.dupe(u8, &buf);
+}
+
+pub fn parseHashHex(text: []const u8) !Hash {
+    const trimmed = if (std.mem.startsWith(u8, text, "sha256:")) text[7..] else text;
+    if (trimmed.len != 64) return error.InvalidHashHex;
+    var out: Hash = undefined;
+    for (0..32) |i| {
+        const hi = try hexNibble(trimmed[i * 2]);
+        const lo = try hexNibble(trimmed[i * 2 + 1]);
+        out[i] = (@as(u8, hi) << 4) | lo;
+    }
+    return out;
+}
+
+fn hexNibble(c: u8) !u4 {
+    return switch (c) {
+        '0'...'9' => @intCast(c - '0'),
+        'a'...'f' => @intCast(c - 'a' + 10),
+        'A'...'F' => @intCast(c - 'A' + 10),
+        else => error.InvalidHashHex,
+    };
+}
+
+/// Logical tag embedded inside Behemoth `.leaf` / `.snapshot` payloads so
+/// testing-tool blocks are self-identifying without requiring changes to Behemoth's
+/// on-disk `Kind` enum.
+pub const RecordTag = enum(u8) {
+    input_manifest = 0x51,
+    check_result = 0x52,
+    failure_block = 0x53,
+    regression_scenario = 0x54,
+    cow_page = 0x55,
+    cow_snapshot = 0x56,
+    event_log = 0x57,
+    test_data = 0x58,
+    raw_artifact = 0x59,
+};
+
+/// Store a tagged logical record in Behemoth and return its content hash.
+pub fn putTagged(store: *Store, tag: RecordTag, payload: []const u8) !Hash {
+    const buf = try store.allocator.alloc(u8, 5 + payload.len);
+    defer store.allocator.free(buf);
+    @memcpy(buf[0..4], "RVT1");
+    buf[4] = @backingInt(tag);
+    if (payload.len > 0) @memcpy(buf[5..], payload);
+    return store.putObject(.leaf, buf);
+}
+
+/// Read and validate a tagged logical record from Behemoth. Caller owns returned slice.
+pub fn readTagged(store: *Store, allocator: Allocator, expected_tag: RecordTag, hash: Hash) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const raw = try store.readObject(arena.allocator(), .leaf, hash);
+    if (raw.len < 5 or !std.mem.eql(u8, raw[0..4], "RVT1") or raw[4] != @backingInt(expected_tag)) {
+        return error.BadRecordTag;
+    }
+    return allocator.dupe(u8, raw[5..]);
+}
+
+/// Content-addressed key -> value index backed by Behemoth blocks.
+/// Keys are 32-byte input-block hashes; values are 32-byte result-block hashes.
+pub const CacheIndex = struct {
+    allocator: Allocator,
+    store: *Store,
+    entries: std.AutoHashMapUnmanaged(Hash, Hash) = .empty,
+
+    pub fn init(allocator: Allocator, store: *Store) CacheIndex {
+        return .{ .allocator = allocator, .store = store };
+    }
+
+    pub fn deinit(self: *CacheIndex) void {
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn get(self: *const CacheIndex, input_hash: Hash) ?Hash {
+        return self.entries.get(input_hash);
+    }
+
+    pub fn put(self: *CacheIndex, input_hash: Hash, result_hash: Hash) !void {
+        try self.entries.put(self.allocator, input_hash, result_hash);
+    }
+
+    pub fn count(self: *const CacheIndex) usize {
+        return self.entries.count();
+    }
+
+    /// Persist the full index snapshot as a Behemoth block and return its root hash.
+    pub fn persist(self: *const CacheIndex) !Hash {
+        const n = self.entries.count();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u32, &hdr, @intCast(n), .little);
+        try buf.appendSlice(self.allocator, &hdr);
+
+        // Sort keys deterministically so identical index state yields an identical hash.
+        const keys = try self.allocator.alloc(Hash, n);
+        defer self.allocator.free(keys);
+        var idx: usize = 0;
+        var it = self.entries.keyIterator();
+        while (it.next()) |k| : (idx += 1) keys[idx] = k.*;
+        std.mem.sort(Hash, keys, {}, struct {
+            fn lt(_: void, a: Hash, b: Hash) bool {
+                return std.mem.lessThan(u8, &a, &b);
+            }
+        }.lt);
+
+        for (keys) |k| {
+            try buf.appendSlice(self.allocator, &k);
+            const v = self.entries.get(k).?;
+            try buf.appendSlice(self.allocator, &v);
+        }
+        return putTagged(self.store, .raw_artifact, buf.items);
+    }
+
+    /// Restore a persisted CacheIndex from its Behemoth root hash.
+    pub fn load(allocator: Allocator, store: *Store, root_hash: Hash) !CacheIndex {
+        const raw = try readTagged(store, allocator, .raw_artifact, root_hash);
+        defer allocator.free(raw);
+        if (raw.len < 4) return error.InvalidCacheIndex;
+        const n = std.mem.readInt(u32, raw[0..4], .little);
+        if (raw.len != 4 + @as(usize, n) * 64) return error.InvalidCacheIndex;
+        var index = CacheIndex.init(allocator, store);
+        errdefer index.deinit();
+        var pos: usize = 4;
+        for (0..n) |_| {
+            const k: Hash = raw[pos..][0..32].*;
+            const v: Hash = raw[pos + 32 ..][0..32].*;
+            try index.entries.put(allocator, k, v);
+            pos += 64;
+        }
+        return index;
+    }
+};
+
+/// Page-granular Copy-On-Write memory snapshot stored in Behemoth.
+/// Identical 4 KiB Buddy pages are deduplicated by content hash so taking and
+/// restoring snapshots during failure shrinking only touches modified pages.
+pub const CowSnapshot = struct {
+    total_bytes: usize,
+    page_hashes: []Hash,
+    snapshot_hash: Hash,
+
+    pub fn deinit(self: *CowSnapshot, allocator: Allocator) void {
+        allocator.free(self.page_hashes);
+        self.* = undefined;
+    }
+
+    /// Capture a COW snapshot of `memory` into `store`.
+    pub fn capture(store: *Store, allocator: Allocator, memory: []const u8) !CowSnapshot {
+        const page_count = (memory.len + cow_page_size - 1) / cow_page_size;
+        const hashes = try allocator.alloc(Hash, page_count);
+        errdefer allocator.free(hashes);
+
+        for (0..page_count) |i| {
+            const start = i * cow_page_size;
+            const end = @min(start + cow_page_size, memory.len);
+            hashes[i] = try putTagged(store, .cow_page, memory[start..end]);
+        }
+
+        const snap_hash = try serializeSnapshot(store, allocator, memory.len, hashes);
+        return .{
+            .total_bytes = memory.len,
+            .page_hashes = hashes,
+            .snapshot_hash = snap_hash,
+        };
+    }
+
+    /// Capture an incremental COW snapshot against `base`, re-hashing only dirty pages.
+    pub fn captureIncremental(
+        store: *Store,
+        allocator: Allocator,
+        base: *const CowSnapshot,
+        memory: []const u8,
+        dirty_pages: []const bool,
+    ) !CowSnapshot {
+        if (memory.len != base.total_bytes) return capture(store, allocator, memory);
+        const page_count = base.page_hashes.len;
+        const hashes = try allocator.dupe(Hash, base.page_hashes);
+        errdefer allocator.free(hashes);
+
+        for (0..page_count) |i| {
+            if (i < dirty_pages.len and !dirty_pages[i]) continue;
+            const start = i * cow_page_size;
+            const end = @min(start + cow_page_size, memory.len);
+            hashes[i] = try putTagged(store, .cow_page, memory[start..end]);
+        }
+
+        const snap_hash = try serializeSnapshot(store, allocator, memory.len, hashes);
+        return .{
+            .total_bytes = memory.len,
+            .page_hashes = hashes,
+            .snapshot_hash = snap_hash,
+        };
+    }
+
+    /// Load a COW snapshot descriptor from Behemoth by its hash.
+    pub fn load(store: *Store, allocator: Allocator, snapshot_hash: Hash) !CowSnapshot {
+        const raw = try readTagged(store, allocator, .cow_snapshot, snapshot_hash);
+        defer allocator.free(raw);
+        if (raw.len < 12) return error.InvalidCowSnapshot;
+        const total_bytes: usize = @intCast(std.mem.readInt(u64, raw[0..8], .little));
+        const page_count: usize = std.mem.readInt(u32, raw[8..12], .little);
+        if (raw.len != 12 + page_count * 32) return error.InvalidCowSnapshot;
+
+        const hashes = try allocator.alloc(Hash, page_count);
+        errdefer allocator.free(hashes);
+        for (0..page_count) |i| {
+            hashes[i] = raw[12 + i * 32 ..][0..32].*;
+        }
+        return .{
+            .total_bytes = total_bytes,
+            .page_hashes = hashes,
+            .snapshot_hash = snapshot_hash,
+        };
+    }
+
+    /// Restore memory bytes directly from this COW snapshot.
+    pub fn restore(self: *const CowSnapshot, store: *Store, allocator: Allocator, dst: []u8) !void {
+        if (dst.len != self.total_bytes) return error.SnapshotSizeMismatch;
+        for (self.page_hashes, 0..) |page_hash, i| {
+            const page = try readTagged(store, allocator, .cow_page, page_hash);
+            defer allocator.free(page);
+            const start = i * cow_page_size;
+            if (start + page.len > dst.len) return error.SnapshotSizeMismatch;
+            @memcpy(dst[start..][0..page.len], page);
+        }
+    }
+
+    fn serializeSnapshot(store: *Store, allocator: Allocator, total_bytes: usize, hashes: []const Hash) !Hash {
+        const raw = try allocator.alloc(u8, 12 + hashes.len * 32);
+        defer allocator.free(raw);
+        std.mem.writeInt(u64, raw[0..8], @intCast(total_bytes), .little);
+        std.mem.writeInt(u32, raw[8..12], @intCast(hashes.len), .little);
+        for (hashes, 0..) |h, i| {
+            @memcpy(raw[12 + i * 32 ..][0..32], &h);
+        }
+        return putTagged(store, .cow_snapshot, raw);
+    }
+};
+
+/// Monotonic wall-clock nanoseconds helper using POSIX clock_gettime(CLOCK_MONOTONIC).
+extern "c" fn clock_gettime(clock_id: c_int, ts: *Timespec) c_int;
+const Timespec = extern struct { sec: i64, nsec: i64 };
+
+pub fn nowNs() u64 {
+    var ts: Timespec = .{ .sec = 0, .nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return @as(u64, @intCast(@max(ts.sec, 0))) * 1_000_000_000 + @as(u64, @intCast(@max(ts.nsec, 0)));
+}
+
+test "tagged records, cache index persistence, and Buddy COW snapshot round-trip" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+
+    const h = try putTagged(&store, .test_data, "revolution-payload");
+    const restored = try readTagged(&store, t.allocator, .test_data, h);
+    defer t.allocator.free(restored);
+    try t.expectEqualStrings("revolution-payload", restored);
+    try t.expectError(error.BadRecordTag, readTagged(&store, t.allocator, .failure_block, h));
+
+    const hex = hashToHexBuf(h);
+    const parsed = try parseHashHex(&hex);
+    try t.expect(hashEqual(h, parsed));
+
+    var idx = CacheIndex.init(t.allocator, &store);
+    defer idx.deinit();
+    const key = hashBytes("input-key");
+    try idx.put(key, h);
+    const root_hash = try idx.persist();
+    var loaded = try CacheIndex.load(t.allocator, &store, root_hash);
+    defer loaded.deinit();
+    try t.expect(hashEqual(h, loaded.get(key).?));
+
+    // COW snapshot captures 2 pages, deduplicates unchanged page on incremental snapshot, and restores cleanly.
+    var mem: [cow_page_size * 2]u8 = @splat(0x11);
+    mem[cow_page_size + 5] = 0x7a;
+    var snap1 = try CowSnapshot.capture(&store, t.allocator, &mem);
+    defer snap1.deinit(t.allocator);
+
+    mem[42] = 0xfe;
+    const dirty = [_]bool{ true, false };
+    var snap2 = try CowSnapshot.captureIncremental(&store, t.allocator, &snap1, &mem, &dirty);
+    defer snap2.deinit(t.allocator);
+    try t.expect(!hashEqual(snap1.page_hashes[0], snap2.page_hashes[0]));
+    try t.expect(hashEqual(snap1.page_hashes[1], snap2.page_hashes[1]));
+
+    var out: [cow_page_size * 2]u8 = @splat(0);
+    var reloaded = try CowSnapshot.load(&store, t.allocator, snap1.snapshot_hash);
+    defer reloaded.deinit(t.allocator);
+    try reloaded.restore(&store, t.allocator, &out);
+    try t.expectEqual(@as(u8, 0x11), out[42]);
+    try t.expectEqual(@as(u8, 0x7a), out[cow_page_size + 5]);
+}

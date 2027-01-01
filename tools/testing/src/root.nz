@@ -1,0 +1,22 @@
+//! Revolution Build Testing Tools (Incremental Checking, Property-based Testing,
+//! Failure Replay & Shrinking, and RoutineSet Model Checking).
+//!
+//! All four utilities run as Routines inside Revolution test RoutineSets backed by
+//! Behemoth content-addressed block storage and Buddy COW snapshots.
+
+pub const block_store = @import("block_store.nz");
+pub const incremental = @import("incremental.nz");
+pub const proptest = @import("proptest.nz");
+pub const shrinker = @import("shrinker.nz");
+pub const modelcheck = @import("modelcheck.nz");
+pub const routines = @import("routines.nz");
+
+test {
+    _ = block_store;
+    _ = incremental;
+    _ = proptest;
+    _ = shrinker;
+    _ = modelcheck;
+    _ = routines;
+    _ = @import("acceptance.nz");
+}

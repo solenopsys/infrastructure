@@ -1,0 +1,965 @@
+//! Utility 4: Routine Interaction Model Checking (Проверка взаимодействия Routine).
+//!
+//! - Extracts allowed connections and command types from a Revolution `RoutineSet`.
+//! - Explores protocol state spaces in parallel across worker threads (with BFS
+//!   frontier sharding), enforcing depth, time, and memory bounds.
+//! - Distinguishes in its report between `.exhaustive`, `.depth_limit`,
+//!   `.time_limit`, `.memory_limit`, and `.violation`.
+//! - Includes built-in Revolution protocol models:
+//!   1. `OwnerTransferModel`: checks whether a former owner can write after
+//!      transferring exclusive ownership of an IPC block.
+//!   2. `VsrModel`: checks whether two replicas can commit different values for
+//!      the same log position under message reordering/drops.
+//!   3. `RoutineSetDeadlockModel`: detects circular wait / deadlock in a
+//!      `RoutineSet` and returns the shortest counterexample trace.
+//! - Replays Revolution-expressible counterexamples directly on compiled
+//!   `rt.Runtime` (Owner) code.
+
+const std = @import("std");
+const rt = @import("rutineset");
+const ipc = @import("ipc_abi");
+const bs = @import("block_store.nz");
+
+pub const Allocator = std.mem.Allocator;
+pub const Hash = bs.Hash;
+
+pub const AllowedEdge = struct {
+    from: rt.Endpoint,
+    to: rt.Endpoint,
+    allowed_kinds: []const u16,
+};
+
+pub const RoutineTopology = struct {
+    set_id: rt.SetId,
+    endpoints: []const rt.Endpoint,
+    edges: []const AllowedEdge,
+
+    pub fn allows(self: *const RoutineTopology, from: rt.Endpoint, to: rt.Endpoint, kind: u16) bool {
+        for (self.edges) |e| {
+            if (e.from == from and e.to == to) {
+                for (e.allowed_kinds) |k| if (k == kind) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn hash(self: *const RoutineTopology, allocator: Allocator) !Hash {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        var tmp: [2]u8 = undefined;
+        std.mem.writeInt(u16, &tmp, self.set_id, .little);
+        try buf.appendSlice(allocator, &tmp);
+        for (self.endpoints) |ep| {
+            std.mem.writeInt(u16, &tmp, ep, .little);
+            try buf.appendSlice(allocator, &tmp);
+        }
+        for (self.edges) |e| {
+            std.mem.writeInt(u16, &tmp, e.from, .little);
+            try buf.appendSlice(allocator, &tmp);
+            std.mem.writeInt(u16, &tmp, e.to, .little);
+            try buf.appendSlice(allocator, &tmp);
+            for (e.allowed_kinds) |k| {
+                std.mem.writeInt(u16, &tmp, k, .little);
+                try buf.appendSlice(allocator, &tmp);
+            }
+        }
+        return bs.hashBytes(buf.items);
+    }
+};
+
+/// Extract endpoints directly from a Revolution `rt.RutineSet` descriptor paired
+/// with its allowed command-routing edges.
+pub fn topologyFromRutineSet(
+    allocator: Allocator,
+    set: rt.RutineSet,
+    edges: []const AllowedEdge,
+) !struct { topology: RoutineTopology, owned_endpoints: []rt.Endpoint } {
+    const eps = try allocator.alloc(rt.Endpoint, set.routines.len);
+    for (set.routines, 0..) |r, i| eps[i] = r.endpoint;
+    return .{
+        .topology = .{
+            .set_id = set.id,
+            .endpoints = eps,
+            .edges = edges,
+        },
+        .owned_endpoints = eps,
+    };
+}
+
+pub const ExplorationStatus = enum {
+    /// Complete traversal of all reachable states within the model — no violation found.
+    exhaustive,
+    /// Exploration stopped because `max_depth` was reached before exhausting the state space.
+    depth_limit,
+    /// Exploration stopped because `time_budget_ms` expired.
+    time_limit,
+    /// Exploration stopped because `memory_budget_bytes` or `max_states` was reached.
+    memory_limit,
+    /// Property violation or deadlock discovered; `counterexample` contains the shortest trace.
+    violation,
+};
+
+pub const Bounds = struct {
+    max_depth: usize = 32,
+    max_states: usize = 200_000,
+    time_budget_ms: u64 = 5_000,
+    memory_budget_bytes: usize = 64 * 1024 * 1024,
+    workers: usize = 4,
+};
+
+pub const TraceEvent = struct {
+    actor: u16,
+    target: u16,
+    action: []const u8,
+    kind: u16 = 0,
+    detail: u32 = 0,
+};
+
+pub const CodeReplayStatus = enum {
+    not_applicable,
+    confirmed_on_code,
+    prevented_by_code,
+};
+
+pub const CheckReport = struct {
+    allocator: Allocator,
+    model_name: []const u8,
+    status: ExplorationStatus,
+    violated_property: []const u8 = "",
+    states_explored: usize = 0,
+    transitions_explored: usize = 0,
+    max_depth_reached: usize = 0,
+    elapsed_ns: u64 = 0,
+    estimated_memory_bytes: usize = 0,
+    workers_used: usize = 1,
+    counterexample: []TraceEvent = &.{},
+    code_replay: CodeReplayStatus = .not_applicable,
+
+    pub fn deinit(self: *CheckReport) void {
+        if (self.counterexample.len > 0) self.allocator.free(self.counterexample);
+        self.* = undefined;
+    }
+};
+
+/// Generic parallel BFS state-space explorer.
+/// `Model` must provide:
+/// - `pub const name: []const u8`
+/// - `pub const State` (equatable / hashable struct with no pointers)
+/// - `pub fn initialState(self: *const Model) State`
+/// - `pub fn isTerminal(self: *const Model, s: State) bool`
+/// - `pub fn checkSafety(self: *const Model, s: State) ?[]const u8`
+/// - `pub fn nextTransitions(self: *const Model, s: State, out: *std.ArrayList(Transition(State)), alloc: Allocator) !void`
+pub fn Transition(comptime State: type) type {
+    return struct {
+        event: TraceEvent,
+        next: State,
+    };
+}
+
+pub fn explore(comptime Model: type, model: *const Model, allocator: Allocator, bounds: Bounds) !CheckReport {
+    const State = Model.State;
+    const Trans = Transition(State);
+
+    const Node = struct {
+        state: State,
+        parent: ?usize,
+        event: TraceEvent,
+        depth: usize,
+    };
+
+    const start_ns = bs.nowNs();
+    const time_budget_ns: u64 = bounds.time_budget_ms * 1_000_000;
+    const worker_count = @max(@as(usize, 1), @min(bounds.workers, 8));
+
+    var visited = std.AutoHashMapUnmanaged(State, usize){};
+    defer visited.deinit(allocator);
+
+    var nodes: std.ArrayList(Node) = .empty;
+    defer nodes.deinit(allocator);
+
+    var frontier: std.ArrayList(usize) = .empty;
+    defer frontier.deinit(allocator);
+
+    const init_state = model.initialState();
+    try visited.put(allocator, init_state, 0);
+    try nodes.append(allocator, .{
+        .state = init_state,
+        .parent = null,
+        .event = .{ .actor = 0, .target = 0, .action = "init" },
+        .depth = 0,
+    });
+    try frontier.append(allocator, 0);
+
+    var transitions_explored: usize = 0;
+    var max_depth_reached: usize = 0;
+    var hit_depth_limit = false;
+
+    // Check initial state safety.
+    if (model.checkSafety(init_state)) |prop| {
+        return .{
+            .allocator = allocator,
+            .model_name = Model.name,
+            .status = .violation,
+            .violated_property = prop,
+            .states_explored = 1,
+            .transitions_explored = 0,
+            .max_depth_reached = 0,
+            .elapsed_ns = bs.nowNs() - start_ns,
+            .estimated_memory_bytes = @sizeOf(Node),
+            .workers_used = worker_count,
+            .counterexample = &.{},
+        };
+    }
+
+    const BatchItem = struct {
+        parent_idx: usize,
+        trans: Trans,
+    };
+
+    const WorkerCtx = struct {
+        model: *const Model,
+        nodes_slice: []const Node,
+        frontier_slice: []const usize,
+        start: usize,
+        end: usize,
+        allocator: Allocator,
+        out: std.ArrayList(BatchItem) = .empty,
+        deadlock_node: ?usize = null,
+        err: bool = false,
+
+        fn run(self: *@This()) void {
+            var local_trans: std.ArrayList(Trans) = .empty;
+            defer local_trans.deinit(self.allocator);
+            for (self.frontier_slice[self.start..self.end]) |node_idx| {
+                const node = self.nodes_slice[node_idx];
+                local_trans.clearRetainingCapacity();
+                self.model.nextTransitions(node.state, &local_trans, self.allocator) catch {
+                    self.err = true;
+                    return;
+                };
+                if (local_trans.items.len == 0 and !self.model.isTerminal(node.state)) {
+                    if (self.deadlock_node == null) self.deadlock_node = node_idx;
+                    return;
+                }
+                for (local_trans.items) |tr| {
+                    self.out.append(self.allocator, .{ .parent_idx = node_idx, .trans = tr }) catch {
+                        self.err = true;
+                        return;
+                    };
+                }
+            }
+        }
+    };
+
+    while (frontier.items.len > 0) {
+        const elapsed = bs.nowNs() - start_ns;
+        if (elapsed >= time_budget_ns) {
+            return .{
+                .allocator = allocator,
+                .model_name = Model.name,
+                .status = .time_limit,
+                .states_explored = nodes.items.len,
+                .transitions_explored = transitions_explored,
+                .max_depth_reached = max_depth_reached,
+                .elapsed_ns = elapsed,
+                .estimated_memory_bytes = nodes.items.len * (@sizeOf(Node) + @sizeOf(State) + 16),
+                .workers_used = worker_count,
+            };
+        }
+
+        const current_depth = nodes.items[frontier.items[0]].depth;
+        if (current_depth > max_depth_reached) max_depth_reached = current_depth;
+
+        // Partition frontier across workers (parallel across cores when frontier >= worker_count * 2).
+        const use_threads = worker_count > 1 and frontier.items.len >= worker_count * 2;
+        const shards = if (use_threads) worker_count else 1;
+
+        var ctxs: [8]WorkerCtx = undefined;
+        var threads: [8]std.Thread = undefined;
+        const per_shard = (frontier.items.len + shards - 1) / shards;
+
+        for (0..shards) |w| {
+            const s = @min(w * per_shard, frontier.items.len);
+            const e = @min(s + per_shard, frontier.items.len);
+            ctxs[w] = .{
+                .model = model,
+                .nodes_slice = nodes.items,
+                .frontier_slice = frontier.items,
+                .start = s,
+                .end = e,
+                .allocator = allocator,
+            };
+        }
+        defer for (0..shards) |w| ctxs[w].out.deinit(allocator);
+
+        if (use_threads) {
+            for (0..shards) |w| {
+                threads[w] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[w]});
+            }
+            for (0..shards) |w| threads[w].join();
+        } else {
+            WorkerCtx.run(&ctxs[0]);
+        }
+
+        // Check for worker errors or deadlock detected on any frontier state.
+        for (0..shards) |w| {
+            if (ctxs[w].err) return error.ModelCheckWorkerFailed;
+            if (ctxs[w].deadlock_node) |dl_idx| {
+                const trace = try reconstructTrace(Node, allocator, nodes.items, dl_idx);
+                return .{
+                    .allocator = allocator,
+                    .model_name = Model.name,
+                    .status = .violation,
+                    .violated_property = "deadlock_freedom",
+                    .states_explored = nodes.items.len,
+                    .transitions_explored = transitions_explored,
+                    .max_depth_reached = max_depth_reached,
+                    .elapsed_ns = bs.nowNs() - start_ns,
+                    .estimated_memory_bytes = nodes.items.len * (@sizeOf(Node) + @sizeOf(State) + 16),
+                    .workers_used = worker_count,
+                    .counterexample = trace,
+                };
+            }
+        }
+
+        // Merge newly discovered states deterministically in shard order.
+        var next_frontier: std.ArrayList(usize) = .empty;
+        errdefer next_frontier.deinit(allocator);
+
+        for (0..shards) |w| {
+            for (ctxs[w].out.items) |item| {
+                transitions_explored += 1;
+                const next_depth = current_depth + 1;
+                if (next_depth > bounds.max_depth) {
+                    hit_depth_limit = true;
+                    continue;
+                }
+                if (visited.contains(item.trans.next)) continue;
+
+                const est_mem = (nodes.items.len + 1) * (@sizeOf(Node) + @sizeOf(State) + 16);
+                if (nodes.items.len >= bounds.max_states or est_mem > bounds.memory_budget_bytes) {
+                    next_frontier.deinit(allocator);
+                    return .{
+                        .allocator = allocator,
+                        .model_name = Model.name,
+                        .status = .memory_limit,
+                        .states_explored = nodes.items.len,
+                        .transitions_explored = transitions_explored,
+                        .max_depth_reached = max_depth_reached,
+                        .elapsed_ns = bs.nowNs() - start_ns,
+                        .estimated_memory_bytes = est_mem,
+                        .workers_used = worker_count,
+                    };
+                }
+
+                const new_idx = nodes.items.len;
+                try visited.put(allocator, item.trans.next, new_idx);
+                try nodes.append(allocator, .{
+                    .state = item.trans.next,
+                    .parent = item.parent_idx,
+                    .event = item.trans.event,
+                    .depth = next_depth,
+                });
+                if (next_depth > max_depth_reached) max_depth_reached = next_depth;
+
+                if (model.checkSafety(item.trans.next)) |prop| {
+                    const trace = try reconstructTrace(Node, allocator, nodes.items, new_idx);
+                    next_frontier.deinit(allocator);
+                    return .{
+                        .allocator = allocator,
+                        .model_name = Model.name,
+                        .status = .violation,
+                        .violated_property = prop,
+                        .states_explored = nodes.items.len,
+                        .transitions_explored = transitions_explored,
+                        .max_depth_reached = max_depth_reached,
+                        .elapsed_ns = bs.nowNs() - start_ns,
+                        .estimated_memory_bytes = nodes.items.len * (@sizeOf(Node) + @sizeOf(State) + 16),
+                        .workers_used = worker_count,
+                        .counterexample = trace,
+                    };
+                }
+
+                try next_frontier.append(allocator, new_idx);
+            }
+        }
+
+        frontier.deinit(allocator);
+        frontier = next_frontier;
+    }
+
+    return .{
+        .allocator = allocator,
+        .model_name = Model.name,
+        .status = if (hit_depth_limit) .depth_limit else .exhaustive,
+        .states_explored = nodes.items.len,
+        .transitions_explored = transitions_explored,
+        .max_depth_reached = max_depth_reached,
+        .elapsed_ns = bs.nowNs() - start_ns,
+        .estimated_memory_bytes = nodes.items.len * (@sizeOf(Node) + @sizeOf(State) + 16),
+        .workers_used = worker_count,
+    };
+}
+
+fn reconstructTrace(comptime Node: type, allocator: Allocator, nodes: []const Node, target_idx: usize) ![]TraceEvent {
+    var rev: std.ArrayList(TraceEvent) = .empty;
+    defer rev.deinit(allocator);
+    var cur: ?usize = target_idx;
+    while (cur) |idx| {
+        const n = nodes[idx];
+        if (n.parent != null) {
+            try rev.append(allocator, n.event);
+        }
+        cur = n.parent;
+    }
+    const out = try allocator.alloc(TraceEvent, rev.items.len);
+    for (0..rev.items.len) |i| {
+        out[i] = rev.items[rev.items.len - 1 - i];
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Model 1: Owner Exclusive Block Ownership Transfer
+// ---------------------------------------------------------------------------
+// Checks: "Can the former owner write data after transferring exclusive rights?"
+
+pub const OwnerTransferModel = struct {
+    pub const name = "revolution.owner.exclusive_transfer";
+
+    /// When true, simulates a buggy Owner that fails to revoke write access from
+    /// the former owner on transfer.
+    allow_stale_write_bug: bool = false,
+
+    pub const State = struct {
+        /// Current exclusive owner endpoint (1 or 2).
+        owner: u8 = 1,
+        /// Former owner still holding a stale capability/reference (0 = none, 1 or 2).
+        former_owner: u8 = 0,
+        /// In-flight transfer target (0 = none, 1 or 2).
+        in_flight_to: u8 = 0,
+        /// Data version written by valid owner.
+        version: u8 = 0,
+        /// Set to true if a former owner succeeded in mutating the block after transfer!
+        stale_write_succeeded: bool = false,
+    };
+
+    pub fn initialState(_: *const OwnerTransferModel) State {
+        return .{};
+    }
+
+    pub fn isTerminal(_: *const OwnerTransferModel, s: State) bool {
+        return s.version >= 2;
+    }
+
+    pub fn checkSafety(_: *const OwnerTransferModel, s: State) ?[]const u8 {
+        if (s.stale_write_succeeded) return "owner.former_owner_cannot_write_after_transfer";
+        return null;
+    }
+
+    pub fn nextTransitions(self: *const OwnerTransferModel, s: State, out: *std.ArrayList(Transition(State)), alloc: Allocator) !void {
+        if (s.version >= 2) return;
+
+        const other: u8 = if (s.owner == 1) 2 else 1;
+
+        // 1. Current owner initiates exclusive transfer to peer.
+        if (s.in_flight_to == 0) {
+            var n = s;
+            n.in_flight_to = other;
+            try out.append(alloc, .{
+                .event = .{ .actor = s.owner, .target = other, .action = "send_transfer", .kind = 0x7601, .detail = 1 },
+                .next = n,
+            });
+        }
+
+        // 2. Owner router delivers transfer -> ownership moves atomically to receiver.
+        if (s.in_flight_to != 0) {
+            var n = s;
+            n.former_owner = s.owner;
+            n.owner = s.in_flight_to;
+            n.in_flight_to = 0;
+            try out.append(alloc, .{
+                .event = .{ .actor = 0, .target = n.owner, .action = "deliver_transfer", .kind = 0x7601, .detail = 1 },
+                .next = n,
+            });
+        }
+
+        // 3. Current legitimate owner writes to the block.
+        if (s.in_flight_to == 0 and s.version < 2) {
+            var n = s;
+            n.version += 1;
+            try out.append(alloc, .{
+                .event = .{ .actor = s.owner, .target = s.owner, .action = "owner_write", .kind = 0x7602, .detail = n.version },
+                .next = n,
+            });
+        }
+
+        // 4. Former owner attempts to write after transfer.
+        if (s.former_owner != 0 and s.former_owner != s.owner) {
+            var n = s;
+            if (self.allow_stale_write_bug) {
+                n.stale_write_succeeded = true;
+            }
+            try out.append(alloc, .{
+                .event = .{ .actor = s.former_owner, .target = s.former_owner, .action = "former_owner_write_attempt", .kind = 0x7603, .detail = 0xdead },
+                .next = n,
+            });
+        }
+    }
+};
+
+/// Replay an OwnerTransferModel counterexample trace on real compiled Revolution
+/// `rt.Runtime` (`ipc_abi` router bus) to check whether real Owner prevents the stale write!
+pub fn replayOwnerTraceOnRuntime(trace: []const TraceEvent) !CodeReplayStatus {
+    var bus: ipc.RouterBus = .{};
+    if (!ipc.register(&bus, 1) or !ipc.register(&bus, 2)) return error.OwnerReplaySetupFailed;
+    var block_mem: [64]u8 = @splat(0);
+    if (!ipc.registerBlock(&bus, 1, 1, &block_mem, block_mem.len)) return error.OwnerReplaySetupFailed;
+
+    for (trace) |ev| {
+        if (std.mem.eql(u8, ev.action, "send_transfer")) {
+            _ = ipc.send(&bus, .{
+                .source = ev.actor,
+                .target = ev.target,
+                .kind = ev.kind,
+                .block_id = 1,
+                .length = 64,
+            });
+        } else if (std.mem.eql(u8, ev.action, "deliver_transfer")) {
+            ipc.dispatch(&bus, ipc.queue_capacity);
+            _ = ipc.receive(&bus, ev.target);
+        } else if (std.mem.eql(u8, ev.action, "former_owner_write_attempt")) {
+            // Attempt to obtain block pointer as former owner via real Revolution IPC bus:
+            const access = ipc.getBlock(&bus, 1, ev.actor, 0, 64);
+            if (access != null) {
+                return .confirmed_on_code; // Real code allowed stale access!
+            } else {
+                return .prevented_by_code; // Real Revolution Owner properly blocked it!
+            }
+        }
+    }
+    return .not_applicable;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Model 2: VSR / Replicated Log Agreement (3 nodes)
+// ---------------------------------------------------------------------------
+// Checks: "Can two nodes commit different values for the same log position?"
+
+pub const VsrModel = struct {
+    pub const name = "revolution.vsr.log_agreement";
+
+    /// When true, injects a split-quorum bug where a leader commits after 1 replica
+    /// instead of a majority quorum (2 of 3).
+    quorum_bug: bool = false,
+
+    pub const State = struct {
+        /// Term per node (0..2).
+        term: [3]u8 = .{ 0, 0, 0 },
+        /// Who each node voted for in its current term (0=none, 1..3 = node+1).
+        voted_for: [3]u8 = .{ 0, 0, 0 },
+        /// Role: 0=follower, 1=leader.
+        is_leader: [3]bool = .{ false, false, false },
+        /// Value stored at log index 1 (0=empty, 1=A, 2=B).
+        log_val: [3]u8 = .{ 0, 0, 0 },
+        /// Term of log index 1.
+        log_term: [3]u8 = .{ 0, 0, 0 },
+        /// Committed value at log index 1 (0=uncommitted, 1=A, 2=B).
+        committed: [3]u8 = .{ 0, 0, 0 },
+        /// Bitmask of nodes that replicated leader's entry (3 bits per leader).
+        acked: [3]u8 = .{ 0, 0, 0 },
+    };
+
+    pub fn initialState(_: *const VsrModel) State {
+        return .{};
+    }
+
+    pub fn isTerminal(_: *const VsrModel, _: State) bool {
+        // Bounded-term safety model: exhausting term budget without further
+        // transitions is a model horizon, not a deadlock.
+        return true;
+    }
+
+    pub fn checkSafety(_: *const VsrModel, s: State) ?[]const u8 {
+        var first_val: u8 = 0;
+        for (s.committed) |c| {
+            if (c == 0) continue;
+            if (first_val == 0) {
+                first_val = c;
+            } else if (first_val != c) {
+                return "vsr.committed_values_agree_at_log_position";
+            }
+        }
+        return null;
+    }
+
+    pub fn nextTransitions(self: *const VsrModel, s: State, out: *std.ArrayList(Transition(State)), alloc: Allocator) !void {
+        // 1. Node starts election for term 1 or 2 and collects quorum votes atomically from eligible voters.
+        for (0..3) |cand| {
+            if (s.term[cand] >= 2) continue;
+            const new_term = s.term[cand] + 1;
+            // Try electing candidate with each possible peer subset that forms a quorum (or single node if quorum_bug).
+            const min_votes: u8 = if (self.quorum_bug) 1 else 2;
+            for (0..8) |mask_usize| {
+                const mask: u8 = @intCast(mask_usize);
+                const self_bit: u8 = @as(u8, 1) << @intCast(cand);
+                if (mask & self_bit == 0) continue;
+                if (@popCount(mask) < min_votes) continue;
+
+                // Verify every voter in mask can grant vote in `new_term` (higher term, log up-to-date).
+                var valid = true;
+                for (0..3) |v| {
+                    if (mask & (@as(u8, 1) << @intCast(v)) == 0) continue;
+                    if (s.term[v] > new_term) valid = false;
+                    if (s.term[v] == new_term and s.voted_for[v] != 0 and s.voted_for[v] != cand + 1) valid = false;
+                    if (!self.quorum_bug and s.log_term[v] > s.log_term[cand]) valid = false;
+                }
+                if (!valid) continue;
+
+                var n = s;
+                for (0..3) |v| {
+                    if (mask & (@as(u8, 1) << @intCast(v)) != 0) {
+                        n.term[v] = new_term;
+                        n.voted_for[v] = @intCast(cand + 1);
+                        if (v != cand) n.is_leader[v] = false;
+                    }
+                }
+                n.is_leader[cand] = true;
+                n.acked[cand] = self_bit;
+                try out.append(alloc, .{
+                    .event = .{ .actor = @intCast(cand), .target = 0xff, .action = "elect_leader", .detail = new_term },
+                    .next = n,
+                });
+            }
+        }
+
+        // 2. Leader proposes value (node 0 proposes 1=A, node 1/2 propose 2=B) if log slot empty.
+        for (0..3) |ldr| {
+            if (!s.is_leader[ldr] or s.log_val[ldr] != 0) continue;
+            const val: u8 = if (ldr == 0) 1 else 2;
+            var n = s;
+            n.log_val[ldr] = val;
+            n.log_term[ldr] = s.term[ldr];
+            n.acked[ldr] = @as(u8, 1) << @intCast(ldr);
+            try out.append(alloc, .{
+                .event = .{ .actor = @intCast(ldr), .target = @intCast(ldr), .action = "propose_value", .detail = val },
+                .next = n,
+            });
+        }
+
+        // 3. Leader replicates entry to a follower whose term <= leader's term.
+        for (0..3) |ldr| {
+            if (!s.is_leader[ldr] or s.log_val[ldr] == 0) continue;
+            for (0..3) |peer| {
+                if (peer == ldr) continue;
+                const pbit: u8 = @as(u8, 1) << @intCast(peer);
+                if (s.term[peer] > s.term[ldr]) continue;
+                if (s.log_val[peer] == s.log_val[ldr] and s.log_term[peer] == s.log_term[ldr] and (s.acked[ldr] & pbit != 0)) continue;
+                var n = s;
+                n.term[peer] = s.term[ldr];
+                n.is_leader[peer] = false;
+                n.log_val[peer] = s.log_val[ldr];
+                n.log_term[peer] = s.log_term[ldr];
+                n.acked[ldr] |= pbit;
+                try out.append(alloc, .{
+                    .event = .{ .actor = @intCast(ldr), .target = @intCast(peer), .action = "replicate_entry", .detail = s.log_val[ldr] },
+                    .next = n,
+                });
+            }
+        }
+
+        // 4. Leader commits once entry is replicated on quorum (or single node when quorum_bug=true).
+        for (0..3) |ldr| {
+            if (!s.is_leader[ldr] or s.log_val[ldr] == 0 or s.committed[ldr] != 0) continue;
+            const need: u8 = if (self.quorum_bug) 1 else 2;
+            if (@popCount(s.acked[ldr]) >= need and s.log_term[ldr] == s.term[ldr]) {
+                var n = s;
+                n.committed[ldr] = s.log_val[ldr];
+                try out.append(alloc, .{
+                    .event = .{ .actor = @intCast(ldr), .target = @intCast(ldr), .action = "commit_entry", .detail = s.log_val[ldr] },
+                    .next = n,
+                });
+            }
+        }
+
+        // 5. Follower learns leader's commit for matching entry.
+        for (0..3) |ldr| {
+            if (!s.is_leader[ldr] or s.committed[ldr] == 0) continue;
+            for (0..3) |peer| {
+                if (peer == ldr or s.committed[peer] != 0) continue;
+                if (s.term[peer] <= s.term[ldr] and s.log_val[peer] == s.log_val[ldr] and s.log_term[peer] == s.log_term[ldr]) {
+                    var n = s;
+                    n.committed[peer] = s.committed[ldr];
+                    try out.append(alloc, .{
+                        .event = .{ .actor = @intCast(ldr), .target = @intCast(peer), .action = "propagate_commit", .detail = s.committed[ldr] },
+                        .next = n,
+                    });
+                }
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Built-in Model 3: RoutineSet Circular-Wait Deadlock Model
+// ---------------------------------------------------------------------------
+// Extracts allowed connections from `RoutineTopology` and checks for deadlock
+// when two routines synchronously await each other's responses!
+
+pub const RoutineSetDeadlockModel = struct {
+    pub const name = "revolution.rutineset.deadlock_check";
+
+    topology: RoutineTopology,
+    /// When true, both routines A (ep 10) and B (ep 11) require a reply from the
+    /// other before answering incoming requests -> reachable circular deadlock!
+    /// When false, routine B replies immediately without waiting on A -> deadlock-free!
+    mutual_blocking: bool = true,
+
+    pub const RoutinePhase = enum(u8) { idle = 0, waiting_reply = 1, done = 2 };
+
+    pub const State = struct {
+        phase_a: RoutinePhase = .idle,
+        phase_b: RoutinePhase = .idle,
+        /// Pending request in A's inbox from B (0=none, 1=req).
+        req_to_a: bool = false,
+        /// Pending request in B's inbox from A.
+        req_to_b: bool = false,
+        /// Pending reply in A's inbox from B.
+        reply_to_a: bool = false,
+        /// Pending reply in B's inbox from A.
+        reply_to_b: bool = false,
+    };
+
+    pub fn initialState(_: *const RoutineSetDeadlockModel) State {
+        return .{};
+    }
+
+    pub fn isTerminal(_: *const RoutineSetDeadlockModel, s: State) bool {
+        return s.phase_a == .done and s.phase_b == .done;
+    }
+
+    pub fn checkSafety(_: *const RoutineSetDeadlockModel, _: State) ?[]const u8 {
+        // Deadlock is detected automatically by the explorer whenever a non-terminal
+        // state has zero enabled transitions!
+        return null;
+    }
+
+    pub fn nextTransitions(self: *const RoutineSetDeadlockModel, s: State, out: *std.ArrayList(Transition(State)), alloc: Allocator) !void {
+        const ep_a: rt.Endpoint = if (self.topology.endpoints.len >= 1) self.topology.endpoints[0] else 10;
+        const ep_b: rt.Endpoint = if (self.topology.endpoints.len >= 2) self.topology.endpoints[1] else 11;
+        const req_kind: u16 = 0x7701;
+        const rep_kind: u16 = 0x7702;
+
+        // A sends request to B and waits for reply.
+        if (s.phase_a == .idle and !s.req_to_b and self.topology.allows(ep_a, ep_b, req_kind)) {
+            var n = s;
+            n.phase_a = .waiting_reply;
+            n.req_to_b = true;
+            try out.append(alloc, .{
+                .event = .{ .actor = ep_a, .target = ep_b, .action = "send_request_and_wait", .kind = req_kind },
+                .next = n,
+            });
+        }
+
+        // B sends request to A and waits for reply (only in mutual_blocking configuration).
+        if (self.mutual_blocking and s.phase_b == .idle and !s.req_to_a and self.topology.allows(ep_b, ep_a, req_kind)) {
+            var n = s;
+            n.phase_b = .waiting_reply;
+            n.req_to_a = true;
+            try out.append(alloc, .{
+                .event = .{ .actor = ep_b, .target = ep_a, .action = "send_request_and_wait", .kind = req_kind },
+                .next = n,
+            });
+        }
+
+        // B handles incoming request from A ONLY if B is not blocked waiting for a reply.
+        if (s.req_to_b and s.phase_b != .waiting_reply and self.topology.allows(ep_b, ep_a, rep_kind)) {
+            var n = s;
+            n.req_to_b = false;
+            n.reply_to_a = true;
+            if (!self.mutual_blocking) n.phase_b = .done;
+            try out.append(alloc, .{
+                .event = .{ .actor = ep_b, .target = ep_a, .action = "handle_request_send_reply", .kind = rep_kind },
+                .next = n,
+            });
+        }
+
+        // A handles incoming request from B ONLY if A is not blocked waiting for a reply.
+        if (s.req_to_a and s.phase_a != .waiting_reply and self.topology.allows(ep_a, ep_b, rep_kind)) {
+            var n = s;
+            n.req_to_a = false;
+            n.reply_to_b = true;
+            try out.append(alloc, .{
+                .event = .{ .actor = ep_a, .target = ep_b, .action = "handle_request_send_reply", .kind = rep_kind },
+                .next = n,
+            });
+        }
+
+        // A receives reply from B -> done.
+        if (s.phase_a == .waiting_reply and s.reply_to_a) {
+            var n = s;
+            n.reply_to_a = false;
+            n.phase_a = .done;
+            try out.append(alloc, .{
+                .event = .{ .actor = ep_a, .target = ep_a, .action = "receive_reply_complete", .kind = rep_kind },
+                .next = n,
+            });
+        }
+
+        // B receives reply from A -> done.
+        if (s.phase_b == .waiting_reply and s.reply_to_b) {
+            var n = s;
+            n.reply_to_b = false;
+            n.phase_b = .done;
+            try out.append(alloc, .{
+                .event = .{ .actor = ep_b, .target = ep_b, .action = "receive_reply_complete", .kind = rep_kind },
+                .next = n,
+            });
+        }
+    }
+};
+
+/// Replay a RoutineSetDeadlockModel counterexample on real Revolution `rt.Runtime` (Owner)
+/// with two routines implementing the blocking request/reply protocol, confirming deadlock!
+pub fn replayDeadlockOnRuntime(trace: []const TraceEvent) !CodeReplayStatus {
+    const State = struct {
+        waiting_a: bool = false,
+        waiting_b: bool = false,
+        done_a: bool = false,
+        done_b: bool = false,
+        deferred_for_a: bool = false,
+        deferred_for_b: bool = false,
+    };
+    const Handlers = struct {
+        fn handleA(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+            const s = ctx.data(State);
+            if (msg.kind == 0x7702) {
+                s.waiting_a = false;
+                s.done_a = true;
+            } else if (msg.kind == 0x7701) {
+                if (s.waiting_a) {
+                    s.deferred_for_a = true; // Blocked awaiting B's reply!
+                } else {
+                    try ctx.send(.{ .target = msg.source, .kind = 0x7702, .request_id = msg.request_id });
+                }
+            }
+        }
+        fn handleB(ctx: rt.Context, msg: rt.Message) rt.Error!void {
+            const s = ctx.data(State);
+            if (msg.kind == 0x7702) {
+                s.waiting_b = false;
+                s.done_b = true;
+            } else if (msg.kind == 0x7701) {
+                if (s.waiting_b) {
+                    s.deferred_for_b = true; // Blocked awaiting A's reply!
+                } else {
+                    try ctx.send(.{ .target = msg.source, .kind = 0x7702, .request_id = msg.request_id });
+                }
+            }
+        }
+    };
+
+    var st = State{};
+    var owner: rt.Runtime = .{};
+    try owner.init(&.{.{
+        .id = 90,
+        .autostart = true,
+        .routines = &.{
+            .{ .endpoint = 10, .handle = Handlers.handleA },
+            .{ .endpoint = 11, .handle = Handlers.handleB },
+        },
+    }}, .trusted, &st);
+
+    const ctx_a = rt.Context{ .runtime = &owner, .routine = owner.findRoutine(10).? };
+    const ctx_b = rt.Context{ .runtime = &owner, .routine = owner.findRoutine(11).? };
+
+    for (trace) |ev| {
+        if (std.mem.eql(u8, ev.action, "send_request_and_wait")) {
+            if (ev.actor == 10) {
+                st.waiting_a = true;
+                try ctx_a.send(.{ .target = 11, .kind = 0x7701, .request_id = 1 });
+            } else if (ev.actor == 11) {
+                st.waiting_b = true;
+                try ctx_b.send(.{ .target = 10, .kind = 0x7701, .request_id = 2 });
+            }
+        }
+    }
+
+    // Drain all messages in Revolution Owner — neither routine can finish -> real deadlock!
+    _ = try owner.tickBatch(32);
+    if (st.waiting_a and st.waiting_b and !st.done_a and !st.done_b) {
+        return .confirmed_on_code;
+    }
+    return .prevented_by_code;
+}
+
+test "model checker detects RoutineSet deadlock, replays on Owner, and verifies deadlock-free topology" {
+    const t = std.testing;
+    const kinds = [_]u16{ 0x7701, 0x7702 };
+    const edges = [_]AllowedEdge{
+        .{ .from = 10, .to = 11, .allowed_kinds = &kinds },
+        .{ .from = 11, .to = 10, .allowed_kinds = &kinds },
+    };
+    const topo = RoutineTopology{
+        .set_id = 90,
+        .endpoints = &.{ 10, 11 },
+        .edges = &edges,
+    };
+
+    const buggy = RoutineSetDeadlockModel{ .topology = topo, .mutual_blocking = true };
+    var rep = try explore(RoutineSetDeadlockModel, &buggy, t.allocator, .{ .workers = 2, .max_depth = 16 });
+    defer rep.deinit();
+    try t.expectEqual(ExplorationStatus.violation, rep.status);
+    try t.expectEqualStrings("deadlock_freedom", rep.violated_property);
+    try t.expectEqual(@as(usize, 2), rep.counterexample.len);
+    const replay_status = try replayDeadlockOnRuntime(rep.counterexample);
+    try t.expectEqual(CodeReplayStatus.confirmed_on_code, replay_status);
+
+    const fixed = RoutineSetDeadlockModel{ .topology = topo, .mutual_blocking = false };
+    var rep_ok = try explore(RoutineSetDeadlockModel, &fixed, t.allocator, .{ .workers = 2, .max_depth = 16 });
+    defer rep_ok.deinit();
+    try t.expectEqual(ExplorationStatus.exhaustive, rep_ok.status);
+}
+
+test "model checker verifies Owner exclusive transfer and VSR consensus (clean vs buggy)" {
+    const t = std.testing;
+
+    // Owner exclusive transfer: clean -> exhaustive; buggy -> violation + real Owner prevents it.
+    const owner_clean = OwnerTransferModel{ .allow_stale_write_bug = false };
+    var o_ok = try explore(OwnerTransferModel, &owner_clean, t.allocator, .{ .workers = 2 });
+    defer o_ok.deinit();
+    try t.expectEqual(ExplorationStatus.exhaustive, o_ok.status);
+
+    const owner_bug = OwnerTransferModel{ .allow_stale_write_bug = true };
+    var o_bad = try explore(OwnerTransferModel, &owner_bug, t.allocator, .{ .workers = 2 });
+    defer o_bad.deinit();
+    try t.expectEqual(ExplorationStatus.violation, o_bad.status);
+    try t.expectEqualStrings("owner.former_owner_cannot_write_after_transfer", o_bad.violated_property);
+    try t.expectEqual(CodeReplayStatus.prevented_by_code, try replayOwnerTraceOnRuntime(o_bad.counterexample));
+
+    // VSR log agreement: clean -> exhaustive; quorum_bug -> violation (split commit).
+    const vsr_clean = VsrModel{ .quorum_bug = false };
+    var v_ok = try explore(VsrModel, &vsr_clean, t.allocator, .{ .workers = 4, .max_depth = 12 });
+    defer v_ok.deinit();
+    try t.expectEqual(ExplorationStatus.exhaustive, v_ok.status);
+
+    const vsr_bug = VsrModel{ .quorum_bug = true };
+    var v_bad = try explore(VsrModel, &vsr_bug, t.allocator, .{ .workers = 4, .max_depth = 12 });
+    defer v_bad.deinit();
+    try t.expectEqual(ExplorationStatus.violation, v_bad.status);
+    try t.expectEqualStrings("vsr.committed_values_agree_at_log_position", v_bad.violated_property);
+    try t.expect(v_bad.counterexample.len >= 3);
+}
+
+test "model checker distinguishes depth_limit and memory_limit from exhaustive" {
+    const t = std.testing;
+    const vsr = VsrModel{ .quorum_bug = false };
+
+    var depth_rep = try explore(VsrModel, &vsr, t.allocator, .{ .workers = 1, .max_depth = 1 });
+    defer depth_rep.deinit();
+    try t.expectEqual(ExplorationStatus.depth_limit, depth_rep.status);
+
+    var mem_rep = try explore(VsrModel, &vsr, t.allocator, .{ .workers = 1, .max_depth = 12, .max_states = 5 });
+    defer mem_rep.deinit();
+    try t.expectEqual(ExplorationStatus.memory_limit, mem_rep.status);
+}
