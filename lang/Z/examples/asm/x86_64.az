@@ -1,0 +1,7 @@
+//! arch: x86_64
+pub fn increment(value: u64) u64 {
+    return asm ("leaq 1(%%rdi), %%rax"
+        : [result] "={rax}" (-> u64),
+        : [value] "{rdi}" (value),
+    );
+}

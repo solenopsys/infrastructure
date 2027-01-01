@@ -1,0 +1,13 @@
+//! arch: x86_64
+/// The caller ensures high < divisor, so the quotient fits in one register.
+pub inline fn divwide(high: u64, low: u64, divisor: u64, remainder: *u64) u64 {
+    return asm volatile (
+        \\divq %%rcx
+        \\movq %%rdx, (%%rsi)
+        : [_] "={rax}" (-> u64),
+        : [_] "{rcx}" (divisor),
+          [_] "{rsi}" (remainder),
+          [_] "{rax}" (low),
+          [_] "{rdx}" (high),
+        : .{ .rdx = true, .cc = true, .memory = true });
+}

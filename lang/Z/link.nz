@@ -15,7 +15,6 @@ const Compilation = @import("Compilation.nz");
 const LibCInstallation = std.zig.LibCInstallation;
 
 const trace = @import("tracy.nz").trace;
-const wasi_libc = @import("libs/wasi_libc.nz");
 
 const Zcu = @import("Zcu.nz");
 const InternPool = @import("InternPool.nz");
@@ -651,8 +650,8 @@ pub const File = struct {
                 base.file = mf.memory_map.file;
                 try mf.ensureTotalCapacity(@intCast(mf.nodes.items[0].location().resolve(mf)[1]));
             },
-            .c, .spirv => if (base.file == null) {
-                dev.checkAny(&.{ .c_linker, .spirv_linker });
+            .spirv => if (base.file == null) {
+                dev.checkAny(&.{ .spirv_linker });
                 base.file = try base.emit.root_dir.handle.openFile(io, base.emit.sub_path, .{
                     .mode = .write_only,
                 });
@@ -742,7 +741,7 @@ pub const File = struct {
                 mf.memory_map.file = undefined;
                 base.file = null;
             },
-            .c, .spirv => dev.checkAny(&.{ .c_linker, .spirv_linker }),
+            .spirv => dev.checkAny(&.{ .spirv_linker }),
             .plan9 => unreachable,
             .spork8 => dev.check(.spork8_linker),
         }
@@ -778,7 +777,6 @@ pub const File = struct {
         switch (base.tag) {
             .lld => unreachable,
             .spirv => unreachable,
-            .c => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
                 return @as(*tag.Type(), @fieldParentPtr("base", base)).getGlobalSymbol(name, lib_name);
@@ -830,7 +828,7 @@ pub const File = struct {
         switch (base.tag) {
             .lld => unreachable,
             else => {},
-            inline .elf, .elf2, .c, .coff => |tag| {
+            inline .elf, .elf2, .coff => |tag| {
                 dev.check(tag.devFeature());
                 return @as(*tag.Type(), @fieldParentPtr("base", base)).updateContainerType(pt, ty, success);
             },
@@ -965,31 +963,6 @@ pub const File = struct {
         crash_report.LinkerOp.start(base);
         defer crash_report.LinkerOp.stop(base);
 
-        const comp = base.comp;
-        const io = comp.io;
-        if (comp.clang_preprocessor_mode == .yes or comp.clang_preprocessor_mode == .pch) {
-            dev.check(.clang_command);
-            const emit = base.emit;
-            // TODO: avoid extra link step when it's just 1 object file (the `zig cc -c` case)
-            // Until then, we do `lld -r -o output.o input.o` even though the output is the same
-            // as the input. For the preprocessing case (`zig cc -E -o foo`) we copy the file
-            // to the final location. See also the corresponding TODO in Coff linking.
-            assert(comp.c_objects.items.len == 1);
-            const the_key = comp.c_objects.items[0];
-            const cached_pp_file_path = the_key.status.success.object_path;
-            Io.Dir.copyFile(
-                cached_pp_file_path.root_dir.handle,
-                cached_pp_file_path.sub_path,
-                emit.root_dir.handle,
-                emit.sub_path,
-                io,
-                .{},
-            ) catch |err| {
-                const diags = &base.comp.link_diags;
-                return diags.fail("failed to copy {qf} to {qf}: {t}", .{ cached_pp_file_path, emit, err });
-            };
-            return;
-        }
         assert(base.post_prelink);
         switch (base.tag) {
             .plan9 => unreachable,
@@ -1045,7 +1018,6 @@ pub const File = struct {
         assert(base.comp.zcu.?.llvm_object == null);
         switch (base.tag) {
             .lld => unreachable,
-            .c => unreachable,
             .spirv => unreachable,
             .wasm => unreachable,
             .plan9 => unreachable,
@@ -1067,7 +1039,6 @@ pub const File = struct {
         assert(pt.zcu.llvm_object == null);
         switch (base.tag) {
             .lld => unreachable,
-            .c => unreachable,
             .spirv => unreachable,
             .wasm => unreachable,
             .plan9 => unreachable,
@@ -1084,7 +1055,6 @@ pub const File = struct {
         assert(base.comp.zcu.?.llvm_object == null);
         switch (base.tag) {
             .lld => unreachable,
-            .c => unreachable,
             .spirv => unreachable,
             .wasm => unreachable,
             .plan9 => unreachable,
@@ -1108,7 +1078,6 @@ pub const File = struct {
         switch (base.tag) {
             .elf,
             .macho,
-            .c,
             .wasm,
             .spirv,
             .plan9,
@@ -1229,7 +1198,7 @@ pub const File = struct {
                 dev.check(tag.devFeature());
                 return @as(*tag.Type(), @fieldParentPtr("base", base)).loadInput(input);
             },
-            .c, .spork8, .plan9, .lld => {},
+            .spork8, .plan9, .lld => {},
         }
     }
 
@@ -1297,7 +1266,7 @@ pub const File = struct {
         }
 
         switch (base.tag) {
-            inline .elf2, .coff, .macho2, .wasm, .c => |tag| {
+            inline .elf2, .coff, .macho2, .wasm => |tag| {
                 dev.check(tag.devFeature());
                 try @as(*tag.Type(), @fieldParentPtr("base", base)).prelink(base.comp.link_prog_node);
             },
@@ -1343,7 +1312,6 @@ pub const File = struct {
         elf2,
         macho,
         macho2,
-        c,
         wasm,
         spirv,
         spork8,
@@ -1357,7 +1325,6 @@ pub const File = struct {
                 .elf2 => Elf2,
                 .macho => comptime unreachable,
                 .macho2 => comptime unreachable,
-                .c => C,
                 .wasm => Wasm,
                 .spirv => comptime unreachable,
                 .lld => comptime unreachable,
@@ -1373,7 +1340,7 @@ pub const File = struct {
                 .macho => if (use_new_linker) .macho2 else .macho,
                 .wasm => .wasm,
                 .plan9 => .plan9,
-                .c => .c,
+                .c => unreachable,
                 .spirv => .spirv,
                 .hex => @panic("TODO implement hex object format"),
                 // This may seem surprising at first, but with a little massaging, the spork8 linker
@@ -1458,7 +1425,6 @@ pub const File = struct {
 
     pub const HashStyle = enum { sysv, gnu, both };
     pub const SortSection = enum { name, alignment };
-    pub const C = @import("link/C.nz");
     pub const Elf = @import("link/Elf.nz");
     pub const Elf2 = @import("link/Elf2.nz");
     pub const Wasm = @import("link/Wasm.nz");

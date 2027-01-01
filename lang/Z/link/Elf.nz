@@ -1614,7 +1614,10 @@ pub fn writeElfHeader(self: *Elf) !void {
         },
     }
 
-    const e_flags = 0;
+    const e_flags: u32 = switch (target.cpu.arch) {
+        .riscv64, .riscv64be => @bitCast(@import("riscv.nz").Eflags.fromCpu(&target.cpu)),
+        else => 0,
+    };
     mem.writeInt(u32, hdr_buf[index..][0..4], e_flags, endian);
     index += 4;
 
@@ -4417,7 +4420,6 @@ const Stat = std.Build.Cache.Manifest.Stat;
 const codegen = @import("../codegen.nz");
 const eh_frame = @import("Elf/eh_frame.nz");
 const gc = @import("Elf/gc.nz");
-const musl = @import("../libs/musl.nz");
 const link = @import("../link.nz");
 const relocatable = @import("Elf/relocatable.nz");
 const relocation = @import("Elf/relocation.nz");

@@ -1,87 +1,98 @@
 # Z
 
-## Project builds
+## Bootstrap and project builds
 
-Run from the repository root on x86-64 Linux with Python 3, a C compiler
-and the external `lib/` directory from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz).
-Z looks in `rd/zig/lib` by default. Set `Z_LIB_DIR` to use another location.
+Use x86-64 Linux, Python 3 and a compatible Z compiler. From the repository
+root, supply a seed on the first build. Keep a copy outside the cache.
 
 ```sh
-tools/Z/z plan platform/revolution
-tools/Z/z build platform/revolution test
-tools/Z/z build platform/behemoth test
-tools/Z/z build platform/buddy
-tools/Z/z build libs/zRun
+Z_BOOTSTRAP=/path/to/zc lang/Z/z bootstrap
+lang/Z/.zig-cache/host/zc version
+lang/Z/z plan platform/revolution
+lang/Z/z build platform/revolution test
+lang/Z/z build platform/detonation kernel
 ```
 
-The first run builds a single-threaded host compiler. It reads `.nz` files
-directly. The frontend, Sema, AIR, Zcu and Compilation live in this tree.
-`codegen/` contains the x86-64, AArch64, RISC-V64 and WebAssembly backends.
-`link/` contains the ELF and WebAssembly linkers. LLVM and LLD are disabled.
-Run `tools/Z/z bootstrap` after changing the compiler sources.
+Subsequent runs of `lang/Z/z bootstrap` rebuild the compiler after source
+changes. Without `Z_BOOTSTRAP`, bootstrap looks for the current compiler in
+`.zig-cache/host/zc`, then `zig-out/seed/zc` under Z, then `zc` on PATH.
+It builds `main.nz` with the native backend and linker and tests the new
+compiler before replacing the previous one. No C compiler, LLVM, LLD or
+system libc is needed to build Z. The default library is [lib](lib).
+Set `Z_LIB_DIR` to override it with a compatible Z library tree.
 
 The driver translates `build.sz` to JavaScript for zRun and writes artifacts
-to `zig-out/z/`. Append `exe`, `lib`, `routine` or `test` to select jobs. Set `ZRUN`
-to override the runtime built from `libs/zRun/src/main.nz`.
+to `zig-out/z/`. Project builds use sibling sources in `lang/zRun` and
+`lang/transplit`. Set `ZRUN`, `ZRUN_COMPILE` and `ZTRANSPLIT` to supply
+those executables separately. A host project that explicitly sets
+`libc: true` still needs the system libraries it requests. Set `ZIG_LIBC`
+to a libc installation descriptor to supply paths without invoking a C
+compiler for discovery.
 
-## Standalone bootstrap
+## Target-specific assembly
 
-From a copy of this directory, point Z at the library tree containing
-`std/`, `compiler_rt.zig` and `compiler/`. Keep this setting for subsequent runs.
-
-```sh
-export Z_LIB_DIR=/path/to/zig-0.17.1/lib
-./z bootstrap
-./.zig-cache/host/zc version
-```
-
-`bootstrap.c` uses the bundled `stage1/zig1.wasm` seed and C tools to
-compile `main.nz`. The `libs/` directory holds compiler build rules for
-runtime libraries for Linux and WASI. Z accepts Linux, freestanding and WASI
-targets. Project builds also use `driver.nz` and require
-`ZRUN` to point to a zRun executable when the sibling sources are absent.
-
-## Build scripts
-
-Each platform project has one `build.sz`. The package object holds the name,
-version, fingerprint, dependencies and included paths. Run `z plan <dir>`
-to inspect the package and default jobs as JSON. Fingerprints stay strings
-in JSON to preserve all 64 bits.
+[examples/asm/main.nz](examples/asm/main.nz) selects one implementation
+at compile time with a switch on `@import("builtin").cpu.arch`. Unselected
+imports may target other architectures. Use a portable `.nz` implementation
+when the CPU lacks a required extension or the target is WebAssembly.
 
 ```zig
-const package = .{
-    .name = .example,
-    .version = "0.1.0",
-    .dependencies = .{ .buddy = .{ .path = "../buddy" } },
-    .paths = .{ "build.sz", "src" },
-};
-
-fn build() void {
-    tests("unit", "src/root.nz", false);
+//! arch: x86_64
+pub fn increment(value: u64) u64 {
+    return asm ("leaq 1(%%rdi), %%rax"
+        : [result] "={rax}" (-> u64),
+        : [value] "{rdi}" (value),
+    );
 }
 ```
 
-Define `fn build() void` with constants, string concatenation (`++`), and
-calls to `executable`, `staticLib`, `sharedLib`, or `tests`. Each call takes an artifact
-name, a project-relative source path, and a boolean to link libc.
+Use `x86_64`, `aarch64` or `riscv64` in the first line. An optional second
+line such as `//! features: avx2,bmi2` lists required CPU features. Z checks
+the selected file against the build target. Each file defines functions
+using ordinary Z signatures and calling conventions. Bodies contain only
+`asm` statements or `return asm` expressions. Declare inputs, outputs and
+clobbers explicitly. Assembly without outputs requires `volatile`.
 
-Projects with a `const native = struct { ... };` section can use
-`graph("test")` to select a default step. Additional steps and options
-pass through to the local compiler, e.g. `z build platform/revolution --help`.
-The Linux adapter exposes the package and native rules to the donor build
-runner in a temporary directory under the Z cache. Native steps install
-to the project's `zig-out/`.
+The native backends parse and encode their own instructions. Their supported
+mnemonics and constraints vary by target. Native assembly cannot be used
+as zRun bytecode or WebAssembly. The separate KVM guest below uses a smaller
+language and accepts only its arithmetic subset.
+
+The runtime uses [divwide_x86_64.az](lib/compiler_rt/divwide_x86_64.az)
+for wide division on x86-64 outside Windows. The quotient returns in RAX.
+The function writes the remainder through its last argument and declares
+the affected register, flags and memory. Other targets use the same
+[portable division routine](lib/compiler_rt/udivmod.nz).
+
+## Build scripts
+
+Use `lang/Z/z plan <dir>` to inspect a project's modules and artifacts.
+This minimal `build.sz` registers a test that runs on the host.
+
+```
+pub const package = {
+    name: "example",
+    version: "0.1.0",
+    dependencies: {},
+    paths: ["build.sz", "src"],
+}
+
+pub fn build(b) {
+    b.test("unit", { root: "src/root.nz", target: b.target(), optimize: b.optimize() })
+}
+```
 
 ## Routine blocks
 
-Use `routine("hw", "programs/hw.nz");` inside `build.sz`. The source exports
-`microcore_entry` using the Revolution memory ABI. This target uses GNU
+Use `b.routine("hw", { source: "programs/hw.nz" })` inside `build.sz`.
+The source exports `microcore_entry` using the Revolution memory ABI.
+This target uses GNU
 `ar` and `ld` for x86-64 freestanding images.
 
 ```sh
-tools/Z/z build platform/revolution routine
+lang/Z/z build platform/revolution routine
 out=platform/revolution/zig-out/z
-python3 tools/Z/host/linux/routine.py verify "$out/blocks" "$(cat "$out/roots/hw")"
+python3 lang/Z/host/linux/routine.py verify "$out/blocks" "$(cat "$out/roots/hw")"
 ```
 
 Upload the files in `blocks/` directly to Buddy. Each filename is the
@@ -109,7 +120,7 @@ The separate freestanding guest uses the compact semantic analysis, AIR
 and emitters in `vm/`. It requires access to `/dev/kvm`.
 
 ```sh
-tools/Z/z vm tools/Z/examples/price.nz 6 7
+lang/Z/z vm lang/Z/examples/price.nz 6 7
 # 47
 ```
 
@@ -123,8 +134,8 @@ Use `z emit` to write a raw function body to stdout. Targets are `x86_64`
 runs on x86-64 for all targets.
 
 ```sh
-tools/Z/z emit aarch64 tools/Z/examples/price.nz > price.arm64.bin
-tools/Z/z emit riscv64 tools/Z/examples/price.nz > price.rv64.bin
+lang/Z/z emit aarch64 lang/Z/examples/price.nz > price.arm64.bin
+lang/Z/z emit riscv64 lang/Z/examples/price.nz > price.rv64.bin
 ```
 
 The guest lowers the AST to ZIR, checks types and produces AIR. A liveness
@@ -137,24 +148,34 @@ Expressions support integer literals, parentheses and wrapping arithmetic
 See [total.nz](examples/total.nz) and [shared.nz](examples/shared.nz).
 Source is limited to 4096 bytes and expression depth to 64 nodes.
 
-To reuse a built guest without invoking the build toolchain:
+Run the built guest directly with the following commands.
 
 ```sh
-tools/Z/z vm-build
-tools/Z/zig-out/vm/host tools/Z/zig-out/vm/guest.elf tools/Z/examples/price.nz 6 7
+lang/Z/z vm-build
+lang/Z/zig-out/vm/host lang/Z/zig-out/vm/guest.elf lang/Z/examples/price.nz 6 7
 ```
+
+## Runtime coverage
+
+The native RISC-V64 backend requires
+`-mcpu=generic_rv64+d+m+a+zicsr+v+zbb` for the freestanding tests.
+Its runtime currently provides memory operations and checked 32-bit and
+64-bit integer addition, subtraction and absolute value. The extended runtime
+used on x86-64 and AArch64 includes wide integers and floating-point routines.
 
 ## Development
 
 ```sh
 export ZIG_LIB_DIR="$PWD/lang/Z/.zig-cache/host/lib"
 zc="$PWD/lang/Z/.zig-cache/host/zc"
-"$zc" test tools/Z/root.nz -fno-llvm -fno-lld
-"$zc" test tools/Z/native.nz -fno-llvm -fno-lld
-tools/Z/host/linux/test.sh
-python3 tools/Z/host/linux/test_targets.py  # optional, requires unicorn==2.1.4
-python3 tools/Z/host/linux/test_routine.py  # optional, requires unicorn==2.1.4
-"$zc" test tools/Z/script.nz -fno-llvm -fno-lld
+"$zc" test lang/Z/root.nz -fno-llvm -fno-lld
+"$zc" test lang/Z/native.nz -fno-llvm -fno-lld
+"$zc" test lang/Z/lib/compiler_rt.nz -fno-llvm -fno-lld
+lang/Z/host/linux/test.sh
+python3 lang/Z/host/linux/test_targets.py  # optional, requires unicorn==2.1.4
+python3 lang/Z/host/linux/test_routine.py  # optional, requires unicorn==2.1.4
+"$zc" test lang/Z/examples/asm/main.nz -fno-llvm -fno-lld
+python3 lang/Z/host/linux/test_az.py --with-driver  # requires unicorn==2.1.4 and pyelftools
 ```
 
 Compiler and linker sources are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)

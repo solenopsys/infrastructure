@@ -41,7 +41,6 @@ sanitize_c: std.zig.SanitizeC,
 sanitize_thread: bool,
 fuzz: bool,
 unwind_tables: std.lang.UnwindTables,
-cc_argv: []const []const u8,
 no_builtin: bool,
 patchable_function_entry: u16,
 
@@ -51,7 +50,6 @@ pub const CreateOptions = struct {
     paths: Paths,
     fully_qualified_name: []const u8,
 
-    cc_argv: []const []const u8,
     inherited: Inherited,
     global: Compilation.Config,
     /// If this is null then `resolved_target` must be non-null.
@@ -281,18 +279,8 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
     };
 
     const stack_protector: u32 = sp: {
-        const use_zig_backend = options.global.have_zcu or
-            (options.global.any_c_source_files and options.global.c_frontend == .aro);
+        const use_zig_backend = options.global.have_zcu;
         if (use_zig_backend and !target_util.supportsStackProtector(target, zig_backend)) {
-            if (options.inherited.stack_protector) |x| {
-                if (x > 0) return error.StackProtectorUnsupportedByTarget;
-            }
-            break :sp 0;
-        }
-
-        if (options.global.any_c_source_files and options.global.c_frontend == .clang and
-            !target_util.clangSupportsStackProtector(target))
-        {
             if (options.inherited.stack_protector) |x| {
                 if (x > 0) return error.StackProtectorUnsupportedByTarget;
             }
@@ -432,7 +420,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         .sanitize_thread = sanitize_thread,
         .fuzz = fuzz,
         .unwind_tables = unwind_tables,
-        .cc_argv = options.cc_argv,
         .no_builtin = no_builtin,
         .patchable_function_entry = patchable_function_entry,
     };
@@ -471,7 +458,6 @@ pub fn createLimited(gpa: Allocator, options: LimitedOptions) Allocator.Error!*M
         .sanitize_thread = undefined,
         .fuzz = undefined,
         .unwind_tables = undefined,
-        .cc_argv = undefined,
         .no_builtin = undefined,
         .patchable_function_entry = undefined,
     };
@@ -505,7 +491,6 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: std.zig.Directories)
         .sanitize_thread = opts.sanitize_thread,
         .fuzz = opts.fuzz,
         .unwind_tables = opts.unwind_tables,
-        .cc_argv = &.{},
         // These values are not in `opts`, but do not matter because `builtin.zig` contains no runtime code.
         .stack_check = false,
         .stack_protector = 0,

@@ -115,23 +115,7 @@ def publish(out, name, image, memory, entry, writable, offsets):
 
 
 def memory_library(compiler, flags, directory):
-    # The native backend emits all compiler-rt functions in one text section.
-    # Select the donor's memory primitives before compilation and link lazily.
-    lib = Path(os.environ["ZIG_LIB_DIR"])
-    source = (lib / "compiler_rt.nz").read_text()
-    begin = source.index("comptime {\n    // Integer routines")
-    end = source.index("\n}\n\nvar _fltused", begin)
-    mem_start = '        _ = @import("compiler_rt/memcpy.nz");'
-    if mem_start not in source:
-        mem_start = '        _ = @import("compiler_rt/memcpy.zig");'
-    mem_end = '        _ = @import("compiler_rt/ssp.nz");'
-    if mem_end not in source:
-        mem_end = '        _ = @import("compiler_rt/ssp.zig");'
-    memory = source[source.index(mem_start, begin):
-                    source.index(mem_end, begin)]
-    (directory / "compiler_rt").symlink_to((lib / "compiler_rt").resolve())
-    rt = directory / "compiler_rt.nz"
-    rt.write_text(source[:begin] + "comptime {\n" + memory + source[end:])
+    rt = Path(os.environ["ZIG_LIB_DIR"]) / "compiler_rt_memory.nz"
     obj = directory / "memory.o"
     archive = directory / "memory.a"
     subprocess.run([compiler, "build-obj", rt, *flags, f"-femit-bin={obj}"], check=True)

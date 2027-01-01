@@ -190,8 +190,7 @@ fn log2q(a: compiler_rt.f128.Abi) callconv(.c) compiler_rt.f128.Abi {
 pub fn log2_f128(x: f128) f128 {
     const impl = @import("log_f128.nz");
 
-    if (impl.specialCases(x)) |y|
-        return y;
+    if (!std.math.isFinite(x) or x <= 0) return impl.specialCase(x);
 
     if (impl.Proc2.lo < x and x < impl.Proc2.hi) {
         // Polynomial approximation of log2((1 + u / 2) / (1 - u / 2))

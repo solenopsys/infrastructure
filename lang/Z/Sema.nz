@@ -12928,6 +12928,8 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     const file_index = result.file;
     const file = zcu.fileByIndex(file_index);
     try sema.declareDependency(.{ .source_file = file_index });
+    if (try @import("Az.nz").validate(file, zcu)) |msg|
+        return sema.fail(block, operand_src, "{s}: {s}", .{ operand, msg });
     switch (file.getMode()) {
         .zig => {
             try pt.ensureFilePopulated(file_index);

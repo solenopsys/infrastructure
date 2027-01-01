@@ -8,9 +8,7 @@ const memcpy = @import("memcpy.nz");
 const Element = compiler_rt.PreferredLoadStoreElement;
 
 comptime {
-    if (builtin.object_format != .c) {
-        symbol(if (builtin.mode == .small or builtin.zig_backend == .stage2_aarch64) &memmoveSmall else &memmoveFast, "memmove");
-    }
+    symbol(if (builtin.mode == .small or builtin.zig_backend == .stage2_aarch64 or builtin.zig_backend == .stage2_riscv64) &memmoveSmall else &memmoveFast, "memmove");
 }
 
 fn memmoveSmall(opt_dest: ?[*]u8, opt_src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {

@@ -1,0 +1,55 @@
+//! Target-specific Z functions. The normal frontend owns signatures, operands,
+//! clobbers and ABI lowering. Check the ISA only for selected imports, so a
+//! comptime switch can mention implementations for several architectures.
+const std = @import("std");
+const Zcu = @import("Zcu.nz");
+
+pub fn validate(file: *Zcu.File, zcu: *Zcu) std.mem.Allocator.Error!?[]const u8 {
+    if (!std.mem.endsWith(u8, file.path.sub_path, ".az")) return null;
+    const tree = file.getTree(zcu) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "cannot read assembly source",
+    };
+    const cpu = &file.mod.?.resolved_target.result.cpu;
+    var lines = std.mem.tokenizeAny(u8, tree.source, "\r\n");
+    const header = lines.next() orelse return "empty .az file";
+    const arch = std.mem.cutPrefix(u8, header, "//! arch: ") orelse
+        return "expected .az header '//! arch: x86_64', '//! arch: aarch64' or '//! arch: riscv64'";
+    switch (cpu.arch) {
+        .x86_64, .aarch64, .riscv64 => {},
+        else => return "native .az assembly is unavailable on this target",
+    }
+    if (!std.mem.eql(u8, std.mem.trim(u8, arch, " \t"), @tagName(cpu.arch)))
+        return ".az architecture does not match the target CPU";
+    if (lines.next()) |line| {
+        if (std.mem.cutPrefix(u8, line, "//! features:")) |names| {
+            var features = std.mem.tokenizeAny(u8, names, ", \t");
+            while (features.next()) |name| {
+                for (cpu.arch.allFeaturesList(), 0..) |feature, index| {
+                    if (!std.mem.eql(u8, name, feature.name)) continue;
+                    if (!cpu.features.isEnabled(@intCast(index)))
+                        return "target lacks a required .az CPU feature";
+                    break;
+                } else return "unknown .az CPU feature";
+            }
+        }
+    }
+    if (tree.rootDecls().len == 0) return "expected a function in .az file";
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) != .fn_decl) return "only function definitions are allowed in .az files";
+        const body = tree.nodeData(decl).node_and_node[1];
+        var buf: [2]std.zig.Ast.Node.Index = undefined;
+        const statements = tree.blockStatements(&buf, body) orelse return "expected .az function body";
+        if (statements.len == 0) return "empty .az function";
+        for (statements) |stmt| {
+            const expr = if (tree.nodeTag(stmt) == .@"return")
+                tree.nodeData(stmt).opt_node.unwrap() orelse return "expected return asm in .az function"
+            else
+                stmt;
+            const assembly = tree.fullAsm(expr) orelse return "expected asm or return asm in .az function";
+            if (assembly.outputs.len == 0 and assembly.volatile_token == null)
+                return "assembly without outputs must be volatile";
+        }
+    }
+    return null;
+}

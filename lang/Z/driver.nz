@@ -575,7 +575,9 @@ const Driver = struct {
             try safe.append(self.gpa, if (std.ascii.isAlphanumeric(c)) c else '_');
         }
         const archive_path = try self.fmt("{s}/.rt/compiler_rt_{s}.a", .{ out_dir, safe.items });
-        if (self.fileExists(archive_path)) return archive_path;
+        // Reuse only within this build. A previous invocation may have used
+        // different compiler_rt sources, including target-specific .az imports.
+        if (self.built_artifacts.contains(archive_path)) return archive_path;
         try self.ensureParentDir(archive_path);
         const rt_src = try self.fmt("{s}/compiler_rt.nz", .{self.zig_lib_dir});
         _ = try self.run(&.{
@@ -591,6 +593,7 @@ const Driver = struct {
             "-fno-compiler-rt",
             try self.fmt("-femit-bin={s}", .{archive_path}),
         }, null);
+        try self.built_artifacts.put(archive_path, {});
         return archive_path;
     }
 
@@ -601,7 +604,9 @@ const Driver = struct {
         }
         const suffix: Str = if (pic) "_pic" else "";
         const archive_path = try self.fmt("{s}/.rt/memory_{s}{s}.a", .{ out_dir, safe.items, suffix });
-        if (self.fileExists(archive_path)) return archive_path;
+        // Reuse only within this build. A previous invocation may have used
+        // different compiler_rt sources, including target-specific .az imports.
+        if (self.built_artifacts.contains(archive_path)) return archive_path;
         var argv: std.ArrayList(Str) = .empty;
         try argv.appendSlice(self.gpa, &.{
             "python3",
@@ -613,6 +618,7 @@ const Driver = struct {
         });
         if (pic) try argv.append(self.gpa, "--pic");
         _ = try self.run(argv.items, null);
+        try self.built_artifacts.put(archive_path, {});
         return archive_path;
     }
 
@@ -723,6 +729,10 @@ const Driver = struct {
         }
 
         if (std.mem.eql(u8, art.kind, "zbc")) {
+            if (std.mem.endsWith(u8, art.source, ".az")) {
+                std.debug.print("native .az assembly is unavailable for zRun: {s}\n", .{art.source});
+                return error.InvalidSource;
+            }
             const artifact_path = art.output_path orelse try self.fmt("{s}/{s}.zbc", .{ out_dir, art.name });
             try self.ensureParentDir(artifact_path);
             std.debug.print("Z zbc {s} -> {s}\n", .{ art.name, artifact_path });

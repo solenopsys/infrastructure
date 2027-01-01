@@ -2395,7 +2395,7 @@ pub fn discoverImport(
     const io = comp.io;
     const gpa = comp.gpa;
 
-    if (!mem.endsWith(u8, import_string, ".nz") and !mem.endsWith(u8, import_string, ".zig") and !mem.endsWith(u8, import_string, ".zon")) {
+    if (Zcu.File.modeFromPath(import_string) == null) {
         return .module;
     }
 
@@ -2481,9 +2481,7 @@ pub fn doImport(
             };
         }
     }
-    if (!std.mem.endsWith(u8, import_string, ".nz") and !std.mem.endsWith(u8, import_string, ".zig") and
-        !std.mem.endsWith(u8, import_string, ".zon"))
-    {
+    if (Zcu.File.modeFromPath(import_string) == null) {
         return error.ModuleNotFound;
     }
     const path = try importer.path.upJoin(gpa, zcu.comp.dirs, import_string);
@@ -2631,6 +2629,10 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
 
         file.mod = mod;
         file.sub_file_path = mod.root_src_path;
+        if (file.status == .success) {
+            if (try @import("../Az.nz").validate(file, zcu)) |msg|
+                try pt.reportRetryableFileError(file_index, "{s}", .{msg});
+        }
 
         zcu.alive_files.putAssumeCapacityNoClobber(file_index, .{ .analysis_root = mod });
     }

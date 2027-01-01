@@ -1,0 +1,7 @@
+//! arch: aarch64
+pub fn increment(value: u64) u64 {
+    return asm ("add x0, x1, #1"
+        : [result] "={x0}" (-> u64),
+        : [value] "{x1}" (value),
+    );
+}

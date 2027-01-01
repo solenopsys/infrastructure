@@ -1060,7 +1060,7 @@ pub const File = struct {
     pub fn modeFromPath(path: []const u8) ?Ast.Mode {
         if (std.mem.endsWith(u8, path, ".zon")) {
             return .zon;
-        } else if (std.mem.endsWith(u8, path, ".nz") or std.mem.endsWith(u8, path, ".zig")) {
+        } else if (std.mem.endsWith(u8, path, ".nz") or std.mem.endsWith(u8, path, ".az") or std.mem.endsWith(u8, path, ".zig")) {
             return .zig;
         } else {
             return null;
@@ -4662,65 +4662,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
             dev.check(.llvm_backend);
             break :ok false;
         },
-        .stage2_c => {
-            dev.check(.c_backend);
-            if (target.cCallingConvention()) |default_c| {
-                if (cc.eql(default_c)) {
-                    break :ok true;
-                }
-            }
-            break :ok switch (cc) {
-                .x86_16_cdecl,
-                .x86_16_stdcall,
-                .x86_16_regparmcall,
-                .x86_16_interrupt,
-                .x86_64_sysv,
-                .x86_64_win,
-                .x86_64_vectorcall,
-                .x86_64_regcall_v3_sysv,
-                .x86_64_regcall_v4_win,
-                .x86_64_interrupt,
-                .x86_64_preserve_none,
-                .x86_fastcall,
-                .x86_thiscall,
-                .x86_vectorcall,
-                .x86_regcall_v3,
-                .x86_regcall_v4_win,
-                .x86_interrupt,
-                .aarch64_vfabi,
-                .aarch64_vfabi_sve,
-                .aarch64_preserve_none,
-                .arm_aapcs,
-                .csky_interrupt,
-                .riscv64_lp64_v,
-                .riscv32_ilp32_v,
-                .m68k_rtd,
-                .m68k_interrupt,
-                .msp430_interrupt,
-                .arm_aapcs_vfp,
-                .arc_interrupt,
-                .arm_interrupt,
-                .microblaze_interrupt,
-                .mips_interrupt,
-                .mips64_interrupt,
-                .riscv32_interrupt,
-                .riscv64_interrupt,
-                .sh_interrupt,
-                .avr_interrupt,
-                .avr_signal,
-                .ez80_tiflags,
-                .naked,
-                => true, // incoming stack alignment supported
-
-                .x86_sysv,
-                .x86_win,
-                .x86_mingw,
-                .x86_stdcall,
-                => |opts| opts.register_params == 0, // incoming stack alignment supported
-
-                else => false,
-            };
-        },
+        .stage2_c => unreachable,
         .stage2_wasm => {
             dev.check(.wasm_backend);
             break :ok switch (cc) {

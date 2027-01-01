@@ -123,20 +123,18 @@ fn divwide_generic(comptime T: type, _u1: T, _u0: T, v_: T, r: *T) T {
 fn divwide(comptime T: type, _u1: T, _u0: T, v: T, r: *T) T {
     @setRuntimeSafety(compiler_rt.test_safety);
     if (T == u64 and builtin.target.cpu.arch == .x86_64 and builtin.target.os.tag != .windows) {
-        var rem: T = undefined;
-        const quo = asm (
-            \\divq %[v]
-            : [_] "={rax}" (-> T),
-              [_] "={rdx}" (rem),
-            : [v] "r" (v),
-              [_] "{rax}" (_u0),
-              [_] "{rdx}" (_u1),
-        );
-        r.* = rem;
-        return quo;
+        return @import("divwide_x86_64.az").divwide(_u1, _u0, v, r);
     } else {
         return divwide_generic(T, _u1, _u0, v, r);
     }
+}
+
+test "divwide returns the quotient and writes the remainder" {
+    var remainder: u64 = undefined;
+    try std.testing.expectEqual(@as(u64, 7378697629483820647), divwide(u64, 2, 3, 5, &remainder));
+    try std.testing.expectEqual(@as(u64, 0), remainder);
+    try std.testing.expectEqual(@as(u64, 2635249153387078808), divwide(u64, 1, 42, 7, &remainder));
+    try std.testing.expectEqual(@as(u64, 2), remainder);
 }
 
 // Returns a_ / b_ and sets maybe_rem = a_ % b.

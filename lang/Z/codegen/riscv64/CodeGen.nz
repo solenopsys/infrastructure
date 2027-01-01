@@ -2717,11 +2717,13 @@ fn genBinOp(
 
         .bit_and,
         .bit_or,
+        .xor,
         => {
             _ = try func.addInst(.{
                 .tag = switch (tag) {
                     .bit_and => .@"and",
                     .bit_or => .@"or",
+                    .xor => .xor,
                     else => unreachable,
                 },
                 .data = .{
@@ -2749,10 +2751,10 @@ fn genBinOp(
                     32 => .sllw,
                     else => unreachable,
                 },
-                .shr, .shr_exact => switch (bit_size) {
-                    1...31, 33...64 => .srl,
-                    32 => .srlw,
-                    else => unreachable,
+                .shr, .shr_exact => shift: {
+                    if (bit_size == 32) break :shift if (is_unsigned) .srlw else .sraw;
+                    try func.truncateRegister(lhs_ty, lhs_reg);
+                    break :shift if (is_unsigned) .srl else .sra;
                 },
                 else => unreachable,
             };
@@ -6309,6 +6311,15 @@ fn airAsm(func: *Func, inst: Air.Inst.Index) !void {
 
         switch (instruction) {
             .mnem => |mnem| {
+                if (mnem == .nop) {
+                    if (ops[0] != .none) return func.fail("nop takes no operands", .{});
+                    _ = try func.addInst(.{ .tag = .addi, .data = .{ .i_type = .{
+                        .rd = .zero, .rs1 = .zero, .imm12 = Immediate.s(0),
+                    } } });
+                    continue;
+                }
+                if (mem.startsWith(u8, @tagName(mnem), "pseudo_"))
+                    return func.fail("invalid assembly mnemonic '{s}'", .{mnem_str});
                 _ = (switch (ops[0]) {
                     .none => try func.addInst(.{
                         .tag = mnem,

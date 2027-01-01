@@ -4527,7 +4527,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
 
             const cond_vi = try isel.use(cond_br.condition);
             const cond_mat = try cond_vi.matReg(isel);
-            try isel.emit(.tbz(
+            // Emit in reverse, so a true condition skips the else body.
+            try isel.emit(.tbnz(
                 cond_mat.ra.x(),
                 0,
                 @intCast((isel.instructions.items.len + 1 - else_label) << 2),
@@ -12117,7 +12118,7 @@ pub const CallAbiIterator = struct {
                 0 => continue :type_key .{ .simple_type = .bool },
                 1...7 => it.integer(isel, wip_vi),
                 8...15 => |child_size| it.integers(isel, wip_vi, .{ 8, child_size - 7 }),
-                else => return isel.fail("CallAbiIterator.param({f})", .{isel.fmtType(ty)}),
+                else => it.indirect(isel, wip_vi),
             },
             .anyframe_type => unreachable,
             .error_union_type => |error_union_type| switch (wip_vi.size(isel)) {

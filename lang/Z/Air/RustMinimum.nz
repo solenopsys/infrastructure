@@ -84,49 +84,54 @@ fn queryTypeDfs(
     kind: TypeQueryKind,
     memo: *const std.AutoHashMapUnmanaged(InternPool.Index, bool),
     visited: *std.AutoHashMapUnmanaged(InternPool.Index, void),
+    complete: *bool,
     depth: u8,
 ) bool {
     const idx = ty.toIntern();
     if (memo.get(idx)) |cached| return cached;
-    if (depth >= max_type_depth) return false;
     if (visited.contains(idx)) return false;
-    visited.put(std.heap.page_allocator, idx, {}) catch return false;
+    if (depth >= max_type_depth) {
+        complete.* = false;
+        return false;
+    }
+    visited.put(std.heap.page_allocator, idx, {}) catch {
+        complete.* = false;
+        return false;
+    };
 
     const ip = &zcu.intern_pool;
     return switch (ty.zigTypeTag(zcu)) {
         .pointer => switch (kind) {
             .move_only => false,
-            .no_escape => queryTypeDfs(ty.childType(zcu), zcu, kind, memo, visited, depth + 1),
+            .no_escape => queryTypeDfs(ty.childType(zcu), zcu, kind, memo, visited, complete, depth + 1),
             .carry_ref => true,
         },
-        .@"struct" => {
+        .@"struct", .@"union" => {
             const direct = switch (kind) {
                 .move_only => hasPubDeclNamed(ty, zcu, "z_move_only"),
                 .no_escape, .carry_ref => hasPubDeclNamed(ty, zcu, "z_noescape"),
             };
             if (direct) return true;
-            const n = ty.structFieldCount(zcu);
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                if (queryTypeDfs(ty.fieldType(i, zcu), zcu, kind, memo, visited, depth + 1)) return true;
-            }
-            return false;
-        },
-        .@"union" => {
-            const direct = switch (kind) {
-                .move_only => hasPubDeclNamed(ty, zcu, "z_move_only"),
-                .no_escape, .carry_ref => hasPubDeclNamed(ty, zcu, "z_noescape"),
+            // Pointers can refer to containers whose fields are still being resolved.
+            // Walk known fields only and never cache a negative result for a partial graph.
+            const fields = switch (ip.indexToKey(idx)) {
+                .struct_type => ip.loadStructType(idx).field_types,
+                .union_type => ip.loadUnionType(idx).field_types,
+                .tuple_type => |tuple| tuple.types,
+                else => unreachable,
             };
-            if (direct) return true;
-            const u = ip.loadUnionType(idx);
-            for (u.field_types.get(ip)) |ft| {
-                if (queryTypeDfs(Type.fromInterned(ft), zcu, kind, memo, visited, depth + 1)) return true;
+            for (fields.get(ip)) |ft| {
+                if (ft == .none) {
+                    complete.* = false;
+                    continue;
+                }
+                if (queryTypeDfs(Type.fromInterned(ft), zcu, kind, memo, visited, complete, depth + 1)) return true;
             }
             return false;
         },
-        .optional => queryTypeDfs(ty.optionalChild(zcu), zcu, kind, memo, visited, depth + 1),
-        .error_union => queryTypeDfs(ty.errorUnionPayload(zcu), zcu, kind, memo, visited, depth + 1),
-        .array => queryTypeDfs(ty.childType(zcu), zcu, kind, memo, visited, depth + 1),
+        .optional => queryTypeDfs(ty.optionalChild(zcu), zcu, kind, memo, visited, complete, depth + 1),
+        .error_union => queryTypeDfs(ty.errorUnionPayload(zcu), zcu, kind, memo, visited, complete, depth + 1),
+        .array => queryTypeDfs(ty.childType(zcu), zcu, kind, memo, visited, complete, depth + 1),
         else => false,
     };
 }
@@ -150,10 +155,11 @@ fn queryTypeMemo(ty: Type, zcu: *Zcu, kind: TypeQueryKind) bool {
     var visited: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
     defer visited.deinit(std.heap.page_allocator);
 
-    const res = queryTypeDfs(ty, zcu, kind, memo, &visited, 0);
+    var complete = true;
+    const res = queryTypeDfs(ty, zcu, kind, memo, &visited, &complete, 0);
     if (res) {
         memo.put(std.heap.page_allocator, idx, true) catch {};
-    } else {
+    } else if (complete) {
         // Sound closure property: if the entire reachable subgraph has no marker,
         // every visited type in it also has no marker.
         var it = visited.keyIterator();

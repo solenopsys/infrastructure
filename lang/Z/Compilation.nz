@@ -21,11 +21,6 @@ const tracy = @import("tracy.nz");
 const trace = tracy.trace;
 const build_options = @import("build_options");
 const LibCInstallation = std.zig.LibCInstallation;
-const glibc = @import("libs/glibc.nz");
-const musl = @import("libs/musl.nz");
-const libunwind = @import("libs/libunwind.nz");
-const wasi_libc = @import("libs/wasi_libc.nz");
-const clangMain = @import("main.nz").clangMain;
 const Zcu = @import("Zcu.nz");
 const Sema = @import("Sema.nz");
 const InternPool = @import("InternPool.nz");
@@ -82,13 +77,11 @@ skip_linker_dependencies: bool,
 function_sections: bool,
 data_sections: bool,
 link_eh_frame_hdr: bool,
-native_system_include_paths: []const []const u8,
 /// List of symbols forced as undefined in the symbol table
 /// thus forcing their resolution by the linker.
 /// Corresponds to `-u <symbol>` for ELF/MachO and `/include:<symbol>` for COFF/PE.
 force_undefined_symbols: std.array_hash_map.String(void),
 
-c_objects: std.ArrayList(*CObject) = .empty,
 
 link_diags: link.Diags,
 link_queue: link.Queue = .empty,
@@ -104,25 +97,9 @@ oneshot_prelink_tasks: std.ArrayList(link.PrelinkTask),
 /// work is queued or not.
 queued_jobs: QueuedJobs,
 
-/// These jobs are to invoke the Clang compiler to create an object file, which
-/// gets linked with the Compilation.
-c_object_work_queue: std.Deque(*CObject),
-
-/// The ErrorMsg memory is owned by the `CObject`, using Compilation's general purpose allocator.
-/// This data is accessed by multiple threads and is protected by `mutex`.
-failed_c_objects: std.array_hash_map.Auto(*CObject, *CObject.Diag.Bundle) = .empty,
-
 /// Miscellaneous things that can fail.
 misc_failures: std.array_hash_map.Auto(MiscTask, MiscError) = .empty,
 
-/// When this is `true` it means invoking clang as a sub-process is expected to inherit
-/// stdin, stdout, stderr, and if it returns non success, to forward the exit code.
-/// Otherwise we attempt to parse the error messages and expose them via the Compilation API.
-/// This is `true` for `zig cc`, `zig c++`, and `zig translate-c`.
-clang_passthrough_mode: bool,
-clang_preprocessor_mode: ClangPreprocessorMode,
-/// Whether to print clang argvs to stdout.
-verbose_cc: bool,
 verbose_air: bool,
 verbose_intern_pool: bool,
 verbose_generic_instances: bool,
@@ -131,7 +108,6 @@ verbose_llvm_bc: ?[]const u8,
 verbose_llvm_cpu_features: bool,
 verbose_link: bool,
 link_depfile: ?[]const u8,
-disable_c_depfile: bool,
 stack_report: bool,
 debug_compiler_runtime_libs: ?std.lang.Optimize,
 debug_compile_errors: bool,
@@ -140,8 +116,6 @@ debug_incremental: bool,
 alloc_failure_occurred: bool = false,
 last_update_was_cache_hit: bool = false,
 
-c_source_files: []const CSourceFile,
-global_cc_argv: []const []const u8,
 cache_parent: *Cache,
 /// Populated when a sub-Compilation is created during the `update` of its parent.
 /// In this case the child must additionally add file system inputs to this object.
@@ -153,9 +127,6 @@ dirs: std.zig.Directories,
 libc_include_dir_list: []const []const u8,
 libc_framework_dir_list: []const []const u8,
 
-/// Populated when we build the libunwind static library. A Job to build this is placed in the queue
-/// and resolved before calling linker.flush().
-libunwind_static_lib: ?CrtFile = null,
 /// Populated when we build the UBSAN library. A Job to build this is placed in the queue
 /// and resolved before calling linker.flush().
 ubsan_rt_lib: ?CrtFile = null,
@@ -176,7 +147,6 @@ compiler_rt_obj: ?CrtFile = null,
 /// calling linker.flush().
 fuzzer_lib: ?CrtFile = null,
 
-glibc_so_files: ?glibc.BuiltSharedObjects = null,
 
 /// For example `Scrt1.o` and `libc_nonshared.a`. These are populated after building libc from source,
 /// The set of needed CRT (C runtime) files differs depending on the target and compilation settings.
@@ -231,14 +201,6 @@ const QueuedJobs = struct {
     ubsan_rt_lib: bool = false,
     ubsan_rt_obj: bool = false,
     fuzzer_lib: bool = false,
-    musl_crt_file: [@typeInfo(musl.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    glibc_crt_file: [@typeInfo(glibc.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    /// one of WASI libc static objects
-    wasi_libc_crt_file: [@typeInfo(wasi_libc.CrtFile).@"enum".field_names.len]bool = @splat(false),
-    /// all of the glibc shared objects
-    glibc_shared_objects: bool = false,
-    /// libunwind.a, usually needed when linking libc
-    libunwind: bool = false,
     zigc_lib: bool = false,
 };
 
@@ -745,333 +707,6 @@ pub const CrtFile = struct {
     }
 };
 
-/// For passing to a C compiler.
-pub const CSourceFile = struct {
-    /// Many C compiler flags are determined by settings contained in the owning Module.
-    owner: *Module,
-    src_path: []const u8,
-    extra_flags: []const []const u8 = &.{},
-    /// Same as extra_flags except they are not added to the Cache hash.
-    cache_exempt_flags: []const []const u8 = &.{},
-    /// This field is non-null if and only if the language was explicitly set
-    /// with "-x lang".
-    ext: ?FileExt = null,
-};
-
-pub const CObject = struct {
-    /// Relative to cwd. Owned by arena.
-    src: CSourceFile,
-    status: union(enum) {
-        new,
-        success: struct {
-            /// The outputted result. `sub_path` owned by gpa.
-            object_path: Cache.Path,
-            /// This is a file system lock on the cache hash manifest representing this
-            /// object. It prevents other invocations of the Zig compiler from interfering
-            /// with this object until released.
-            lock: Cache.Lock,
-        },
-        /// There will be a corresponding ErrorMsg in Compilation.failed_c_objects.
-        failure,
-        /// A transient failure happened when trying to compile the C Object; it may
-        /// succeed if we try again. There may be a corresponding ErrorMsg in
-        /// Compilation.failed_c_objects. If there is not, the failure is out of memory.
-        failure_retryable,
-    },
-
-    pub const Diag = struct {
-        level: u32 = 0,
-        category: u32 = 0,
-        msg: []const u8 = &.{},
-        src_loc: SrcLoc = .{},
-        src_ranges: []const SrcRange = &.{},
-        sub_diags: []const Diag = &.{},
-
-        pub const SrcLoc = struct {
-            file: u32 = 0,
-            line: u32 = 0,
-            column: u32 = 0,
-            offset: u32 = 0,
-        };
-
-        pub const SrcRange = struct {
-            start: SrcLoc = .{},
-            end: SrcLoc = .{},
-        };
-
-        pub fn deinit(diag: *Diag, gpa: Allocator) void {
-            gpa.free(diag.msg);
-            gpa.free(diag.src_ranges);
-            for (diag.sub_diags) |sub_diag| {
-                var sub_diag_mut = sub_diag;
-                sub_diag_mut.deinit(gpa);
-            }
-            gpa.free(diag.sub_diags);
-            diag.* = undefined;
-        }
-
-        pub fn count(diag: *const Diag) u32 {
-            var total: u32 = 1;
-            for (diag.sub_diags) |sub_diag| total += sub_diag.count();
-            return total;
-        }
-
-        pub fn addToErrorBundle(diag: *const Diag, io: Io, eb: *ErrorBundle.Wip, bundle: Bundle, note: *u32) !void {
-            const err_msg = try eb.addErrorMessage(try diag.toErrorMessage(io, eb, bundle, 0));
-            eb.extra.items[note.*] = @backingInt(err_msg);
-            note.* += 1;
-            for (diag.sub_diags) |sub_diag| try sub_diag.addToErrorBundle(io, eb, bundle, note);
-        }
-
-        pub fn toErrorMessage(
-            diag: *const Diag,
-            io: Io,
-            eb: *ErrorBundle.Wip,
-            bundle: Bundle,
-            notes_len: u32,
-        ) !ErrorBundle.ErrorMessage {
-            var start = diag.src_loc.offset;
-            var end = diag.src_loc.offset;
-            for (diag.src_ranges) |src_range| {
-                if (src_range.start.file == diag.src_loc.file and
-                    src_range.start.line == diag.src_loc.line)
-                {
-                    start = @min(src_range.start.offset, start);
-                }
-                if (src_range.end.file == diag.src_loc.file and
-                    src_range.end.line == diag.src_loc.line)
-                {
-                    end = @max(src_range.end.offset, end);
-                }
-            }
-
-            const file_name = bundle.file_names.get(diag.src_loc.file) orelse "";
-            const source_line = source_line: {
-                if (diag.src_loc.offset == 0 or diag.src_loc.column == 0) break :source_line 0;
-
-                const file = Io.Dir.cwd().openFile(io, file_name, .{}) catch break :source_line 0;
-                defer file.close(io);
-                var buffer: [1024]u8 = undefined;
-                var file_reader = file.reader(io, &buffer);
-                file_reader.seekTo(diag.src_loc.offset + 1 - diag.src_loc.column) catch break :source_line 0;
-                var aw: Writer.Allocating = .init(eb.gpa);
-                defer aw.deinit();
-                _ = file_reader.interface.streamDelimiterEnding(&aw.writer, '\n') catch break :source_line 0;
-                break :source_line try eb.addString(aw.written());
-            };
-
-            return .{
-                .msg = try eb.addString(diag.msg),
-                .src_loc = try eb.addSourceLocation(.{
-                    .src_path = try eb.addString(file_name),
-                    .line = diag.src_loc.line -| 1,
-                    .column = diag.src_loc.column -| 1,
-                    .span_start = start,
-                    .span_main = diag.src_loc.offset,
-                    .span_end = end + 1,
-                    .source_line = source_line,
-                }),
-                .notes_len = notes_len,
-            };
-        }
-
-        pub const Bundle = struct {
-            file_names: std.array_hash_map.Auto(u32, []const u8) = .empty,
-            category_names: std.array_hash_map.Auto(u32, []const u8) = .empty,
-            diags: []Diag = &.{},
-
-            pub fn destroy(bundle: *Bundle, gpa: Allocator) void {
-                for (bundle.file_names.values()) |file_name| gpa.free(file_name);
-                bundle.file_names.deinit(gpa);
-                for (bundle.category_names.values()) |category_name| gpa.free(category_name);
-                bundle.category_names.deinit(gpa);
-                for (bundle.diags) |*diag| diag.deinit(gpa);
-                gpa.free(bundle.diags);
-                gpa.destroy(bundle);
-            }
-
-            pub fn parse(gpa: Allocator, io: Io, path: []const u8) !*Bundle {
-                const BlockId = enum(u32) {
-                    Meta = 8,
-                    Diag,
-                    _,
-                };
-                const RecordId = enum(u32) {
-                    Version = 1,
-                    DiagInfo,
-                    SrcRange,
-                    DiagFlag,
-                    CatName,
-                    FileName,
-                    FixIt,
-                    _,
-                };
-                const WipDiag = struct {
-                    level: u32 = 0,
-                    category: u32 = 0,
-                    msg: []const u8 = &.{},
-                    src_loc: SrcLoc = .{},
-                    src_ranges: std.ArrayList(SrcRange) = .empty,
-                    sub_diags: std.ArrayList(Diag) = .empty,
-
-                    fn deinit(wip_diag: *@This(), allocator: Allocator) void {
-                        allocator.free(wip_diag.msg);
-                        wip_diag.src_ranges.deinit(allocator);
-                        for (wip_diag.sub_diags.items) |*sub_diag| sub_diag.deinit(allocator);
-                        wip_diag.sub_diags.deinit(allocator);
-                        wip_diag.* = undefined;
-                    }
-                };
-
-                var buffer: [1024]u8 = undefined;
-                const file = try Io.Dir.cwd().openFile(io, path, .{});
-                defer file.close(io);
-                var file_reader = file.reader(io, &buffer);
-                var bc = std.zig.llvm.BitcodeReader.init(gpa, .{ .reader = &file_reader.interface });
-                defer bc.deinit();
-
-                var file_names: std.array_hash_map.Auto(u32, []const u8) = .empty;
-                errdefer {
-                    for (file_names.values()) |file_name| gpa.free(file_name);
-                    file_names.deinit(gpa);
-                }
-
-                var category_names: std.array_hash_map.Auto(u32, []const u8) = .empty;
-                errdefer {
-                    for (category_names.values()) |category_name| gpa.free(category_name);
-                    category_names.deinit(gpa);
-                }
-
-                var stack: std.ArrayList(WipDiag) = .empty;
-                defer {
-                    for (stack.items) |*wip_diag| wip_diag.deinit(gpa);
-                    stack.deinit(gpa);
-                }
-                try stack.append(gpa, .{});
-
-                try bc.checkMagic("DIAG");
-                while (try bc.next()) |item| switch (item) {
-                    .start_block => |block| switch (@as(BlockId, @fromBackingInt(@intCast(block.id)))) {
-                        .Meta => if (stack.items.len > 0) try bc.skipBlock(block),
-                        .Diag => try stack.append(gpa, .{}),
-                        _ => try bc.skipBlock(block),
-                    },
-                    .record => |record| switch (@as(RecordId, @fromBackingInt(@intCast(record.id)))) {
-                        .Version => if (record.operands[0] != 2) return error.InvalidVersion,
-                        .DiagInfo => {
-                            const top = &stack.items[stack.items.len - 1];
-                            top.level = @intCast(record.operands[0]);
-                            top.src_loc = .{
-                                .file = @intCast(record.operands[1]),
-                                .line = @intCast(record.operands[2]),
-                                .column = @intCast(record.operands[3]),
-                                .offset = @intCast(record.operands[4]),
-                            };
-                            top.category = @intCast(record.operands[5]);
-                            top.msg = try gpa.dupe(u8, record.blob);
-                        },
-                        .SrcRange => try stack.items[stack.items.len - 1].src_ranges.append(gpa, .{
-                            .start = .{
-                                .file = @intCast(record.operands[0]),
-                                .line = @intCast(record.operands[1]),
-                                .column = @intCast(record.operands[2]),
-                                .offset = @intCast(record.operands[3]),
-                            },
-                            .end = .{
-                                .file = @intCast(record.operands[4]),
-                                .line = @intCast(record.operands[5]),
-                                .column = @intCast(record.operands[6]),
-                                .offset = @intCast(record.operands[7]),
-                            },
-                        }),
-                        .DiagFlag => {},
-                        .CatName => {
-                            try category_names.ensureUnusedCapacity(gpa, 1);
-                            category_names.putAssumeCapacity(
-                                @intCast(record.operands[0]),
-                                try gpa.dupe(u8, record.blob),
-                            );
-                        },
-                        .FileName => {
-                            try file_names.ensureUnusedCapacity(gpa, 1);
-                            file_names.putAssumeCapacity(
-                                @intCast(record.operands[0]),
-                                try gpa.dupe(u8, record.blob),
-                            );
-                        },
-                        .FixIt => {},
-                        _ => {},
-                    },
-                    .end_block => |block| switch (@as(BlockId, @fromBackingInt(@intCast(block.id)))) {
-                        .Meta => {},
-                        .Diag => {
-                            try stack.items[stack.items.len - 2].sub_diags.ensureUnusedCapacity(gpa, 1);
-                            try stack.items[stack.items.len - 1].src_ranges.shrinkToLen(gpa);
-                            try stack.items[stack.items.len - 1].sub_diags.shrinkToLen(gpa);
-
-                            var wip_diag = stack.pop().?;
-
-                            stack.items[stack.items.len - 1].sub_diags.appendAssumeCapacity(.{
-                                .level = wip_diag.level,
-                                .category = wip_diag.category,
-                                .msg = wip_diag.msg,
-                                .src_loc = wip_diag.src_loc,
-                                .src_ranges = wip_diag.src_ranges.toOwnedSliceAssert(),
-                                .sub_diags = wip_diag.sub_diags.toOwnedSliceAssert(),
-                            });
-                        },
-                        _ => {},
-                    },
-                };
-                assert(stack.items.len == 1);
-                try stack.items[0].sub_diags.shrinkToLen(gpa);
-
-                const bundle = try gpa.create(Bundle);
-                bundle.* = .{
-                    .file_names = file_names,
-                    .category_names = category_names,
-                    .diags = stack.items[0].sub_diags.toOwnedSliceAssert(),
-                };
-                return bundle;
-            }
-
-            pub fn addToErrorBundle(bundle: Bundle, io: Io, eb: *ErrorBundle.Wip) !void {
-                for (bundle.diags) |diag| {
-                    const notes_len = diag.count() - 1;
-                    try eb.addRootErrorMessage(try diag.toErrorMessage(io, eb, bundle, notes_len));
-                    if (notes_len > 0) {
-                        var note = try eb.reserveNotes(notes_len);
-                        for (diag.sub_diags) |sub_diag|
-                            try sub_diag.addToErrorBundle(io, eb, bundle, &note);
-                    }
-                }
-            }
-        };
-    };
-
-    /// Returns if there was failure.
-    pub fn clearStatus(self: *CObject, gpa: Allocator, io: Io) bool {
-        switch (self.status) {
-            .new => return false,
-            .failure, .failure_retryable => {
-                self.status = .new;
-                return true;
-            },
-            .success => |*success| {
-                gpa.free(success.object_path.sub_path);
-                success.lock.release(io);
-                self.status = .new;
-                return false;
-            },
-        }
-    }
-
-    pub fn destroy(self: *CObject, gpa: Allocator, io: Io) void {
-        _ = self.clearStatus(gpa, io);
-        gpa.destroy(self);
-    }
-};
-
 pub const MiscTask = enum {
     open_output,
     write_builtin_zig,
@@ -1139,7 +774,6 @@ pub const cache_helpers = struct {
         hh.add(mod.unwind_tables);
         hh.add(mod.no_builtin);
         hh.add(mod.patchable_function_entry);
-        hh.addListOfBytes(mod.cc_argv);
     }
 
     pub fn addResolvedTarget(
@@ -1172,36 +806,6 @@ pub const cache_helpers = struct {
             .dwarf => |f| hh.add(f),
         }
     }
-
-    pub fn hashCSource(man: *Cache.Manifest, c_source: CSourceFile) Allocator.Error!void {
-        _ = try man.addInputPath(.initCwd(c_source.src_path), .{});
-        // Hash the extra flags, with special care to call addFile for file parameters.
-        // TODO this logic can likely be improved by utilizing clang_options_data.zig.
-        const file_args = [_][]const u8{"-include"};
-        var arg_i: usize = 0;
-        while (arg_i < c_source.extra_flags.len) : (arg_i += 1) {
-            const arg = c_source.extra_flags[arg_i];
-            man.hash.addBytes(arg);
-            for (file_args) |file_arg| {
-                if (mem.eql(u8, file_arg, arg) and arg_i + 1 < c_source.extra_flags.len) {
-                    arg_i += 1;
-                    _ = try man.addInputPath(.initCwd(c_source.extra_flags[arg_i]), .{});
-                }
-            }
-        }
-    }
-};
-
-pub const ClangPreprocessorMode = enum {
-    no,
-    /// This means we are doing `zig cc -E -o <path>`.
-    yes,
-    /// This means we are doing `zig cc -E`.
-    stdout,
-    /// precompiled C header
-    pch,
-    /// `--version`
-    version,
 };
 
 pub const SystemLib = link.SystemLib;
@@ -1342,7 +946,6 @@ pub const CreateOptions = struct {
     framework_directories: []const Cache.Directory = &.{},
     rpath_list: []const []const u8 = &[0][]const u8{},
     symbol_wrap_set: std.array_hash_map.String(void) = .empty,
-    c_source_files: []const CSourceFile = &.{},
     link_inputs: []const link.Input = &.{},
     /// This means that if the output mode is an executable it will be a
     /// Position Independent Executable. If the output mode is not an
@@ -1379,7 +982,6 @@ pub const CreateOptions = struct {
     linker_fatal_warnings: bool = false,
     llvm_opt_bisect_limit: i32 = -1,
     build_id: ?std.zig.BuildId = null,
-    disable_c_depfile: bool = false,
     linker_z_nodelete: bool = false,
     linker_z_notext: bool = false,
     linker_z_defs: bool = false,
@@ -1396,8 +998,6 @@ pub const CreateOptions = struct {
     linker_sort_section: ?link.File.SortSection = null,
     major_subsystem_version: ?u16 = null,
     minor_subsystem_version: ?u16 = null,
-    clang_passthrough_mode: bool = false,
-    verbose_cc: bool = false,
     verbose_link: bool = false,
     verbose_air: bool = false,
     verbose_intern_pool: bool = false,
@@ -1422,8 +1022,6 @@ pub const CreateOptions = struct {
     version: ?std.SemanticVersion = null,
     compatibility_version: ?std.SemanticVersion = null,
     libc_installation: ?*const LibCInstallation = null,
-    native_system_include_paths: []const []const u8 = &.{},
-    clang_preprocessor_mode: ClangPreprocessorMode = .no,
     reference_trace: ?u32 = null,
     test_filters: []const []const u8 = &.{},
     test_runner_path: ?[]const u8 = null,
@@ -1452,7 +1050,6 @@ pub const CreateOptions = struct {
     /// (Windows) PDB output path
     pdb_out_path: ?[]const u8 = null,
     error_limit: ?Zcu.ErrorInt = null,
-    global_cc_argv: []const []const u8 = &.{},
 
     /// Tracks all files that can cause the Compilation to be invalidated and need a rebuild.
     file_system_inputs: ?*std.ArrayList(u8) = null,
@@ -1654,7 +1251,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     .root_src_path = "compiler_rt.nz",
                 },
                 .fully_qualified_name = "compiler_rt",
-                .cc_argv = &.{},
                 .inherited = .{
                     .stack_check = false,
                     .stack_protector = 0,
@@ -1717,7 +1313,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     .root_src_path = "ubsan_rt.nz",
                 },
                 .fully_qualified_name = "ubsan_rt",
-                .cc_argv = &.{},
                 .inherited = .{},
                 .global = options.config,
                 .parent = options.root_mod,
@@ -1759,7 +1354,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     .root_src_path = "c.nz",
                 },
                 .fully_qualified_name = "zigc",
-                .cc_argv = &.{},
                 .inherited = .{
                     .stack_check = false,
                     .stack_protector = 0,
@@ -1895,7 +1489,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     .root_src_path = "std.nz",
                 },
                 .fully_qualified_name = "std",
-                .cc_argv = &.{},
                 .inherited = .{},
                 .global = options.config,
                 .parent = options.root_mod,
@@ -1951,15 +1544,10 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .root_mod = options.root_mod,
             .config = options.config,
             .dirs = options.dirs,
-            .c_object_work_queue = .empty,
-            .c_source_files = options.c_source_files,
             .cache_parent = cache,
             .self_exe_path = options.self_exe_path,
             .libc_include_dir_list = libc_dirs.libc_include_dir_list,
             .libc_framework_dir_list = libc_dirs.libc_framework_dir_list,
-            .clang_passthrough_mode = options.clang_passthrough_mode,
-            .clang_preprocessor_mode = options.clang_preprocessor_mode,
-            .verbose_cc = options.verbose_cc,
             .verbose_air = options.verbose_air,
             .verbose_intern_pool = options.verbose_intern_pool,
             .verbose_generic_instances = options.verbose_generic_instances,
@@ -1968,7 +1556,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .link_depfile = options.link_depfile,
             .verbose_llvm_cpu_features = options.verbose_llvm_cpu_features,
             .verbose_link = options.verbose_link,
-            .disable_c_depfile = options.disable_c_depfile,
             .reference_trace = options.reference_trace,
             .time_report = if (options.time_report) .init else null,
             .stack_report = options.stack_report,
@@ -1990,10 +1577,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .queued_jobs = .{},
             .function_sections = options.function_sections,
             .data_sections = options.data_sections,
-            .native_system_include_paths = options.native_system_include_paths,
             .force_undefined_symbols = options.force_undefined_symbols,
             .link_eh_frame_hdr = link_eh_frame_hdr,
-            .global_cc_argv = options.global_cc_argv,
             .file_system_inputs = options.file_system_inputs,
             .parent_whole_cache = options.parent_whole_cache,
             .link_diags = .init(gpa, io),
@@ -2192,21 +1777,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
     };
     errdefer comp.destroy();
 
-    if (target.ofmt == .c) return comp;
-
-    // Add a `CObject` for each `c_source_files`.
-    try comp.c_objects.ensureTotalCapacity(gpa, options.c_source_files.len);
-    for (options.c_source_files) |c_source_file| {
-        const c_object = try gpa.create(CObject);
-        errdefer gpa.destroy(c_object);
-
-        c_object.* = .{
-            .status = .{ .new = {} },
-            .src = c_source_file,
-        };
-        comp.c_objects.appendAssumeCapacity(c_object);
-    }
-
     if (comp.emit_bin != null) {
         if (!comp.skip_linker_dependencies) {
             // If we need to build libc for the target, add work items for it.
@@ -2249,37 +1819,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                         } },
                     });
                     // TODO delete logic from MachO flush() and queue up tasks here instead.
-                } else if (target.isMuslLibC()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    if (musl.needsCrt0(comp.config.output_mode, comp.config.link_mode, comp.config.pie)) |f| {
-                        comp.queued_jobs.musl_crt_file[@backingInt(f)] = true;
-                    }
-                    switch (comp.config.link_mode) {
-                        .static => comp.queued_jobs.musl_crt_file[@backingInt(musl.CrtFile.libc_a)] = true,
-                        .dynamic => comp.queued_jobs.musl_crt_file[@backingInt(musl.CrtFile.libc_so)] = true,
-                    }
-                } else if (target.isGnuLibC()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    if (glibc.needsCrt0(comp.config.output_mode)) |f| {
-                        comp.queued_jobs.glibc_crt_file[@backingInt(f)] = true;
-                    }
-                    comp.queued_jobs.glibc_shared_objects = true;
-
-                    comp.queued_jobs.glibc_crt_file[@backingInt(glibc.CrtFile.libc_nonshared_a)] = true;
-                } else if (target.isWasiLibC()) {
-                    if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
-
-                    comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.execModelCrtFile(comp.config.wasi_exec_model))] = true;
-                    comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.CrtFile.libc_a)] = true;
                 } else {
                     return diag.fail(.cross_libc_unavailable);
                 }
-            }
-
-            if (comp.wantBuildLibUnwindFromSource()) {
-                comp.queued_jobs.libunwind = true;
             }
 
             switch (comp.compiler_rt_strat) {
@@ -2348,7 +1890,6 @@ pub fn destroy(comp: *Compilation) void {
     if (comp.zcu) |zcu| zcu.deinit();
     comp.cache_use.deinit(io);
 
-    comp.c_object_work_queue.deinit(gpa);
 
 
     {
@@ -2359,27 +1900,12 @@ pub fn destroy(comp: *Compilation) void {
         }
         comp.crt_files.deinit(gpa);
     }
-    if (comp.libunwind_static_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_obj) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.zigc_static_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.compiler_rt_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.compiler_rt_obj) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.fuzzer_lib) |*crt_file| crt_file.deinit(gpa, io);
-
-    if (comp.glibc_so_files) |*glibc_file| {
-        glibc_file.deinit(gpa, io);
-    }
-
-    for (comp.c_objects.items) |c_object| {
-        c_object.destroy(gpa, io);
-    }
-    comp.c_objects.deinit(gpa);
-
-    for (comp.failed_c_objects.values()) |bundle| {
-        bundle.destroy(gpa);
-    }
-    comp.failed_c_objects.deinit(gpa);
 
     if (comp.time_report) |*tr| tr.deinit(gpa);
 
@@ -2426,11 +1952,6 @@ fn cleanupAfterUpdate(comp: *Compilation, tmp_dir_rand_int: u64) void {
             if (none.tmp_artifact_directory) |*tmp_dir| {
                 tmp_dir.handle.close(io);
                 none.tmp_artifact_directory = null;
-                if (dev.env == .bootstrap) {
-                    // zig1 uses `CacheMode.none`, but it doesn't need to know how to delete
-                    // temporary directories; it doesn't have a real cache directory anyway.
-                    return;
-                }
                 // Usually, we want to delete the temporary directory. However, if we are emitting
                 // an unstripped Mach-O binary with the LLVM backend, then the temporary directory
                 // contains the ZCU object file emitted by LLVM, which contains debug symbols not
@@ -2601,23 +2122,6 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     // these inputs to make it past AstGen, and once there, we can rely on
     // learning file system inputs from the Cache object.
 
-    // For compiling C objects, we rely on the cache hash system to avoid duplicating work.
-    // Add a Job for each C object.
-    if (comp.bin_file != null and comp.bin_file.?.post_prelink) {
-        assert(comp.config.incremental);
-        // TODO: this indicates that we are using incremental compilation and this is not the first
-        // incremental update. The incremental linkers do not (currently?) support updating C inputs
-        // incrementally. The frontend needs to learn to trigger a full rebuild if a C link input
-        // changes. For now, to avoid crashing the linker in this case, don't kick off C object
-        // updates if we've done prelink already. https://codeberg.org/ziglang/zig/issues/32081
-    } else {
-        try comp.c_object_work_queue.ensureUnusedCapacity(gpa, comp.c_objects.items.len);
-        for (comp.c_objects.items) |c_object| {
-            comp.c_object_work_queue.pushBackAssumeCapacity(c_object);
-            try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{c_object.src.src_path}));
-        }
-    }
-
     for (comp.link_inputs) |input| {
         const path = input.path();
         try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{
@@ -2731,14 +2235,6 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     if (anyErrors(comp)) {
         // Skip flushing and keep source files loaded for error reporting.
         return;
-    }
-
-    if (comp.zcu == null and comp.config.output_mode == .Obj and comp.c_objects.items.len == 1) {
-        // This is `zig build-obj foo.c`. We can emit asm and LLVM IR/bitcode.
-        const c_obj_path = comp.c_objects.items[0].status.success.object_path;
-        if (comp.emit_asm) |path| try comp.emitFromCObject(arena, c_obj_path, ".s", path);
-        if (comp.emit_llvm_ir) |path| try comp.emitFromCObject(arena, c_obj_path, ".ll", path);
-        if (comp.emit_llvm_bc) |path| try comp.emitFromCObject(arena, c_obj_path, ".bc", path);
     }
 
     switch (comp.cache_use) {
@@ -3082,12 +2578,6 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
 
     try link.hashInputs(man, comp.link_inputs);
 
-    for (comp.c_objects.items) |c_object| {
-        _ = try man.addInputPath(.initCwd(c_object.src.src_path), .{});
-        man.hash.addOptional(c_object.src.ext);
-        man.hash.addListOfBytes(c_object.src.extra_flags);
-    }
-
     man.hash.add(comp.config.use_llvm);
     man.hash.add(comp.config.use_lib_llvm);
     man.hash.add(comp.config.use_lld);
@@ -3112,7 +2602,6 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.addBytes(framework_dir.path orelse ".");
     }
 
-    man.hash.addListOfBytes(comp.global_cc_argv);
 
     const opts = comp.cache_use.whole.lf_open_opts;
 
@@ -3193,37 +2682,6 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptional(opts.major_subsystem_version);
     man.hash.addOptional(opts.minor_subsystem_version);
     man.hash.addOptionalBytes(opts.pdb_source_path);
-}
-
-fn emitFromCObject(
-    comp: *Compilation,
-    arena: Allocator,
-    c_obj_path: Cache.Path,
-    new_ext: []const u8,
-    unresolved_emit_path: []const u8,
-) Allocator.Error!void {
-    const io = comp.io;
-    // The dirname and stem (i.e. everything but the extension), of the sub path of the C object.
-    // We'll append `new_ext` to it to get the path to the right thing (asm, LLVM IR, etc).
-    const c_obj_dir_and_stem: []const u8 = p: {
-        const p = c_obj_path.sub_path;
-        const ext_len = fs.path.extension(p).len;
-        break :p p[0 .. p.len - ext_len];
-    };
-    const src_path: Cache.Path = .{
-        .root_dir = c_obj_path.root_dir,
-        .sub_path = try std.fmt.allocPrint(arena, "{s}{s}", .{ c_obj_dir_and_stem, new_ext }),
-    };
-    const emit_path = comp.resolveEmitPath(unresolved_emit_path);
-
-    Io.Dir.copyFile(
-        src_path.root_dir.handle,
-        src_path.sub_path,
-        emit_path.root_dir.handle,
-        emit_path.sub_path,
-        io,
-        .{},
-    ) catch |err| log.err("unable to copy '{f}' to '{f}': {t}", .{ src_path, emit_path, err });
 }
 
 /// Having the file open for writing is problematic as far as executing the
@@ -3533,14 +2991,9 @@ fn addBuf(list: *std.array_list.Managed([]const u8), buf: []const u8) void {
 /// This function is temporally single-threaded.
 pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
     const gpa = comp.gpa;
-    const io = comp.io;
 
     var bundle: ErrorBundle.Wip = try .init(gpa);
     defer bundle.deinit();
-
-    for (comp.failed_c_objects.values()) |diag_bundle| {
-        try diag_bundle.addToErrorBundle(io, &bundle);
-    }
 
     for (comp.link_diags.lld.items) |lld_error| {
         const notes_len = @as(u32, @intCast(lld_error.context_lines.len));
@@ -4213,43 +3666,8 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         });
     }
 
-    if (comp.queued_jobs.glibc_shared_objects) {
-        prelink_group.async(io, buildGlibcSharedObjects, .{ comp, main_progress_node });
-    }
-
-    if (comp.queued_jobs.libunwind) {
-        prelink_group.async(io, buildLibUnwind, .{ comp, main_progress_node });
-    }
-
     if (comp.queued_jobs.zigc_lib and comp.zigc_static_lib == null) {
         prelink_group.async(io, buildLibZigC, .{ comp, main_progress_node });
-    }
-
-    for (0..@typeInfo(musl.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.musl_crt_file[i]) {
-            const tag: musl.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildMuslCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
-    for (0..@typeInfo(glibc.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.glibc_crt_file[i]) {
-            const tag: glibc.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildGlibcCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
-    for (0..@typeInfo(wasi_libc.CrtFile).@"enum".field_names.len) |i| {
-        if (comp.queued_jobs.wasi_libc_crt_file[i]) {
-            const tag: wasi_libc.CrtFile = @fromBackingInt(@intCast(i));
-            prelink_group.async(io, buildWasiLibcCrtFile, .{ comp, tag, main_progress_node });
-        }
-    }
-
-    while (comp.c_object_work_queue.popFront()) |c_object| {
-        prelink_group.async(io, workerUpdateCObject, .{
-            comp, c_object, main_progress_node,
-        });
     }
 
     prelink_group.await(io) catch |err| switch (err) {
@@ -4497,7 +3915,6 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
             .optimize_mode = optimize_mode,
         },
         .global = config,
-        .cc_argv = &.{},
         .parent = null,
     }) catch |err| {
         comp.lockAndSetMiscFailure(.docs_wasm, "sub-compilation of docs_wasm failed: failed to create root module: {t}", .{err});
@@ -4514,7 +3931,6 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
             .optimize_mode = optimize_mode,
         },
         .global = config,
-        .cc_argv = &.{},
         .parent = root_mod,
     }) catch |err| {
         comp.lockAndSetMiscFailure(.docs_wasm, "sub-compilation of docs_wasm failed: failed to create 'Walk' module: {t}", .{err});
@@ -4534,7 +3950,6 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
         .root_name = root_name,
         .libc_installation = comp.libc_installation,
         .emit_bin = .yes_cache,
-        .verbose_cc = comp.verbose_cc,
         .verbose_link = comp.verbose_link,
         .verbose_air = comp.verbose_air,
         .verbose_intern_pool = comp.verbose_intern_pool,
@@ -4586,195 +4001,6 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
     };
 }
 
-pub fn obtainCObjectCacheManifest(
-    comp: *const Compilation,
-    owner_mod: *Module,
-) Cache.Manifest {
-    var man = comp.cache_parent.obtain();
-
-    // Only things that need to be added on top of the base hash, and only
-    // things that apply to compiling C objects. No linking stuff here!
-    // Also nothing that applies only to compiling .zig code.
-    cache_helpers.addModule(&man.hash, owner_mod);
-    man.hash.addListOfBytes(comp.global_cc_argv);
-    man.hash.add(comp.config.link_libcpp);
-
-    // When libc_installation is null it means that Zig generated this dir list
-    // based on the zig library directory alone. The zig lib directory file
-    // path is purposefully either in the cache or not in the cache. The
-    // decision should not be overridden here.
-    if (comp.libc_installation != null) {
-        man.hash.addListOfBytes(comp.libc_include_dir_list);
-    }
-
-    return man;
-}
-
-pub const TranslateCResult = struct {
-    // Only valid if `errors` is not empty
-    digest: [Cache.bin_digest_len]u8,
-    cache_hit: bool,
-    errors: std.zig.ErrorBundle,
-
-    pub fn deinit(result: *TranslateCResult, gpa: mem.Allocator) void {
-        result.errors.deinit(gpa);
-    }
-};
-
-pub fn translateC(
-    comp: *Compilation,
-    arena: Allocator,
-    man: *Cache.Manifest,
-    ext: FileExt,
-    source_path: []const u8,
-    translated_basename: []const u8,
-    owner_mod: *Module,
-    prog_node: std.Progress.Node,
-    environ_map: *const std.process.Environ.Map,
-) !TranslateCResult {
-    dev.check(.translate_c_command);
-
-    const gpa = comp.gpa;
-    const io = comp.io;
-    const tmp_basename = r: {
-        var x: u64 = undefined;
-        io.random(@ptrCast(&x));
-        break :r std.fmt.hex(x);
-    };
-    const tmp_sub_path = "tmp" ++ fs.path.sep_str ++ tmp_basename;
-    const cache_dir = comp.dirs.local_cache.handle;
-    var cache_tmp_dir = try cache_dir.createDirPathOpen(io, tmp_sub_path, .{});
-    defer cache_tmp_dir.close(io);
-
-    const translated_path = try comp.dirs.local_cache.join(arena, &.{ tmp_sub_path, translated_basename });
-
-    const out_dep_path: ?[]const u8 = blk: {
-        if (comp.disable_c_depfile) break :blk null;
-        const c_src_basename = fs.path.basename(source_path);
-        const dep_basename = try std.fmt.allocPrint(arena, "{s}.d", .{c_src_basename});
-        const out_dep_path = try comp.dirs.local_cache.join(arena, &.{ tmp_sub_path, dep_basename });
-        break :blk out_dep_path;
-    };
-
-    var argv = std.array_list.Managed([]const u8).init(arena);
-    {
-        const target = &owner_mod.resolved_target.result;
-        const zig_lib = try arena.print("--zig-lib={f}", .{comp.dirs.zig_lib});
-        try argv.appendSlice(&.{ "--zig-integration", zig_lib, "--", "-x", "c" });
-
-        const resource_path = try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" });
-        try argv.appendSlice(&.{ "-isystem", resource_path });
-        try comp.addCommonCCArgs(arena, &argv, ext, out_dep_path, owner_mod, .aro);
-        try argv.appendSlice(&[_][]const u8{ "-target", try target.zigTriple(arena) });
-
-        const mcpu = mcpu: {
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(gpa);
-
-            try buf.print(gpa, "-mcpu={s}", .{target.cpu.model.name});
-
-            // TODO better serialization https://github.com/ziglang/zig/issues/4584
-            const all_features_list = target.cpu.arch.allFeaturesList();
-            try argv.ensureUnusedCapacity(all_features_list.len * 4);
-            for (all_features_list, 0..) |feature, index_usize| {
-                const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-                const is_enabled = target.cpu.features.isEnabled(index);
-
-                const plus_or_minus = "-+"[@intFromBool(is_enabled)];
-                try buf.print(gpa, "{c}{s}", .{ plus_or_minus, feature.name });
-            }
-            break :mcpu try arena.dupe(u8, buf.items);
-        };
-        try argv.append(mcpu);
-
-        try argv.appendSlice(comp.global_cc_argv);
-        try argv.appendSlice(owner_mod.cc_argv);
-        try argv.appendSlice(&.{ source_path, "-o", translated_path });
-    }
-
-    var stdout: []u8 = undefined;
-    try @import("main.nz").translateC(gpa, arena, io, argv.items, environ_map, prog_node, comp.thread_limit, &stdout);
-
-    if (out_dep_path) |dep_file_path| add_deps: {
-        var diagnostic: Cache.Manifest.AddDiscoveredDepFileDiagnostic = undefined;
-        const dep_basename = fs.path.basename(dep_file_path);
-        // Add the files depended on to the cache system, if a dep file was emitted
-        man.addDiscoveredDepFile(.{
-            .root_dir = .{ .handle = cache_tmp_dir, .path = tmp_sub_path },
-            .sub_path = dep_basename,
-        }, &diagnostic) catch |err| switch (err) {
-            error.FileNotFound => break :add_deps,
-            else => |e| return e,
-        };
-
-        switch (comp.cache_use) {
-            .whole => |whole| if (whole.cache_manifest) |whole_cache_manifest| {
-                try whole.cache_manifest_mutex.lock(io);
-                defer whole.cache_manifest_mutex.unlock(io);
-                try whole_cache_manifest.addDiscoveredDepFile(.{
-                    .root_dir = .{ .handle = cache_tmp_dir, .path = tmp_sub_path },
-                    .sub_path = dep_basename,
-                }, &diagnostic);
-            },
-            .incremental, .none => {},
-        }
-
-        // Just to save disk space, we delete the file because it is never needed again.
-        cache_tmp_dir.deleteFile(io, dep_basename) catch |err| {
-            log.warn("failed to delete dep file {q}: {t}", .{ dep_file_path, err });
-        };
-    }
-
-    if (stdout.len > 0) {
-        var reader: std.Io.Reader = .fixed(stdout);
-        const MessageHeader = std.zig.Server.Message.Header;
-        const header = reader.takeStruct(MessageHeader, .little) catch |err|
-            fatal("unable to read translate-c MessageHeader: {t}", .{err});
-        const body = reader.take(header.bytes_len) catch |err|
-            fatal("unable to read {d}-byte translate-c message body: {t}", .{ header.bytes_len, err });
-        switch (header.tag) {
-            .error_bundle => {
-                const error_bundle = try std.zig.Server.allocErrorBundle(gpa, body);
-                return .{
-                    .digest = undefined,
-                    .cache_hit = false,
-                    .errors = error_bundle,
-                };
-            },
-            else => fatal("unexpected message type received from translate-c: {t}", .{header.tag}),
-        }
-    }
-
-    const bin_digest = man.missDigest();
-    const hex_digest = Cache.binToHex(bin_digest);
-    const o_sub_path = "o" ++ fs.path.sep_str ++ hex_digest;
-
-    try renameTmpIntoCache(io, comp.dirs.local_cache, tmp_sub_path, o_sub_path);
-
-    return .{
-        .digest = bin_digest,
-        .cache_hit = false,
-        .errors = ErrorBundle.empty,
-    };
-}
-
-fn workerUpdateCObject(
-    comp: *Compilation,
-    c_object: *CObject,
-    progress_node: std.Progress.Node,
-) Io.Cancelable!void {
-    comp.updateCObject(c_object, progress_node) catch |err| switch (err) {
-        error.OutOfMemory => switch (comp.failCObjRetryable(c_object, "failed to update C object: out of memory", .{})) {
-            // Swallowing this error is OK because it's implied to be OOM when
-            // there is a missing failed_c_objects error message.
-            error.OutOfMemory => return,
-            error.AlreadyReported => return,
-        },
-        error.Canceled => |e| return e,
-        error.AlreadyReported => return,
-    };
-}
-
 pub const RtOptions = struct {
     checks_valgrind: bool = false,
     allow_lto: bool = true,
@@ -4808,58 +4034,6 @@ fn buildRt(
     };
 }
 
-fn buildMuslCrtFile(comp: *Compilation, crt_file: musl.CrtFile, prog_node: std.Progress.Node) void {
-    if (musl.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.musl_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.musl_crt_file, "unable to build musl {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildGlibcCrtFile(comp: *Compilation, crt_file: glibc.CrtFile, prog_node: std.Progress.Node) void {
-    if (glibc.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.glibc_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.glibc_crt_file, "unable to build glibc {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildGlibcSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (glibc.buildSharedObjects(comp, prog_node)) |_| {
-        // The job should no longer be queued up since it succeeded.
-        comp.queued_jobs.glibc_shared_objects = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.glibc_shared_objects, "unable to build glibc shared objects: {t}", .{err}),
-    }
-}
-
-fn buildWasiLibcCrtFile(comp: *Compilation, crt_file: wasi_libc.CrtFile, prog_node: std.Progress.Node) void {
-    if (wasi_libc.buildCrtFile(comp, crt_file, prog_node)) |_| {
-        comp.queued_jobs.wasi_libc_crt_file[@backingInt(crt_file)] = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.wasi_libc_crt_file, "unable to build WASI libc {s}: {s}", .{
-            @tagName(crt_file), @errorName(err),
-        }),
-    }
-}
-
-fn buildLibUnwind(comp: *Compilation, prog_node: std.Progress.Node) void {
-    if (libunwind.buildStaticLib(comp, prog_node)) |_| {
-        comp.queued_jobs.libunwind = false;
-    } else |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.libunwind, "unable to build libunwind: {s}", .{@errorName(err)}),
-    }
-}
-
 fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
     comp.buildOutputFromZig(
         "c.nz",
@@ -4876,457 +4050,6 @@ fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
     };
 }
 
-fn updateCObject(
-    comp: *Compilation,
-    c_object: *CObject,
-    c_obj_prog_node: std.Progress.Node,
-) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
-    if (comp.config.c_frontend == .aro) {
-        return comp.failCObj(c_object, "aro does not support compiling C objects yet", .{});
-    }
-    if (!build_options.have_llvm) {
-        return comp.failCObj(c_object, "clang not available: compiler built without LLVM extensions", .{});
-    }
-    const self_exe_path = comp.self_exe_path orelse
-        return comp.failCObj(c_object, "clang compilation disabled", .{});
-
-    const tracy_trace = trace(@src());
-    defer tracy_trace.end();
-
-    log.debug("updating C object: {s}", .{c_object.src.src_path});
-
-    const gpa = comp.gpa;
-    const io = comp.io;
-
-    if (c_object.clearStatus(gpa, io)) {
-        // There was previous failure.
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        // If the failure was OOM, there will not be an entry here, so we do
-        // not assert discard.
-        _ = comp.failed_c_objects.swapRemove(c_object);
-    }
-
-    var man = comp.obtainCObjectCacheManifest(c_object.src.owner);
-    defer man.deinit();
-
-    man.hash.add(comp.clang_preprocessor_mode);
-    man.hash.addOptionalBytes(comp.emit_asm);
-    man.hash.addOptionalBytes(comp.emit_llvm_ir);
-    man.hash.addOptionalBytes(comp.emit_llvm_bc);
-
-    try cache_helpers.hashCSource(&man, c_object.src);
-
-    var arena_allocator = std.heap.ArenaAllocator.init(gpa);
-    defer arena_allocator.deinit();
-    const arena = arena_allocator.allocator();
-
-    const c_source_basename = fs.path.basename(c_object.src.src_path);
-
-    const child_progress_node = c_obj_prog_node.start(c_source_basename, 0);
-    defer child_progress_node.end();
-
-    // Special case when doing build-obj for just one C file. When there are more than one object
-    // file and building an object we need to link them together, but with just one it should go
-    // directly to the output file.
-    const direct_o = comp.c_source_files.len == 1 and comp.zcu == null and
-        comp.config.output_mode == .Obj and !link.anyObjectInputs(comp.link_inputs);
-    const o_basename_noext = if (direct_o)
-        comp.root_name
-    else
-        c_source_basename[0 .. c_source_basename.len - fs.path.extension(c_source_basename).len];
-
-    const target = comp.getTarget();
-    assert(target.ofmt != .c);
-    const o_ext = target.ofmt.fileExt(target.cpu.arch);
-    const digest = d: {
-        if (!comp.disable_c_depfile) {
-            var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
-            const status = man.check(&diagnostic, child_progress_node) catch |err| switch (err) {
-                error.Canceled, error.OutOfMemory => |e| return e,
-                error.CacheCheckFailed => {
-                    return comp.failCObj(c_object, "checking cache failed: {f}", .{diagnostic.fmt(&man)});
-                },
-            };
-            log.debug("C object {q} cache {f}", .{ c_object.src.src_path, status.fmt(&man) });
-            if (status == .hit) break :d man.hitDigestHex();
-        }
-        var argv: std.array_list.Managed([]const u8) = .init(gpa);
-        defer argv.deinit();
-
-        // In case we are doing passthrough mode, we need to detect -S and -emit-llvm.
-        const out_ext = e: {
-            if (!comp.clang_passthrough_mode)
-                break :e o_ext;
-            if (comp.emit_asm != null)
-                break :e ".s";
-            if (comp.emit_llvm_ir != null)
-                break :e ".ll";
-            if (comp.emit_llvm_bc != null)
-                break :e ".bc";
-
-            break :e o_ext;
-        };
-        const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, out_ext });
-        const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
-
-        try argv.appendSlice(&[_][]const u8{ self_exe_path, "clang" });
-        // if "ext" is explicit, add "-x <lang>". Otherwise let clang do its thing.
-        if (c_object.src.ext != null or ext.clangNeedsLanguageOverride()) {
-            try argv.appendSlice(&[_][]const u8{ "-x", switch (ext) {
-                .assembly => "assembler",
-                .assembly_with_cpp => "assembler-with-cpp",
-                .c => "c",
-                .h => "c-header",
-                .cpp => "c++",
-                .hpp => "c++-header",
-                .m => "objective-c",
-                .hm => "objective-c-header",
-                .mm => "objective-c++",
-                .hmm => "objective-c++-header",
-                else => fatal("language '{s}' is unsupported in this context", .{@tagName(ext)}),
-            } });
-        }
-        try argv.append(c_object.src.src_path);
-
-        // When all these flags are true, it means that the entire purpose of
-        // this compilation is to perform a single zig cc operation. This means
-        // that we could "tail call" clang by doing an execve, and any use of
-        // the caching system would actually be problematic since the user is
-        // presumably doing their own caching by using dep file flags.
-        if (std.process.can_replace and direct_o and
-            comp.disable_c_depfile and comp.clang_passthrough_mode)
-        {
-            try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner);
-            try argv.appendSlice(c_object.src.extra_flags);
-            try argv.appendSlice(c_object.src.cache_exempt_flags);
-
-            const out_obj_path = if (comp.bin_file) |lf|
-                try lf.emit.root_dir.join(arena, &.{lf.emit.sub_path})
-            else
-                "/dev/null";
-
-            try argv.ensureUnusedCapacity(6);
-            switch (comp.clang_preprocessor_mode) {
-                .no => argv.appendSliceAssumeCapacity(&.{ "-c", "-o", out_obj_path }),
-                .yes => argv.appendSliceAssumeCapacity(&.{ "-E", "-o", out_obj_path }),
-                .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
-                .stdout => argv.appendAssumeCapacity("-E"),
-                .version => argv.appendAssumeCapacity("--version"),
-            }
-
-            if (comp.emit_asm != null) {
-                argv.appendAssumeCapacity("-S");
-            } else if (comp.emit_llvm_ir != null) {
-                argv.appendSliceAssumeCapacity(&[_][]const u8{ "-emit-llvm", "-S" });
-            } else if (comp.emit_llvm_bc != null) {
-                argv.appendAssumeCapacity("-emit-llvm");
-            }
-
-            if (comp.verbose_cc) {
-                try dumpArgv(io, argv.items);
-            }
-
-            const err = std.process.replace(io, .{ .argv = argv.items });
-            fatal("unable to replace process with clang: {t}", .{err});
-        }
-
-        // We can't know the digest until we do the C compiler invocation,
-        // so we need a temporary filename.
-        const out_obj_path = try comp.tmpFilePath(arena, o_basename);
-        var zig_cache_tmp_dir = comp.dirs.local_cache.handle.createDirPathOpen(io, "tmp", .{}) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| return comp.failCObjRetryable(
-                c_object,
-                "failed to open '{f}{c}tmp': {t}",
-                .{ comp.dirs.local_cache, fs.path.sep, e },
-            ),
-        };
-        defer zig_cache_tmp_dir.close(io);
-
-        const out_diag_path = if (comp.clang_passthrough_mode or !ext.clangSupportsDiagnostics())
-            null
-        else
-            try std.fmt.allocPrint(arena, "{s}.diag", .{out_obj_path});
-        const out_dep_path = if (comp.disable_c_depfile or !ext.clangSupportsDepFile())
-            null
-        else
-            try std.fmt.allocPrint(arena, "{s}.d", .{out_obj_path});
-
-        try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner);
-        try argv.appendSlice(c_object.src.extra_flags);
-        try argv.appendSlice(c_object.src.cache_exempt_flags);
-
-        try argv.ensureUnusedCapacity(6);
-        switch (comp.clang_preprocessor_mode) {
-            .no => argv.appendSliceAssumeCapacity(&.{ "-c", "-o", out_obj_path }),
-            .yes => argv.appendSliceAssumeCapacity(&.{ "-E", "-o", out_obj_path }),
-            .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
-            .stdout => argv.appendAssumeCapacity("-E"),
-            .version => argv.appendAssumeCapacity("--version"),
-        }
-        if (out_diag_path) |diag_file_path| {
-            argv.appendSliceAssumeCapacity(&.{ "--serialize-diagnostics", diag_file_path });
-        } else if (comp.clang_passthrough_mode) {
-            if (comp.emit_asm != null) {
-                argv.appendAssumeCapacity("-S");
-            } else if (comp.emit_llvm_ir != null) {
-                argv.appendSliceAssumeCapacity(&.{ "-emit-llvm", "-S" });
-            } else if (comp.emit_llvm_bc != null) {
-                argv.appendAssumeCapacity("-emit-llvm");
-            }
-        }
-
-        if (comp.verbose_cc) {
-            try dumpArgv(io, argv.items);
-        }
-
-        // Just to save disk space, we delete the files that are never needed again.
-        defer if (out_diag_path) |diag_file_path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(diag_file_path)) catch |err| switch (err) {
-            error.FileNotFound => {}, // the file wasn't created due to an error we reported
-            else => log.warn("failed to delete {q}: {t}", .{ diag_file_path, err }),
-        };
-        defer if (out_dep_path) |dep_file_path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(dep_file_path)) catch |err| switch (err) {
-            error.FileNotFound => {}, // the file wasn't created due to an error we reported
-            else => log.warn("failed to delete {q}: {t}", .{ dep_file_path, err }),
-        };
-        if (std.process.can_spawn) {
-            var diags: EvalZigLlvmProcessDiagnostics = undefined;
-            const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
-                else => |e| return e,
-                error.EvalZigLlvmFail => return comp.failCObj(
-                    c_object,
-                    "failed to evaluate zig clang '{s}': {f}",
-                    .{ argv.items[0], diags },
-                ),
-            };
-
-            if (comp.clang_passthrough_mode) {
-                switch (result.term) {
-                    .exited => |code| {
-                        if (code != 0) {
-                            std.process.exit(code);
-                        }
-                        switch (comp.clang_preprocessor_mode) {
-                            .stdout, .version => std.process.exit(0),
-                            else => {},
-                        }
-                    },
-                    else => std.process.abort(),
-                }
-            } else {
-                switch (result.term) {
-                    .exited => |code| if (code != 0) if (out_diag_path) |diag_file_path| {
-                        const bundle = CObject.Diag.Bundle.parse(gpa, io, diag_file_path) catch |err| {
-                            log.err("{}: failed to parse clang diagnostics: {s}", .{ err, result.stderr });
-                            return comp.failCObj(c_object, "clang exited with code {d}", .{code});
-                        };
-                        return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
-                    } else {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang exited with code {d}", .{code});
-                    },
-                    .signal => |sig| {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang terminated with signal {t}", .{sig});
-                    },
-                    .stopped => |sig| {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang stopped with signal {t}", .{sig});
-                    },
-                    .unknown => {
-                        log.err("clang terminated with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang terminated unexpectedly", .{});
-                    },
-                }
-            }
-        } else {
-            const exit_code = try clangMain(arena, argv.items);
-            if (exit_code != 0) {
-                if (comp.clang_passthrough_mode) {
-                    std.process.exit(exit_code);
-                } else {
-                    return comp.failCObj(c_object, "clang exited with code {d}", .{exit_code});
-                }
-            }
-            if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
-                .stdout, .version => std.process.exit(0),
-                else => {},
-            };
-        }
-
-        if (out_dep_path) |raw_dep_file_path| {
-            const dep_file_path: std.Build.Cache.Path = .{
-                .root_dir = .{
-                    .handle = zig_cache_tmp_dir,
-                    .path = "tmp",
-                },
-                .sub_path = fs.path.basename(raw_dep_file_path),
-            };
-
-            if (comp.file_system_inputs != null) {
-                // TODO instead of this rely on passing the manifest contents directly
-
-                // Use the same file size limit as the cache code does for dependency files.
-                const dep_file_contents = dep_file_path.root_dir.handle.readFileAlloc(io, dep_file_path.sub_path, gpa, .unlimited) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled => |e| return e,
-                    else => |e| return comp.failCObjRetryable(
-                        c_object,
-                        "failed to read '{f}': {t}",
-                        .{ dep_file_path, e },
-                    ),
-                };
-                defer gpa.free(dep_file_contents);
-
-                var str_buf: std.ArrayList(u8) = .empty;
-                defer str_buf.deinit(gpa);
-
-                var it: std.Build.Cache.DepTokenizer = .{ .bytes = dep_file_contents };
-                while (it.next()) |token| {
-                    const input_path: Compilation.Path = switch (token) {
-                        .target, .target_must_resolve => continue,
-                        .prereq => |file_path| try .fromUnresolved(arena, comp.dirs, &.{file_path}),
-                        .prereq_must_resolve => p: {
-                            try token.resolve(gpa, &str_buf);
-                            break :p try .fromUnresolved(arena, comp.dirs, &.{str_buf.items});
-                        },
-                        else => |err_token| return comp.failCObjRetryable(
-                            c_object,
-                            "failed parsing '{f}': {f}",
-                            .{ dep_file_path, err_token },
-                        ),
-                    };
-                    try comp.appendFileSystemInput(input_path);
-                }
-            }
-
-            // Add the files depended on to the cache system.
-            var diags: Cache.Manifest.AddDiscoveredDepFileDiagnostic = undefined;
-            man.addDiscoveredDepFile(dep_file_path, &diags) catch |err| switch (err) {
-                error.OutOfMemory,
-                error.Canceled,
-                => |e| return e,
-
-                error.InvalidDepFile => return comp.failCObjRetryable(
-                    c_object,
-                    "failed to parse '{f}': {f}",
-                    .{ dep_file_path, diags.dep_tokenizer },
-                ),
-                error.FileSystemFailure => return comp.failCObjRetryable(
-                    c_object,
-                    "failed to parse '{f}': {f}",
-                    .{ dep_file_path, diags.add_discovered_path },
-                ),
-                else => |e| return comp.failCObjRetryable(
-                    c_object,
-                    "failed to read '{f}': {t}",
-                    .{ dep_file_path, e },
-                ),
-            };
-            switch (comp.cache_use) {
-                .whole => |whole| {
-                    if (whole.cache_manifest) |whole_cache_manifest| {
-                        try whole.cache_manifest_mutex.lock(io);
-                        defer whole.cache_manifest_mutex.unlock(io);
-                        whole_cache_manifest.addDiscoveredDepFile(dep_file_path, &diags) catch |err| switch (err) {
-                            error.OutOfMemory,
-                            error.Canceled,
-                            => |e| return e,
-
-                            error.InvalidDepFile => return comp.failCObjRetryable(
-                                c_object,
-                                "failed to parse '{f}': {f}",
-                                .{ dep_file_path, diags.dep_tokenizer },
-                            ),
-                            error.FileSystemFailure => return comp.failCObjRetryable(
-                                c_object,
-                                "failed to parse '{f}': {f}",
-                                .{ dep_file_path, diags.add_discovered_path },
-                            ),
-                            else => |e| return comp.failCObjRetryable(
-                                c_object,
-                                "failed to read '{f}': {t}",
-                                .{ dep_file_path, e },
-                            ),
-                        };
-                    }
-                },
-                .incremental, .none => {},
-            }
-        }
-
-        // We don't actually care whether it's a cache hit or miss; we just need the digest and the lock.
-        const digest = inner: {
-            if (comp.disable_c_depfile) {
-                var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
-                const status = man.check(&diagnostic, child_progress_node) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled => |e| return e,
-                    error.CacheCheckFailed => {
-                        return comp.failCObj(c_object, "checking cache failed: {f}", .{diagnostic.fmt(&man)});
-                    },
-                };
-                log.debug("ignored C object cache {f}", .{status.fmt(&man)});
-                if (status == .hit) break :inner man.hitDigestHex();
-            }
-            break :inner man.missDigestHex();
-        };
-
-        // Rename into place.
-        const o_sub_path = try fs.path.join(arena, &.{ "o", &digest });
-        var o_dir = comp.dirs.local_cache.handle.createDirPathOpen(io, o_sub_path, .{}) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| return comp.failCObjRetryable(
-                c_object,
-                "failed to create '{f}{c}{s}': {t}",
-                .{ comp.dirs.local_cache, fs.path.sep, o_sub_path, e },
-            ),
-        };
-        defer o_dir.close(io);
-        const tmp_basename = fs.path.basename(out_obj_path);
-        Io.Dir.rename(zig_cache_tmp_dir, tmp_basename, o_dir, o_basename, io) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| return comp.failCObjRetryable(
-                c_object,
-                "failed to rename 'tmp{c}{s}' into '{f}{c}{s}{c}{s}': {t}",
-                .{
-                    fs.path.sep,
-                    tmp_basename,
-                    comp.dirs.local_cache,
-                    fs.path.sep,
-                    o_sub_path,
-                    fs.path.sep,
-                    o_basename,
-                    e,
-                },
-            ),
-        };
-        break :d digest;
-    };
-
-    if (man.have_exclusive_lock) {
-        // Write the updated manifest. This is a no-op if the manifest is not dirty. Note that it is
-        // possible we had a hit and the manifest is dirty, for example if the file mtime changed but
-        // the contents were the same, we hit the cache but the manifest is dirty and we need to update
-        // it to prevent doing a full file content comparison the next time around.
-        man.finalize() catch |err|
-            log.warn("failed to write cache manifest when compiling {q}: {t}", .{ c_object.src.src_path, err });
-    }
-
-    const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, o_ext });
-
-    c_object.status = .{
-        .success = .{
-            .object_path = .{
-                .root_dir = comp.dirs.local_cache,
-                .sub_path = try fs.path.join(gpa, &.{ "o", &digest, o_basename }),
-            },
-            .lock = man.toOwnedLock(),
-        },
-    };
-
-    try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
-}
-
 pub fn tmpFilePath(comp: Compilation, ally: Allocator, suffix: []const u8) error{OutOfMemory}![]const u8 {
     const io = comp.io;
     const rand_int = r: {
@@ -5340,536 +4063,6 @@ pub fn tmpFilePath(comp: Compilation, ally: Allocator, suffix: []const u8) error
     } else {
         return std.fmt.allocPrint(ally, "tmp" ++ s ++ "{x}-{s}", .{ rand_int, suffix });
     }
-}
-
-/// Add common C compiler args between translate-c and C object compilation.
-fn addCommonCCArgs(
-    comp: *const Compilation,
-    arena: Allocator,
-    argv: *std.array_list.Managed([]const u8),
-    ext: FileExt,
-    out_dep_path: ?[]const u8,
-    mod: *Module,
-    c_frontend: Config.CFrontend,
-) !void {
-    const target = &mod.resolved_target.result;
-    const is_clang = c_frontend == .clang;
-
-    if (target_util.supports_fpic(target)) {
-        // PIE needs to go before PIC because Clang interprets `-fno-PIE` to imply `-fno-PIC`, which
-        // we don't necessarily want.
-        try argv.append(if (comp.config.pie) "-fPIE" else "-fno-PIE");
-        try argv.append(if (mod.pic) "-fPIC" else "-fno-PIC");
-    }
-
-    switch (target.os.tag) {
-        .ios, .maccatalyst, .macos, .tvos, .watchos => |os| if (is_clang) {
-            try argv.ensureUnusedCapacity(2);
-            // Pass the proper -m<os>-version-min argument for darwin.
-            const ver = target.os.version_range.semver.min;
-            argv.appendAssumeCapacity(try std.fmt.allocPrint(arena, "-m{s}{s}-version-min={d}.{d}.{d}", .{
-                switch (os) {
-                    .maccatalyst => "ios",
-                    else => @tagName(os),
-                },
-                switch (target.abi) {
-                    .simulator => "-simulator",
-                    else => "",
-                },
-                ver.major,
-                ver.minor,
-                ver.patch,
-            }));
-            // This avoids a warning that sometimes occurs when
-            // providing both a -target argument that contains a
-            // version as well as the -mmacosx-version-min argument.
-            // Zig provides the correct value in both places, so it
-            // doesn't matter which one gets overridden.
-            argv.appendAssumeCapacity("-Wno-overriding-option");
-        },
-        else => {},
-    }
-
-    try argv.ensureUnusedCapacity(2);
-    switch (comp.config.debug_format) {
-        .strip => {},
-        .code_view => {
-            // -g is required here because -gcodeview doesn't trigger debug info
-            // generation, it only changes the type of information generated.
-            argv.appendSliceAssumeCapacity(&.{ "-g", "-gcodeview" });
-        },
-        .dwarf => |f| {
-            argv.appendAssumeCapacity("-gdwarf-4");
-            switch (f) {
-                .@"32" => argv.appendAssumeCapacity("-gdwarf32"),
-                .@"64" => argv.appendAssumeCapacity("-gdwarf64"),
-            }
-        },
-    }
-
-    switch (comp.config.lto) {
-        .none => try argv.append("-fno-lto"),
-        .full => try argv.append("-flto=full"),
-        .thin => try argv.append("-flto=thin"),
-    }
-
-    // This only works for preprocessed files. Guarded by `FileExt.clangSupportsDepFile`.
-    if (out_dep_path) |p| {
-        try argv.appendSlice(&[_][]const u8{ "-MD", "-MV", "-MF", p });
-    }
-
-    // Non-preprocessed assembly files don't support these flags.
-    if (ext != .assembly) {
-        try argv.append(if (target.os.tag == .freestanding) "-ffreestanding" else "-fhosted");
-
-        try argv.append("-nostdinc");
-
-        if (ext == .cpp or ext == .hpp) {
-            try argv.append("-nostdinc++");
-        }
-
-        // LLVM IR files don't support these flags.
-        if (ext != .ll and ext != .bc) {
-            switch (mod.optimize_mode) {
-                .debug => {},
-                .safe => {
-                    try argv.append("-D_FORTIFY_SOURCE=2");
-                },
-                .fast, .small => {
-                    try argv.append("-DNDEBUG");
-                },
-            }
-
-            switch (target.os.tag) {
-                // LLVM doesn't distinguish between Solaris and illumos, but the illumos GCC fork
-                // defines this macro.
-                .illumos => try argv.append("-D__illumos__"),
-                // This macro has not yet been upstreamed by SerenityOS to Clang.
-                .serenity => try argv.append("-D__serenity__"),
-                // Homebrew targets without LLVM support; use communities's preferred macros.
-                .@"3ds" => try argv.append("-D__3DS__"),
-                .wiiu => try argv.append("-D__WIIU__"),
-                .@"switch" => try argv.append("-D__SWITCH__"),
-                .gba => try argv.append("-D__GBA__"),
-                .psx => try argv.append("-D__psx__"),
-                .psp => try argv.append("-D__PSP__"),
-                .vita => try argv.append("-D__vita__"),
-                else => {},
-            }
-
-            if (comp.config.link_libc) {
-                if (target.isGnuLibC()) {
-                    const target_version = target.os.versionRange().gnuLibCVersion().?;
-                    const glibc_minor_define = try std.fmt.allocPrint(arena, "-D__GLIBC_MINOR__={d}", .{
-                        target_version.minor,
-                    });
-                    try argv.append(glibc_minor_define);
-                }
-            }
-
-            // According to Rich Felker libc headers are supposed to go before C language headers.
-            // However as noted by @dimenus, appending libc headers before compiler headers breaks
-            // intrinsics and other compiler specific items.
-            try argv.append("-isystem");
-            try argv.append(try fs.path.join(arena, &.{ comp.dirs.zig_lib.path.?, "include" }));
-
-            try argv.ensureUnusedCapacity(comp.libc_include_dir_list.len * 2);
-            for (comp.libc_include_dir_list) |include_dir| {
-                try argv.append("-isystem");
-                try argv.append(include_dir);
-            }
-
-            if (mod.resolved_target.is_native_os and mod.resolved_target.is_native_abi) {
-                try argv.ensureUnusedCapacity(comp.native_system_include_paths.len * 2);
-                for (comp.native_system_include_paths) |include_path| {
-                    argv.appendAssumeCapacity("-isystem");
-                    argv.appendAssumeCapacity(include_path);
-                }
-            }
-
-            if (comp.config.link_libunwind) {
-                try argv.append("-isystem");
-                try argv.append(try fs.path.join(arena, &[_][]const u8{
-                    comp.dirs.zig_lib.path.?, "libunwind", "include",
-                }));
-            }
-
-            try argv.ensureUnusedCapacity(comp.libc_framework_dir_list.len * 2);
-            for (comp.libc_framework_dir_list) |framework_dir| {
-                try argv.appendSlice(&.{ "-iframework", framework_dir });
-            }
-
-            try argv.ensureUnusedCapacity(comp.framework_dirs.len * 2);
-            for (comp.framework_dirs) |framework_dir| {
-                try argv.appendSlice(&.{ "-F", framework_dir.path orelse "." });
-            }
-        }
-    }
-
-    // Only C-family files support these flags.
-    switch (ext) {
-        .c,
-        .h,
-        .cpp,
-        .hpp,
-        .m,
-        .hm,
-        .mm,
-        .hmm,
-        => {
-            if (is_clang) {
-                try argv.append("-fno-spell-checking");
-            }
-
-            if (mod.optimize_mode != .debug) {
-                try argv.append("-Werror=date-time");
-            }
-        },
-        else => {},
-    }
-
-    // Only compiled files support these flags.
-    switch (ext) {
-        .c,
-        .h,
-        .cpp,
-        .hpp,
-        .m,
-        .hm,
-        .mm,
-        .hmm,
-        .ll,
-        .bc,
-        => {
-            if (mod.code_model != .default) {
-                try argv.append(try std.fmt.allocPrint(arena, "-mcmodel={s}", .{@tagName(mod.code_model)}));
-            }
-
-            if (is_clang) {
-                var san_arg: std.ArrayList(u8) = .empty;
-                const prefix = "-fsanitize=";
-                if (mod.sanitize_c != .off) {
-                    if (san_arg.items.len == 0) try san_arg.appendSlice(arena, prefix);
-                    try san_arg.appendSlice(arena, "undefined,");
-                }
-                if (mod.sanitize_thread) {
-                    if (san_arg.items.len == 0) try san_arg.appendSlice(arena, prefix);
-                    try san_arg.appendSlice(arena, "thread,");
-                }
-                if (mod.fuzz) {
-                    if (san_arg.items.len == 0) try san_arg.appendSlice(arena, prefix);
-                    try san_arg.appendSlice(arena, "fuzzer-no-link,");
-                }
-                // Chop off the trailing comma and append to argv.
-                if (san_arg.pop()) |_| {
-                    try argv.append(san_arg.items);
-
-                    switch (mod.sanitize_c) {
-                        .off => {},
-                        .trap => {
-                            try argv.append("-fsanitize-trap=undefined");
-
-                            // Same reasoning as below.
-                            try argv.append("-fno-sanitize=function");
-                        },
-                        .full => {
-                            // This check requires implementing the Itanium C++ ABI.
-                            // We would make it `-fsanitize-trap=vptr`, however this check requires
-                            // a full runtime due to the type hashing involved.
-                            try argv.append("-fno-sanitize=vptr");
-
-                            // It is very common, and well-defined, for a pointer on one side of a C ABI
-                            // to have a different but compatible element type. Examples include:
-                            // `char*` vs `uint8_t*` on a system with 8-bit bytes
-                            // `const char*` vs `char*`
-                            // `char*` vs `unsigned char*`
-                            // Without this flag, Clang would invoke UBSAN when such an extern
-                            // function was called.
-                            try argv.append("-fno-sanitize=function");
-                        },
-                    }
-                }
-
-                if (comp.config.san_cov_trace_pc_guard) {
-                    try argv.append("-fsanitize-coverage=trace-pc-guard");
-                }
-            }
-
-            switch (mod.optimize_mode) {
-                .debug => {
-                    // Clang has -Og for compatibility with GCC, but currently it is just equivalent
-                    // to -O1. Besides potentially impairing debugging, -O1/-Og significantly
-                    // increases compile times.
-                    try argv.append("-O0");
-                },
-                .safe => {
-                    // See the comment in the BuildModeFastRelease case for why we pass -O2 rather
-                    // than -O3 here.
-                    try argv.append("-O2");
-                },
-                .fast => {
-                    // Here we pass -O2 rather than -O3 because, although we do the equivalent of
-                    // -O3 in Zig code, the justification for the difference here is that Zig
-                    // has better detection and prevention of undefined behavior, so -O3 is safer for
-                    // Zig code than it is for C code. Also, C programmers are used to their code
-                    // running in -O2 and thus the -O3 path has been tested less.
-                    try argv.append("-O2");
-                },
-                .small => {
-                    try argv.append("-Os");
-                },
-            }
-        },
-        else => {},
-    }
-}
-
-/// Add common C compiler args and Clang specific args.
-pub fn addCCArgs(
-    comp: *const Compilation,
-    arena: Allocator,
-    argv: *std.array_list.Managed([]const u8),
-    ext: FileExt,
-    out_dep_path: ?[]const u8,
-    mod: *Module,
-) !void {
-    const target = &mod.resolved_target.result;
-
-    // As of Clang 16.x, it will by default read extra flags from /etc/clang.
-    // I'm sure the person who implemented this means well, but they have a lot
-    // to learn about abstractions and where the appropriate boundaries between
-    // them are. The road to hell is paved with good intentions. Fortunately it
-    // can be disabled.
-    try argv.append("--no-default-config");
-
-    // We don't ever put `-fcolor-diagnostics` or `-fno-color-diagnostics` because in passthrough mode
-    // we want Clang to infer it, and in normal mode we always want it off, which will be true since
-    // clang will detect stderr as a pipe rather than a terminal.
-    if (!comp.clang_passthrough_mode and ext.clangSupportsDiagnostics()) {
-        // Make stderr more easily parseable.
-        try argv.append("-fno-caret-diagnostics");
-    }
-
-    // We never want clang to invoke the system assembler for anything. So we would want
-    // this option always enabled. However, it only matters for some targets. To avoid
-    // "unused parameter" warnings, and to keep CLI spam to a minimum, we only put this
-    // flag on the command line if it is necessary.
-    if (target_util.clangMightShellOutForAssembly(target)) {
-        try argv.append("-integrated-as");
-    }
-
-    const llvm_triple = try std.zig.llvm.tripleForTarget(arena, target);
-    try argv.appendSlice(&[_][]const u8{ "-target", llvm_triple });
-
-    if (target.cpu.arch.isThumb()) {
-        try argv.append(switch (ext) {
-            .assembly, .assembly_with_cpp => "-Wa,-mthumb",
-            else => "-mthumb",
-        });
-    }
-
-    if (target_util.llvmMachineAbi(target)) |mabi| {
-        // Clang's integrated Arm assembler doesn't support `-mabi` yet...
-        if (!(target.cpu.arch.isArm() and (ext == .assembly or ext == .assembly_with_cpp))) {
-            try argv.append(try std.fmt.allocPrint(arena, "-mabi={s}", .{mabi}));
-        }
-    }
-
-    if (target.cpu.arch.isPowerPC()) {
-        // We do not -- and probably never will -- support the IBM 128-bit `long double` format.
-        // LLVM and Clang also do not have complete support for it, producing wrong values in some
-        // cases. So just enforce IEEE `long double` everywhere - either binary64 or binary128
-        // depending on what the OS/ABI requires.
-        try argv.appendSlice(&.{
-            "-mabi=ieeelongdouble",
-            // Clang has some truly goofy logic for emitting warnings about the
-            // "current library" not supporting IEEE `long double`.
-            "-Wno-unsupported-abi",
-        });
-    }
-
-    // We might want to support -mfloat-abi=softfp for Arm and CSKY here in the future.
-    if (target_util.clangSupportsFloatAbiArg(target)) {
-        const fabi = @tagName(target.abi.float());
-
-        try argv.append(switch (target.cpu.arch) {
-            // For whatever reason, Clang doesn't support `-mfloat-abi` for s390x.
-            .s390x => try std.fmt.allocPrint(arena, "-m{s}-float", .{fabi}),
-            else => try std.fmt.allocPrint(arena, "-mfloat-abi={s}", .{fabi}),
-        });
-    }
-
-    if (mod.patchable_function_entry > 0) {
-        const pf = mod.patchable_function_entry;
-        try argv.append(try std.fmt.allocPrint(arena, "-fpatchable-function-entry={}", .{pf}));
-    }
-
-    try comp.addCommonCCArgs(arena, argv, ext, out_dep_path, mod, comp.config.c_frontend);
-
-    // Non-preprocessed assembly files don't support these flags.
-    if (ext != .assembly) {
-        if (target_util.clangSupportsNoImplicitFloatArg(target) and target.abi.float() == .soft) {
-            try argv.append("-mno-implicit-float");
-        }
-
-        if (target_util.hasRedZone(target)) {
-            try argv.append(if (mod.red_zone) "-mred-zone" else "-mno-red-zone");
-        }
-
-        try argv.append(if (mod.omit_frame_pointer) "-fomit-frame-pointer" else "-fno-omit-frame-pointer");
-        if (target.cpu.arch == .s390x) {
-            try argv.append(if (mod.omit_frame_pointer) "-mbackchain" else "-mno-backchain");
-        }
-
-        const ssp_buf_size = mod.stack_protector;
-        if (ssp_buf_size != 0) {
-            try argv.appendSlice(&[_][]const u8{
-                "-fstack-protector-strong",
-                "--param",
-                try std.fmt.allocPrint(arena, "ssp-buffer-size={d}", .{ssp_buf_size}),
-            });
-        } else {
-            try argv.append("-fno-stack-protector");
-        }
-
-        try argv.append(if (mod.no_builtin) "-fno-builtin" else "-fbuiltin");
-
-        try argv.append(if (comp.function_sections) "-ffunction-sections" else "-fno-function-sections");
-        try argv.append(if (comp.data_sections) "-fdata-sections" else "-fno-data-sections");
-
-        switch (mod.unwind_tables) {
-            .none => {
-                try argv.append("-fno-unwind-tables");
-                try argv.append("-fno-asynchronous-unwind-tables");
-            },
-            .sync => {
-                // Need to override Clang's convoluted default logic.
-                try argv.append("-fno-asynchronous-unwind-tables");
-                try argv.append("-funwind-tables");
-            },
-            .async => try argv.append("-fasynchronous-unwind-tables"),
-        }
-    }
-
-    // Only compiled files support these flags.
-    switch (ext) {
-        .assembly,
-        .assembly_with_cpp,
-        .c,
-        .h,
-        .cpp,
-        .hpp,
-        .m,
-        .hm,
-        .mm,
-        .hmm,
-        .ll,
-        .bc,
-        => {
-            const xclang_flags: []const []const u8 = switch (ext) {
-                .assembly => &.{"-Xclangas"},
-                .assembly_with_cpp => &.{ "-Xclang", "-Xclangas" }, // preprocessor needs the features too
-                else => &.{"-Xclang"},
-            };
-
-            for (xclang_flags) |xclang| {
-                if (target_util.clangSupportsTargetCpuArg(target)) {
-                    if (target.cpu.model.llvm_name) |llvm_name| {
-                        try argv.appendSlice(&[_][]const u8{
-                            xclang, "-target-cpu", xclang, llvm_name,
-                        });
-                    }
-                }
-
-                // It would be really nice if there was a more compact way to communicate this info to Clang.
-                const all_features_list = target.cpu.arch.allFeaturesList();
-                try argv.ensureUnusedCapacity(all_features_list.len * 4);
-                for (all_features_list, 0..) |feature, index_usize| {
-                    const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-                    const is_enabled = target.cpu.features.isEnabled(index);
-
-                    if (feature.llvm_name) |llvm_name| {
-                        // We communicate these to Clang through the dedicated options.
-                        if (std.mem.startsWith(u8, llvm_name, "soft-float") or
-                            std.mem.startsWith(u8, llvm_name, "hard-float") or
-                            (target.cpu.arch.isPowerPC() and std.mem.startsWith(u8, llvm_name, "64bit")) or
-                            (target.cpu.arch.isX86() and std.mem.startsWith(u8, llvm_name, "x32")) or
-                            (target.cpu.arch == .s390x and std.mem.eql(u8, llvm_name, "backchain")))
-                            continue;
-
-                        // Ignore these until we figure out how to handle the concept of omitting features.
-                        // See https://github.com/ziglang/zig/issues/23539
-                        if (target_util.isDynamicAMDGCNFeature(target, feature)) continue;
-
-                        argv.appendSliceAssumeCapacity(&[_][]const u8{ xclang, "-target-feature", xclang });
-                        const plus_or_minus = "-+"[@intFromBool(is_enabled)];
-                        const arg = try std.fmt.allocPrint(arena, "{c}{s}", .{ plus_or_minus, llvm_name });
-                        argv.appendAssumeCapacity(arg);
-                    }
-                }
-            }
-        },
-        else => {},
-    }
-
-    try argv.appendSlice(comp.global_cc_argv);
-    try argv.appendSlice(mod.cc_argv);
-}
-
-fn failCObjRetryable(
-    comp: *Compilation,
-    c_object: *CObject,
-    comptime format: []const u8,
-    args: anytype,
-) error{ OutOfMemory, AlreadyReported } {
-    defer c_object.status = .failure_retryable;
-    return comp.failCObj(c_object, format, args);
-}
-
-fn failCObj(
-    comp: *Compilation,
-    c_object: *CObject,
-    comptime format: []const u8,
-    args: anytype,
-) error{ OutOfMemory, AlreadyReported } {
-    @branchHint(.cold);
-    const diag_bundle = blk: {
-        const diag_bundle = try comp.gpa.create(CObject.Diag.Bundle);
-        diag_bundle.* = .{};
-        errdefer diag_bundle.destroy(comp.gpa);
-
-        try diag_bundle.file_names.ensureTotalCapacity(comp.gpa, 1);
-        diag_bundle.file_names.putAssumeCapacity(1, try comp.gpa.dupe(u8, c_object.src.src_path));
-
-        diag_bundle.diags = try comp.gpa.alloc(CObject.Diag, 1);
-        diag_bundle.diags[0] = .{};
-        diag_bundle.diags[0].level = 3;
-        diag_bundle.diags[0].msg = try std.fmt.allocPrint(comp.gpa, format, args);
-        diag_bundle.diags[0].src_loc.file = 1;
-        break :blk diag_bundle;
-    };
-    return comp.failCObjWithOwnedDiagBundle(c_object, diag_bundle);
-}
-
-fn failCObjWithOwnedDiagBundle(
-    comp: *Compilation,
-    c_object: *CObject,
-    diag_bundle: *CObject.Diag.Bundle,
-) error{ OutOfMemory, AlreadyReported } {
-    @branchHint(.cold);
-    assert(diag_bundle.diags.len > 0);
-    {
-        const io = comp.io;
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        {
-            errdefer diag_bundle.destroy(comp.gpa);
-            try comp.failed_c_objects.ensureUnusedCapacity(comp.gpa, 1);
-        }
-        comp.failed_c_objects.putAssumeCapacityNoClobber(c_object, diag_bundle);
-    }
-    c_object.status = .failure;
-    return error.AlreadyReported;
 }
 
 pub const FileExt = enum {
@@ -5894,127 +4087,6 @@ pub const FileExt = enum {
     res,
     manifest,
     unknown,
-
-    pub fn clangNeedsLanguageOverride(ext: FileExt) bool {
-        return switch (ext) {
-            .h,
-            .hpp,
-            .hm,
-            .hmm,
-            => true,
-
-            .c,
-            .cpp,
-            .m,
-            .mm,
-            .ll,
-            .bc,
-            .assembly,
-            .assembly_with_cpp,
-            .shared_library,
-            .object,
-            .static_library,
-            .zig,
-            .def,
-            .rc,
-            .res,
-            .manifest,
-            .unknown,
-            => false,
-        };
-    }
-
-    pub fn clangSupportsDiagnostics(ext: FileExt) bool {
-        return switch (ext) {
-            .c, .cpp, .h, .hpp, .hm, .hmm, .m, .mm, .ll, .bc => true,
-
-            .assembly,
-            .assembly_with_cpp,
-            .shared_library,
-            .object,
-            .static_library,
-            .zig,
-            .def,
-            .rc,
-            .res,
-            .manifest,
-            .unknown,
-            => false,
-        };
-    }
-
-    pub fn clangSupportsDepFile(ext: FileExt) bool {
-        return switch (ext) {
-            .assembly_with_cpp, .c, .cpp, .h, .hpp, .hm, .hmm, .m, .mm => true,
-
-            .ll,
-            .bc,
-            .assembly,
-            .shared_library,
-            .object,
-            .static_library,
-            .zig,
-            .def,
-            .rc,
-            .res,
-            .manifest,
-            .unknown,
-            => false,
-        };
-    }
-
-    pub fn canonicalName(ext: FileExt, target: *const Target) [:0]const u8 {
-        return switch (ext) {
-            .c => ".c",
-            .cpp => ".cpp",
-            .h => ".h",
-            .hpp => ".hpp",
-            .hm => ".hm",
-            .hmm => ".hmm",
-            .m => ".m",
-            .mm => ".mm",
-            .ll => ".ll",
-            .bc => ".bc",
-            .assembly => ".s",
-            .assembly_with_cpp => ".S",
-            .shared_library => target.dynamicLibSuffix(),
-            .object => target.ofmt.fileExt(target.cpu.arch),
-            .static_library => target.staticLibSuffix(),
-            .zig => ".zig",
-            .def => ".def",
-            .rc => ".rc",
-            .res => ".res",
-            .manifest => ".manifest",
-            .unknown => "",
-        };
-    }
-
-    /// The value accepted by "zig clang -x <lang>" and passed to "clang -x <lang>".
-    pub fn toLang(ext: FileExt) ?[]const u8 {
-        return switch (ext) {
-            else => null,
-            .c => "c",
-            .h => "c-header",
-            .cpp => "c++",
-            .hpp => "c++-header",
-            .m => "objective-c",
-            .hm => "objective-c-header",
-            .mm => "objective-c++",
-            .hmm => "objective-c++-header",
-            .assembly => "assembler",
-            .assembly_with_cpp => "assembler-with-cpp",
-        };
-    }
-
-    /// Supported languages for "zig clang -x <lang>".
-    /// Loosely based on llvm-project/clang/include/clang/Driver/Types.def
-    pub const from_lang = std.StaticStringMap(FileExt).initComptime(init: {
-        var init: []const struct { []const u8, FileExt } = &.{};
-        for (std.enums.values(FileExt)) |file_ext| if (file_ext.toLang()) |lang| {
-            init = init ++ .{.{ lang, file_ext }};
-        };
-        break :init init;
-    });
 };
 
 pub fn hasObjectExt(filename: []const u8) bool {
@@ -6123,7 +4195,7 @@ pub fn classifyFileExt(filename: []const u8) FileExt {
         return .assembly;
     } else if (mem.endsWith(u8, filename, ".S")) {
         return .assembly_with_cpp;
-    } else if (mem.endsWith(u8, filename, ".nz") or mem.endsWith(u8, filename, ".zig")) {
+    } else if (mem.endsWith(u8, filename, ".nz") or mem.endsWith(u8, filename, ".az") or mem.endsWith(u8, filename, ".zig")) {
         return .zig;
     } else if (hasStaticLibraryExt(filename)) {
         return .static_library;
@@ -6176,16 +4248,6 @@ pub fn crtFileAsString(comp: *Compilation, arena: Allocator, basename: []const u
 fn crtFilePath(crt_files: *std.StringHashMapUnmanaged(CrtFile), basename: []const u8) Allocator.Error!?Cache.Path {
     const crt_file = crt_files.get(basename) orelse return null;
     return crt_file.full_object_path;
-}
-
-fn wantBuildLibUnwindFromSource(comp: *Compilation) bool {
-    const is_exe_or_dyn_lib = switch (comp.config.output_mode) {
-        .Obj => false,
-        .Lib => comp.config.link_mode == .dynamic,
-        .Exe => true,
-    };
-    const ofmt = comp.root_mod.resolved_target.result.ofmt;
-    return is_exe_or_dyn_lib and comp.config.link_libunwind and ofmt != .c;
 }
 
 pub fn setAllocFailure(comp: *Compilation) void {
@@ -6349,7 +4411,6 @@ fn buildOutputFromZig(
             .valgrind = if (options.checks_valgrind) comp.root_mod.valgrind else null,
         },
         .global = config,
-        .cc_argv = &.{},
         .parent = null,
     }) catch |err| {
         comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: failed to create module: {t}", .{ misc_task_tag, err });
@@ -6385,7 +4446,6 @@ fn buildOutputFromZig(
         .emit_bin = .yes_cache,
         .function_sections = true,
         .data_sections = true,
-        .verbose_cc = comp.verbose_cc,
         .verbose_link = comp.verbose_link,
         .verbose_air = comp.verbose_air,
         .verbose_intern_pool = comp.verbose_intern_pool,
@@ -6393,7 +4453,6 @@ fn buildOutputFromZig(
         .verbose_llvm_ir = comp.verbose_llvm_ir,
         .verbose_llvm_bc = comp.verbose_llvm_bc,
         .verbose_llvm_cpu_features = comp.verbose_llvm_cpu_features,
-        .clang_passthrough_mode = comp.clang_passthrough_mode,
         .skip_linker_dependencies = true,
         .environ_map = comp.environ_map,
     }) catch |err| switch (err) {
@@ -6412,147 +4471,6 @@ fn buildOutputFromZig(
     out.* = crt_file;
 
     try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
-}
-
-pub const CrtFileOptions = struct {
-    function_sections: bool = true,
-    data_sections: bool = true,
-    pic: ?bool = null,
-    no_builtin: ?bool = null,
-
-    allow_lto: bool = true,
-};
-
-pub fn build_crt_file(
-    comp: *Compilation,
-    root_name: []const u8,
-    output_mode: std.lang.OutputMode,
-    misc_task_tag: MiscTask,
-    prog_node: std.Progress.Node,
-    /// These elements have to get mutated to add the owner module after it is
-    /// created within this function.
-    c_source_files: []CSourceFile,
-    options: CrtFileOptions,
-) SubUpdateError!void {
-    const tracy_trace = trace(@src());
-    defer tracy_trace.end();
-
-    const gpa = comp.gpa;
-    const io = comp.io;
-    var arena_allocator = std.heap.ArenaAllocator.init(gpa);
-    defer arena_allocator.deinit();
-    const arena = arena_allocator.allocator();
-
-    const target = &comp.root_mod.resolved_target.result;
-
-    const basename = try std.zig.binNameAlloc(gpa, .{
-        .root_name = root_name,
-        .cpu_arch = target.cpu.arch,
-        .os_tag = target.os.tag,
-        .ofmt = target.ofmt,
-        .abi = target.abi,
-        .output_mode = output_mode,
-    });
-
-    const config = Config.resolve(.{
-        .output_mode = output_mode,
-        .resolved_target = comp.root_mod.resolved_target,
-        .is_test = false,
-        .have_zcu = false,
-        .emit_bin = true,
-        .root_optimize_mode = comp.compilerRtOptMode(),
-        .root_strip = comp.compilerRtStrip(),
-        .link_libc = false,
-        .any_unwind_tables = comp.root_mod.unwind_tables != .none,
-        .lto = switch (output_mode) {
-            .Lib => if (options.allow_lto) comp.config.lto else .none,
-            .Obj, .Exe => .none,
-        },
-    }) catch |err| {
-        comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: failed to resolve compilation config: {t}", .{ misc_task_tag, err });
-        return error.AlreadyReported;
-    };
-    const root_mod = Module.create(arena, .{
-        .paths = .{
-            .root = .zig_lib_root,
-            .root_src_path = "",
-        },
-        .fully_qualified_name = "root",
-        .inherited = .{
-            .resolved_target = comp.root_mod.resolved_target,
-            .strip = comp.compilerRtStrip(),
-            .stack_check = false,
-            .stack_protector = 0,
-            .sanitize_c = .off,
-            .sanitize_thread = false,
-            .red_zone = comp.root_mod.red_zone,
-            .omit_frame_pointer = comp.root_mod.omit_frame_pointer,
-            .valgrind = false,
-            .unwind_tables = comp.root_mod.unwind_tables,
-            // Some CRT objects (e.g. musl's rcrt1.o and Scrt1.o) are opinionated about PIC.
-            .pic = options.pic orelse comp.root_mod.pic,
-            .optimize_mode = comp.compilerRtOptMode(),
-            // Some libcs (e.g. musl) are opinionated about -fno-builtin.
-            .no_builtin = options.no_builtin orelse comp.root_mod.no_builtin,
-            .code_model = comp.root_mod.code_model,
-        },
-        .global = config,
-        .cc_argv = &.{},
-        .parent = null,
-    }) catch |err| {
-        comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: failed to create module: {t}", .{ misc_task_tag, err });
-        return error.AlreadyReported;
-    };
-
-    for (c_source_files) |*item| {
-        item.owner = root_mod;
-    }
-
-    var sub_create_diag: CreateDiagnostic = undefined;
-    const sub_compilation = Compilation.create(gpa, arena, io, &sub_create_diag, .{
-        .thread_limit = comp.thread_limit,
-        .dirs = comp.dirs.withoutLocalCache(),
-        .self_exe_path = comp.self_exe_path,
-        .cache_mode = .whole,
-        .config = config,
-        .root_mod = root_mod,
-        .root_name = root_name,
-        .libc_installation = comp.libc_installation,
-        .emit_bin = .yes_cache,
-        .function_sections = options.function_sections,
-        .data_sections = options.data_sections,
-        .c_source_files = c_source_files,
-        .verbose_cc = comp.verbose_cc,
-        .verbose_link = comp.verbose_link,
-        .verbose_air = comp.verbose_air,
-        .verbose_intern_pool = comp.verbose_intern_pool,
-        .verbose_generic_instances = comp.verbose_generic_instances,
-        .verbose_llvm_ir = comp.verbose_llvm_ir,
-        .verbose_llvm_bc = comp.verbose_llvm_bc,
-        .verbose_llvm_cpu_features = comp.verbose_llvm_cpu_features,
-        .clang_passthrough_mode = comp.clang_passthrough_mode,
-        .skip_linker_dependencies = true,
-        .environ_map = comp.environ_map,
-    }) catch |err| switch (err) {
-        error.CreateFail => {
-            comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: {f}", .{ misc_task_tag, sub_create_diag });
-            return error.AlreadyReported;
-        },
-        else => |e| return e,
-    };
-    defer sub_compilation.destroy();
-
-    try comp.updateSubCompilation(sub_compilation, misc_task_tag, prog_node);
-
-    const crt_file = try sub_compilation.toCrtFile();
-    try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
-
-    {
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        try comp.crt_files.ensureUnusedCapacity(gpa, 1);
-        comp.crt_files.putAssumeCapacityNoClobber(basename, crt_file);
-    }
 }
 
 /// If `must_link` is set, then static library inputs will have all member objects linked into the
@@ -6642,166 +4560,4 @@ pub fn compilerRtOptMode(comp: Compilation) std.lang.Optimize {
 /// compiler-rt, libcxx, libc, libunwind, etc.
 pub fn compilerRtStrip(comp: Compilation) bool {
     return comp.root_mod.strip;
-}
-
-pub const EvalZigLlvmProcessDiagnostics = union(enum) {
-    spawn_err: std.process.SpawnError,
-    read_stderr_err: Io.File.Reader.Error,
-    write_rsp_file_err: struct {
-        path: []const u8,
-        err: (Io.File.OpenError || Io.File.Writer.Error),
-    },
-    pub fn format(diags: EvalZigLlvmProcessDiagnostics, w: *Writer) Writer.Error!void {
-        switch (diags) {
-            .spawn_err => |err| try w.print(
-                "failed to spawn: {t}",
-                .{err},
-            ),
-            .read_stderr_err => |err| try w.print(
-                "failed to read stderr: {t}",
-                .{err},
-            ),
-            .write_rsp_file_err => |write_rsp_file| try w.print(
-                "failed to write '{s}': {t}",
-                .{ write_rsp_file.path, write_rsp_file.err },
-            ),
-        }
-    }
-};
-pub const EvalZigLlvmProcessResult = struct {
-    term: std.process.Child.Term,
-    stderr: []const u8,
-};
-
-/// Assumes that `opts.argv` is a Zig LLVM wrapper subcommand (e.g. `zig clang ...`), and attempts
-/// to spawn it; first trying to spawn it directly, but upon `error.NameTooLong`, falling back to
-/// writing a response file and passing it to the command (e.g. `zig clang @path/to/args.rsp`).
-pub fn evalZigLlvmProcess(
-    comp: *const Compilation,
-    arena: Allocator,
-    diags: *EvalZigLlvmProcessDiagnostics,
-    argv: []const []const u8,
-) error{ EvalZigLlvmFail, OutOfMemory, Canceled }!EvalZigLlvmProcessResult {
-    const io = comp.io;
-
-    if (std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = if (comp.clang_passthrough_mode) .inherit else .ignore,
-        .stdout = if (comp.clang_passthrough_mode) .inherit else .ignore,
-        .stderr = if (comp.clang_passthrough_mode) .inherit else .pipe,
-    })) |child| {
-        return comp.finishEvalZigLlvmProcess(arena, child, diags);
-    } else |err| switch (err) {
-        error.Canceled => |e| return e,
-        error.NameTooLong => {}, // fallback logic below
-        else => |e| {
-            diags.* = .{ .spawn_err = e };
-            return error.EvalZigLlvmFail;
-        },
-    }
-
-    // Main command line was too long; try a response file.
-    const rand_int: u64 = r: {
-        var x: u64 = undefined;
-        io.random(@ptrCast(&x));
-        break :r x;
-    };
-    const rsp_cache_sub_path = "tmp" ++ fs.path.sep_str ++ std.fmt.hex(rand_int) ++ ".rsp";
-
-    const rsp_file = comp.dirs.local_cache.handle.createFile(io, rsp_cache_sub_path, .{}) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => |e| {
-            diags.* = .{ .write_rsp_file_err = .{
-                .path = try arena.dupe(u8, rsp_cache_sub_path),
-                .err = e,
-            } };
-            return error.EvalZigLlvmFail;
-        },
-    };
-    defer comp.dirs.local_cache.handle.deleteFile(io, rsp_cache_sub_path) catch |err|
-        log.warn("failed to delete response file {s}: {t}", .{ rsp_cache_sub_path, err });
-
-    {
-        defer rsp_file.close(io);
-        var buf: [1024]u8 = undefined;
-        var rsp_fw = rsp_file.writer(io, &buf);
-        writeResponseFile(argv[2..], &rsp_fw.interface) catch |err| switch (err) {
-            error.WriteFailed => switch (rsp_fw.err.?) {
-                error.Canceled => |e| return e,
-                else => |e| {
-                    diags.* = .{ .write_rsp_file_err = .{
-                        .path = try arena.dupe(u8, rsp_cache_sub_path),
-                        .err = e,
-                    } };
-                    return error.EvalZigLlvmFail;
-                },
-            },
-        };
-    }
-
-    const rsp_arg = try arena.print("@{s}{c}{s}", .{
-        comp.dirs.local_cache.path orelse ".",
-        fs.path.sep,
-        rsp_cache_sub_path,
-    });
-
-    if (std.process.spawn(io, .{
-        .argv = &.{ argv[0], argv[1], rsp_arg },
-        .stdin = if (comp.clang_passthrough_mode) .inherit else .ignore,
-        .stdout = if (comp.clang_passthrough_mode) .inherit else .ignore,
-        .stderr = if (comp.clang_passthrough_mode) .inherit else .pipe,
-    })) |child| {
-        return comp.finishEvalZigLlvmProcess(arena, child, diags);
-    } else |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => |e| {
-            diags.* = .{ .spawn_err = e };
-            return error.EvalZigLlvmFail;
-        },
-    }
-}
-fn writeResponseFile(args: []const []const u8, w: *Writer) Writer.Error!void {
-    for (args) |arg| {
-        try w.writeByte('"');
-        for (arg) |c| {
-            switch (c) {
-                '\"', '\\' => try w.writeByte('\\'),
-                else => {},
-            }
-            try w.writeByte(c);
-        }
-        try w.writeAll("\"\n");
-    }
-    try w.flush();
-}
-fn finishEvalZigLlvmProcess(
-    comp: *const Compilation,
-    arena: Allocator,
-    child_arg: std.process.Child,
-    diags: *EvalZigLlvmProcessDiagnostics,
-) error{ EvalZigLlvmFail, OutOfMemory, Canceled }!EvalZigLlvmProcessResult {
-    const io = comp.io;
-    var child = child_arg;
-    defer child.kill(io);
-    if (comp.clang_passthrough_mode) {
-        const term = child.wait(io) catch |err| {
-            diags.* = .{ .spawn_err = err };
-            return error.EvalZigLlvmFail;
-        };
-        return .{ .stderr = &.{}, .term = term };
-    }
-    var stderr_reader = child.stderr.?.readerStreaming(io, &.{});
-    const stderr = stderr_reader.interface.allocRemaining(arena, .unlimited) catch |err| switch (err) {
-        error.StreamTooLong => unreachable, // unlimited
-        error.OutOfMemory => |e| return e,
-        error.ReadFailed => {
-            diags.* = .{ .read_stderr_err = stderr_reader.err.? };
-            return error.EvalZigLlvmFail;
-        },
-    };
-    const term = child.wait(io) catch |err| {
-        diags.* = .{ .spawn_err = err };
-        return error.EvalZigLlvmFail;
-    };
-    return .{ .stderr = stderr, .term = term };
 }

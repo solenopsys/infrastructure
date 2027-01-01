@@ -8,7 +8,6 @@ const Allocator = std.mem.Allocator;
 const Target = std.Target;
 const assert = std.debug.assert;
 
-const glibc = @import("libs/glibc.nz");
 const target = @import("target.nz");
 
 pub fn cmdTargets(
@@ -20,20 +19,8 @@ pub fn cmdTargets(
     native_target: *const Target,
 ) !void {
     _ = args;
-    const zig_lib_directory = directories.zig_lib;
-    const abilists_contents = zig_lib_directory.handle.readFileAlloc(
-        io,
-        glibc.abilists_path,
-        allocator,
-        .limited(glibc.abilists_max_size),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        else => fatal("unable to read " ++ glibc.abilists_path ++ ": {t}", .{err}),
-    };
-    defer allocator.free(abilists_contents);
-
-    const glibc_abi = try glibc.loadMetaData(allocator, abilists_contents);
-    defer glibc_abi.destroy(allocator);
+    _ = io;
+    _ = directories;
 
     var serializer: std.zon.Serializer = .{ .writer = out };
 
@@ -52,16 +39,6 @@ pub fn cmdTargets(
                 try libc_obj.field(tmp, .{});
             }
             try libc_obj.end();
-        }
-
-        {
-            var glibc_obj = try root_obj.beginTupleField("glibc", .{});
-            for (glibc_abi.all_versions) |ver| {
-                const tmp = try std.fmt.allocPrint(allocator, "{f}", .{ver});
-                defer allocator.free(tmp);
-                try glibc_obj.field(tmp, .{});
-            }
-            try glibc_obj.end();
         }
 
         {

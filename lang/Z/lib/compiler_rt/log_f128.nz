@@ -14,28 +14,19 @@ const math = std.math;
 pub const log2size = 7;
 pub const size = 1 << log2size;
 
-/// Filter out special cases for log in bases {e,2,10}.
-///
-/// If x is finite and positive, returns null.
-/// Returns the appropriate NaN or inf otherwise.
-pub fn specialCases(x: f128) ?f128 {
-    if (!math.isFinite(x)) {
-        if (math.isNan(x)) {
-            if (math.isSignalNan(x)) math.raiseInvalid();
-            return math.nan(f128);
-        }
-        if (math.isPositiveInf(x)) return x;
-    }
-    if (x <= 0.0) {
-        if (x >= 0.0) {
-            math.raiseDivByZero();
-            return -math.inf(f128);
-        }
-        math.raiseInvalid();
+/// Handle NaN, infinity and the nonpositive domain for all three logarithms.
+pub fn specialCase(x: f128) f128 {
+    if (math.isNan(x)) {
+        if (math.isSignalNan(x)) math.raiseInvalid();
         return math.nan(f128);
     }
-
-    return null;
+    if (math.isPositiveInf(x)) return x;
+    if (x == 0.0) {
+        math.raiseDivByZero();
+        return -math.inf(f128);
+    }
+    math.raiseInvalid();
+    return math.nan(f128);
 }
 
 pub const Proc1 = struct {

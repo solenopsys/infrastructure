@@ -178051,6 +178051,20 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         if (is_read) try self.load(arg_mcv, self.typeOf(out.operand), .{ .air_ref = out.operand });
     }
 
+    // A later fixed input must not overwrite an earlier unconstrained input.
+    var available_inputs = RegisterManager.RegisterBitSet.full;
+    it = unwrapped_asm.iterateInputs();
+    while (it.next()) |in| {
+        if (in.constraint.len < 3 or in.constraint[0] != '{' or in.constraint[in.constraint.len - 1] != '}') continue;
+        const reg = parseRegName(in.constraint[1 .. in.constraint.len - 1]) orelse
+            return self.fail("invalid register constraint: '{s}'", .{in.constraint});
+        if (RegisterManager.indexOfRegIntoTracked(reg)) |index| {
+            if (!available_inputs.isSet(index))
+                return self.fail("duplicate input register: '{s}'", .{in.constraint});
+            available_inputs.unset(index);
+        }
+    }
+
     it = unwrapped_asm.iterateInputs();
     while (it.next()) |in| {
         const ty = self.typeOf(in.operand);
@@ -178058,12 +178072,12 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         const arg_mcv: MCValue = if (std.mem.eql(u8, in.constraint, "r") or
             std.mem.eql(u8, in.constraint, "f") or std.mem.eql(u8, in.constraint, "x"))
         arg: {
-            const rc = switch (in.constraint[0]) {
+            const rc = available_inputs.intersectWith(switch (in.constraint[0]) {
                 'r' => abi.RegisterClass.gp,
                 'f' => abi.RegisterClass.x87,
                 'x' => abi.RegisterClass.sse,
                 else => unreachable,
-            };
+            });
             if (input_mcv.isRegister()) {
                 const reg = input_mcv.getReg().?;
                 if (rc.isSet(RegisterManager.indexOfRegIntoTracked(reg).?)) {

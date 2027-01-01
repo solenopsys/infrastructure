@@ -1,0 +1,8 @@
+//! arch: riscv64
+pub fn increment(value: u64) u64 {
+    asm volatile ("nop");
+    return asm ("addi a0, a1, 1"
+        : [result] "={a0}" (-> u64),
+        : [value] "{a1}" (value),
+    );
+}

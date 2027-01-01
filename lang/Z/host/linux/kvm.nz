@@ -1,0 +1,227 @@
+//! Linux x86-64 KVM host for the freestanding Z expression compiler.
+const std = @import("std");
+const linux = std.os.linux;
+const request = linux.IOCTL;
+const kvm_io = 0xae;
+const mib = 1 << 20;
+const ram = 32 * mib;
+const stop = 0x4000;
+const source = 0x5000;
+const code = mib;
+const max_code = 64 * 1024;
+const stack_top = 16 * mib;
+
+// Linux UAPI, asm/kvm.h. The kernel owns the fields preserved by GET_SREGS.
+const Regs = extern struct {
+    rax: u64 = 0,
+    rbx: u64 = 0,
+    rcx: u64 = 0,
+    rdx: u64 = 0,
+    rsi: u64 = 0,
+    rdi: u64 = 0,
+    rsp: u64 = stack_top - 24,
+    rbp: u64 = 0,
+    r8: u64 = 0,
+    r9: u64 = 0,
+    r10: u64 = 0,
+    r11: u64 = 0,
+    r12: u64 = 0,
+    r13: u64 = 0,
+    r14: u64 = 0,
+    r15: u64 = 0,
+    rip: u64,
+    rflags: u64 = 2,
+};
+const Segment = extern struct {
+    base: u64 = 0,
+    limit: u32 = 0xffffffff,
+    selector: u16,
+    kind: u8,
+    present: u8 = 1,
+    dpl: u8 = 0,
+    db: u8 = 0,
+    s: u8 = 1,
+    long: u8 = 0,
+    g: u8 = 1,
+    avl: u8 = 0,
+    unusable: u8 = 0,
+    padding: u8 = 0,
+};
+const Sregs = extern struct {
+    cs: Segment,
+    ds: Segment,
+    es: Segment,
+    fs: Segment,
+    gs: Segment,
+    ss: Segment,
+    tr: Segment,
+    ldt: Segment,
+    gdt: [2]u64,
+    idt: [2]u64,
+    cr0: u64,
+    cr2: u64,
+    cr3: u64,
+    cr4: u64,
+    cr8: u64,
+    efer: u64,
+    apic_base: u64,
+    interrupt_bitmap: [4]u64,
+};
+const Region = extern struct { slot: u32 = 0, flags: u32 = 0, base: u64 = 0, size: u64 = ram, address: u64 };
+const CpuidHeader = extern struct { count: u32 = 256, padding: u32 = 0 };
+comptime {
+    std.debug.assert(@sizeOf(Regs) == 144 and @sizeOf(Sregs) == 312 and @sizeOf(Region) == 32);
+}
+
+fn checked(result: usize) !usize {
+    const err = linux.errno(result);
+    if (err != .SUCCESS) {
+        std.debug.print("z vm: Linux error {t}\n", .{err});
+        return error.SystemCallFailed;
+    }
+    return result;
+}
+
+fn ioctl(fd: i32, op: u32, arg: usize) !usize {
+    return checked(linux.ioctl(fd, op, arg));
+}
+
+fn readAt(fd: i32, offset: usize, dst: []u8) !usize {
+    var pos: usize = 0;
+    while (pos < dst.len) {
+        const n = try checked(linux.pread(fd, dst[pos..].ptr, dst.len - pos, @intCast(offset + pos)));
+        if (n == 0) break;
+        pos += n;
+    }
+    return pos;
+}
+
+fn loadGuest(mem: []u8, path: [:0]const u8) !u64 {
+    const fd: i32 = @intCast(try checked(linux.open(path, .{ .CLOEXEC = true }, 0)));
+    defer _ = linux.close(fd);
+    var hdr: std.elf.Elf64_Ehdr = undefined;
+    if (try readAt(fd, 0, std.mem.asBytes(&hdr)) != @sizeOf(@TypeOf(hdr)) or
+        !std.mem.eql(u8, hdr.e_ident[0..6], "\x7fELF\x02\x01") or hdr.e_machine != .X86_64 or
+        hdr.e_type != .EXEC or hdr.e_phentsize != @sizeOf(std.elf.Elf64.Phdr) or
+        hdr.e_phnum > 64 or hdr.e_phoff > ram) return error.InvalidGuest;
+    var entry = false;
+    for (0..hdr.e_phnum) |i| {
+        var ph: std.elf.Elf64.Phdr = undefined;
+        if (try readAt(fd, hdr.e_phoff + i * hdr.e_phentsize, std.mem.asBytes(&ph)) != hdr.e_phentsize)
+            return error.InvalidProgramHeader;
+        if (ph.type == .INTERP or ph.type == .DYNAMIC) return error.DynamicGuest;
+        if (ph.type != .LOAD) continue;
+        if (ph.vaddr < stack_top or ph.vaddr >= ram or ph.memsz > ram - ph.vaddr or
+            ph.filesz > ph.memsz or ph.offset > ram) return error.GuestOutOfBounds;
+        if (try readAt(fd, ph.offset, mem[ph.vaddr..][0..ph.filesz]) != ph.filesz)
+            return error.TruncatedGuest;
+        if (ph.flags.X and hdr.e_entry >= ph.vaddr and hdr.e_entry < ph.vaddr + ph.filesz) entry = true;
+    }
+    if (!entry) return error.MissingEntry;
+    return hdr.e_entry;
+}
+
+fn setup(kvm: i32, cpu: i32, mem: []u8) !void {
+    var features: extern struct { header: CpuidHeader, entries: [256][10]u32 } = .{
+        .header = .{},
+        .entries = @splat(@splat(0)),
+    };
+    _ = try ioctl(kvm, request.IOWR(kvm_io, 5, CpuidHeader), @intFromPtr(&features));
+    _ = try ioctl(cpu, request.IOW(kvm_io, 0x90, CpuidHeader), @intFromPtr(&features));
+    // Identity-map guest RAM with 2 MiB pages.
+    const words: [*]u64 = @ptrCast(@alignCast(mem.ptr));
+    words[0x1000 / 8] = 0x2003;
+    words[0x2000 / 8] = 0x3003;
+    for (0..ram / (2 * mib)) |i| words[0x3000 / 8 + i] = i * 2 * mib | 0x83;
+    mem[stop] = 0xf4; // HLT after guest return
+    var s: Sregs = undefined;
+    _ = try ioctl(cpu, request.IOR(kvm_io, 0x83, Sregs), @intFromPtr(&s));
+    s.cr3 = 0x1000;
+    s.cr4 = (1 << 5) | (1 << 9) | (1 << 10);
+    s.cr0 = (1 << 31) | 0x33;
+    s.efer = (1 << 8) | (1 << 10);
+    s.cs = .{ .selector = 8, .kind = 11, .long = 1 };
+    s.ds = .{ .selector = 16, .kind = 3, .db = 1 };
+    s.es = s.ds;
+    s.fs = s.ds;
+    s.gs = s.ds;
+    s.ss = s.ds;
+    _ = try ioctl(cpu, request.IOW(kvm_io, 0x84, Sregs), @intFromPtr(&s));
+}
+
+fn invoke(cpu: i32, run: [*]volatile u32, mem: []u8, initial: Regs) !u64 {
+    var regs = initial;
+    std.mem.writeInt(u64, mem[regs.rsp..][0..8], stop, .little);
+    _ = try ioctl(cpu, request.IOW(kvm_io, 0x82, Regs), @intFromPtr(&regs));
+    _ = try ioctl(cpu, request.IO(kvm_io, 0x80), 0);
+    _ = try ioctl(cpu, request.IOR(kvm_io, 0x81, Regs), @intFromPtr(&regs));
+    if (run[2] != 5 or regs.rip != stop + 1) return error.UnexpectedKvmExit;
+    return regs.rax;
+}
+
+fn output(data: []const u8) !void {
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const n = try checked(linux.write(1, data[pos..].ptr, data.len - pos));
+        if (n == 0) return error.WriteFailed;
+        pos += n;
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    var args = std.process.Args.Iterator.init(init.minimal.args);
+    _ = args.next();
+    const guest = args.next() orelse return error.MissingGuest;
+    const mode = args.next() orelse return error.MissingSource;
+    const first = args.next() orelse return error.MissingArgument;
+    const second = args.next() orelse return error.MissingArgument;
+    if (args.next() != null) return error.TooManyArguments;
+    const emit = std.mem.eql(u8, mode, "--emit");
+    const target: u64 = if (!emit or std.mem.eql(u8, first, "x86_64")) 0 else if (std.mem.eql(u8, first, "aarch64")) 1 else if (std.mem.eql(u8, first, "riscv64")) 2 else return error.UnsupportedTarget;
+    const a = if (emit) 0 else try std.fmt.parseInt(u64, first, 0);
+    const b = if (emit) 0 else try std.fmt.parseInt(u64, second, 0);
+    const mem: []u8 = @as([*]u8, @ptrFromInt(try checked(linux.mmap(null, ram, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0))))[0..ram];
+    defer _ = linux.munmap(mem.ptr, ram);
+    const entry = try loadGuest(mem, guest);
+    const fd: i32 = @intCast(try checked(linux.open(if (emit) second else mode, .{ .CLOEXEC = true }, 0)));
+    defer _ = linux.close(fd);
+    const len = try readAt(fd, 0, mem[source..][0..4097]);
+    if (len > 4096) return error.SourceTooLarge;
+
+    const kvm: i32 = @intCast(try checked(linux.open("/dev/kvm", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0)));
+    defer _ = linux.close(kvm);
+    if (try ioctl(kvm, request.IO(kvm_io, 0), 0) != 12) return error.UnsupportedKvm;
+    const vm: i32 = @intCast(try ioctl(kvm, request.IO(kvm_io, 1), 0));
+    defer _ = linux.close(vm);
+    const region: Region = .{ .address = @intFromPtr(mem.ptr) };
+    _ = try ioctl(vm, request.IOW(kvm_io, 0x46, Region), @intFromPtr(&region));
+    const cpu: i32 = @intCast(try ioctl(vm, request.IO(kvm_io, 0x41), 0));
+    defer _ = linux.close(cpu);
+    const size = try ioctl(kvm, request.IO(kvm_io, 4), 0);
+    const run: [*]volatile u32 = @ptrFromInt(try checked(linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, cpu, 0)));
+    defer _ = linux.munmap(@ptrCast(@volatileCast(run)), size);
+    try setup(kvm, cpu, mem);
+    // System V argument seven follows the return address.
+    std.mem.writeInt(u64, mem[stack_top - 16 ..][0..8], target, .little);
+    _ = try checked(linux.syscall1(.alarm, 5));
+    const bytes: i64 = @bitCast(try invoke(cpu, run, mem, .{
+        .rip = entry,
+        .rdi = source,
+        .rsi = len,
+        .rdx = 2 * mib,
+        .rcx = 6 * mib,
+        .r8 = code,
+        .r9 = max_code,
+    }));
+    if (bytes == -2) return error.ArenaExhausted;
+    if (bytes == -3) return error.OutputTooSmall;
+    if (bytes <= 0 or bytes > max_code) {
+        std.debug.print("z vm: invalid or unsupported source\n", .{});
+        std.process.exit(1);
+    }
+    std.debug.print("guest emitted {d} bytes\n", .{bytes});
+    if (emit) return output(mem[code..][0..@intCast(bytes)]);
+    const result = try invoke(cpu, run, mem, .{ .rip = code, .rdi = a, .rsi = b });
+    var buf: [32]u8 = undefined;
+    try output(try std.fmt.bufPrint(&buf, "{d}\n", .{result}));
+}

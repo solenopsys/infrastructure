@@ -102,6 +102,15 @@ pub const Eflags = packed struct(u32) {
     _reserved: u19 = 0,
     _unused: u8 = 0,
 
+    pub fn fromCpu(cpu: *const std.Target.Cpu) Eflags {
+        return .{
+            .rvc = cpu.has(.riscv, .c),
+            .fabi = if (cpu.has(.riscv, .d)) .double else if (cpu.has(.riscv, .f)) .single else .soft,
+            .rve = cpu.has(.riscv, .e),
+            .tso = cpu.has(.riscv, .ztso),
+        };
+    }
+
     pub const FloatAbi = enum(u2) {
         soft = 0b00,
         single = 0b01,

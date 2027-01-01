@@ -265,13 +265,7 @@ pub fn validateEFlags(
                 );
             }
 
-            const fabi: riscv.Eflags.FloatAbi =
-                if (target.cpu.has(.riscv, .d))
-                    .double
-                else if (target.cpu.has(.riscv, .f))
-                    .single
-                else
-                    .soft;
+            const fabi = riscv.Eflags.fromCpu(&target.cpu).fabi;
 
             if (flags.fabi != fabi) {
                 any_errors = true;

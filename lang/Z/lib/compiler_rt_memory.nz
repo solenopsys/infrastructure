@@ -1,0 +1,5 @@
+//! Minimal runtime for freestanding Routine images.
+pub const z_compiler_rt_memory_only = true;
+comptime {
+    _ = @import("compiler_rt.nz");
+}

@@ -40,7 +40,6 @@ const Zcu = @import("../Zcu.nz");
 const codegen = @import("../codegen.nz");
 const link = @import("../link.nz");
 const trace = @import("../tracy.nz").trace;
-const wasi_libc = @import("../libs/wasi_libc.nz");
 const Value = @import("../Value.nz");
 
 base: link.File,

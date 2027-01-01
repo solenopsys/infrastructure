@@ -1,0 +1,21 @@
+const cpu = @import("builtin").cpu;
+const implementation = switch (cpu.arch) {
+    .x86_64 => @import("x86_64.az"),
+    .aarch64 => @import("aarch64.az"),
+    .riscv64 => @import("riscv64.az"),
+    else => struct {
+        pub fn increment(value: u64) u64 {
+            return value +% 1;
+        }
+    },
+};
+
+export fn increment(value: u64) u64 {
+    return implementation.increment(value);
+}
+
+test "assembly shares the Z function ABI" {
+    const expect = @import("std").testing.expectEqual;
+    try expect(@as(u64, 42), increment(41));
+    try expect(@as(u64, 0), increment(~@as(u64, 0)));
+}

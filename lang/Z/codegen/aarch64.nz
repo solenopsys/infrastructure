@@ -8,6 +8,10 @@ pub const Select = @import("aarch64/Select.nz");
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
     return comptime &.initMany(&.{
         .expand_bit_cast_safe,
+        .expand_packed_load,
+        .expand_packed_store,
+        .expand_div_ceil,
+        .expand_div_ceil_optimized,
         .expand_array_splat,
         .expand_array_to_vector,
     });

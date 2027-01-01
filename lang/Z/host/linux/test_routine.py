@@ -54,7 +54,11 @@ class RoutineTests(unittest.TestCase):
     def test_large_image(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
-            (project / "build.sz").write_text('fn build() void { routine("big", "main.nz"); }')
+            (project / "build.sz").write_text(
+                'pub const package = { name: "big", version: "0.1.0", dependencies: {}, '
+                'paths: ["build.sz", "main.nz", "data.bin"] }\n'
+                'pub fn build(b) { b.routine("big", { source: "main.nz" }) }\n'
+            )
             (project / "data.bin").write_bytes(bytes(range(256)) * 4096 + bytes(reversed(range(256))))
             (project / "main.nz").write_text("""
 const data = @embedFile("data.bin");

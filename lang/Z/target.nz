@@ -357,13 +357,6 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
     };
 }
 
-pub fn clangSupportsStackProtector(target: *const std.Target) bool {
-    return switch (target.cpu.arch) {
-        .spirv32, .spirv64 => return false,
-        else => true,
-    };
-}
-
 pub fn libcProvidesStackProtector(target: *const std.Target) bool {
     return target.os.tag != .wasi and !target.cpu.arch.isSpirV();
 }
@@ -454,7 +447,7 @@ pub fn canBuildLibCompilerRt(target: *const std.Target) enum { no, yes, llvm_onl
         else => {},
     }
     return switch (zigBackend(target, false)) {
-        .stage2_aarch64, .stage2_wasm, .stage2_x86_64 => .yes,
+        .stage2_aarch64, .stage2_riscv64, .stage2_wasm, .stage2_x86_64 => .yes,
         else => .llvm_only,
     };
 }
@@ -524,64 +517,6 @@ pub fn clangMightShellOutForAssembly(target: *const std.Target) bool {
 pub fn clangAssemblerSupportsMcpuArg(target: *const std.Target) bool {
     return switch (target.cpu.arch) {
         .arm, .armeb, .thumb, .thumbeb => true,
-        else => false,
-    };
-}
-
-/// Some experimental or poorly-maintained LLVM targets do not properly process CPU models in their
-/// Clang driver code. For these, we should omit the `-Xclang -target-cpu -Xclang <model>` flags.
-pub fn clangSupportsTargetCpuArg(target: *const std.Target) bool {
-    return switch (target.cpu.arch) {
-        .arc,
-        .msp430,
-        .ve,
-        .xcore,
-        .xtensa,
-        => false,
-        else => true,
-    };
-}
-
-pub fn clangSupportsFloatAbiArg(target: *const std.Target) bool {
-    return switch (target.cpu.arch) {
-        .arm,
-        .armeb,
-        .thumb,
-        .thumbeb,
-        .csky,
-        .mips,
-        .mipsel,
-        .mips64,
-        .mips64el,
-        .powerpc,
-        .powerpcle,
-        .powerpc64,
-        .powerpc64le,
-        .s390x,
-        .sparc,
-        .sparc64,
-        => true,
-        // We use the target triple for LoongArch.
-        .loongarch32, .loongarch64 => false,
-        else => false,
-    };
-}
-
-pub fn clangSupportsNoImplicitFloatArg(target: *const std.Target) bool {
-    return switch (target.cpu.arch) {
-        .aarch64,
-        .aarch64_be,
-        .arm,
-        .armeb,
-        .thumb,
-        .thumbeb,
-        .riscv32,
-        .riscv32be,
-        .riscv64,
-        .riscv64be,
-        .x86,
-        .x86_64,
-        => true,
         else => false,
     };
 }

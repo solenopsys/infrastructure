@@ -29,10 +29,9 @@ pub const Error = link.Error;
 
 fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
     return switch (backend) {
-        .other, .stage1 => unreachable,
+        .other, .stage1, .stage2_c => unreachable,
         .stage2_aarch64 => .aarch64_backend,
         .stage2_arm => .arm_backend,
-        .stage2_c => .c_backend,
         .stage2_llvm => .llvm_backend,
         .stage2_loongarch => .loongarch_backend,
         .stage2_powerpc => unreachable,
@@ -49,10 +48,9 @@ fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
 
 fn importBackend(comptime backend: std.lang.CompilerBackend) type {
     return switch (backend) {
-        .other, .stage1 => unreachable,
+        .other, .stage1, .stage2_c => unreachable,
         .stage2_aarch64 => aarch64,
         .stage2_arm => unreachable,
-        .stage2_c => @import("codegen/c.nz"),
         .stage2_llvm => unreachable,
         .stage2_loongarch => unreachable,
         .stage2_powerpc => unreachable,
@@ -72,7 +70,6 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
     switch (target_util.zigBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
         inline .stage2_llvm,
-        .stage2_c,
         .stage2_wasm,
         .stage2_x86_64,
         .stage2_aarch64,
@@ -108,7 +105,6 @@ pub const AnyMir = union {
     sparc64: noreturn,
     x86_64: if (dev.env.supports(.x86_64_backend)) @import("codegen/x86_64/Mir.nz") else noreturn,
     wasm: if (dev.env.supports(.wasm_backend)) @import("codegen/wasm/Mir.nz") else noreturn,
-    c: if (dev.env.supports(.c_backend)) @import("codegen/c.nz").Mir else noreturn,
     spirv: noreturn,
     spork8: noreturn,
 
@@ -120,7 +116,6 @@ pub const AnyMir = union {
             .stage2_sparc64 => "sparc64",
             .stage2_x86_64 => "x86_64",
             .stage2_wasm => "wasm",
-            .stage2_c => "c",
             .stage2_spirv => "spirv",
             .zsf_spork8 => "spork8",
             else => unreachable,
@@ -138,7 +133,6 @@ pub const AnyMir = union {
             .stage2_sparc64,
             .stage2_x86_64,
             .stage2_wasm,
-            .stage2_c,
             .stage2_spirv,
             .zsf_spork8,
             => |backend_ct| @field(mir, tag(backend_ct)).deinit(gpa),
@@ -170,7 +164,6 @@ pub fn generateFunction(
         .stage2_sparc64,
         .stage2_x86_64,
         .stage2_wasm,
-        .stage2_c,
         .zsf_spork8,
         .stage2_spirv,
         => |backend| {
@@ -751,7 +744,6 @@ fn lowerUavRef(
     }
 
     switch (lf.tag) {
-        .c => unreachable,
         .spirv => unreachable,
         .wasm => {
             const wasm = lf.cast(.wasm).?;
@@ -795,7 +787,6 @@ fn lowerNavRef(
     }
 
     switch (lf.tag) {
-        .c => unreachable,
         .spirv => unreachable,
         .wasm => {
             const wasm = lf.cast(.wasm).?;

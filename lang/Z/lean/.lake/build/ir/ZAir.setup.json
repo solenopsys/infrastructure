@@ -1,9 +1,0 @@
-{"plugins": [],
- "package": "z_air",
- "options": {},
- "name": "ZAir",
- "isModule": false,
- "importArts":
- {"ZAir.Semantics":
-  [["/home/alexstorm/distrib/infrastructure/lang/Z/lean/.lake/build/lib/lean/ZAir/Semantics.olean"]]},
- "dynlibs": []}

@@ -9,9 +9,6 @@ link_mode: std.lang.LinkMode,
 link_libc: bool,
 link_libcpp: bool,
 link_libunwind: bool,
-/// True if and only if the c_source_files field will have nonzero length when
-/// calling Compilation.create.
-any_c_source_files: bool,
 /// This is `true` if any `Module` has `unwind_tables` set explicitly to a
 /// value other than `.none`. Until `Compilation.create()` is called, it is
 /// possible for this to be `false` while in fact all `Module` instances have
@@ -46,7 +43,6 @@ use_lib_llvm: bool,
 /// objects. Otherwise (depending on `use_llvm`) linker code directly outputs
 /// and updates the final binary.
 use_lld: bool,
-c_frontend: CFrontend,
 use_new_linker: bool,
 pie: bool,
 lto: std.zig.LtoMode,
@@ -66,7 +62,6 @@ dll_export_fns: bool,
 rdynamic: bool,
 san_cov_trace_pc_guard: bool,
 
-pub const CFrontend = enum { clang, aro };
 
 pub const DebugFormat = union(enum) {
     strip,
@@ -92,7 +87,6 @@ pub const Options = struct {
     any_fuzz: bool = false,
     any_unwind_tables: bool = false,
     any_dyn_libs: bool = false,
-    any_c_source_files: bool = false,
     any_non_stripped: bool = false,
     any_error_tracing: bool = false,
     emit_llvm_ir: bool = false,
@@ -103,7 +97,6 @@ pub const Options = struct {
     use_llvm: ?bool = null,
     use_lib_llvm: ?bool = null,
     use_lld: ?bool = null,
-    use_clang: ?bool = null,
     use_new_linker: ?bool = null,
     pie: ?bool = null,
     lto: ?std.zig.LtoMode = null,
@@ -158,6 +151,7 @@ pub const ResolveError = error{
 
 pub fn resolve(options: Options) ResolveError!Config {
     const target = &options.resolved_target.result;
+    if (target.ofmt == .c) return error.ZigLacksTargetSupport;
 
     // WASI-only. Resolve the optional exec-model option, defaults to command.
     if (target.os.tag != .wasi and options.wasi_exec_model != null)
@@ -197,18 +191,6 @@ pub fn resolve(options: Options) ResolveError!Config {
     };
 
     const root_optimize_mode = options.root_optimize_mode orelse .debug;
-
-    // Make a decision on whether to use Clang or Aro for translate-c and compiling C files.
-    const c_frontend: CFrontend = b: {
-        if (!build_options.have_llvm) {
-            if (options.use_clang == true) return error.ClangUnavailable;
-            break :b .aro;
-        }
-        if (options.use_clang) |clang| {
-            break :b if (clang) .clang else .aro;
-        }
-        break :b .clang;
-    };
 
     const link_libcpp = b: {
         if (options.link_libcpp == true) break :b true;
@@ -314,7 +296,7 @@ pub fn resolve(options: Options) ResolveError!Config {
     const use_llvm = false;
     const backend = target_util.zigBackend(target, use_llvm);
     if (options.have_zcu) switch (backend) {
-        .stage2_c, .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_wasm => {},
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_wasm => {},
         else => return error.ZigLacksTargetSupport,
     };
 
@@ -489,7 +471,6 @@ pub fn resolve(options: Options) ResolveError!Config {
         .link_libcpp = link_libcpp,
         .link_libunwind = link_libunwind,
         .any_unwind_tables = options.any_unwind_tables,
-        .any_c_source_files = options.any_c_source_files,
         .any_non_single_threaded = options.any_non_single_threaded,
         .any_error_tracing = any_error_tracing,
         .any_sanitize_thread = options.any_sanitize_thread,
@@ -504,7 +485,6 @@ pub fn resolve(options: Options) ResolveError!Config {
         .import_memory = import_memory,
         .export_memory = export_memory,
         .shared_memory = shared_memory,
-        .c_frontend = c_frontend,
         .use_llvm = use_llvm,
         .use_lib_llvm = use_lib_llvm,
         .use_lld = use_lld,

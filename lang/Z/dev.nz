@@ -1,20 +1,9 @@
 pub const Env = enum {
-    /// zig1 features
-    /// - `-ofmt=c` only
-    /// - `-OReleaseFast` or `-OReleaseSmall` only
-    /// - no `@setRuntimeSafety(true)`
-    bootstrap,
-
     /// zig2 features
     core,
 
     /// stage3 features
     full,
-
-    /// - `zig cc`
-    /// - `zig c++`
-    /// - `zig translate-c`
-    c_source,
 
     /// - `zig ast-check`
     /// - `zig changelist`
@@ -28,9 +17,6 @@ pub const Env = enum {
     /// - sema
     /// - `zig build-* -fincremental -fno-llvm -fno-lld -target aarch64-linux --listen=-`
     @"aarch64-linux",
-
-    /// - `zig build-* -ofmt=c`
-    cbe,
 
     /// - sema
     /// - zig build-* -fincremental -fllvm -flld --listen=-`
@@ -64,21 +50,9 @@ pub const Env = enum {
     /// - `zig build-* -fincremental -fno-llvm -fno-lld -target x86_64-linux --listen=-`
     @"x86_64-linux",
 
-    /// - sema
-
     pub inline fn supports(comptime dev_env: Env, comptime feature: Feature) bool {
         return switch (dev_env) {
             .full => true,
-            .bootstrap => switch (feature) {
-                .build_exe_command,
-                .build_obj_command,
-                .ast_gen,
-                .sema,
-                .c_backend,
-                .c_linker,
-                => true,
-                else => false,
-            },
             .core => switch (feature) {
                 .build_exe_command,
                 .build_lib_command,
@@ -86,7 +60,6 @@ pub const Env = enum {
                 .test_command,
                 .run_command,
                 .ar_command,
-                .clang_command,
                 .stdio_listen,
                 .make_executable,
                 .make_writable,
@@ -94,9 +67,7 @@ pub const Env = enum {
                 .ast_gen,
                 .sema,
                 .legalize,
-                .c_compiler,
                 .llvm_backend,
-                .c_backend,
                 .wasm_backend,
                 .arm_backend,
                 .x86_64_backend,
@@ -114,15 +85,12 @@ pub const Env = enum {
                 .elf2_linker,
                 .macho_linker,
                 .macho2_linker,
-                .c_linker,
                 .wasm_linker,
                 .spirv_linker,
                 .plan9_linker,
                 .spork8_linker,
                 .jit_command,
                 => true,
-                .cc_command,
-                .translate_c_command,
                 .fmt_command,
                 .init_command,
                 .targets_command,
@@ -140,14 +108,6 @@ pub const Env = enum {
                 // linker symbols that are annoying to satisfy while bootstrapping.
                 .network_listen,
                 => false,
-            },
-            .c_source => switch (feature) {
-                .clang_command,
-                .cc_command,
-                .translate_c_command,
-                .c_compiler,
-                => true,
-                else => false,
             },
             .ast_gen => switch (feature) {
                 .ast_check_command,
@@ -176,13 +136,6 @@ pub const Env = enum {
                 .aarch64_backend,
                 .elf_linker,
                 .elf2_linker,
-                => true,
-                else => Env.sema.supports(feature),
-            },
-            .cbe => switch (feature) {
-                .legalize,
-                .c_backend,
-                .c_linker,
                 => true,
                 else => Env.sema.supports(feature),
             },
@@ -244,7 +197,7 @@ pub const Env = enum {
                 else => Env.sema.supports(feature),
             },
             .@"x86_64-linux" => switch (feature) {
-                .version_command, .ar_command, .jit_command,
+                .version_command, .ar_command, .jit_command, .fmt_command, .help_command,
                 .wasm_backend, .wasm_linker, .aarch64_backend, .riscv64_backend,
                 .stdio_listen,
                 .incremental,
@@ -276,9 +229,6 @@ pub const Feature = enum {
     test_command,
     run_command,
     ar_command,
-    clang_command,
-    cc_command,
-    translate_c_command,
     fmt_command,
     jit_command,
     init_command,
@@ -303,10 +253,8 @@ pub const Feature = enum {
     sema,
     legalize,
 
-    c_compiler,
 
     llvm_backend,
-    c_backend,
     wasm_backend,
     arm_backend,
     x86_64_backend,
@@ -325,7 +273,6 @@ pub const Feature = enum {
     elf2_linker,
     macho_linker,
     macho2_linker,
-    c_linker,
     wasm_linker,
     spirv_linker,
     plan9_linker,
@@ -358,8 +305,6 @@ const build_options = @import("build_options");
 
 pub const env: Env = if (@hasDecl(build_options, "dev"))
     @field(Env, @tagName(build_options.dev))
-else if (@hasDecl(build_options, "only_c") and build_options.only_c)
-    .bootstrap
 else if (@hasDecl(build_options, "only_core_functionality") and build_options.only_core_functionality)
     .core
 else
