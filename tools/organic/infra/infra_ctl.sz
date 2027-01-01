@@ -96,6 +96,21 @@ async fn waitFile(path: string, timeoutMs: f64) Promise<void> {
   throw new Error(`Timeout waiting for file ${path}`);
 }
 
+async fn waitManagedBoot(entry: any) Promise<void> {
+  const statusPath = join(entry.nodeDir, "boot/status.json");
+  const deadline = Date.now() + 135000;
+  while (Date.now() < deadline and pidAlive(entry.pid)) {
+    if (existsSync(statusPath)) {
+      const status = JSON.parse(readFileSync(statusPath, "utf8"));
+      if (status.supervisor == entry.pid and status.stage == "ready") {
+        return;
+      }
+    }
+    await sleepMs(250);
+  }
+  throw new Error(`Managed boot failed for ${entry.name}. See ${entry.logFile}`);
+}
+
 async fn waitRvs1Bootstrap(prof: any, timeoutMs: f64) Promise<void> {
   const deadline = Date.now() + timeoutMs;
   var lastErr = "";
@@ -210,8 +225,15 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
     const nodeDir = join(baseDir, c.name);
     mkdirSync(nodeDir, { recursive: true });
     const logFile = join(nodeDir, "kvm.log");
+    const managed = topo.managedBoot == true or existsSync(join(nodeDir, "boot/owner.lock"));
     const pid = spawnDetached(
-      [
+      if (managed) [
+        "python3",
+        join(ROOT, "platform/revolution/tools/os_update.py"),
+        "serve",
+        nodeDir,
+        String(c.port),
+      ].concat(if (topo.bootPublisher) ["--publisher", resolve(ROOT, topo.bootPublisher)] else []) else [
         DET_KVM,
         DET_KERNEL,
         OWNER_MCB,
@@ -237,6 +259,7 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
       region: c.region,
       port: c.port,
       bareMode,
+      managed,
       nodeDir,
       profilePath: join(nodeDir, "management.json"),
       logFile,
@@ -246,9 +269,13 @@ async fn cmdUp(topo: any, clean: bool) Promise<any> {
 
   // 4. Wait for all nodes; in bare mode sequentially deploy Detonation via Ed25519-signed RVS1 API, then register in Expansion
   for (entry in clusterEntries) {
-    await waitFile(entry.profilePath, 20000);
+    if (entry.managed) {
+      await waitManagedBoot(entry);
+    } else {
+      await waitFile(entry.profilePath, 20000);
+    }
     const prof = JSON.parse(readFileSync(entry.profilePath, "utf8"));
-    if (bareMode) {
+    if (bareMode and not entry.managed) {
       await waitRvs1Bootstrap(prof, 30000);
     }
     await waitHttpOk(`http://127.0.0.1:${entry.port}/hw`, 30000);

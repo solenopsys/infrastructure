@@ -80,3 +80,92 @@ kernel, and static Buddy/driver blocks. It has no writable data partition and
 does not write to an attached NVMe device during normal boot. The disposable
 `qemu-boot-disk-test` image is built separately and requests an explicit
 write/flush/readback check on a separate blank test disk.
+
+## Trial kernel updates on local KVM nodes
+
+The default Organic topology enables `managedBoot` for its single-VM Detonation nodes.
+Set `"managedBoot": true` in custom topologies before provisioning a node. The
+supervisor imports the initial trusted kernel, Owner, storage driver, network
+driver and HW routine once. Later starts read the node's own OS index, so
+rebuilding the workspace does not replace the installed release.
+
+Run from the infrastructure root with Python 3, KVM, QEMU, Organic, the execute
+and RVS1 plugins and the Detonation gateway installed. Rebuild the launcher and
+command bytecode when upgrading an existing checkout.
+
+```sh
+(cd platform/detonation && ../../lang/Z/z build . vm)
+bun --preload ./lang/transplit/bun-z-plugin.mjs tools/organic/scripts/build-commands.sz
+organic=tools/organic/zig-out/z/organic
+```
+
+Start a new local environment with `"$organic" infra up`. An unmanaged VM needs
+one planned shutdown and start under the supervisor. Do not run `infra up` to
+stage updates on a live environment, as it restarts the topology. For a
+standalone node the equivalent foreground command is
+`DETONATION_BARE=1 python3 platform/revolution/tools/os_update.py serve /path/to/node 14431`.
+Use one supervisor per directory and a dedicated port.
+
+### Upload and switch
+
+```sh
+"$organic" node os-status '{"dir":".zig-cache/local-infra/cluster-1"}'
+"$organic" node os-stage '{"dir":".zig-cache/local-infra/cluster-1","images":{"kernel":"out/new-kernel.elf"}}'
+```
+
+Staging keeps the VM running. The supported image names are `kernel`, `owner`,
+`disk`, `network` and `hw`. Omitted roles reuse the confirmed release. For a
+separate build host, pack the complete release, transfer its directory to the
+KVM host, then stage it. The destination reuses blocks it already has.
+
+```sh
+"$organic" node os-pack '{"bundle":"out/release","images":{"kernel":"out/new-kernel.elf"}}'
+"$organic" node os-stage '{"dir":".zig-cache/local-infra/cluster-1","bundle":"out/release"}'
+```
+
+Quiesce application writes before switching. Use the exact `version` and
+`generation` returned by staging. The following generation numbers are examples.
+
+```sh
+"$organic" node os-switch '{"dir":".zig-cache/local-infra/cluster-1","version":"<64 hex characters>","generation":1}'
+"$organic" node os-status '{"dir":".zig-cache/local-infra/cluster-1"}'
+"$organic" node os-rollback '{"dir":".zig-cache/local-infra/cluster-1","generation":4}'
+```
+
+Switch returns an attempt ID. Wait for `stage=ready`, `result=confirmed` and
+the requested hash in both `running` and `stable`. Manual rollback uses the
+current status generation and tests the previous version again. A failed trial
+returns to the confirmed version and reports the reason in `result`. The
+supervisor checks the QEMU instance UUID, signed RVS1 status, node identity,
+required running sets, cluster and script readiness and HTTP `/hw`. Bare nodes
+bootstrap Detonation at each start. The default deadline is 60 seconds including
+a 10-second health window. The CLI can disconnect after the request.
+
+### Storage and trust
+
+The Linux host owns `<node>/boot/`. Two checksummed 4 KiB OS index files select
+immutable BootBlocks. Each BootBlock carries its own success flag and a list of
+start hashes. This profile uses one start manifest. Its hash identifies a release
+even after confirmation changes the BootBlock hash. The manifest describes ELF
+and MCB images as lists of SHA-256 blocks up to 1 MiB with Buddy-compatible
+padding. This is a local file store separate from guest Buddy and the EFI
+`PROGRAMS.BDY` image. The guest retains its raw disk, seed and port across boots.
+The supervisor pauses vCPUs and flushes the host disk before switching. It cannot
+drain application transactions or reverse data migrations. Only install versions
+with mutually compatible persistent formats. Old blocks are retained.
+
+By default the host account is trusted to supply images. To require signed
+updates, set `bootPublisher` in the topology to an Ed25519 public PEM path at
+first provisioning, or pass `--publisher path.pem` to `serve`. Use `sign_key`
+in `os-pack` with the corresponding private PEM on the build host. This option
+requires Python's `cryptography` package. The initial local release is trusted,
+and subsequent releases must have a valid signature over the start manifest
+hash. Keep the signing key off the node. Commands operate locally on the KVM
+host with the node owner's permissions.
+
+Run the model tests and the disposable Organic/KVM integration test with
+
+```sh
+python3 platform/revolution/tools/test_boot_update.py
+python3 platform/revolution/tools/qemu_os_update_test.py --port 19254
+```

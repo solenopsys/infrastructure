@@ -1,4 +1,5 @@
 {
+  "managedBoot": true,
   "stateDir": ".zig-cache/local-infra",
   "expansion": {
     "host": "127.0.0.1",

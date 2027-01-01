@@ -295,6 +295,25 @@ const verifyBare = {
   },
 };
 
+fn osCommand(name: string, description: string, usage: string) any {
+  return {
+    name,
+    description,
+    usage: `organic node ${name} '${usage}'`,
+    execute: fn(input: any) {
+      const result = plugin(ORGANIC_PLUGINS.execute).command("run", {
+        command: "python3",
+        args: ["platform/revolution/tools/os_update.py", name, JSON.stringify(input)],
+        cwd: optionalString(input, "root") orelse ".",
+      });
+      if (result.stdout) {
+        return JSON.parse(result.stdout);
+      }
+      throw new Error(result.stderr or result.error or "Boot command failed");
+    },
+  };
+}
+
 pub fn createSection() any {
   return createCommandProcessor("node", [
     status,
@@ -316,6 +335,11 @@ pub fn createSection() any {
     rvs1Quota,
     bootstrapDetonation,
     verifyBare,
+    osCommand("os-pack", "Pack a complete KVM release into SHA-256 blocks.", "{\"bundle\":\"release\"}"),
+    osCommand("os-stage", "Import a bundle or replace selected images on a managed KVM node.", "{\"dir\":\"node\",\"images\":{\"kernel\":\"kernel.elf\"}}"),
+    osCommand("os-status", "Show the live OS, last confirmed release and current trial.", "{\"dir\":\"node\"}"),
+    osCommand("os-switch", "Restart a managed KVM node with a staged release once.", "{\"dir\":\"node\",\"generation\":1,\"version\":\"<hash>\"}"),
+    osCommand("os-rollback", "Try the previous confirmed release on a managed KVM node.", "{\"dir\":\"node\",\"generation\":4}"),
     call,
   ]);
 }
