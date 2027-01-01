@@ -1,4 +1,15 @@
-# tree-sitter-zig
+# Tree-sitter for Z
+
+The grammars cover Native Z (`.nz`), Assembly Z (`.az`), Script Z (`.sz`),
+UI Script Z (`.xz`) and Contract Z (`.cz`). Run `npm ci` and `npm test` here
+to test all five dialects.
+
+[Assembly Z](az/grammar.js) inherits function signatures, types and operand
+constraints from Native Z. Run `npm run generate:az` to generate its local
+parser with Tree-sitter ABI 14. The generated files under `az/src/` are
+ignored. See the [Zed installer](../zed-z/README.md) for editor integration.
+
+## Upstream Zig grammar
 
 [![CI][ci]](https://github.com/tree-sitter-grammars/tree-sitter-zig/actions/workflows/ci.yml)
 [![discord][discord]](https://discord.gg/w7nTvsVJhm)

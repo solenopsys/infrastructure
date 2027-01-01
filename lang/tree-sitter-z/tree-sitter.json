@@ -12,6 +12,15 @@
       "injection-regex": "^(nz|zig)$"
     },
     {
+      "name": "az",
+      "camelcase": "AssemblyZ",
+      "scope": "source.az",
+      "path": "az",
+      "file-types": ["az"],
+      "highlights": "az/queries/highlights.scm",
+      "injection-regex": "^az$"
+    },
+    {
       "name": "sz",
       "camelcase": "ScriptZ",
       "scope": "source.sz",
@@ -40,9 +49,9 @@
     }
   ],
   "metadata": {
-    "version": "0.2.0",
+    "version": "0.3.0",
     "license": "MIT",
-    "description": "Tree-sitter grammars for the Z language family (.nz, .sz, .xz, .cz)",
+    "description": "Tree-sitter grammars for the Z language family (.nz, .az, .sz, .xz, .cz)",
     "authors": [
       {
         "name": "Solenopsys"

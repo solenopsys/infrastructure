@@ -46,3 +46,6 @@ zig-out/
 *.tar.gz
 *.tgz
 *.zip
+
+# Generated from the shared Native Z rules.
+/az/src/

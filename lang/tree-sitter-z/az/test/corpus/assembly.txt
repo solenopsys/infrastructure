@@ -1,0 +1,145 @@
+==================
+x86-64 with named operands and CPU requirements
+==================
+
+//! arch: x86_64
+//! features: avx2,bmi2
+pub fn inc(n: u64) u64 {
+    return asm ("leaq 1(%[n]), %%rax"
+        : [out] "={rax}" (-> u64),
+        : [n] "r" (n),
+    );
+}
+
+---
+
+(source_file
+  (architecture)
+  (features)
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (builtin_type)))
+    (builtin_type)
+    (asm_body
+      (asm_expression
+        (asm_template
+          (instruction
+            (mnemonic)
+            (immediate)
+            (operand_reference)
+            (asm_punctuation)
+            (register)))
+        (asm_output
+          (asm_output_item
+            (identifier)
+            (string
+              (string_content))
+            (builtin_type))
+          (asm_input
+            (asm_input_item
+              (identifier)
+              (string
+                (string_content))
+              (identifier))))))))
+
+==================
+ARM64 register and immediate
+==================
+
+//! arch: aarch64
+export fn step() void {
+    asm volatile ("add x0, x1, #1");
+}
+
+---
+
+(source_file
+  (architecture)
+  (function_declaration
+    (identifier)
+    (parameters)
+    (builtin_type)
+    (asm_body
+      (asm_expression
+        (asm_template
+          (instruction
+            (mnemonic)
+            (register)
+            (asm_punctuation)
+            (register)
+            (asm_punctuation)
+            (immediate)))))))
+
+==================
+RISC-V64 with multiple instructions and clobbers
+==================
+
+//! arch: riscv64
+pub inline fn step() void {
+    asm volatile (
+        \\nop
+        \\addi a0, a1, -1
+        ::: .{ .memory = true });
+}
+
+---
+
+(source_file
+  (architecture)
+  (function_declaration
+    (identifier)
+    (parameters)
+    (builtin_type)
+    (asm_body
+      (asm_expression
+        (asm_template
+          (instruction
+            (mnemonic))
+          (instruction
+            (mnemonic)
+            (register)
+            (asm_punctuation)
+            (register)
+            (asm_punctuation)
+            (immediate)))
+        (asm_output
+          (asm_input
+            (asm_clobbers
+              (anonymous_struct_initializer
+                (initializer_list
+                  (assignment_expression
+                    (field_expression
+                      (identifier))
+                    (boolean)))))))))))
+
+==================
+Missing architecture
+:error
+==================
+
+pub fn bad() void { asm volatile ("nop"); }
+
+---
+
+==================
+Unknown architecture
+:error
+==================
+
+//! arch: wasm32
+pub fn bad() void { asm volatile ("nop"); }
+
+---
+
+==================
+Non-assembly body
+:error
+==================
+
+//! arch: x86_64
+pub fn bad() u64 { return 42; }
+
+---

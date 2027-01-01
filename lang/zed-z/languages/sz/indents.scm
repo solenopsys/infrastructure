@@ -1,19 +1,11 @@
-[
-  (block)
-  (type_declaration)
-  (enum_declaration)
-  (union_declaration)
-  (error_declaration)
-  (match_expression)
-  (object_literal)
-  (struct_literal)
-  (array_literal)
-] @indent.begin
+(_
+  "["
+  "]" @end) @indent
 
-[
-  "}"
-  "]"
-  ")"
-] @indent.end
+(_
+  "{"
+  "}" @end) @indent
 
-(comment) @indent.ignore
+(_
+  "("
+  ")" @end) @indent

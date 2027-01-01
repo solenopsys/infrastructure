@@ -1,22 +1,17 @@
-[
-  (block)
-  (type_declaration)
-  (enum_declaration)
-  (union_declaration)
-  (error_declaration)
-  (match_expression)
-  (object_literal)
-  (struct_literal)
-  (array_literal)
-  (jsx_element)
-  (jsx_fragment)
-] @indent.begin
+(_
+  "["
+  "]" @end) @indent
 
-[
-  "}"
-  "]"
-  ")"
-  (jsx_closing_element)
-] @indent.end
+(_
+  "{"
+  "}" @end) @indent
 
-(comment) @indent.ignore
+(_
+  "("
+  ")" @end) @indent
+
+(jsx_element
+  (jsx_closing_element) @end) @indent
+
+(jsx_fragment
+  "</>" @end) @indent
