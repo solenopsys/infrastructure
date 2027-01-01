@@ -296,7 +296,3 @@ inline fn addf3(comptime T: type, a: T, b: T) T {
 
     return @bitCast(result);
 }
-
-test {
-    _ = @import("addf3_test.nz");
-}

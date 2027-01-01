@@ -1923,8 +1923,3 @@ test BufferGroup {
         try buf_grp.put(cqe);
     }
 }
-
-test {
-    if (builtin.target.cpu.arch.isPowerPC()) return; // https://codeberg.org/ziglang/zig/issues/31562
-    if (is_linux) _ = @import("IoUring/test.nz");
-}

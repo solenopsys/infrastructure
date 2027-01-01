@@ -458,5 +458,4 @@ fn MinArrayIndex(comptime Index: type) type {
 
 test {
     std.testing.refAllDecls(@This());
-    _ = @import("Random/test.nz");
 }

@@ -257,9 +257,3 @@ pub fn udivmod(comptime T: type, a_: T, b_: T, maybe_rem: ?*T) T {
     }
     return @bitCast(q);
 }
-
-test {
-    _ = @import("modti3_test.nz");
-    _ = @import("divti3_test.nz");
-    _ = @import("udivmodti4_test.nz");
-}

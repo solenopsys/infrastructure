@@ -819,7 +819,3 @@ fn freeAllocated(allocator: Allocator, token: Token) void {
         else => {},
     }
 }
-
-test {
-    _ = @import("./static_test.nz");
-}

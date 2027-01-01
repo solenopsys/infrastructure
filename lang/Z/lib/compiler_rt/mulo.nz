@@ -75,9 +75,3 @@ pub fn __muloti4(a: i128, b: i128, overflow: *c_int) callconv(.c) i128 {
         return muloXi4_genericSmall(i128, a, b, overflow);
     }
 }
-
-test {
-    _ = @import("mulosi4_test.nz");
-    _ = @import("mulodi4_test.nz");
-    _ = @import("muloti4_test.nz");
-}

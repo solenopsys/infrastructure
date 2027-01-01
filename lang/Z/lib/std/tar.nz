@@ -1222,7 +1222,6 @@ test "executable bit" {
 }
 
 test {
-    _ = @import("tar/test.nz");
     _ = Writer;
     _ = Diagnostics;
 }

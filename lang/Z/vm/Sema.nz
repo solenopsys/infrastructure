@@ -1,6 +1,6 @@
 //! ZIR to AIR for a single straight-line u64 function.
 const std = @import("std");
-const Zir = @import("../Zir.nz");
+const Zir = std.zig.Zir;
 const Air = @import("Air.nz");
 const Type = @import("Type.nz");
 const Sema = @This();

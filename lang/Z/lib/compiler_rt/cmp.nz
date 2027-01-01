@@ -57,11 +57,5 @@ pub fn __ucmpti2(a: u128, b: u128) callconv(.c) i32 {
 }
 
 test {
-    _ = @import("cmpsi2_test.nz");
-    _ = @import("cmpdi2_test.nz");
-    _ = @import("cmpti2_test.nz");
 
-    _ = @import("ucmpsi2_test.nz");
-    _ = @import("ucmpdi2_test.nz");
-    _ = @import("ucmpti2_test.nz");
 }

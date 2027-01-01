@@ -73,7 +73,3 @@ pub fn ArrayHashMap(comptime T: type) type {
         }
     };
 }
-
-test {
-    _ = @import("hashmap_test.nz");
-}

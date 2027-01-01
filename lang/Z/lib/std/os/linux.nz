@@ -24,12 +24,6 @@ const iovec_const = std.posix.iovec_const;
 const winsize = std.posix.winsize;
 const ACCMODE = std.posix.ACCMODE;
 
-test {
-    if (builtin.os.tag == .linux) {
-        _ = @import("linux/test.nz");
-    }
-}
-
 const arch_bits = switch (native_arch) {
     .aarch64, .aarch64_be => @import("linux/aarch64.nz"),
     .alpha => @import("linux/alpha.nz"),

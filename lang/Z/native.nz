@@ -1,6 +1,6 @@
 //! A bounded u64 expression compiler. All storage belongs to the caller.
 const std = @import("std");
-const Ast = @import("Ast.nz");
+const Ast = std.zig.Ast;
 const Node = Ast.Node.Index;
 
 pub const Target = enum(usize) { x86_64 = 0, aarch64 = 1, riscv64 = 2 };
@@ -111,7 +111,7 @@ pub fn compileFor(target: Target, source: [:0]const u8, scratch: []u8, output: [
     var pool = std.heap.FixedBufferAllocator.init(scratch);
     const tree = try Ast.parse(pool.allocator(), source, .{});
     try validate(tree, pool.allocator());
-    var zir = try @import("AstGen.nz").generate(pool.allocator(), tree);
+    var zir = try std.zig.AstGen.generate(pool.allocator(), tree);
     defer zir.deinit(pool.allocator());
     const air = try Sema.analyzeFnBody(pool.allocator(), zir);
     const program = try @import("vm/ir.nz").lower(pool.allocator(), air);
@@ -167,7 +167,7 @@ test "AIR reuses a shared result and tracks its last use" {
     var pool = std.heap.FixedBufferAllocator.init(&mem);
     const a = pool.allocator();
     const tree = try Ast.parse(a, @embedFile("examples/shared.nz"), .{});
-    const zir = try @import("AstGen.nz").generate(a, tree);
+    const zir = try std.zig.AstGen.generate(a, tree);
     const air = try Sema.analyzeFnBody(a, zir);
     const live = try @import("vm/Air.nz").Liveness.analyze(a, air);
     try std.testing.expectEqual(5, air.instructions.items.len);

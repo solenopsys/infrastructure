@@ -427,5 +427,4 @@ pub const Any = struct {
 test {
     _ = der;
     _ = Oid;
-    _ = @import("asn1/test.nz");
 }

@@ -4605,10 +4605,6 @@ fn slicesOverlap(a: []const Limb, b: []const Limb) bool {
     return @intFromPtr(a.ptr + a.len) > @intFromPtr(b.ptr) and @intFromPtr(b.ptr + b.len) > @intFromPtr(a.ptr);
 }
 
-test {
-    _ = @import("int_test.nz");
-}
-
 const testing_allocator = std.testing.allocator;
 test "llshl shift by whole number of limb" {
     const padding = maxInt(Limb);

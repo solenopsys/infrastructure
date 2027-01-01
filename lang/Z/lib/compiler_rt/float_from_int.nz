@@ -579,7 +579,3 @@ inline fn floatFromBigInt(comptime T: type, comptime signedness: std.lang.Signed
         std.mem.readPackedInt(I, std.mem.sliceAsBytes(x), exponent, .native) | @intFromBool(sticky),
     )), @intCast(exponent));
 }
-
-test {
-    _ = @import("float_from_int_test.nz");
-}

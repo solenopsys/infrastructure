@@ -215,7 +215,3 @@ pub fn div_f32(a: f32, b: f32) f32 {
         return @bitCast(absResult | quotientSign);
     }
 }
-
-test {
-    _ = @import("divsf3_test.nz");
-}

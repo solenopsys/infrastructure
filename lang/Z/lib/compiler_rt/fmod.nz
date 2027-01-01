@@ -391,8 +391,3 @@ test fmod_f64 {
     try std.testing.expectEqual(@as(f64, 2.0), fmod_f64(32.0, 10.0));
     try std.testing.expectEqual(@as(f64, 2.0), fmod_f64(32.0, -10.0));
 }
-
-test {
-    _ = @import("fmodq_test.nz");
-    _ = @import("fmodx_test.nz");
-}

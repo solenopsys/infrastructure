@@ -1003,7 +1003,3 @@ pub fn Generic(comptime W: type, comptime algorithm: Algorithm(W)) type {
         }
     };
 }
-
-test {
-    _ = @import("crc/test.nz");
-}

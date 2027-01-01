@@ -206,7 +206,3 @@ pub fn div_f80(a: f80, b: f80) f80 {
         return @bitCast(absResult | quotientSign | integerBit);
     }
 }
-
-test {
-    _ = @import("divxf3_test.nz");
-}

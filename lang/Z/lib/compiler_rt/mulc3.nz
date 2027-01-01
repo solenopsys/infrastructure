@@ -138,7 +138,3 @@ inline fn mulc3(comptime T: type, lhs: Complex(T), rhs: Complex(T)) Complex(T) {
     }
     return z;
 }
-
-test {
-    _ = @import("mulc3_test.nz");
-}

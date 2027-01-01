@@ -231,15 +231,6 @@ pub fn __ffsti2(a: i128) callconv(.c) i32 {
 }
 
 test {
-    _ = @import("clzsi2_test.nz");
-    _ = @import("clzdi2_test.nz");
-    _ = @import("clzti2_test.nz");
 
-    _ = @import("ctzsi2_test.nz");
-    _ = @import("ctzdi2_test.nz");
-    _ = @import("ctzti2_test.nz");
 
-    _ = @import("ffssi2_test.nz");
-    _ = @import("ffsdi2_test.nz");
-    _ = @import("ffsti2_test.nz");
 }

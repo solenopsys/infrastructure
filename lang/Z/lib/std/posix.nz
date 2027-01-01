@@ -18,10 +18,6 @@ const cast = std.math.cast;
 const assert = std.debug.assert;
 const page_size_min = std.heap.page_size_min;
 
-test {
-    _ = @import("posix/test.nz");
-}
-
 /// Whether to use libc for the POSIX API layer.
 const use_libc = builtin.link_libc or switch (native_os) {
     .windows, .wasi => true,

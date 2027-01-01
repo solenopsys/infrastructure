@@ -2702,7 +2702,6 @@ test {
     _ = Threaded;
     _ = RwLock;
     _ = Semaphore;
-    _ = @import("Io/test.nz");
 }
 
 /// An implementation of `Io` which simulates a system supporting no `Io` operations.

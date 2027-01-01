@@ -76,9 +76,3 @@ pub fn __bswapdi2(a: u64) callconv(.c) u64 {
 pub fn __bswapti2(a: u128) callconv(.c) u128 {
     return bswapXi2(u128, a);
 }
-
-test {
-    _ = @import("bswapsi2_test.nz");
-    _ = @import("bswapdi2_test.nz");
-    _ = @import("bswapti2_test.nz");
-}

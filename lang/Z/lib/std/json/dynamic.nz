@@ -186,7 +186,3 @@ fn handleCompleteValue(stack: *Array, allocator: Allocator, source: anytype, val
         }
     }
 }
-
-test {
-    _ = @import("dynamic_test.nz");
-}

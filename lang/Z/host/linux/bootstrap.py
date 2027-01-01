@@ -16,9 +16,9 @@ cache.mkdir(parents=True, exist_ok=True)
 if (cache / "lib").exists():
     shutil.rmtree(cache / "lib")
 
-# Share the frontend's AST and ZIR types with the compiler's std module.
+# Keep the Z frontend even when Z_LIB_DIR selects an external library.
 frontend = ("tokenizer", "Parse", "Ast", "AstGen", "AstRlAnnotate", "BuiltinFn", "Zir")
-local = {Path(f"std/zig/{name}.nz"): root / f"{name}.nz" for name in frontend}
+local = {Path(f"std/zig/{name}.nz"): root / "lib" / "std" / "zig" / f"{name}.nz" for name in frontend}
 
 
 def overlay(directory):

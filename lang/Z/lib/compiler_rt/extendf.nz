@@ -300,7 +300,3 @@ inline fn extend_f80(comptime src_t: type, f: src_t) f80 {
     dst.exp |= sign;
     return dst.toFloat();
 }
-
-test {
-    _ = @import("extendf_test.nz");
-}

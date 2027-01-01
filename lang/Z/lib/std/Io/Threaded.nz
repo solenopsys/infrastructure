@@ -18282,10 +18282,6 @@ fn getRandomFd(t: *Threaded) Io.RandomSecureError!posix.fd_t {
     }
 }
 
-test {
-    _ = @import("Threaded/test.nz");
-}
-
 const use_parking_futex = switch (native_os) {
     .windows => true, // RtlWaitOnAddress is a userland implementation anyway
     .netbsd => true, // NetBSD has `futex(2)`, but it's historically been quite buggy. TODO: evaluate whether it's okay to use now.

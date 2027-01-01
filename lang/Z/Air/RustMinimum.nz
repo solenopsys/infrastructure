@@ -945,7 +945,12 @@ pub fn check(
             switch (tag) {
                 .arg, .alloc, .load, .call, .call_always_tail, .call_never_tail, .call_never_inline, .aggregate_init, .union_init => {
                     const ty = air.typeOfIndex(@enumFromInt(i), ip);
-                    const check_ty = if (tag == .alloc) ty.childType(zcu) else ty;
+                    // Generic instantiation also emits dummy allocs with the argument's
+                    // own type. Only pointer-typed allocs have a pointee to inspect.
+                    const check_ty = if (tag == .alloc and ty.zigTypeTag(zcu) == .pointer)
+                        ty.childType(zcu)
+                    else
+                        ty;
                     if (isMoveOnly(check_ty, zcu) or isNoEscape(check_ty, zcu)) {
                         relevant = true;
                         break;

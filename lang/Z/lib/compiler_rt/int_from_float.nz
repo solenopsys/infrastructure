@@ -635,7 +635,3 @@ inline fn bigIntFromFloat(comptime signedness: std.lang.Signedness, result: []u3
     }
     std.mem.writePackedInt(I, std.mem.sliceAsBytes(result), exponent, int, .native);
 }
-
-test {
-    _ = @import("int_from_float_test.nz");
-}

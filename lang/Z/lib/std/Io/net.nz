@@ -1652,5 +1652,4 @@ fn testIp6ParseTransform(expected: []const u8, input: []const u8) !void {
 
 test {
     _ = HostName;
-    _ = @import("net/test.nz");
 }

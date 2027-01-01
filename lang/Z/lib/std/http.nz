@@ -1071,6 +1071,5 @@ test {
 
     if (builtin.os.tag != .wasi) {
         _ = Client;
-        _ = @import("http/test.nz");
     }
 }

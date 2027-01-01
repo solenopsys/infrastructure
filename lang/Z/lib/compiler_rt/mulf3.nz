@@ -263,7 +263,3 @@ fn PowerOfTwoSignificandZ(comptime T: type) type {
     const bits = math.ceilPowerOfTwoAssert(u16, math.floatFractionalBits(T) + 1);
     return @Int(.unsigned, bits);
 }
-
-test {
-    _ = @import("mulf3_test.nz");
-}

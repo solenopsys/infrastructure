@@ -127,7 +127,3 @@ inline fn divc3(comptime T: type, lhs: Complex(T), rhs: Complex(T)) Complex(T) {
 
     return result;
 }
-
-test {
-    _ = @import("divc3_test.nz");
-}

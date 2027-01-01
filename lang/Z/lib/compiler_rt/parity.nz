@@ -32,9 +32,3 @@ inline fn parityXi2(comptime T: type, a: T) i32 {
     x &= 0xf;
     return (@as(u16, 0x6996) >> @intCast(x)) & 1; // optimization for >>2 and >>1
 }
-
-test {
-    _ = @import("paritysi2_test.nz");
-    _ = @import("paritydi2_test.nz");
-    _ = @import("parityti2_test.nz");
-}

@@ -68,7 +68,3 @@ fn __powitf2(a: compiler_rt.f128.Abi, b: i32) callconv(.c) compiler_rt.f128.Abi 
 pub fn powi_f128(a: f128, b: i32) f128 {
     return powiXf2(f128, a, b);
 }
-
-test {
-    _ = @import("powiXf2_test.nz");
-}

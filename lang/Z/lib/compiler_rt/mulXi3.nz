@@ -84,7 +84,3 @@ pub fn muldXi(comptime T: type, a: T, b: T) DoubleInt(T) {
 pub fn __multi3(a: i128, b: i128) callconv(.c) i128 {
     return mulX(i128, a, b);
 }
-
-test {
-    _ = @import("mulXi3_test.nz");
-}

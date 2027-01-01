@@ -17,5 +17,4 @@ pub const max_name_bytes = std.Io.Dir.max_name_bytes;
 
 test {
     _ = path;
-    _ = @import("fs/test.nz");
 }

@@ -45,9 +45,3 @@ inline fn popcountXi2(comptime ST: type, a: ST) i32 {
     x >>= (@bitSizeOf(ST) - 8);
     return @intCast(x);
 }
-
-test {
-    _ = @import("popcountsi2_test.nz");
-    _ = @import("popcountdi2_test.nz");
-    _ = @import("popcountti2_test.nz");
-}

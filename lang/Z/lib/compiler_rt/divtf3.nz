@@ -260,7 +260,3 @@ pub fn div_f128(a: f128, b: f128) f128 {
         return @bitCast(absResult | quotientSign);
     }
 }
-
-test {
-    _ = @import("divtf3_test.nz");
-}

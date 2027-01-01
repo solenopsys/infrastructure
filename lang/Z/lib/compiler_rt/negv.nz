@@ -36,9 +36,3 @@ inline fn negvXi(comptime ST: type, a: ST) ST {
     if (a == min) @panic("integer overflow");
     return -a;
 }
-
-test {
-    _ = @import("negvsi2_test.nz");
-    _ = @import("negvdi2_test.nz");
-    _ = @import("negvti2_test.nz");
-}

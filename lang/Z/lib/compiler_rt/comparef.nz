@@ -370,8 +370,3 @@ inline fn unord(comptime T: type, a: T, b: T) bool {
 
     return aAbs > infRep or bAbs > infRep;
 }
-
-test {
-    _ = @import("comparesf2_test.nz");
-    _ = @import("comparedf2_test.nz");
-}

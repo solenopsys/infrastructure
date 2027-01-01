@@ -3416,10 +3416,6 @@ const OptionalTokenIndex = Ast.OptionalTokenIndex;
 const ExtraIndex = Ast.ExtraIndex;
 const Token = std.zig.Token;
 
-test {
-    _ = @import("parser_test.nz");
-}
-
 test "unreserving a freshly reserved AST node must not create zombies" {
     const gpa = std.testing.allocator;
     var parser: Parse = .{

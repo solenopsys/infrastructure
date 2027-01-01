@@ -1,11 +1,11 @@
 const std = @import("std");
 
-pub const Ast = @import("Ast.nz");
-pub const Tokenizer = @import("tokenizer.nz").Tokenizer;
-pub const Token = @import("tokenizer.nz").Token;
+pub const Ast = std.zig.Ast;
+pub const Tokenizer = std.zig.Tokenizer;
+pub const Token = std.zig.Token;
 
-pub const AstGen = @import("AstGen.nz");
-pub const Zir = @import("Zir.nz");
+pub const AstGen = std.zig.AstGen;
+pub const Zir = std.zig.Zir;
 pub const Sema = @import("vm/Sema.nz");
 pub const Type = @import("vm/Type.nz");
 pub const Value = @import("vm/Value.nz");
@@ -38,4 +38,14 @@ test "generate ZIR from a local AST" {
     var zir = try AstGen.generate(allocator, tree);
     defer zir.deinit(allocator);
     try std.testing.expect(!zir.hasCompileErrors());
+}
+
+test "generic scalar arguments do not require a pointee type" {
+    const Generic = struct {
+        fn identity(value: anytype) @TypeOf(value) {
+            return value;
+        }
+    };
+    var value: usize = 42;
+    try std.testing.expectEqual(value, Generic.identity((&value).*));
 }

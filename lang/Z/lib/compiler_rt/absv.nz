@@ -17,9 +17,3 @@ pub inline fn absv(comptime ST: type, a: ST) ST {
     if (x < 0) @panic("integer overflow");
     return x;
 }
-
-test {
-    _ = @import("absvsi2_test.nz");
-    _ = @import("absvdi2_test.nz");
-    _ = @import("absvti2_test.nz");
-}

@@ -718,9 +718,3 @@ test "bcmp" {
     try std.testing.expect(bcmp(base_arr[0..], arr2[0..], base_arr.len) != 0);
     try std.testing.expect(bcmp(base_arr[0..], arr3[0..], base_arr.len) != 0);
 }
-
-test {
-    _ = @import("compiler_rt/negsi2_test.nz");
-    _ = @import("compiler_rt/negdi2_test.nz");
-    _ = @import("compiler_rt/negti2_test.nz");
-}

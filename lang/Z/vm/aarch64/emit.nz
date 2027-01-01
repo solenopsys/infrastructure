@@ -1,6 +1,6 @@
 //! AAPCS64. Keep the arguments intact until the final move.
 const Writer = @import("std").Io.Writer;
-const I = @import("encoding.nz").Instruction;
+const I = @import("../../codegen/aarch64/encoding.nz").Instruction;
 const Op = @import("../ir.nz").Op;
 
 fn put(w: *Writer, inst: I) !void {

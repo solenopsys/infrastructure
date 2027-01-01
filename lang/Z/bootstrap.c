@@ -227,7 +227,7 @@ configure:
         const char *child_argv[] = {
             cc, "-o", "zig2", "zig2.c", "compiler_rt.c",
             "-std=c99", "-O0", "-fno-stack-protector",
-            "-I../../stage1",
+            "-I../../lib",
 #if defined(__APPLE__)
             "-Wl,-stack_size,0x10000000",
 #else

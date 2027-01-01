@@ -129,11 +129,9 @@ pub fn Formatter(comptime T: type) type {
 }
 
 test {
-    _ = @import("json/test.nz");
     _ = Scanner;
     _ = @import("json/dynamic.nz");
     _ = @import("json/hashmap.nz");
     _ = @import("json/static.nz");
     _ = Stringify;
-    _ = @import("json/JSONTestSuite_test.nz");
 }

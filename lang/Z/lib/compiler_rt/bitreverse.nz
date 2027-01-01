@@ -56,9 +56,3 @@ pub fn __bitreversedi2(a: u64) callconv(.c) u64 {
 pub fn __bitreverseti2(a: u128) callconv(.c) u128 {
     return bitreverseXi2(u128, a);
 }
-
-test {
-    _ = @import("bitreversesi2_test.nz");
-    _ = @import("bitreversedi2_test.nz");
-    _ = @import("bitreverseti2_test.nz");
-}

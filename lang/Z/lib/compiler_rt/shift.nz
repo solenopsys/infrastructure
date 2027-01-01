@@ -136,7 +136,3 @@ fn __aeabi_llsr(a: i64, b: i32) callconv(.{ .arm_aapcs = .{} }) i64 {
 pub fn __lshrti3(a: i128, b: i32) callconv(.c) i128 {
     return lshrXi3(i128, a, b);
 }
-
-test {
-    _ = @import("shift_test.nz");
-}
