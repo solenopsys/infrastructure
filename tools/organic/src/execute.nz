@@ -1,0 +1,160 @@
+// Built-in process capability for trusted Organic command bundles.
+const std = @import("std");
+const Str = []const u8;
+const Map = std.process.Environ.Map;
+
+const Request = struct {
+    command: Str,
+    args: []const Str = &.{},
+    cwd: ?Str = null,
+    env: ?std.json.Value = null,
+    background: bool = false,
+    log: ?Str = null,
+    timeoutMs: ?u32 = null,
+    encoding: enum { utf8, base64 } = .utf8,
+};
+
+fn checked(s: Str) !Str {
+    if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
+    return s;
+}
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const Map, payload: std.json.Value) !Str {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = try std.json.parseFromValueLeaky(Request, a, payload, .{});
+    if (req.command.len == 0) return error.EmptyCommand;
+    const argv = try a.alloc(Str, req.args.len + 1);
+    argv[0] = try checked(req.command);
+    for (req.args, argv[1..]) |arg, *dest| dest.* = try checked(arg);
+    var env: ?Map = null;
+    if (req.env) |changes| {
+        if (changes != .object) return error.InvalidEnvironment;
+        env = try environ.clone(a);
+        var it = changes.object.iterator();
+        while (it.next()) |entry| {
+            const key = try checked(entry.key_ptr.*);
+            if (key.len == 0 or std.mem.indexOfScalar(u8, key, '=') != null) return error.InvalidEnvironmentKey;
+            switch (entry.value_ptr.*) {
+                .string => |v| try env.?.put(key, try checked(v)),
+                .null => {
+                    _ = env.?.swapRemove(key);
+                },
+                else => return error.InvalidEnvironmentValue,
+            }
+        }
+    }
+    const dir: std.process.Child.Cwd = if (req.cwd) |cwd| .{ .path = try checked(cwd) } else .inherit;
+    const environment = if (env) |*m| m else null;
+    if (req.background) {
+        if (req.timeoutMs != null) return error.InvalidBackgroundTimeout;
+        const log = if (req.log) |path| try std.Io.Dir.cwd().createFile(io, try checked(path), .{
+            .truncate = false,
+            .permissions = .fromMode(0o600),
+        }) else null;
+        defer if (log) |f| f.close(io);
+        if (log) |f| if (std.os.linux.lseek(f.handle, 0, 2) > std.math.maxInt(i64)) return error.SeekFailed;
+        const out: std.process.SpawnOptions.StdIo = if (log) |f| .{ .file = f } else .ignore;
+        const child = std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = dir,
+            .environ_map = environment,
+            .pgid = 0,
+            .stdin = .ignore,
+            .stdout = out,
+            .stderr = out,
+        }) catch |err| return failure(allocator, err);
+        return std.json.Stringify.valueAlloc(allocator, .{ .pid = child.id.? }, .{});
+    }
+    if (req.log != null) return error.LogRequiresBackground;
+    const result = std.process.run(a, io, .{
+        .argv = argv,
+        .cwd = dir,
+        .environ_map = environment,
+        .timeout = if (req.timeoutMs) |ms| std.Io.Timeout.toDeadline(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }, io) else .none,
+    }) catch |err| return failure(allocator, err);
+    const code: i32 = switch (result.term) {
+        .exited => |n| n,
+        .signal, .stopped => |sig| -@as(i32, @intCast(@backingInt(sig))),
+        .unknown => -1,
+    };
+    if (req.encoding == .base64 or !std.unicode.utf8ValidateSlice(result.stdout) or !std.unicode.utf8ValidateSlice(result.stderr)) {
+        const encoder = std.base64.standard.Encoder;
+        return std.json.Stringify.valueAlloc(allocator, .{
+            .exitCode = code,
+            .encoding = "base64",
+            .stdout = encoder.encode(try a.alloc(u8, encoder.calcSize(result.stdout.len)), result.stdout),
+            .stderr = encoder.encode(try a.alloc(u8, encoder.calcSize(result.stderr.len)), result.stderr),
+        }, .{});
+    }
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .exitCode = code,
+        .stdout = result.stdout,
+        .stderr = result.stderr,
+    }, .{});
+}
+
+fn failure(a: std.mem.Allocator, err: anyerror) !Str {
+    return std.json.Stringify.valueAlloc(a, .{
+        .exitCode = @as(i32, switch (err) {
+            error.FileNotFound => 127,
+            error.Timeout => 124,
+            else => 126,
+        }),
+        .stdout = "",
+        .stderr = @errorName(err),
+        .@"error" = @errorName(err),
+    }, .{});
+}
+
+test "argv stays literal, environment and cwd are local, streams are separate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = Map.init(a);
+    try env.put("OLD", "old");
+    const req = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"command":"/bin/sh","args":["-c","printf '%s' \"$PWD $TEST $1$OLD\"; echo err >&2; exit 23","sh","$(exit 1) a"],"cwd":"/","env":{"OLD":null,"TEST":"x"}}
+    , .{});
+    const output = try run(a, std.testing.io, &env, req);
+    const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, output, .{})).object;
+    try std.testing.expectEqualStrings("/ x $(exit 1) a", obj.get("stdout").?.string);
+    try std.testing.expectEqualStrings("err\n", obj.get("stderr").?.string);
+    try std.testing.expectEqual(23, obj.get("exitCode").?.integer);
+    try std.testing.expectEqualStrings("old", env.get("OLD").?);
+}
+
+test "missing executable and embedded NUL" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = Map.init(a);
+    const missing = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"command":"/does-not-exist/organic"}
+    , .{});
+    const out = try run(a, std.testing.io, &env, missing);
+    try std.testing.expectEqual(127, (try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{})).object.get("exitCode").?.integer);
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"command":"echo","args":["a\u0000b"]}
+    , .{});
+    try std.testing.expectError(error.EmbeddedNul, run(a, std.testing.io, &env, bad));
+}
+
+test "binary output, signal and timeout" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = Map.init(a);
+    for ([_]struct { Str, i64, Str }{
+        .{ "{\"command\":\"/usr/bin/printf\",\"args\":[\"\\\\377\"]}", 0, "/w==" },
+        .{ "{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"kill -TERM $$\"]}", -15, "" },
+        .{ "{\"command\":\"/bin/sleep\",\"args\":[\"2\"],\"timeoutMs\":10}", 124, "" },
+    }) |item| {
+        const req = try std.json.parseFromSliceLeaky(std.json.Value, a, item[0], .{});
+        const out = try run(a, std.testing.io, &env, req);
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{})).object;
+        try std.testing.expectEqual(item[1], obj.get("exitCode").?.integer);
+        try std.testing.expectEqualStrings(item[2], obj.get("stdout").?.string);
+    }
+}

@@ -1,0 +1,165 @@
+// Local prototype of the SLEN electricity price oracle in Script Z.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+const ROOT = import.meta.dir;
+
+const COUNTRIES: any = {
+  ARG: "AR", AUS: "AU", AUT: "AT", BEL: "BE", BGD: "BD", BRA: "BR", CAN: "CA", CHE: "CH",
+  CHL: "CL", CHN: "CN", COL: "CO", CZE: "CZ", DEU: "DE", DNK: "DK", EGY: "EG", ESP: "ES",
+  FIN: "FI", FRA: "FR", GBR: "UK", GRC: "EL", HUN: "HU", IDN: "ID", IND: "IN", IRN: "IR",
+  IRQ: "IQ", IRL: "IE", ISR: "IL", ITA: "IT", JPN: "JP", KAZ: "KZ", KOR: "KR", MEX: "MX",
+  MYS: "MY", NGA: "NG", NLD: "NL", NOR: "NO", NZL: "NZ", PAK: "PK", PER: "PE", PHL: "PH",
+  POL: "PL", PRT: "PT", ROU: "RO", RUS: "RU", SAU: "SA", SGP: "SG", SWE: "SE", THA: "TH",
+  TUR: "TR", TWN: "TW", UKR: "UA", USA: "US", VNM: "VN", ZAF: "ZA",
+  "UNITED STATES": "US", "UNITED KINGDOM": "UK", GERMANY: "DE", FRANCE: "FR", ITALY: "IT",
+  SPAIN: "ES", POLAND: "PL", NETHERLANDS: "NL", SWEDEN: "SE", NORWAY: "NO", CHINA: "CN",
+  INDIA: "IN", JAPAN: "JP", BRAZIL: "BR", CANADA: "CA", AUSTRALIA: "AU",
+};
+
+fn countryCode(value: string) string {
+  const key = value.trim().toUpperCase().replace(/_/g, " ").replace(/\s+/g, " ");
+  if (key.length == 2 and /^[A-Z]{2}$/.test(key)) { return key; }
+  return COUNTRIES[key] orelse "";
+}
+
+fn parseCsv(path: string) any[] {
+  const text = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+  const lines = text.split(/\r?\n/).filter(fn(l: string) { return l.trim().length > 0; });
+  if (lines.length < 2) { return []; }
+  const headers = lines[0].split(",").map(fn(h: string) { return h.trim().toLowerCase(); });
+  const rows: any[] = [];
+  for (i in 1..lines.length) {
+    const cols = lines[i].split(",");
+    const row: any = {};
+    for (j in 0..headers.length) {
+      row[headers[j]] = (cols[j] orelse "").trim();
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+fn field(row: any, names: string[]) string {
+  for (name in names) {
+    const v = row[name.toLowerCase()];
+    if (v != undefined and String(v).trim().length > 0) { return String(v).trim(); }
+  }
+  return "";
+}
+
+fn num(v: string) any {
+  const n = Number(v.replace(/,/g, ""));
+  return if (Number.isFinite(n) and v.length > 0) n else null;
+}
+
+fn runOracle(genPath: string, pricePath: string, outDir: string, minCoverage: f64, baseCap: f64, elasticity: f64, minCap: f64, maxCap: f64) void {
+  const generation = new Map();
+  const totalByYear = new Map();
+  for (row in parseCsv(genPath)) {
+    const c = countryCode(field(row, ["country_code", "area code", "iso3", "country", "area"]));
+    const y = num(field(row, ["year", "date"]));
+    const v = num(field(row, ["generation_twh", "generation (twh)", "generation"]));
+    if (not c or y == null or v == null or v <= 0) { continue; }
+    const k = `${c}:${Math.trunc(y)}`;
+    generation.set(k, (generation.get(k) orelse 0) + v);
+    totalByYear.set(Math.trunc(y), (totalByYear.get(Math.trunc(y)) orelse 0) + v);
+  }
+
+  const grouped = new Map();
+  for (row in parseCsv(pricePath)) {
+    const c = countryCode(field(row, ["country_code", "geo", "country"]));
+    const p = field(row, ["period", "time"]);
+    var price = num(field(row, ["price_per_mwh", "price", "value"]));
+    if (not c or not p or price == null or price <= 0) { continue; }
+    const unit = field(row, ["unit"]).toLowerCase();
+    if (unit == "eur/kwh" or unit == "€/kwh") { price *= 1000; }
+    const list = grouped.get(p) orelse [];
+    list.push({ country: c, period: p, price });
+    grouped.set(p, list);
+  }
+
+  const periods = Array.from(grouped.keys()).sort();
+  const rows: any[] = [];
+  for (period in periods) {
+    const year = Number(period.slice(0, 4));
+    var wsum = 0;
+    var covered = 0;
+    var included = 0;
+    for (r in grouped.get(period)) {
+      const twh = generation.get(`${r.country}:${year}`);
+      if (twh == undefined) { continue; }
+      wsum += r.price * twh;
+      covered += twh;
+      included += 1;
+    }
+    const total = totalByYear.get(year) orelse 0;
+    const cov = if (total > 0) covered / total else 0;
+    if (covered > 0 and cov >= minCoverage) {
+      rows.push({ period, value: wsum / covered, countries: included, covered_generation_twh: covered, total_generation_twh: total, coverage: cov });
+    }
+  }
+  if (rows.length == 0) { throw new Error("No periods met the minimum generation-coverage threshold."); }
+
+  const sortedVals = rows.map(fn(r: any) { return r.value; }).sort(fn(a: f64, b: f64) { return a - b; });
+  const mid = Math.floor(sortedVals.length / 2);
+  const baseline = if (sortedVals.length % 2 == 1) sortedVals[mid] else (sortedVals[mid - 1] + sortedVals[mid]) / 2;
+
+  var peak = rows[0].value;
+  var cum = 0;
+  var minDd = 0;
+  var covSum = 0;
+  const sim: any[] = [];
+  for (r in rows) {
+    const cap = Math.min(maxCap, Math.max(minCap, baseCap * Math.pow(baseline / r.value, elasticity)));
+    cum += cap;
+    peak = Math.max(peak, r.value);
+    const dd = r.value / peak - 1;
+    minDd = Math.min(minDd, dd);
+    covSum += r.coverage;
+    sim.push(Object.assign({}, r, { emission_cap: cap, cumulative_cap: cum, drawdown: dd }));
+  }
+
+  mkdirSync(outDir, { recursive: true });
+  const idxLines = ["period,value,countries,covered_generation_twh,total_generation_twh,coverage"];
+  for (r in rows) {
+    idxLines.push(`${r.period},${r.value.toFixed(6)},${r.countries},${r.covered_generation_twh},${r.total_generation_twh},${r.coverage.toFixed(6)}`);
+  }
+  writeFileSync(join(outDir, "index.csv"), idxLines.join("\n") + "\n", "utf8");
+  const summary = {
+    periods: sim.length,
+    median_index_eur_mwh: baseline,
+    max_drawdown: minDd,
+    mean_generation_coverage: covSum / sim.length,
+    cumulative_cap: cum,
+  };
+  writeFileSync(join(outDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n", "utf8");
+  console.log(JSON.stringify(summary, null, 2));
+}
+
+const args = process.argv.slice(2);
+const cmd = args[0] orelse "run";
+if (cmd != "run") {
+  throw new Error("Usage: oracle.sz run [--generation ...] [--prices ...] [--out ...]");
+}
+var genPath = join(ROOT, "fixtures/generation.csv");
+var pricePath = join(ROOT, "fixtures/prices.csv");
+var outDir = join(ROOT, "out");
+var minCoverage = 0.1;
+var baseCap = 1000000;
+var elasticity = 1.0;
+var minCap = 0;
+var maxCap = 2000000;
+var i = 1;
+while (i < args.length) {
+  if (args[i] == "--generation") { genPath = resolve(args[i + 1]); i += 2; }
+  else if (args[i] == "--prices") { pricePath = resolve(args[i + 1]); i += 2; }
+  else if (args[i] == "--out") { outDir = resolve(args[i + 1]); i += 2; }
+  else if (args[i] == "--min-coverage") { minCoverage = Number(args[i + 1]); i += 2; }
+  else if (args[i] == "--base-cap") { baseCap = Number(args[i + 1]); i += 2; }
+  else if (args[i] == "--elasticity") { elasticity = Number(args[i + 1]); i += 2; }
+  else if (args[i] == "--min-cap") { minCap = Number(args[i + 1]); i += 2; }
+  else if (args[i] == "--max-cap") { maxCap = Number(args[i + 1]); i += 2; }
+  else { i += 1; }
+}
+runOracle(genPath, pricePath, outDir, minCoverage, baseCap, elasticity, minCap, maxCap);

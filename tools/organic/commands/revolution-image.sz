@@ -2,12 +2,11 @@
 import {
   createCommandProcessor,
   optionalString,
-  ORGANIC_PLUGINS,
-  plugin,
+  runCommand,
 } from "../base.sz";
 
 fn runZ(step: string, root: string) any {
-  return plugin(ORGANIC_PLUGINS.execute).command("run", {
+  return runCommand({
     command: `${root}/lang/Z/z`,
     args: ["build", ".", step],
     cwd: `${root}/platform/revolution`,

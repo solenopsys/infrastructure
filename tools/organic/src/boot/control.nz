@@ -1,0 +1,164 @@
+//! Host-side boot commands and the node-local control protocol.
+const std = @import("std");
+const linux = std.os.linux;
+const Store = @import("store.nz");
+const Index = @import("index.nz");
+const Str = []const u8;
+const eq = Store.eq;
+const cwd = std.Io.Dir.cwd();
+const Value = std.json.Value;
+
+pub const Line = struct {
+    fd: i32,
+    buf: [16384]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+    pub fn send(self: *Line, text: Str) !void {
+        var rest = text;
+        while (rest.len != 0) {
+            const n = linux.sendto(self.fd, rest.ptr, rest.len, linux.MSG.NOSIGNAL, null, 0);
+            if (n == 0 or n > rest.len) return error.SendFailed;
+            rest = rest[n..];
+        }
+    }
+    pub fn read(self: *Line) !Str {
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.buf[self.start..self.end], '\n')) |n| {
+                const line = self.buf[self.start..][0..n];
+                self.start += n + 1;
+                return line;
+            }
+            if (self.start != 0) {
+                std.mem.copyForwards(u8, &self.buf, self.buf[self.start..self.end]);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            if (self.end == self.buf.len) return error.LineTooLong;
+            var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, 3000) == 0) return error.Timeout;
+            const n = try std.posix.read(self.fd, self.buf[self.end..]);
+            if (n == 0) {
+                if (self.end == 0) return error.ConnectionClosed;
+                self.start = self.end;
+                return self.buf[0..self.end];
+            }
+            self.end += n;
+        }
+    }
+};
+pub fn connect(s: Store, name: Str) !std.Io.net.Stream {
+    const addr = try std.Io.net.UnixAddress.init(try s.path(name));
+    return addr.connect(s.io);
+}
+pub fn qmp(s: Store, comptime op: Str) !Value {
+    const stream = try connect(s, "qmp.sock");
+    defer stream.close(s.io);
+    var line = Line{ .fd = stream.socket.handle };
+    const hello = try s.parse(Value, try line.read());
+    if (hello != .object or !hello.object.contains("QMP")) return error.BadGreeting;
+    inline for (.{ "qmp_capabilities", op }) |cmd| {
+        try line.send("{\"execute\":\"" ++ cmd ++ "\"}\n");
+        while (true) {
+            const obj = try s.parse(Value, try line.read());
+            if (obj != .object) return error.QmpFailed;
+            if (obj.object.contains("event")) continue;
+            const value = obj.object.get("return") orelse return error.QmpFailed;
+            if (comptime eq(cmd, op)) return value;
+            break;
+        }
+    }
+    unreachable;
+}
+
+pub const Status = struct {
+    ok: bool = true,
+    stage: Str = "starting",
+    running: ?Str = null,
+    supervisor: ?i32 = null,
+    @"error": ?Str = null,
+    phase: Str = "",
+    generation: u64 = 0,
+    attempt: ?Str = null,
+    result: Str = "",
+    stable: ?Str = null,
+    previous: ?Str = null,
+    trial: ?Str = null,
+    pub fn update(st: *Status, idx: Index) void {
+        st.generation = idx.state.generation;
+        st.attempt = idx.state.attempt;
+        st.phase = @tagName(idx.state.phase);
+        st.result = idx.state.result;
+        st.stable = idx.stable() catch null;
+        st.previous = idx.previous() catch null;
+        st.trial = idx.trial() catch null;
+    }
+};
+pub const Switch = struct { op: Str, generation: u64, version: ?Str = null };
+const Request = struct {
+    root: Str = ".",
+    dir: ?Str = null,
+    images: ?Store.Files = null,
+    bundle: ?Str = null,
+    sign_key: ?Str = null,
+    generation: ?u64 = null,
+    version: ?Str = null,
+};
+pub fn call(allocator: std.mem.Allocator, io: std.Io, op: Str, input: Value) !Str {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = command(a, io, op, input) catch |err| return std.json.Stringify.valueAlloc(allocator, .{ .ok = false, .@"error" = @errorName(err) }, .{});
+    return allocator.dupe(u8, result);
+}
+fn command(a: std.mem.Allocator, io: std.Io, op: Str, input: Value) !Str {
+    const req = try std.json.parseFromValueLeaky(Request, a, input, .{});
+    const root = try cwd.realPathFileAlloc(io, req.root, a);
+    const bundle = if (req.bundle) |dir| Store{ .a = a, .io = io, .root = try std.fs.path.resolveAlloc(a, &.{ root, dir }) } else null;
+    if (eq(op, "os-pack")) {
+        const s = bundle orelse return error.MissingBundle;
+        try s.init();
+        const key = try s.stage(root, req.images orelse .{}, null);
+        if (req.sign_key) |file| try s.sign(key, try std.fs.path.resolveAlloc(a, &.{ root, file }));
+        try s.publish("version", key);
+        return s.json(.{ .ok = true, .version = key });
+    }
+    const dir = try std.fs.path.resolveAlloc(a, &.{ root, req.dir orelse return error.MissingDir, "boot" });
+    var idx = Index{ .store = .{ .a = a, .io = io, .root = dir } };
+    try idx.read();
+    const s = idx.store;
+    if (eq(op, "os-status")) {
+        var status = if (try s.exists("status.json")) try s.parse(Status, try s.read("status.json", 16384)) else Status{};
+        status.update(idx);
+        const lock = try cwd.openFile(io, try s.path("owner.lock"), .{});
+        defer lock.close(io);
+        if (try lock.tryLock(io, .exclusive)) {
+            if (!eq(status.stage, "failed")) status.stage = "offline";
+            status.supervisor = null;
+            status.running = null;
+        }
+        return s.json(status);
+    }
+    if (idx.state.phase != .stable) return error.TrialInProgress;
+    if (eq(op, "os-stage")) {
+        if ((bundle == null) == (req.images == null)) return error.SupplyBundleOrImages;
+        const key = if (bundle) |src| blk: {
+            const version = try Store.hash(std.mem.trim(u8, try src.read("version", 128), " \r\n\t"));
+            if (!try src.exists("blocks")) return error.MissingBlocks;
+            try s.resolve(version, src, false);
+            break :blk version;
+        } else blk: {
+            if (s.publisher != null) return error.SignedBundleRequired;
+            break :blk try s.stage(root, req.images.?, try idx.stable());
+        };
+        return s.json(.{ .ok = true, .version = key, .generation = idx.state.generation });
+    }
+    if (!eq(op, "os-switch") and !eq(op, "os-rollback")) return error.UnknownCommand;
+    if (req.generation != idx.state.generation) return error.StaleGeneration;
+    const msg = Switch{ .op = op, .generation = idx.state.generation, .version = if (eq(op, "os-switch")) try Store.hash(req.version orelse return error.MissingVersion) else null };
+    const stream = try connect(s, "control.sock");
+    defer stream.close(io);
+    var line = Line{ .fd = stream.socket.handle };
+    try line.send(try s.json(msg));
+    try line.send("\n");
+    return a.dupe(u8, try line.read());
+}

@@ -1,0 +1,246 @@
+//! ELF64 image extraction shared by ZRT1 routines and Revolution MCB1 blocks.
+const std = @import("std");
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+const cwd = std.Io.Dir.cwd();
+const page = 4096;
+const mib = 1 << 20;
+const header = 128;
+const Image = @This();
+bytes: []u8,
+arch: u16,
+base: u32,
+memory: u32,
+entry: u32,
+writable: u32,
+pie: bool,
+offsets: []u32,
+
+fn check(ok: bool) !void {
+    if (!ok) return error.InvalidImage;
+}
+fn read(comptime T: type, buf: Str, at: usize) T {
+    return std.mem.readInt(T, buf[at..][0..@sizeOf(T)], .little);
+}
+fn write(comptime T: type, buf: []u8, at: usize, n: anytype) void {
+    std.mem.writeInt(T, buf[at..][0..@sizeOf(T)], @intCast(n), .little);
+}
+fn slice(buf: Str, pos: usize, n: usize) !Str {
+    if (pos > buf.len or n > buf.len - pos) return error.InvalidExtent;
+    return buf[pos..][0..n];
+}
+pub fn extract(a: Allocator, elf: Str, routine: bool) !Image {
+    try check(elf.len >= 64 and std.mem.eql(u8, elf[0..6], "\x7fELF\x02\x01"));
+    const kind = read(u16, elf, 16);
+    const arch: u16 = switch (read(u16, elf, 18)) {
+        183 => 1,
+        62 => 2,
+        243 => 3,
+        else => return error.UnsupportedMachine,
+    };
+    const rel: u32 = switch (arch) {
+        1 => 1027,
+        2 => 8,
+        else => 3,
+    };
+    const entry = read(u64, elf, 24);
+    const ps: usize = read(u16, elf, 54);
+    const pn: usize = read(u16, elf, 56);
+    const ss: usize = read(u16, elf, 58);
+    const sn: usize = read(u16, elf, 60);
+    try check((kind == 2 or kind == 3) and ps >= 56 and ss >= 64);
+    const ph = try slice(elf, read(u64, elf, 32), ps * pn);
+    const sh = try slice(elf, read(u64, elf, 40), ss * sn);
+    if (routine) try check(arch == 2 and kind == 3 and ps == 56 and pn == 3 and ss == 64);
+    var base: usize = std.math.maxInt(usize);
+    var end: usize = 0;
+    var mem: usize = 0;
+    var writable: usize = 0;
+    var executable = false;
+    for (0..pn) |i| {
+        const p = ph[i * ps ..];
+        const flags = read(u32, p, 4);
+        const addr = read(u64, p, 16);
+        const size = read(u64, p, 32);
+        const cap = read(u64, p, 40);
+        if (routine) {
+            try check(read(u32, p, 0) == 1 and flags == ([_]u32{ 5, 6, 4 })[i] and read(u64, p, 48) <= page);
+            if (i == 2) break;
+            if (i == 0) {
+                try check(addr == 0 and entry < size and cap <= 0xffffffff);
+                writable = std.mem.alignForward(usize, cap, page);
+            } else if (cap > 0) try check(addr == writable);
+        }
+        if (read(u32, p, 0) != 1) continue;
+        try check(size <= cap and cap <= std.math.maxInt(usize) - addr);
+        _ = try slice(elf, read(u64, p, 8), size);
+        if (flags & 1 != 0 and entry >= addr and entry < addr + cap) executable = true;
+        base = @min(base, addr);
+        if (!routine or size != 0) end = @max(end, addr + size);
+        if (!routine or cap != 0) mem = @max(mem, addr + cap);
+    }
+    try check(base <= 0xffffffff and end > base and mem >= end and executable and entry >= base and entry < end);
+    if (routine) try check(mem <= 0xffffffff and end <= 124 * mib and writable <= 0xffffffff) else try check(mem - base <= 16 * mib);
+    const bytes = try a.alloc(u8, end - base);
+    @memset(bytes, 0);
+    for (0..if (routine) 2 else pn) |i| {
+        const p = ph[i * ps ..];
+        const n = read(u64, p, 32);
+        if (read(u32, p, 0) != 1 or n == 0) continue;
+        @memcpy(bytes[read(u64, p, 16) - base ..][0..n], try slice(elf, read(u64, p, 8), n));
+    }
+    var offsets: std.ArrayList(u32) = .empty;
+    var seen = std.AutoHashMap(u32, void).init(a);
+    defer seen.deinit();
+    for (0..sn) |i| {
+        const section = sh[i * ss ..];
+        const typ = read(u32, section, 4);
+        const size = read(u64, section, 32);
+        const link: usize = read(u32, section, 40);
+        const stride = read(u64, section, 56);
+        if (typ == 8) continue;
+        const body = try slice(elf, read(u64, section, 24), size);
+        if (typ == 11 and size != 0) try check(stride == 24 and size % 24 == 0 and link < sn);
+        if (typ == 9 or typ == 19) return error.UnsupportedRelocation;
+        if (typ != 4 or size == 0) continue;
+        try check(kind == 3 and stride == 24 and size % 24 == 0);
+        for (0..size / 24) |j| {
+            const r = body[j * 24 ..];
+            const place = read(u64, r, 0);
+            const code = read(u32, r, 8);
+            const sym: usize = read(u32, r, 12);
+            var value: i128 = read(i64, r, 16);
+            try check(place >= base and place < end and end - place >= 8 and (place - base) % 8 == 0);
+            const loc: u32 = @intCast(place - base);
+            if ((try seen.getOrPut(loc)).found_existing) return error.DuplicateRelocation;
+            if (code != rel or sym != 0) {
+                if (arch != 1 or (code != 257 and code != 1025 and code != 1026) or link >= sn) return error.UnsupportedRelocation;
+                const table = sh[link * ss ..];
+                try check(read(u32, table, 4) == 11);
+                const symbols = try slice(elf, read(u64, table, 24), read(u64, table, 32));
+                const symbol = try slice(symbols, sym * 24, 24);
+                try check(read(u16, symbol, 6) != 0);
+                value += read(u64, symbol, 8);
+            }
+            try check(value >= 0 and value <= std.math.maxInt(u64));
+            if (routine) try check(loc >= writable and value <= mem);
+            write(u64, bytes, loc, value);
+            try offsets.append(a, loc);
+        }
+    }
+    if (routine) std.mem.sort(u32, offsets.items, {}, std.sort.asc(u32));
+    return .{ .bytes = bytes, .arch = arch, .base = @intCast(base), .memory = @intCast(mem - base), .entry = @intCast(entry - base), .writable = @intCast(writable), .pie = kind == 3, .offsets = offsets.items };
+}
+pub fn mcb(img: Image, a: Allocator) !Str {
+    const table = page + @as(usize, img.memory);
+    const out = try a.alloc(u8, if (img.pie) table + img.offsets.len * 4 else page + img.bytes.len);
+    @memset(out, 0);
+    @memcpy(out[0..4], "MCB1");
+    write(u16, out, 4, @as(u16, if (img.pie) 2 else 1));
+    write(u16, out, 6, page);
+    write(u16, out, 8, img.arch);
+    write(u16, out, 10, 1);
+    write(u32, out, 12, img.bytes.len);
+    write(u32, out, 16, img.memory);
+    write(u32, out, 20, img.entry);
+    write(u32, out, 24, @as(u32, if (img.pie) 4 else if (img.base == 0) 1 else 2));
+    write(u32, out, 28, img.base);
+    if (img.pie) {
+        try check(img.base % page == 0);
+        write(u32, out, 32, table);
+        write(u32, out, 36, img.offsets.len);
+        write(u32, out, 40, out.len);
+        for (img.offsets, 0..) |loc, i| write(u32, out, table + i * 4, loc);
+    }
+    @memcpy(out[page..][0..img.bytes.len], img.bytes);
+    return out;
+}
+pub fn packMcb(a: Allocator, io: std.Io, src: Str, dst: Str) !void {
+    const img = try extract(a, try cwd.readFileAlloc(io, src, a, .unlimited), false);
+    try cwd.writeFile(io, .{ .sub_path = dst, .data = try img.mcb(a) });
+}
+fn digest(bytes: Str) [32]u8 {
+    var key: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &key, .{});
+    return key;
+}
+fn blockSize(len: usize) usize {
+    return @max(page, std.math.ceilPowerOfTwoAssert(usize, len));
+}
+fn get(a: Allocator, io: std.Io, blocks: Str, key: Str, len: usize) !Str {
+    try check(key.len == 64 and std.mem.findNone(u8, key, "0123456789abcdef") == null);
+    const path = try std.fs.path.join(a, &.{ blocks, key });
+    const file = try cwd.openFile(io, path, .{ .follow_symlinks = false });
+    defer file.close(io);
+    if (try file.length(io) != blockSize(len)) return error.CorruptBlock;
+    const buf = try a.alloc(u8, blockSize(len));
+    if (try file.readPositionalAll(io, buf, 0) != buf.len or !std.mem.eql(u8, key, &std.fmt.bytesToHex(digest(buf), .lower)) or !std.mem.allEqual(u8, buf[len..], 0)) return error.CorruptBlock;
+    return buf[0..len];
+}
+fn put(a: Allocator, io: std.Io, dir: Str, data: Str) ![32]u8 {
+    const bytes = try a.alloc(u8, blockSize(data.len));
+    @memcpy(bytes[0..data.len], data);
+    @memset(bytes[data.len..], 0);
+    const key = digest(bytes);
+    const hex = std.fmt.bytesToHex(key, .lower);
+    var f = try cwd.createFileAtomic(io, try std.fs.path.join(a, &.{ dir, &hex }), .{});
+    defer f.deinit(io);
+    try f.file.writeStreamingAll(io, bytes);
+    f.link(io) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            _ = try get(a, io, dir, &hex, data.len);
+        },
+        else => return err,
+    };
+    return key;
+}
+const ident = "ZRT1\x01\x00\x80\x00\x02\x00\x01\x00";
+pub fn publish(img: Image, a: Allocator, io: std.Io, out: Str, name: Str) ![64]u8 {
+    try check(name.len != 0 and name[0] != '-' and std.mem.findNone(u8, name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == null);
+    const n = (img.bytes.len + mib - 1) / mib;
+    try check(header + n * 32 + img.offsets.len * 4 <= page);
+    var meta: [page]u8 = @splat(0);
+    @memcpy(meta[0..ident.len], ident);
+    write(u32, &meta, 12, img.entry);
+    write(u32, &meta, 16, img.bytes.len);
+    write(u32, &meta, 20, img.memory);
+    write(u32, &meta, 24, img.writable);
+    write(u32, &meta, 28, n);
+    write(u32, &meta, 32, img.offsets.len);
+    const blocks = try std.fs.path.join(a, &.{ out, "blocks" });
+    try cwd.createDirPath(io, blocks);
+    for (0..n) |i| meta[header + i * 32 ..][0..32].* = try put(a, io, blocks, img.bytes[i * mib .. @min(img.bytes.len, (i + 1) * mib)]);
+    for (img.offsets, 0..) |loc, i| write(u32, &meta, header + n * 32 + i * 4, loc);
+    const root = std.fmt.bytesToHex(try put(a, io, blocks, &meta), .lower);
+    var ref = try cwd.createFileAtomic(io, try std.fs.path.join(a, &.{ out, "roots", name }), .{ .make_path = true, .replace = true });
+    defer ref.deinit(io);
+    try ref.file.writeStreamingAll(io, &root);
+    try ref.file.writeStreamingAll(io, "\n");
+    try ref.replace(io);
+    return root;
+}
+pub fn verify(a: Allocator, io: std.Io, blocks: Str, root: Str) !Image {
+    const meta = try get(a, io, blocks, root, page);
+    try check(std.mem.startsWith(u8, meta, ident) and std.mem.allEqual(u8, meta[36..header], 0));
+    const entry = read(u32, meta, 12);
+    const len: usize = read(u32, meta, 16);
+    const memory = read(u32, meta, 20);
+    const writable = read(u32, meta, 24);
+    const n: usize = read(u32, meta, 28);
+    const count: usize = read(u32, meta, 32);
+    const end = header + n * 32 + count * 4;
+    try check(len > 0 and len <= memory and entry < @min(len, writable) and writable % page == 0 and n == (len + mib - 1) / mib);
+    try check(end <= page and std.mem.allEqual(u8, meta[end..], 0));
+    const bytes = try a.alloc(u8, len);
+    for (0..n) |i| {
+        const dst = bytes[i * mib .. @min(len, (i + 1) * mib)];
+        @memcpy(dst, try get(a, io, blocks, &std.fmt.bytesToHex(meta[header + i * 32 ..][0..32].*, .lower), dst.len));
+    }
+    const offsets = try a.alloc(u32, count);
+    for (offsets, 0..) |*loc, i| {
+        loc.* = read(u32, meta, header + n * 32 + i * 4);
+        try check(loc.* >= writable and @as(usize, loc.*) + 8 <= len and loc.* % 8 == 0 and (i == 0 or offsets[i - 1] < loc.*));
+        try check(read(u64, bytes, loc.*) <= memory);
+    }
+    return .{ .arch = 2, .base = 0, .bytes = bytes, .entry = entry, .memory = memory, .writable = writable, .pie = true, .offsets = offsets };
+}

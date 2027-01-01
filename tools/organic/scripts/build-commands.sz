@@ -51,10 +51,6 @@ fn main() void {
   mkdirSync(join(OUT, "plugins"), { recursive: true });
 
   // Copy Z-built shared plugins into OUT/plugins/
-  const execSo = join(ROOT, "tools/organic/plugins/execute/zig-out/z/libexecute.so");
-  if (existsSync(execSo)) {
-    copyFileSync(execSo, join(OUT, "plugins/execute.so"));
-  }
   const codeSo = join(ROOT, "tools/code/zig-out/z/libcode.so");
   if (existsSync(codeSo)) {
     copyFileSync(codeSo, join(OUT, "plugins/code.so"));
@@ -74,6 +70,7 @@ fn main() void {
   }
 
   const sections = [
+    ["dev", join(ROOT, "tools/organic/commands/dev.sz")],
     ["lean-z", join(ROOT, "tools/organic/commands/lean-z.sz")],
     ["infra", join(ROOT, "tools/organic/commands/infra.sz")],
     ["app", join(ROOT, "tools/organic/commands/app.sz")],

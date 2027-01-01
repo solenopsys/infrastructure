@@ -1,444 +1,242 @@
-// Local infrastructure orchestrator: Expansion + Gate + 3 isolated Detonation KVM clusters.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+// Runs as part of infra.zbc in Organic. The legacy Gate and Expansion are still Bun services.
+import { plugin, runCommand } from "../base.sz";
 
-const ROOT = resolve(import.meta.dir, "../../..");
-const DEFAULT_CONFIG = join(ROOT, "tools/organic/infra/topology.json");
-const PRELOAD = join(ROOT, "lang/transplit/bun-z-plugin.mjs");
-const EXPANSION_SCRIPT = join(ROOT, "tools/organic/infra/expansion.sz");
-const GATE_SCRIPT = join(ROOT, "tools/organic/infra/gate.sz");
-
-const DET_KERNEL = join(ROOT, "platform/detonation/zig-out/z/detonation-kernel");
-const DET_KVM = join(ROOT, "platform/detonation/zig-out/z/detonation-kvm");
-const ORGANIC_BIN = join(ROOT, "tools/organic/zig-out/z/organic");
-const ETH_BRIDGE = join(ROOT, "platform/detonation/zig-out/z/eth-bridge");
-const OWNER_MCB = join(ROOT, "platform/revolution/zig-out/z/disk-owner.mcb");
-const BLK_MCB = join(ROOT, "platform/revolution/zig-out/z/virtio-blk.mcb");
-const NET_MCB = join(ROOT, "platform/revolution/zig-out/z/virtio-net.mcb");
-const HW_MCB = join(ROOT, "platform/revolution/zig-out/z/hw.mcb");
-const TLS_FIXTURES = join(ROOT, "rutines/wt/src/tls/test_certs.nz");
-
-fn loadTopology(configPath: string) any {
-  const full = resolve(ROOT, configPath);
-  return JSON.parse(readFileSync(full, "utf8"));
+fn host(method: string, payload: any) any {
+  return plugin("host").command(method, payload);
 }
-
-fn statePath(topo: any) string {
-  return resolve(ROOT, topo.stateDir, "state.json");
+fn resolve(dir: string, file: string) string {
+  return host("resolve", [dir, file]);
 }
-
-fn sleepMs(ms: f64) Promise<void> {
-  return new Promise(fn(r: any) { setTimeout(r, ms); });
+fn exists(path: string) bool {
+  return host("exists", {path});
 }
-
-fn spawnDetached(argv: string[], logFile: string, envExtra: any) f64 {
-  const escaped = argv.map(fn(a: string) { return "'" + a.split("'").join("'\\''") + "'"; }).join(" ");
-  const cmd = `setsid ${escaped} >'${logFile}' 2>&1 < /dev/null & echo $!`;
-  const env = Object.assign({}, process.env, envExtra);
-  const res = Bun.spawnSync(["bash", "-c", cmd], { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" });
-  if (res.exitCode != 0) {
-    throw new Error(`spawnDetached failed: ${res.stderr.toString()}`);
+fn read(path: string) any {
+  return JSON.parse(host("read", {path}));
+}
+fn sleep(ms: f64) void {
+  host("sleep", ms);
+}
+fn now() f64 {
+  return host("now", {});
+}
+fn alive(pid: f64) bool {
+  return pid > 1 and runCommand({command: "kill", args: ["-0", "--", String(pid)]}).exitCode == 0;
+}
+fn stop(pid: f64) void {
+  if (alive(pid)) {
+    const result = runCommand({command: "kill", args: ["-TERM", "--", "-" + String(pid)]});
+    if (result.exitCode != 0) {
+      runCommand({command: "kill", args: ["-TERM", "--", String(pid)]});
+    }
   }
-  const pid = Number(res.stdout.toString().trim());
-  if (not pid or Number.isNaN(pid)) {
-    throw new Error(`Failed to capture PID for ${argv[0]}`);
-  }
-  return pid;
 }
-
-fn pidAlive(pid: f64) bool {
-  if (not pid or pid <= 0) {
+fn request(url: string, body: any) any {
+  const args = ["-q", "-fsS", "--max-time", "3", "--noproxy", "*", "--proto", "=http"];
+  if (body) {
+    args.push("-H", "Content-Type: application/json", "--data-binary", JSON.stringify(body));
+  }
+  args.push("--url", url);
+  return runCommand({command: "curl", args});
+}
+fn health(url: string) any {
+  const res = request(url + "/health", null);
+  if (res.exitCode != 0) { return {ok:false, error:res.stderr}; }
+  return JSON.parse(res.stdout);
+}
+fn fetchBlock(url: string) any {
+  const r = runCommand({command:"curl", args:["-q", "-sS", "--max-time", "15", "--noproxy", "*", "--proto", "=http", "-o", "/dev/null", "-w", "%{http_code}:%{size_download}:%header{x-gate-cache}:%header{x-source-cluster}", "--url", url]});
+  const parts = r.stdout.split(":");
+  return {status:Number(parts[0]), bytes:Number(parts[1]), cache:parts[2] or null, source_cluster:parts[3] or null};
+}
+fn waitHttp(url: string, pid: f64) void {
+  const start = now();
+  while (now() - start < 30000 and alive(pid)) {
+    if (request(url, null).exitCode == 0) { return; }
+    sleep(250);
+  }
+  throw new Error("Unavailable: " + url);
+}
+fn isOkJson(text: string) bool {
+  const trimmed = text.trim();
+  if (not trimmed) { return false; }
+  const clean = if (trimmed.length >= 5 and trimmed.slice(trimmed.length - 5) == "\nnull") trimmed.slice(0, trimmed.length - 5).trim() else trimmed;
+  try {
+    const parsed = JSON.parse(clean);
+    return parsed != null and parsed.ok == true;
+  } catch {
     return false;
   }
-  const res = Bun.spawnSync(["kill", "-0", String(pid)], { stdout: "ignore", stderr: "ignore" });
-  return res.exitCode == 0;
 }
-
-fn killTree(pid: f64) void {
-  if (not pid or pid <= 0) {
-    return;
+fn waitNode(entry: any, organic: string, root: string) any {
+  const start = now();
+  const status = resolve(entry.nodeDir, "boot/status.json");
+  while (now() - start < 135000 and alive(entry.pid)) {
+    if (entry.managed and exists(status)) {
+      const state = read(status);
+      if (state.supervisor == entry.pid and state.stage == "ready") { return read(entry.profilePath); }
+      if (state.supervisor == entry.pid and state.stage == "failed") { throw new Error(state.error); }
+    }
+    if (not entry.managed and exists(entry.profilePath)) {
+      const prof = read(entry.profilePath);
+      if (not entry.bareMode) { return prof; }
+      const res = runCommand({command:organic, cwd:root, args:["node","bootstrap-detonation",JSON.stringify({dir:entry.nodeDir})], timeoutMs:15000});
+      if (res.exitCode == 0 and isOkJson(res.stdout)) { return prof; }
+    }
+    sleep(250);
   }
-  Bun.spawnSync(["kill", "-TERM", `-${pid}`], { stdout: "ignore", stderr: "ignore" });
-  Bun.spawnSync(["kill", "-TERM", String(pid)], { stdout: "ignore", stderr: "ignore" });
+  throw new Error("Boot failed for " + entry.name + ". See " + entry.logFile);
 }
-
-async fn waitHttpOk(url: string, timeoutMs: f64) Promise<any> {
-  const deadline = Date.now() + timeoutMs;
-  var lastErr = "";
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        const text = await res.text();
-        try {
-          return JSON.parse(text);
-        } catch {
-          return { ok: true, status: res.status, length: text.length };
-        }
-      }
-      lastErr = `HTTP ${res.status}`;
-    } catch |err| {
-      lastErr = String(err);
-    }
-    await sleepMs(250);
-  }
-  throw new Error(`Timeout waiting for ${url} (${lastErr})`);
+fn down(path: string) any {
+  if (not exists(path)) { return {ok:true, stopped:0}; }
+  const st = read(path);
+  const pids = [st.gate.pid, st.expansion.pid];
+  for (c in st.clusters) { pids.push(c.pid); }
+  for (pid in pids) { stop(pid); }
+  sleep(400);
+  host("unlink",{path});
+  return {ok:true, stopped:pids.length};
 }
-
-async fn waitFile(path: string, timeoutMs: f64) Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) {
-      return;
-    }
-    await sleepMs(200);
-  }
-  throw new Error(`Timeout waiting for file ${path}`);
-}
-
-async fn waitManagedBoot(entry: any) Promise<void> {
-  const statusPath = join(entry.nodeDir, "boot/status.json");
-  const deadline = Date.now() + 135000;
-  while (Date.now() < deadline and pidAlive(entry.pid)) {
-    if (existsSync(statusPath)) {
-      const status = JSON.parse(readFileSync(statusPath, "utf8"));
-      if (status.supervisor == entry.pid and status.stage == "ready") {
-        return;
-      }
-    }
-    await sleepMs(250);
-  }
-  throw new Error(`Managed boot failed for ${entry.name}. See ${entry.logFile}`);
-}
-
-async fn waitRvs1Bootstrap(prof: any, timeoutMs: f64) Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  var lastErr = "";
-  const arg = JSON.stringify({
-    addr: prof.address,
-    port: prof.port,
-    ca: prof.ca_file,
-    seed: prof.seed_file,
-  });
-  while (Date.now() < deadline) {
-    const res = Bun.spawnSync([ORGANIC_BIN, "node", "bootstrap-detonation", arg], {
-      cwd: ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const out = res.stdout.toString();
-    if (res.exitCode == 0 and out.includes("\"ok\": true")) {
-      return;
-    }
-    lastErr = res.stderr.toString() orelse out;
-    await sleepMs(300);
-  }
-  throw new Error(`Timeout bootstrapping bare Revolution via organic node bootstrap-detonation on ${prof.address}:${prof.port} (${lastErr})`);
-}
-
-fn ensureArtifacts() void {
-  const required = [DET_KERNEL, DET_KVM, ETH_BRIDGE, OWNER_MCB, BLK_MCB, NET_MCB, HW_MCB];
-  var missing = false;
-  for (p in required) {
-    if (not existsSync(p)) {
-      missing = true;
-    }
-  }
-  if (missing) {
-    const zBin = join(ROOT, "lang/Z/z");
-    const res = Bun.spawnSync([zBin, "build", ".", "vm"], {
-      cwd: join(ROOT, "platform/detonation"),
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-    if (res.exitCode != 0) {
-      throw new Error("Failed to build Detonation VM artifacts");
-    }
-  }
-}
-
-async fn cmdDown(topo: any) Promise<any> {
-  const sp = statePath(topo);
-  if (not existsSync(sp)) {
-    return { ok: true, stopped: 0, note: "no state.json found" };
-  }
-  const st = JSON.parse(readFileSync(sp, "utf8"));
-  var stopped = 0;
-  if (st.clusters) {
-    for (c in st.clusters) {
-      if (c.pid) {
-        killTree(c.pid);
-        stopped += 1;
-      }
-    }
-  }
-  if (st.gate and st.gate.pid) {
-    killTree(st.gate.pid);
-    stopped += 1;
-  }
-  if (st.expansion and st.expansion.pid) {
-    killTree(st.expansion.pid);
-    stopped += 1;
-  }
-  await sleepMs(400);
-  rmSync(sp, { force: true });
-  return { ok: true, stopped };
-}
-
-async fn cmdUp(topo: any, clean: bool) Promise<any> {
-  ensureArtifacts();
-  const baseDir = resolve(ROOT, topo.stateDir);
-  if (existsSync(statePath(topo))) {
-    await cmdDown(topo);
-  }
-  if (clean and existsSync(baseDir)) {
-    rmSync(baseDir, { recursive: true, force: true });
-  }
-  mkdirSync(baseDir, { recursive: true });
-
-  const expUrl = `http://${topo.expansion.host}:${topo.expansion.port}`;
-  const gateUrl = `http://${topo.gate.host}:${topo.gate.port}`;
-
-  // 1. Start Expansion
-  const expStateFile = join(baseDir, "expansion-state.json");
-  const expLog = join(baseDir, "expansion.log");
-  const expPid = spawnDetached(
-    ["bun", "--preload", PRELOAD, EXPANSION_SCRIPT, "--host", topo.expansion.host, "--port", String(topo.expansion.port), "--state", expStateFile],
-    expLog,
-    {},
-  );
-  await waitHttpOk(`${expUrl}/health`, 10000);
-
-  // 2. Start Membrane Gate
-  const gateLog = join(baseDir, "gate.log");
-  const gatePid = spawnDetached(
-    ["bun", "--preload", PRELOAD, GATE_SCRIPT, "--host", topo.gate.host, "--port", String(topo.gate.port), "--expansion", expUrl],
-    gateLog,
-    {},
-  );
-  await waitHttpOk(`${gateUrl}/health`, 10000);
-
-  // 3. Start 3 isolated bare Revolution KVM nodes in parallel (`DETONATION_BARE=1` by default)
-  const bareMode = topo.bare != false and process.env.DETONATION_BARE != "0";
-  const clusterEntries: any[] = [];
-  for (c in topo.clusters) {
-    const nodeDir = join(baseDir, c.name);
-    mkdirSync(nodeDir, { recursive: true });
-    const logFile = join(nodeDir, "kvm.log");
-    const managed = topo.managedBoot == true or existsSync(join(nodeDir, "boot/owner.lock"));
-    const pid = spawnDetached(
-      if (managed) [
-        "python3",
-        join(ROOT, "platform/revolution/tools/os_update.py"),
-        "serve",
-        nodeDir,
-        String(c.port),
-      ].concat(if (topo.bootPublisher) ["--publisher", resolve(ROOT, topo.bootPublisher)] else []) else [
-        DET_KVM,
-        DET_KERNEL,
-        OWNER_MCB,
-        BLK_MCB,
-        NET_MCB,
-        HW_MCB,
-        TLS_FIXTURES,
-        ETH_BRIDGE,
-        nodeDir,
-        String(c.port),
-      ],
-      logFile,
-      {
-        DETONATION_BARE: if (bareMode) "1" else "0",
-        DETONATION_KVM_NODES: "1",
-        DETONATION_QEMU_RAM_MIB: String(c.ramMib orelse 256),
-        DETONATION_QEMU_DISK_MIB: String(c.diskMib orelse 512),
-      },
-    );
-    clusterEntries.push({
-      id: c.id,
-      name: c.name,
-      region: c.region,
-      port: c.port,
-      bareMode,
-      managed,
-      nodeDir,
-      profilePath: join(nodeDir, "management.json"),
-      logFile,
-      pid,
-    });
-  }
-
-  // 4. Wait for all nodes; in bare mode sequentially deploy Detonation via Ed25519-signed RVS1 API, then register in Expansion
-  for (entry in clusterEntries) {
-    if (entry.managed) {
-      await waitManagedBoot(entry);
-    } else {
-      await waitFile(entry.profilePath, 20000);
-    }
-    const prof = JSON.parse(readFileSync(entry.profilePath, "utf8"));
-    if (bareMode and not entry.managed) {
-      await waitRvs1Bootstrap(prof, 30000);
-    }
-    await waitHttpOk(`http://127.0.0.1:${entry.port}/hw`, 30000);
-    const regRes = await fetch(`${expUrl}/clusters/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: entry.id,
-        name: entry.name,
-        region: entry.region,
-        address: prof.address,
-        port: prof.port,
-        packet_size: prof.packet_size orelse 1200,
-        ca_file: prof.ca_file,
-        auth: prof.auth,
-        authority_pubkey: prof.authority_pubkey,
-        seed_file: prof.seed_file,
-      }),
-    });
-    if (not regRes.ok) {
-      throw new Error(`Failed to register ${entry.name} in Expansion: ${await regRes.text()}`);
-    }
-  }
-
-  const st = {
-    started_at: new Date().toISOString(),
-    stateDir: baseDir,
-    expansion: { url: expUrl, pid: expPid, log: expLog },
-    gate: { url: gateUrl, pid: gatePid, log: gateLog },
-    clusters: clusterEntries,
-  };
-  writeFileSync(statePath(topo), JSON.stringify(st, null, 2));
-
-  return {
-    ok: true,
-    expansion: expUrl,
-    gate: gateUrl,
-    clusters: clusterEntries.map(fn(e: any) {
-      return {
-        id: e.id,
-        name: e.name,
-        port: e.port,
-        pid: e.pid,
-        profile: e.profilePath,
-      };
-    }),
-  };
-}
-
-async fn cmdStatus(topo: any) Promise<any> {
-  const sp = statePath(topo);
-  if (not existsSync(sp)) {
-    return { ok: false, running: false, note: "Infrastructure is down (no state.json)" };
-  }
-  const st = JSON.parse(readFileSync(sp, "utf8"));
-  var expHealth: any = { ok: false };
-  try {
-    expHealth = await (await fetch(`${st.expansion.url}/health`)).json();
-  } catch |e| {
-    expHealth = { ok: false, error: String(e) };
-  }
-  var gateHealth: any = { ok: false };
-  try {
-    gateHealth = await (await fetch(`${st.gate.url}/health`)).json();
-  } catch |e| {
-    gateHealth = { ok: false, error: String(e) };
-  }
+fn status(path: string) any {
+  if (not exists(path)) { return {ok:false, running:false, note:"Infrastructure is down (no state.json)"}; }
+  const st = read(path);
+  const expansion = health(st.expansion.url);
+  const gate = health(st.gate.url);
   const clusters: any[] = [];
+  var ok = expansion.ok and gate.ok;
   for (c in st.clusters) {
-    var hwOk = false;
-    try {
-      const r = await fetch(`http://127.0.0.1:${c.port}/hw`);
-      hwOk = r.ok;
-    } catch {}
-    clusters.push({
-      id: c.id,
-      name: c.name,
-      port: c.port,
-      pid: c.pid,
-      alive: pidAlive(c.pid),
-      http_hw: hwOk,
-    });
+    const ready = request("http://127.0.0.1:" + c.port + "/hw", null).exitCode == 0;
+    if (not ready) { ok = false; }
+    clusters.push({id:c.id, name:c.name, port:c.port, pid:c.pid, alive:alive(c.pid), http_hw:ready});
   }
-  return {
-    ok: Boolean(expHealth.ok and gateHealth.ok and clusters.every(fn(c: any) { return c.http_hw; })),
-    expansion: Object.assign({ url: st.expansion.url, pid: st.expansion.pid, alive: pidAlive(st.expansion.pid) }, expHealth),
-    gate: Object.assign({ url: st.gate.url, pid: st.gate.pid, alive: pidAlive(st.gate.pid) }, gateHealth),
-    clusters,
-  };
+  return {ok, expansion:Object.assign({url:st.expansion.url,pid:st.expansion.pid,alive:alive(st.expansion.pid)},expansion),
+    gate:Object.assign({url:st.gate.url,pid:st.gate.pid,alive:alive(st.gate.pid)},gate),clusters};
+}
+fn locate(path: string, hash: string) any {
+  if (not exists(path)) { throw new Error("Infrastructure is down"); }
+  if (not hash) { throw new Error("Missing hash"); }
+  const st = read(path);
+  const res = request(st.expansion.url + "/blocks/locate/" + hash, null);
+  if (res.exitCode != 0) { throw new Error(res.stderr); }
+  const url = st.gate.url + "/blocks/" + hash;
+  const first = fetchBlock(url);
+  const second = fetchBlock(url);
+  return {ok:first.status == 200 and second.status == 200, hash, expansion_clusters:JSON.parse(res.stdout).cluster_ids orelse [], gate_first_fetch:first, gate_second_fetch:second};
 }
 
-async fn cmdLocate(topo: any, hash: string) Promise<any> {
-  const sp = statePath(topo);
-  if (not existsSync(sp)) {
-    throw new Error("Infrastructure is down");
-  }
-  const st = JSON.parse(readFileSync(sp, "utf8"));
-  const locRes = await fetch(`${st.expansion.url}/blocks/locate/${hash}`);
-  const loc = await locRes.json();
-  const gateRes1 = await fetch(`${st.gate.url}/blocks/${hash}`);
-  const len1 = (await gateRes1.arrayBuffer()).byteLength;
-  const cache1 = gateRes1.headers.get("X-Gate-Cache");
-  const srcCluster = gateRes1.headers.get("X-Source-Cluster");
+pub fn runInfra(op: string, input: any) any {
+  const ROOT = runCommand({command:"pwd",cwd:input.root orelse "."}).stdout.trim();
+  if (not ROOT) { throw new Error("Invalid workspace root"); }
+  const topo = read(resolve(ROOT,input.config orelse "tools/organic/infra/topology.json"));
+  const baseDir = resolve(ROOT,topo.stateDir);
+  const path = resolve(baseDir,"state.json");
+  if (op == "status") { return status(path); }
+  if (op == "down") { return down(path); }
+  if (op == "locate") { return locate(path,input.hash orelse input._args); }
+  if (op != "up") { throw new Error("Unknown infrastructure command"); }
+  const PRELOAD = resolve(ROOT, "lang/transplit/bun-z-plugin.mjs");
+  const EXPANSION_SCRIPT = resolve(ROOT, "tools/organic/infra/expansion.sz");
+  const GATE_SCRIPT = resolve(ROOT, "tools/organic/infra/gate.sz");
 
-  const gateRes2 = await fetch(`${st.gate.url}/blocks/${hash}`);
-  const len2 = (await gateRes2.arrayBuffer()).byteLength;
-  const cache2 = gateRes2.headers.get("X-Gate-Cache");
+  const DET_KERNEL = resolve(ROOT, "platform/detonation/zig-out/z/detonation-kernel");
+  const DET_KVM = resolve(ROOT, "tools/organic/zig-out/z/detonation-kvm");
+  const organic = resolve(ROOT, "tools/organic/zig-out/z/organic");
+  const ETH_BRIDGE = resolve(ROOT, "tools/organic/zig-out/z/eth-bridge");
+  const OWNER_MCB = resolve(ROOT, "platform/revolution/zig-out/z/disk-owner.mcb");
+  const BLK_MCB = resolve(ROOT, "platform/revolution/zig-out/z/virtio-blk.mcb");
+  const NET_MCB = resolve(ROOT, "platform/revolution/zig-out/z/virtio-net.mcb");
+  const HW_MCB = resolve(ROOT, "platform/revolution/zig-out/z/hw.mcb");
+  const TLS_FIXTURES = resolve(ROOT, "rutines/wt/src/tls/test_certs.nz");
 
-  return {
-    ok: locRes.ok and gateRes1.ok and gateRes2.ok,
-    hash,
-    expansion_clusters: loc.cluster_ids orelse [],
-    gate_first_fetch: { status: gateRes1.status, bytes: len1, cache: cache1, source_cluster: srcCluster },
-    gate_second_fetch: { status: gateRes2.status, bytes: len2, cache: cache2 },
-  };
-}
 
-async fn main() Promise<void> {
-  const args = process.argv.slice(2);
-  const cmd = args[0] orelse "status";
-  var configPath = DEFAULT_CONFIG;
-  var clean = false;
-  var hash = "";
 
-  var i = 1;
-  while (i < args.length) {
-    if (args[i] == "--config") {
-      configPath = args[i + 1];
-      i += 2;
-    } else if (args[i] == "--clean") {
-      clean = true;
-      i += 1;
-    } else if (args[i] == "--hash") {
-      hash = args[i + 1];
-      i += 2;
-    } else {
-      if (not hash) {
-        hash = args[i];
-      }
-      i += 1;
+  const guestRequired = [DET_KERNEL, OWNER_MCB, BLK_MCB, NET_MCB, HW_MCB];
+  for (file in guestRequired) {
+    if (not exists(file)) {
+      const build = runCommand({command:resolve(ROOT,"lang/Z/z"),args:["build","platform/detonation","vm"],cwd:ROOT});
+      if (build.exitCode != 0) { throw new Error(build.stderr); }
+      break;
     }
   }
-
-  const topo = loadTopology(configPath);
-  var out: any = null;
-  if (cmd == "up") {
-    out = await cmdUp(topo, clean);
-  } else if (cmd == "down") {
-    out = await cmdDown(topo);
-  } else if (cmd == "status") {
-    out = await cmdStatus(topo);
-  } else if (cmd == "locate") {
-    if (not hash) {
-      throw new Error("Missing --hash <sha256>");
+  const hostRequired = [DET_KVM, ETH_BRIDGE];
+  for (file in hostRequired) {
+    if (not exists(file)) {
+      const build = runCommand({command:resolve(ROOT,"lang/Z/z"),args:["build","tools/organic","kvm"],cwd:ROOT});
+      if (build.exitCode != 0) { throw new Error(build.stderr); }
+      break;
     }
-    out = await cmdLocate(topo, hash);
-  } else {
-    throw new Error(`Unknown infra_ctl command: ${cmd}`);
   }
-  console.log(JSON.stringify(out, null, 2));
+  if (exists(path)) { down(path); }
+  if (input.clean and exists(baseDir)) {
+    if (baseDir == "/" or baseDir == ROOT or not baseDir.startsWith(ROOT + "/")) { throw new Error("Refusing to clean outside workspace"); }
+    const clean = runCommand({command:"rm",args:["-r","--",baseDir]});
+    if (clean.exitCode != 0) { throw new Error(clean.stderr); }
+  }
+  host("mkdir",{path:baseDir});
+  const pids: any[] = [];
+  const launch = fn(argv: string[], log: string, env: any) {
+    const result = runCommand({command:argv[0],args:argv.slice(1),cwd:ROOT,background:true,log,env});
+    if (not result.pid) { throw new Error(result.stderr); }
+    pids.push(result.pid);
+    return result.pid;
+  };
+  try {
+    const expUrl = "http://" + topo.expansion.host + ":" + topo.expansion.port;
+    const gateUrl = "http://" + topo.gate.host + ":" + topo.gate.port;
+    const expLog = resolve(baseDir,"expansion.log");
+    const expPid = launch(["bun","--preload",PRELOAD,EXPANSION_SCRIPT,"--host",topo.expansion.host,"--port",String(topo.expansion.port),"--state",resolve(baseDir,"expansion-state.json")],expLog,{});
+    waitHttp(expUrl+"/health",expPid);
+    const gateLog = resolve(baseDir,"gate.log");
+    const gatePid = launch(["bun","--preload",PRELOAD,GATE_SCRIPT,"--host",topo.gate.host,"--port",String(topo.gate.port),"--expansion",expUrl],gateLog,{});
+    waitHttp(gateUrl+"/health",gatePid);
+    const bareMode = topo.bare != false and runCommand({command:"printenv",args:["DETONATION_BARE"]}).stdout.trim() != "0";
+    const clusters: any[] = [];
+    for (c in topo.clusters) {
+      const nodeDir = resolve(baseDir, c.name);
+      host("mkdir", {path: nodeDir});
+      const logFile = resolve(nodeDir, "kvm.log");
+      const managed = topo.managedBoot == true or exists(resolve(nodeDir, "boot/owner.lock"));
+      const pid = launch(
+        if (managed) [
+          organic,
+          "--supervise",
+          nodeDir,
+          String(c.port),
+        ].concat(if (topo.bootPublisher) ["--publisher", resolve(ROOT, topo.bootPublisher)] else []) else [
+          DET_KVM,
+          DET_KERNEL,
+          OWNER_MCB,
+          BLK_MCB,
+          NET_MCB,
+          HW_MCB,
+          TLS_FIXTURES,
+          ETH_BRIDGE,
+          nodeDir,
+          String(c.port),
+        ],
+        logFile,
+        {
+          DETONATION_BARE: if (bareMode) "1" else "0",
+          DETONATION_KVM_NODES: "1",
+          DETONATION_QEMU_RAM_MIB: String(c.ramMib orelse 256),
+          DETONATION_QEMU_DISK_MIB: String(c.diskMib orelse 512),
+        },
+      );
+      clusters.push({id:c.id,name:c.name,region:c.region,port:c.port,bareMode,managed,nodeDir,profilePath:resolve(nodeDir,"management.json"),logFile,pid});
+    }
+    const summary: any[] = [];
+    for (entry in clusters) {
+      const prof = waitNode(entry,organic,ROOT);
+      waitHttp("http://127.0.0.1:"+entry.port+"/hw",entry.pid);
+      const reg = request(expUrl+"/clusters/register",{id:entry.id,name:entry.name,region:entry.region,address:prof.address,port:prof.port,
+        packet_size:prof.packet_size orelse 1200,ca_file:prof.ca_file,auth:prof.auth,authority_pubkey:prof.authority_pubkey,seed_file:prof.seed_file});
+      if (reg.exitCode != 0) { throw new Error(reg.stderr); }
+      summary.push({id:entry.id,name:entry.name,port:entry.port,pid:entry.pid,profile:entry.profilePath});
+    }
+    const state = {started_at:runCommand({command:"date",args:["-u","+%FT%T.%3NZ"]}).stdout.trim(),stateDir:baseDir,expansion:{url:expUrl,pid:expPid,log:expLog},gate:{url:gateUrl,pid:gatePid,log:gateLog},clusters};
+    host("write",{path,data:JSON.stringify(state)});
+    return {ok:true,expansion:expUrl,gate:gateUrl,clusters:summary};
+  } catch |err| {
+    for (pid in pids) { stop(pid); }
+    throw err;
+  }
 }
-
-main().catch(fn(err: any) {
-  console.error(JSON.stringify({ ok: false, error: String(err) }));
-  process.exit(1);
-});

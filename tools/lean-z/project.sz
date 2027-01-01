@@ -12,9 +12,9 @@ fn compiler(out: string) string {
   z([...flags, root + "/lang/Z/guest.nz", "-femit-bin=" + out + "/z.o"], "-OReleaseSmall");
   z([...flags, "-fcompiler-rt", "--dep", "revolution-abi", "--dep", "disk-boot",
      "--dep", "boot-buddy", "-Mroot=runtime/project.nz", "--dep", "revolution-abi", "-Mdisk-boot=" + rev + "/src/disk_boot_abi.nz",
-     "-Mrevolution-abi=" + abi, "--dep", "buddy_format", "-Mboot-buddy=" + rev + "/tools/boot_buddy.nz",
+     "-Mrevolution-abi=" + abi, "--dep", "buddy_format", "-Mboot-buddy=" + rev + "/programs/boot/boot_buddy.nz",
      "-Mbuddy_format=" + root + "/platform/buddy/src/format.nz", "-femit-bin=" + out + "/project.o"]);
-  run([linker, "--gc-sections", "--emit-relocs", "-T", rev + "/tools/native_block.ld",
+  run([linker, "--gc-sections", "--emit-relocs", "-T", rev + "/programs/native_block.ld",
        out + "/project.o", out + "/z.o", "-o", out + "/project.elf"]);
   const path = out + "/compiler.mcb";
   writeFileSync(path, pack(readFileSync(out + "/project.elf"), "x86_64"));

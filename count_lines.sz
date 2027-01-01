@@ -1,0 +1,68 @@
+// Print source line counts for a directory as a compact tree.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, extname, join, resolve } from "node:path";
+
+const SOURCE_SUFFIXES = new Set([".nz", ".sz", ".az", ".cz"]);
+const IGNORED_DIRS = new Set([
+  ".git", ".hg", ".svn", ".zig-cache", "zig-cache", "zig-out",
+  "zig-pkg", "node_modules", "__pycache__", "target", "build", "dist", "rd",
+]);
+const MAX_DEPTH = 3;
+
+fn formatCount(value: f64) string {
+  if (value < 1000000) {
+    return `${(value / 1000).toFixed(1)}k`;
+  }
+  return `${(value / 1000000).toFixed(1)}M`;
+}
+
+fn countFile(filePath: string) f64 {
+  try {
+    const text = readFileSync(filePath, "utf8");
+    if (text.length == 0) { return 0; }
+    return text.split("\n").length;
+  } catch {
+    return 0;
+  }
+}
+
+fn scan(dir: string, totals: Map<string, f64>, children: Map<string, string[]>) f64 {
+  var sum = 0;
+  const dirs: string[] = [];
+  for (entry in readdirSync(dir)) {
+    if (IGNORED_DIRS.has(entry)) { continue; }
+    const full = join(dir, entry);
+    var st: any = null;
+    try { st = statSync(full); } catch { continue; }
+    if (st.isDirectory()) {
+      const sub = scan(full, totals, children);
+      sum += sub;
+      if (sub >= 100) { dirs.push(full); }
+    } else if (st.isFile() and SOURCE_SUFFIXES.has(extname(entry).toLowerCase())) {
+      sum += countFile(full);
+    }
+  }
+  dirs.sort(fn(a: string, b: string) { return basename(a).toLowerCase().localeCompare(basename(b).toLowerCase()); });
+  totals.set(dir, sum);
+  children.set(dir, dirs);
+  return sum;
+}
+
+fn printTree(parent: string, totals: Map<string, f64>, children: Map<string, string[]>, prefix: string, depth: f64) void {
+  if (depth > MAX_DEPTH) { return; }
+  const siblings = children.get(parent) orelse [];
+  for (i in 0..siblings.length) {
+    const dir = siblings[i];
+    const last = i == siblings.length - 1;
+    const branch = if (last) "└── " else "├── ";
+    console.log(`${prefix}${branch}${basename(dir)}: ${formatCount(totals.get(dir) orelse 0)}`);
+    printTree(dir, totals, children, prefix + (if (last) "    " else "│   "), depth + 1);
+  }
+}
+
+const target = resolve(process.argv[2] orelse process.cwd());
+const totals = new Map();
+const children = new Map();
+const total = scan(target, totals, children);
+console.log(`${basename(target) or target}: ${formatCount(total)}`);
+printTree(target, totals, children, "", 2);

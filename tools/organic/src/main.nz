@@ -31,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next() orelse return error.MissingExecutableName;
     var options: Options = .{};
     while (args.next()) |arg| {
+        if (options.positionals.items.len == 0 and std.mem.eql(u8, arg, "--supervise")) return @import("boot/supervisor.nz").serve(init, &args);
         if (options.positionals.items.len == 0 and (std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help"))) {
             usage();
         } else if (std.mem.eql(u8, arg, "--list") or (options.positionals.items.len == 0 and std.mem.eql(u8, arg, "list"))) {
@@ -76,6 +77,9 @@ pub fn main(init: std.process.Init) !void {
     const command = if (positional_args.len > 1) positional_args[1] else "help";
     const params = if (positional_args.len > 2) positional_args[2..] else &.{};
     if (!validName(section)) return usage();
+    if (std.mem.eql(u8, section, "dev") and std.mem.eql(u8, command, "mcp")) {
+        return @import("dev/mcp.nz").serve(init, params);
+    }
 
     const selected = findSection(artifacts, section) orelse {
         std.debug.print("Unknown section: {s}\n\nSupported commands:\n", .{section});
@@ -113,8 +117,11 @@ pub fn main(init: std.process.Init) !void {
     try modules.load(section, bytes);
     const loaded = modules.getModule(section) orelse return error.LoadedModuleMissing;
     var plugin_context = plugins.Context{
+        .io = init.io,
+        .environ = init.environ_map,
         .buddy_path = buddy_path,
         .allocator = allocator,
+        .registry = undefined,
         .nrpc = .{
             .address = envOr(init.minimal.environ.getPosix("NRPC_ADDRESS"), "127.0.0.1"),
             .port = envPort(init.minimal.environ.getPosix("NRPC_PORT"), 4434),
@@ -127,6 +134,7 @@ pub fn main(init: std.process.Init) !void {
             .service = envOr(init.minimal.environ.getPosix("NRPC_SERVICE"), ""),
         },
     };
+    try plugin_context.init();
     defer plugin_context.deinit();
     try plugin_context.loadDirectory(init.io, default_plugin_dir);
     if (init.minimal.environ.getPosix("ORGANIC_PLUGIN_DIR")) |plugin_dirs| {
@@ -157,7 +165,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr_buffer: [4096]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
     switch (outcome) {
-        .value => |value| try session.writeResult(value),
+        .value => |value| if (!plugin_context.rendered or !value.isNull()) try session.writeResult(value),
         .thrown => |value| try session.writeError(value),
         .suspended => unreachable,
     }

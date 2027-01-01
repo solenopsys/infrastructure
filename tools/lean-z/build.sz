@@ -140,7 +140,7 @@ pub fn build(source: string, entry: string, out: string, arch: string, imports: 
   writeFileSync(out + "/manifest.json", JSON.stringify(manifest, null, 2) + "\n");
   z([...cpu, "-fstrip", "-target", arch + "-freestanding", "--dep", "revolution-abi",
      "-Mroot=" + out + "/routine.nz", "-Mrevolution-abi=" + abi, "-femit-bin=" + out + "/routine.o"]);
-  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/tools/native_block.ld",
+  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/programs/native_block.ld",
        out + "/routine.o", "-o", out + "/routine.elf"]);
   writeFileSync(out + "/routine.mcb", pack(readFileSync(out + "/routine.elf"), arch));
 }

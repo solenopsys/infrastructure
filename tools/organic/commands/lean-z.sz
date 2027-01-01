@@ -1,4 +1,4 @@
-import { createCommandProcessor, optionalString, ORGANIC_PLUGINS, plugin } from "../base.sz";
+import { createCommandProcessor, optionalString, runCommand } from "../base.sz";
 
 fn command(name: string, description: string) any {
   return {
@@ -7,7 +7,7 @@ fn command(name: string, description: string) any {
     usage: "organic lean-z " + name + " [JSON arguments]",
     execute: fn(input: any) {
       const root = optionalString(input, "root") orelse ".";
-      const result = plugin(ORGANIC_PLUGINS.execute).command("run", {
+      const result = runCommand({
         command: "bun",
         args: ["--preload", "./lang/transplit/bun-z-plugin.mjs",
                "./tools/lean-z/main.sz", name, JSON.stringify(input)],

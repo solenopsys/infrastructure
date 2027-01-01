@@ -1,0 +1,259 @@
+//! Native cross-architecture execution checks. Link the Unicorn 2 C library.
+const std = @import("std");
+const Image = @import("image.nz");
+const Str = []const u8;
+const io = std.testing.io;
+const cwd = std.Io.Dir.cwd();
+const Engine = *anyopaque;
+extern fn uc_open(u32, u32, *Engine) c_int;
+extern fn uc_close(Engine) c_int;
+extern fn uc_mem_map(Engine, u64, usize, u32) c_int;
+extern fn uc_mem_protect(Engine, u64, usize, u32) c_int;
+extern fn uc_mem_write(Engine, u64, [*]const u8, usize) c_int;
+extern fn uc_mem_read(Engine, u64, [*]u8, usize) c_int;
+extern fn uc_reg_write(Engine, u32, *const u64) c_int;
+extern fn uc_reg_read(Engine, u32, *u64) c_int;
+extern fn uc_emu_start(Engine, u64, u64, u64, usize) c_int;
+fn uc(code: c_int) !void {
+    if (code != 0) {
+        std.debug.print("Unicorn error {d}\n", .{code});
+        return error.EmulationFailed;
+    }
+}
+const Target = struct { name: Str, arch: u32, first: u32, second: u32, result: u32, sp: u32, pc: u32 };
+const targets = [_]Target{
+    .{ .name = "x86_64", .arch = 4, .first = 39, .second = 43, .result = 35, .sp = 44, .pc = 41 },
+    .{ .name = "aarch64", .arch = 2, .first = 199, .second = 200, .result = 199, .sp = 4, .pc = 260 },
+    .{ .name = "riscv64", .arch = 8, .first = 11, .second = 12, .result = 11, .sp = 3, .pc = 190 },
+};
+fn execute(t: Target, base: u64, entry: u64, code: Str, memory: usize, writable: usize, x: u64, y: u64, reply: ?[]u8) !u64 {
+    var cpu: Engine = undefined;
+    try uc(uc_open(t.arch, if (t.arch == 2) 0 else 8, &cpu));
+    defer _ = uc_close(cpu);
+    const stop = 0x20000000;
+    const buf = 0x10000000;
+    const sp = buf + 8192;
+    try uc(uc_mem_map(cpu, base, std.mem.alignForward(usize, memory, 4096), 7));
+    try uc(uc_mem_write(cpu, base, code.ptr, code.len));
+    if (writable != 0) try uc(uc_mem_protect(cpu, base, writable, 5));
+    try uc(uc_mem_map(cpu, buf, 8192, 3));
+    try uc(uc_mem_map(cpu, stop, 4096, 7));
+    try uc(uc_mem_write(cpu, buf, "\x11", 1));
+    try uc(uc_reg_write(cpu, t.first, &x));
+    try uc(uc_reg_write(cpu, t.second, &y));
+    if (t.arch == 4) {
+        try uc(uc_reg_write(cpu, t.sp, &@as(u64, sp - 8)));
+        try uc(uc_mem_write(cpu, sp - 8, std.mem.asBytes(&@as(u64, stop)), 8));
+    } else {
+        try uc(uc_reg_write(cpu, t.sp, &@as(u64, sp)));
+        try uc(uc_reg_write(cpu, 2, &@as(u64, stop)));
+    }
+    try uc(uc_emu_start(cpu, entry, stop, 0, 10000));
+    var value: u64 = 0;
+    try uc(uc_reg_read(cpu, t.pc, &value));
+    try std.testing.expectEqual(stop, value);
+    try uc(uc_reg_read(cpu, t.sp, &value));
+    try std.testing.expectEqual(sp, value);
+    try uc(uc_reg_read(cpu, t.result, &value));
+    if (reply) |out| {
+        try std.testing.expect(value <= out.len);
+        try uc(uc_mem_read(cpu, buf, out.ptr, value));
+    }
+    return value;
+}
+fn run(a: std.mem.Allocator, argv: []const Str, reject: ?Str) !Str {
+    const r = try std.process.run(a, io, .{ .argv = argv });
+    if (reject) |msg| {
+        if (!r.term.success() and std.mem.indexOf(u8, r.stderr, msg) != null) return "";
+    } else if (r.term.success()) return r.stdout;
+    std.debug.print("{s}: {s}\n", .{ argv[0], r.stderr });
+    return error.UnexpectedCompilerResult;
+}
+const cases = [_]struct { Str, u64, u64, u64 }{
+    .{ "return x *% y +% 5;", 6, 7, 47 },
+    .{ "return x -% (y -% x);", 7, 3, 11 },
+    .{ "return (x +% y) *% (x -% y);", 10, 3, 91 },
+    .{ "return x +% 1;", (1 << 64) - 1, 0, 0 },
+    .{ "return x *% y;", 2, (1 << 63) + 1, 2 },
+    .{ "return 0xffffffffffffffff -% y;", 0, 1, (1 << 64) - 2 },
+    .{ "return 0x8000000012345678;", 0, 0, 0x8000000012345678 },
+    .{ "return 2048 -% (2047 +% x);", 2, 0, (1 << 64) - 1 },
+    .{ "var a: u64 = x; const prev: u64 = a; a = y; return prev -% a;", 12, 5, 7 },
+    .{ "var a = x; a *%= y; a -%= 5; return a;", 6, 7, 37 },
+    .{ "var a: u64 = 0; a +%= x; a +%= y; return a;", (1 << 64) - 1, 2, 1 },
+    .{ "var a = x +% y; a = x; return a;", 4, 6, 4 },
+    .{ "const a = x +% y; return a *% a;", 4, 5, 81 },
+    .{ "const a = x +% 1; const b = a *% y; return b -% (a +% b);", 6, 3, (1 << 64) - 7 },
+    .{ "const a = 0xffffffffffffffff +% 2; return a +% y;", 0, 9, 10 },
+};
+test "KVM emitter on x86-64, AArch64 and RISC-V" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/case.nz", .{tmp.sub_path});
+    _ = try run(a, &.{ "./z", "vm-build" }, null);
+    for (targets) |t| for (cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "case.nz", .data = try std.fmt.allocPrint(a, "fn f(x: u64, y: u64) u64 {{ {s} }}\n", .{c[0]}) });
+        const code = try run(a, &.{ "zig-out/vm/host", "zig-out/vm/guest.elf", "--emit", t.name, src }, null);
+        try std.testing.expectEqual(c[3], try execute(t, 65536, 65536, code, code.len, 0, c[1], c[2], null));
+    };
+}
+fn routine(a: std.mem.Allocator, out: Str, name: Str, base: u64, expected: Str) !void {
+    const root = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ out, "roots", name }), a, .limited(128));
+    const img = try Image.verify(a, io, try std.fs.path.join(a, &.{ out, "blocks" }), std.mem.trim(u8, root, "\n"));
+    for (img.offsets) |loc| {
+        const ptr = img.bytes[loc..][0..8];
+        std.mem.writeInt(u64, ptr, std.mem.readInt(u64, ptr, .little) + base, .little);
+    }
+    var reply: [4096]u8 = undefined;
+    const n = try execute(targets[0], base, base + img.entry, img.bytes, img.memory, img.writable, 0x10000000, 4096, &reply);
+    try std.testing.expectEqualStrings(expected, reply[0..n]);
+}
+test "ZRT1 relocation at two bases and multi-block integrity" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = "../../platform/revolution/zig-out/z";
+    _ = try run(a, &.{ "./z", "build", "../../platform/revolution", "routine" }, null);
+    for ([_]u64{ 0x10000, 0x800000 }) |base| {
+        try routine(a, out, "hw", base, "Hello from native hw!\r\n");
+        try routine(a, out, "relocation-probe", base, "MCB2 RELOC PASS");
+        try routine(a, out, "disk-boot-probe", base, "[disk-routine] Second Buddy program started\r\n");
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try cwd.realPathFileAlloc(io, try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}), a);
+    const data = try a.alloc(u8, 1048576 + 256);
+    for (data, 0..) |*v, i| v.* = if (i < 1048576) @truncate(i) else @truncate(data.len - 1 - i);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data.bin", .data = data });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.nz", .data =
+        \\const data = @embedFile("data.bin");
+        \\export fn microcore_entry(memory: [*]u8, capacity: usize) callconv(.c) usize {
+        \\    if (capacity < 2) return 0;
+        \\    const i:usize = memory[0];
+        \\    memory[0] = data[i];
+        \\    memory[1] = data[i + 1048576];
+        \\    return 2;
+        \\}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.sz", .data =
+        \\pub const package = { name: "big", version: "0.1.0", dependencies: {}, paths: ["build.sz", "main.nz", "data.bin"] }
+        \\pub fn build(b) { b.routine("big", { source: "main.nz" }) }
+    });
+    const cmd = &[_]Str{ "./z", "build", dir, "routine" };
+    _ = try run(a, cmd, null);
+    const dest = try std.fs.path.join(a, &.{ dir, "zig-out/z" });
+    try routine(a, dest, "big", 65536, "\x11\xee");
+    const root = std.mem.trim(u8, try tmp.dir.readFileAlloc(io, "zig-out/z/roots/big", a, .limited(128)), "\n");
+    const blocks = try std.fs.path.join(a, &.{ dest, "blocks" });
+    const meta = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ blocks, root }), a, .limited(4097));
+    try std.testing.expectEqual(2, std.mem.readInt(u32, meta[28..32], .little));
+    const file = try std.fs.path.join(a, &.{ blocks, &std.fmt.bytesToHex(meta[128..160].*, .lower) });
+    const before = try cwd.statFile(io, file, .{});
+    _ = try run(a, cmd, null);
+    try std.testing.expectEqual(before.inode, (try cwd.statFile(io, file, .{})).inode);
+    try cwd.writeFile(io, .{ .sub_path = file, .data = "bad" });
+    try std.testing.expectError(error.CorruptBlock, Image.verify(a, io, blocks, root));
+    _ = try run(a, cmd, "CorruptBlock");
+}
+
+const Compiler = struct {
+    a: std.mem.Allocator,
+    exe: Str,
+    out: Str,
+    fn build(c: Compiler, t: Str, source: Str, entry: ?Str, err: ?Str) !void {
+        var args: std.ArrayList(Str) = .empty;
+        try args.appendSlice(c.a, &.{ c.exe, if (entry != null) "build-exe" else "build-obj", "-fno-llvm", "-fno-lld", "-OReleaseSmall", "-target", try std.mem.concat(c.a, u8, &.{ t, "-freestanding" }), try std.mem.concat(c.a, u8, &.{ "-femit-bin=", c.out }) });
+        if (std.mem.eql(u8, t, "riscv64")) try args.append(c.a, "-mcpu=generic_rv64+d+m+a+zicsr+v+zbb");
+        if (entry) |e| {
+            try args.append(c.a, try std.mem.concat(c.a, u8, &.{ "-fentry=", e }));
+            if (std.mem.eql(u8, e, "check")) try args.append(c.a, "-fno-compiler-rt");
+        }
+        try args.append(c.a, source);
+        _ = try run(c.a, args.items, err);
+    }
+    fn probe(c: Compiler, t: Target, source: Str, entry: Str, values: []const [2]u64) !void {
+        try c.build(t.name, source, entry, null);
+        const elf = try cwd.readFileAlloc(io, c.out, c.a, .unlimited);
+        const ph = std.mem.readInt(u64, elf[32..40], .little);
+        for (0..std.mem.readInt(u16, elf[56..58], .little)) |i| {
+            const p = ph + i * 56;
+            const kind = std.mem.readInt(u32, elf[p..][0..4], .little);
+            try std.testing.expect(kind != 2 and kind != 3);
+        }
+        const img = try Image.extract(c.a, elf, false);
+        const base = img.base & ~@as(u32, 4095);
+        const skip = img.base - base;
+        const code = try c.a.alloc(u8, skip + img.bytes.len);
+        @memset(code[0..skip], 0);
+        @memcpy(code[skip..], img.bytes);
+        for (values) |v| try std.testing.expectEqual(v[1], try execute(t, base, img.base + img.entry, code, skip + img.memory, 0, v[0], 0, null));
+    }
+};
+test "assembly ABI, compiler runtime, target checks and diagnostics" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const c = Compiler{ .a = a, .exe = std.testing.environ.getPosix("ZC") orelse ".zig-cache/host/zc", .out = try std.fs.path.join(a, &.{ dir, "probe" }) };
+    const caller = try std.fs.path.join(a, &.{ dir, "caller.nz" });
+    const source = try std.fs.path.join(a, &.{ dir, "probe.az" });
+    const branch = try std.fs.path.join(a, &.{ dir, "branch.nz" });
+    const runtime = try std.fs.path.join(a, &.{ dir, "absolute.nz" });
+    try cwd.writeFile(io, .{ .sub_path = caller, .data = "export fn probe() void { @import(\"probe.az\").run(); }\n" });
+    try cwd.writeFile(io, .{ .sub_path = branch, .data = "export fn check(x: u64) u64 { if (x == 0) return 10; return 20; }\n" });
+    try cwd.writeFile(io, .{ .sub_path = runtime, .data =
+        \\extern fn __absvdi2(x: i64) i64;
+        \\extern fn memcpy(dst: *i64, src: *const i64, len: usize) *i64;
+        \\export fn absolute(x: i64) i64 {
+        \\    const result = __absvdi2(x);
+        \\    var copy: i64 = 0;
+        \\    _ = memcpy(&copy, &result, @sizeOf(i64));
+        \\    return copy;
+        \\}
+    });
+    for (targets) |t| {
+        try c.probe(t, "examples/asm/main.nz", "increment", &.{ .{ 0, 1 }, .{ 41, 42 }, .{ std.math.maxInt(u64), 0 } });
+        try c.probe(t, branch, "check", &.{ .{ 0, 10 }, .{ 1, 20 } });
+        try c.probe(t, runtime, "absolute", &.{ .{ (1 << 64) - 42, 42 }, .{ 0, 0 }, .{ 123, 123 } });
+    }
+    try c.build("wasm32", "examples/asm/main.nz", null, null);
+    const header = "//! arch: x86_64\n";
+    const body = "pub fn run() void { asm volatile (\"nop\"); }\n";
+    try cwd.writeFile(io, .{ .sub_path = source, .data = header ++ body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.sz", .data =
+        \\pub const package = { name: "az-test", version: "0.1.0", dependencies: {}, paths: ["build.sz", "probe.az"] }
+        \\pub fn build(b) { b.zbc("bad", { source: "probe.az" }) }
+    });
+    _ = try run(a, &.{ "./z", "build", dir, "zbc" }, "unavailable for zRun");
+    for ([_]Str{ caller, source }) |src| {
+        try c.build("x86_64", src, null, null);
+        try c.build("aarch64", src, null, "architecture does not match");
+    }
+    try c.build("wasm32", caller, null, "unavailable on this target");
+    for ([_]struct { Str, Str }{
+        .{ header ++ "//! features: not_a_cpu_feature\n" ++ body, "unknown .az CPU feature" },
+        .{ header ++ "//! features: avx512f\n" ++ body, "lacks a required .az CPU feature" },
+        .{ header ++ "pub fn run() void { asm volatile (\"unknown_opcode\"); }\n", "invalid mnemonic" },
+        .{ header ++ "pub fn run() void { asm volatile (\"addq %%rax, %%bad\"); }\n", "invalid register" },
+        .{ header ++ "pub fn run() void { asm volatile (\"nop\" :: [x] \"{bogus}\" (@as(u64, 1))); }\n", "invalid register constraint" },
+        .{ header ++ "pub fn run() void { asm volatile (\"nop\" :: [a] \"{rdi}\" (@as(u64, 1)), [b] \"{rdi}\" (@as(u64, 2))); }\n", "duplicate input register" },
+        .{ header ++ "pub fn run() void { return; }\n", "expected return asm" },
+        .{ body, "expected .az header" },
+    }) |item| {
+        try cwd.writeFile(io, .{ .sub_path = source, .data = item[0] });
+        try c.build("x86_64", caller, null, item[1]);
+    }
+    try cwd.writeFile(io, .{ .sub_path = source, .data = header ++ "pub fn run() u64 { return asm (\"leaq (%%rdx), %%rax\\naddq %[v], %%rax\" : [_] \"={rax}\" (-> u64) : [v] \"r\" (@as(u64, 5)), [_] \"{rdx}\" (@as(u64, 2)) : .{ .cc = true }); }\n" });
+    try cwd.writeFile(io, .{ .sub_path = caller, .data = "export fn probe() u64 { return @import(\"probe.az\").run(); }\n" });
+    try c.probe(targets[0], caller, "probe", &.{.{ 0, 7 }});
+    try cwd.writeFile(io, .{ .sub_path = caller, .data = "export fn probe() void { _ = @cImport({}); }\n" });
+    try c.build("x86_64", caller, null, "invalid builtin function");
+    for ([_]Str{ "cc", "translate-c" }) |op| _ = try run(a, &.{ c.exe, op }, "unknown command");
+    for ([_]Str{ "unused.c", "unused.cpp" }) |file| _ = try run(a, &.{ c.exe, "build-obj", file }, "unsupported source");
+    _ = try run(a, &.{ c.exe, "build-obj", "-ofmt=c", "root.nz" }, "C output is unsupported");
+}

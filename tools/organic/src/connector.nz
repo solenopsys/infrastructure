@@ -1,0 +1,94 @@
+//! Unified Connector interface, declarative method router, and registry for Organic.
+const std = @import("std");
+const Str = []const u8;
+const Value = std.json.Value;
+
+pub const CallContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    raw_request: Str = "",
+};
+
+pub const MethodFn = *const fn (ptr: *anyopaque, call: CallContext, payload: Value) anyerror!Str;
+
+pub const MethodEntry = struct {
+    name: Str,
+    handler: MethodFn,
+};
+
+pub const Connector = struct {
+    name: Str,
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        call: *const fn (ptr: *anyopaque, call: CallContext, method: Str, payload: Value) anyerror!Str,
+        deinit: ?*const fn (ptr: *anyopaque) void = null,
+    };
+
+    pub fn invoke(self: Connector, call: CallContext, method: Str, payload: Value) !Str {
+        return self.vtable.call(self.ptr, call, method, payload);
+    }
+
+    pub fn deinit(self: Connector) void {
+        if (self.vtable.deinit) |f| f(self.ptr);
+    }
+};
+
+/// Build a Connector from any pointer and a static table of { name, handler } methods.
+pub fn tableConnector(comptime name: Str, comptime methods: []const MethodEntry, ptr: *anyopaque) Connector {
+    const Impl = struct {
+        fn call(self_ptr: *anyopaque, ctx: CallContext, method: Str, payload: Value) anyerror!Str {
+            inline for (methods) |entry| {
+                if (std.mem.eql(u8, method, entry.name)) {
+                    return entry.handler(self_ptr, ctx, payload);
+                }
+            }
+            return error.UnknownConnectorMethod;
+        }
+    };
+    const vtable = &Connector.VTable{ .call = Impl.call };
+    return .{ .name = name, .ptr = ptr, .vtable = vtable };
+}
+
+/// Dispatch directly against a static table of stateless functions.
+pub fn dispatchTable(comptime methods: []const MethodEntry, ptr: *anyopaque, ctx: CallContext, method: Str, payload: Value) anyerror!Str {
+    inline for (methods) |entry| {
+        if (std.mem.eql(u8, method, entry.name)) {
+            return entry.handler(ptr, ctx, payload);
+        }
+    }
+    return error.UnknownConnectorMethod;
+}
+
+/// Central registry holding both built-in and shared-library Connectors uniformly.
+pub const Registry = struct {
+    allocator: std.mem.Allocator,
+    connectors: std.StringHashMapUnmanaged(Connector) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Registry {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Registry) void {
+        var it = self.connectors.valueIterator();
+        while (it.next()) |conn| conn.deinit();
+        self.connectors.deinit(self.allocator);
+    }
+
+    pub fn register(self: *Registry, connector: Connector) !void {
+        if (self.connectors.contains(connector.name)) return error.DuplicatePlugin;
+        try self.connectors.put(self.allocator, connector.name, connector);
+    }
+
+    pub fn registerOrReplace(self: *Registry, connector: Connector) !void {
+        if (self.connectors.fetchRemove(connector.name)) |prev| prev.value.deinit();
+        try self.connectors.put(self.allocator, connector.name, connector);
+    }
+
+    pub fn dispatch(self: *Registry, name: Str, method: Str, call: CallContext, payload: Value) !Str {
+        const conn = self.connectors.get(name) orelse return error.UnknownPlugin;
+        return conn.invoke(call, method, payload);
+    }
+};

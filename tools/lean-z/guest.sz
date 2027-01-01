@@ -7,7 +7,7 @@ pub fn catalog(out: string) void {
   z(["-target", "x86_64-freestanding", "-fstrip", "-fdata-sections", "--dep", "revolution-abi", "--dep", "disk-boot",
      "-Mroot=runtime/client.nz", "--dep", "revolution-abi", "-Mdisk-boot=" + rev + "/src/disk_boot_abi.nz",
      "-Mrevolution-abi=" + abi, "-femit-bin=" + out + "/client.o"]);
-  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/tools/native_block.ld",
+  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/programs/native_block.ld",
        out + "/client.o", "-o", out + "/client.elf"]);
   writeFileSync(out + "/client.mcb", pack(readFileSync(out + "/client.elf"), "x86_64"));
 }
@@ -28,9 +28,9 @@ pub async fn sources(out: string, file: string, hash: string) Promise<string> {
   if (digest.length != 32) { throw new Error("Bad CODE hash"); }
   z(["-target", "x86_64-freestanding", "-fstrip", "-fdata-sections", "--dep", "revolution-abi", "--dep", "disk-boot",
      "--dep", "boot-buddy", "-Mroot=runtime/sources.nz", "--dep", "revolution-abi", "-Mdisk-boot=" + rev + "/src/disk_boot_abi.nz",
-     "-Mrevolution-abi=" + abi, "--dep", "buddy_format", "-Mboot-buddy=" + rev + "/tools/boot_buddy.nz",
+     "-Mrevolution-abi=" + abi, "--dep", "buddy_format", "-Mboot-buddy=" + rev + "/programs/boot/boot_buddy.nz",
      "-Mbuddy_format=" + root + "/platform/buddy/src/format.nz", "-femit-bin=" + out + "/sources.o"]);
-  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/tools/native_block.ld",
+  run([prefix() + "/bin/ld.lld", "--gc-sections", "-T", rev + "/programs/native_block.ld",
        "--emit-relocs", out + "/sources.o", "-o", out + "/sources.elf"]);
   writeFileSync(out + "/sources.mcb", pack(readFileSync(out + "/sources.elf"), "x86_64"));
   return await boot(out, digest, false, 0, file);

@@ -7,10 +7,23 @@ export ZIG_LIB_DIR="$host/lib"
 export ZIG_GLOBAL_CACHE_DIR="$host/global"
 Z_LIB_DIR=$(realpath -m -- "${Z_LIB_DIR:-$here/lib}")
 export Z_LIB_DIR
-if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.py" -nt "$compiler" ] ||
+if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.nz" -nt "$compiler" ] ||
     [ "$here/host/linux/config.nz" -nt "$compiler" ] || [ "${1:-}" = bootstrap ] ||
     [ ! -f "$host/library-path" ] || [ "$(cat "$host/library-path")" != "$Z_LIB_DIR" ]; then
-    python3 "$here/host/linux/bootstrap.py"
+    seed=${Z_BOOTSTRAP:-"$compiler"}
+    if [ -z "${Z_BOOTSTRAP:-}" ] && [ ! -x "$seed" ]; then
+        seed="$here/zig-out/seed/zc"
+        if [ ! -x "$seed" ]; then seed=zc; fi
+    fi
+    seed=$(command -v "$seed") || { echo 'Set Z_BOOTSTRAP to a compatible zc compiler' >&2; exit 1; }
+    export Z_BOOTSTRAP=$(realpath "$seed")
+    mkdir -p "$host"
+    (
+        cd "$here"
+        ZIG_LIB_DIR="$here/lib" "$Z_BOOTSTRAP" build-exe host/linux/bootstrap.nz \
+            -fno-llvm -fno-lld -femit-bin="$host/bootstrap"
+        "$host/bootstrap"
+    )
 fi
 case ${1:-} in
     bootstrap) exit 0 ;;
@@ -121,5 +134,5 @@ if [ -z "${ZTRANSPLIT:-}" ]; then
     tsrc="$here/../transplit/src/z"
     build_host_tool "$transplit" "$tsrc/cli.nz" "$tsrc"
 fi
-build_host_tool "$host/driver" "$here/driver.nz" "$here/driver.nz"
+build_host_tool "$host/driver" "$here/driver.nz" "$here/driver.nz" "$here/host/linux/image.nz"
 exec "$host/driver" "$compiler" "$runtime" "$transplit" "$here/host/linux" "$@"

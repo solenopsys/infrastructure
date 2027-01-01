@@ -1,0 +1,158 @@
+const std = @import("std");
+const Store = @import("store.nz");
+const Str = []const u8;
+const eq = Store.eq;
+const Index = @This();
+const State = struct {
+    format: Str,
+    phase: enum { stable, armed, trying },
+    generation: u64,
+    publisher: ?Str,
+    original: Str,
+    stable: Str,
+    previous: ?Str,
+    trial: ?Str,
+    attempt: ?Str,
+    result: Str,
+};
+const slots = [_]Str{ "os.0", "os.1" };
+store: Store,
+active: usize = 1,
+state: State = undefined,
+
+pub fn uuid(io: std.Io) [32]u8 {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    return std.fmt.bytesToHex(bytes, .lower);
+}
+pub fn read(self: *Index) !void {
+    const s = self.store;
+    var best: ?State = null;
+    for (slots, 0..) |name, i| {
+        const raw = s.read(name, 4097) catch |err| switch (err) {
+            error.FileNotFound, error.StreamTooLong => continue,
+            else => return err,
+        };
+        if (raw.len != 4096 or !eq(raw[0..64], &Store.digest(raw[64..]))) continue;
+        const item = try s.parse(State, raw[64..]);
+        try Store.check(eq(item.format, "RVOS2"));
+        if (best == null or item.generation >= best.?.generation) {
+            best = item;
+            self.active = i;
+        }
+    }
+    self.state = best orelse return error.RecoveryRequired;
+    self.store.publisher = self.state.publisher;
+    self.store.original = self.state.original;
+}
+fn write(self: *Index, next: State) !void {
+    const s = self.store;
+    var item = next;
+    item.generation = try std.math.add(u64, item.generation, 1);
+    var raw: [4096]u8 = @splat(0);
+    const body = try s.json(item);
+    if (body.len > 4032) return error.IndexOverflow;
+    @memcpy(raw[64..][0..body.len], body);
+    raw[0..64].* = Store.digest(raw[64..]);
+    // Both slots must consume the trial before QEMU can be started.
+    for ([_]usize{ 1 - self.active, self.active }) |i| {
+        try s.publish(slots[i], &raw);
+        try Store.check(eq(try s.read(slots[i], 4096), &raw));
+    }
+    self.state = item;
+}
+pub fn provision(self: *Index, publisher: ?Str) !void {
+    const s = self.store;
+    if (!try s.exists(slots[0]) and !try s.exists(slots[1])) {
+        if (try s.exists("provisioned")) return error.RecoveryRequired;
+        try self.initialize(try s.stage(".", .{}, null), publisher);
+    }
+    try self.read();
+    if (publisher) |key| if (!eq(self.state.publisher orelse return error.PublisherMismatch, key)) return error.PublisherMismatch;
+    if (!try s.exists("provisioned")) try s.publish("provisioned", "RVOS2");
+}
+pub fn stable(self: Index) !Str {
+    return self.store.versionOf(self.state.stable, true);
+}
+pub fn previous(self: Index) !Str {
+    return self.store.versionOf(self.state.previous orelse return error.NoPrevious, true);
+}
+pub fn trial(self: Index) !Str {
+    return self.store.versionOf(self.state.trial orelse return error.NoTrial, false);
+}
+pub fn prepare(self: Index, version: Str, generation: u64) !State {
+    var next = self.state;
+    if (next.phase != .stable or next.generation != generation) return error.StaleGeneration;
+    const current = try self.stable();
+    if (eq(version, current)) return error.AlreadyStable;
+    try self.store.resolve(current, null, false);
+    try self.store.resolve(version, null, false);
+    next.phase = .armed;
+    next.trial = try self.store.boot(version, false);
+    next.attempt = try self.store.a.dupe(u8, &uuid(self.store.io));
+    next.result = "pending";
+    return next;
+}
+pub fn arm(self: *Index, next: State) !void {
+    if (next.generation != self.state.generation or self.state.phase != .stable or next.phase != .armed) return error.StaleGeneration;
+    try self.write(next);
+}
+pub fn reject(self: *Index, reason: Str) !void {
+    var next = self.state;
+    if (next.phase == .stable) return error.NoTrial;
+    next.phase = .stable;
+    next.trial = null;
+    next.attempt = null;
+    next.result = try std.mem.concat(self.store.a, u8, &.{ "rollback: ", reason });
+    try self.write(next);
+}
+fn checkedVersion(self: Index, comptime field: enum { stable, previous, trial }) !Str {
+    const key = try switch (field) {
+        .stable => self.stable(),
+        .previous => self.previous(),
+        .trial => self.trial(),
+    };
+    try self.store.resolve(key, null, false);
+    return key;
+}
+pub fn select(self: *Index) !Str {
+    try self.read();
+    switch (self.state.phase) {
+        .trying => try self.reject("interrupted trial"),
+        .armed => if (self.checkedVersion(.trial)) |key| {
+            var next = self.state;
+            next.phase = .trying;
+            try self.write(next);
+            return key;
+        } else |err| try self.reject(@errorName(err)),
+        .stable => {},
+    }
+    return self.checkedVersion(.stable) catch |err| {
+        var next = self.state;
+        next.stable = next.previous orelse return err;
+        const key = try self.checkedVersion(.previous);
+        next.previous = null;
+        next.result = "damaged stable release";
+        try self.write(next);
+        return key;
+    };
+}
+pub fn confirm(self: *Index, key: Str, attempt: Str, generation: u64) !void {
+    var next = self.state;
+    if (next.phase != .trying or next.generation != generation or !eq(attempt, next.attempt orelse "") or !eq(try self.trial(), key)) return error.StaleConfirmation;
+    try self.store.resolve(key, null, false);
+    next.phase = .stable;
+    next.previous = next.stable;
+    next.stable = try self.store.boot(key, true);
+    next.trial = null;
+    next.attempt = null;
+    next.result = "confirmed";
+    try self.write(next);
+}
+pub fn initialize(self: *Index, key: Str, publisher: ?Str) !void {
+    const s = self.store;
+    if (try s.exists("os.0") or try s.exists("os.1")) return error.AlreadyInitialized;
+    try self.write(.{ .format = "RVOS2", .phase = .stable, .generation = 0, .publisher = publisher, .original = key, .stable = try s.boot(key, true), .previous = null, .trial = null, .attempt = null, .result = "imported" });
+}

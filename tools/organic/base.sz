@@ -29,6 +29,11 @@ pub fn plugin(name: string) any {
   };
 }
 
+// Pass command, args, optional cwd and environment overrides directly to the OS.
+pub fn runCommand(request: any) any {
+  return plugin(ORGANIC_PLUGINS.execute).command("run", request);
+}
+
 pub fn hostContext() any {
   const value = JSON.parse(__host(""));
   if (not value or typeof value != "object" or Array.isArray(value)) {

@@ -1,0 +1,71 @@
+//! Build and smoke-test a replacement compiler before installing it.
+const std = @import("std");
+const Str = []const u8;
+const cwd = std.Io.Dir.cwd();
+const cache = ".zig-cache/host";
+const eq = std.mem.eql;
+const Context = @This();
+io: std.Io,
+a: std.mem.Allocator,
+root: Str,
+library: Str,
+stage: Str,
+fn join(c: Context, parts: []const Str) !Str {
+    return std.fs.path.join(c.a, parts);
+}
+fn overlay(c: Context, rel: Str) !void {
+    const dst = try c.join(&.{ c.stage, "lib", rel });
+    try cwd.createDirPath(c.io, dst);
+    const src = try c.join(&.{ c.library, rel });
+    const d = try cwd.openDir(c.io, src, .{ .iterate = true });
+    defer d.close(c.io);
+    var it = d.iterate();
+    while (try it.next(c.io)) |e| {
+        const file = try c.join(&.{ rel, e.name });
+        if (eq(u8, file, "std") or eq(u8, file, "std/zig")) {
+            try c.overlay(file);
+            continue;
+        }
+        var from = c.library;
+        if (eq(u8, rel, "std/zig")) {
+            for ([_]Str{ "Ast.nz", "AstGen.nz", "AstRlAnnotate.nz", "BuiltinFn.nz", "Parse.nz", "Zir.nz", "tokenizer.nz", "Ast" }) |name| {
+                if (eq(u8, e.name, name)) from = try c.join(&.{ c.root, "lib" });
+            }
+        }
+        try cwd.symLink(c.io, try c.join(&.{ from, file }), try c.join(&.{ dst, e.name }), .{});
+    }
+}
+fn run(init: std.process.Init, argv: []const Str) !void {
+    var child = try std.process.spawn(init.io, .{ .argv = argv, .environ_map = init.environ_map });
+    if (!(try child.wait(init.io)).success()) return error.BootstrapFailed;
+}
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const root = try cwd.realPathFileAlloc(io, ".", a);
+    const lib = init.environ_map.get("Z_LIB_DIR") orelse return error.MissingLibrary;
+    const host = try std.fs.path.join(a, &.{ root, cache });
+    if (eq(u8, lib, host) or std.mem.startsWith(u8, lib, try std.mem.concat(a, u8, &.{ host, "/" }))) return error.InvalidLibrary;
+    const stage = try std.fmt.allocPrint(a, "{s}/stage-{x}", .{ host, std.os.linux.getpid() });
+    const c = Context{ .a = a, .io = io, .root = root, .library = lib, .stage = stage };
+    for ([_]Str{ "std/std.nz", "compiler_rt.nz" }) |name| try cwd.access(io, try c.join(&.{ lib, name }), .{});
+    try cwd.createDir(io, stage, .default_dir);
+    defer cwd.deleteTree(io, stage) catch {};
+    const link = try c.join(&.{ stage, "lib" });
+    if (eq(u8, lib, try c.join(&.{ root, "lib" }))) try cwd.symLink(io, lib, link, .{ .is_directory = true }) else try c.overlay("");
+    try init.environ_map.put("ZIG_LIB_DIR", link);
+    const seed = init.environ_map.get("Z_BOOTSTRAP") orelse return error.MissingSeed;
+    const candidate = try c.join(&.{ stage, "zc" });
+    const flags = [_]Str{ "-OReleaseSmall", "-fno-llvm", "-fno-lld" };
+    try run(init, &([_]Str{ seed, "build-exe" } ++ flags ++ [_]Str{ "--name", "zc", try std.mem.concat(a, u8, &.{ "-femit-bin=", candidate }), "--dep", "build_options", "-Mroot=main.nz", "-Mbuild_options=host/linux/config.nz" }));
+    try run(init, &([_]Str{ candidate, "build-obj", "examples/asm/main.nz" } ++ flags ++ [_]Str{ "-target", "x86_64-freestanding", try std.mem.concat(a, u8, &.{ "-femit-bin=", stage, "/probe.o" }) }));
+    try run(init, &([_]Str{ candidate, "test", "root.nz" } ++ flags ++ [_]Str{"-j1"}));
+    const old = try c.join(&.{ stage, "old-lib" });
+    cwd.rename(cache ++ "/lib", cwd, old, io) catch |err| if (err != error.FileNotFound) return err;
+    cwd.rename(link, cwd, cache ++ "/lib", io) catch |err| {
+        cwd.rename(old, cwd, cache ++ "/lib", io) catch {};
+        return err;
+    };
+    try cwd.rename(candidate, cwd, cache ++ "/zc", io);
+    try cwd.writeFile(io, .{ .sub_path = cache ++ "/library-path", .data = lib });
+}

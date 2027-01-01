@@ -1,0 +1,45 @@
+//! Linux cgroups v2 resource limiter connector implementing `interfaces.ResourceLimiter`.
+const std = @import("std");
+const State = @import("state.nz");
+const If = @import("interfaces.nz");
+const cwd = std.Io.Dir.cwd();
+const Str = []const u8;
+const mib: u64 = 1024 * 1024;
+
+pub const CgroupV2Limiter = struct {
+    pub fn interface(self: *CgroupV2Limiter) If.ResourceLimiter {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = If.ResourceLimiter.VTable{
+        .prepare = prepareImpl,
+        .attachPid = attachPidImpl,
+        .cleanup = cleanupImpl,
+    };
+
+    fn prepareImpl(_: *anyopaque, a: std.mem.Allocator, io: std.Io, state: State.StandState) Str {
+        const dir = std.fmt.allocPrint(a, "/sys/fs/cgroup/organic-{s}", .{state.name}) catch return "skipped";
+        cwd.createDir(io, dir, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return "unprivileged-skipped",
+        };
+        const mem_bytes = @as(u64, state.resources.memoryMiB) * mib;
+        const mem_str = std.fmt.allocPrint(a, "{d}\n", .{mem_bytes}) catch return "active";
+        cwd.writeFile(io, .{ .sub_path = std.fmt.allocPrint(a, "{s}/memory.max", .{dir}) catch return "active", .data = mem_str }) catch {};
+        const cpu_quota = @as(u64, state.resources.cpuBudget) * 100_000;
+        const cpu_str = std.fmt.allocPrint(a, "{d} 100000\n", .{cpu_quota}) catch return "active";
+        cwd.writeFile(io, .{ .sub_path = std.fmt.allocPrint(a, "{s}/cpu.max", .{dir}) catch return "active", .data = cpu_str }) catch {};
+        return "active";
+    }
+
+    fn attachPidImpl(_: *anyopaque, a: std.mem.Allocator, io: std.Io, stand_name: Str, pid: i32) void {
+        const path = std.fmt.allocPrint(a, "/sys/fs/cgroup/organic-{s}/cgroup.procs", .{stand_name}) catch return;
+        const text = std.fmt.allocPrint(a, "{d}\n", .{pid}) catch return;
+        cwd.writeFile(io, .{ .sub_path = path, .data = text }) catch {};
+    }
+
+    fn cleanupImpl(_: *anyopaque, a: std.mem.Allocator, io: std.Io, stand_name: Str) void {
+        const dir = std.fmt.allocPrint(a, "/sys/fs/cgroup/organic-{s}", .{stand_name}) catch return;
+        cwd.deleteDir(io, dir) catch {};
+    }
+};

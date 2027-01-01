@@ -2,8 +2,7 @@
 import {
   createCommandProcessor,
   optionalString,
-  ORGANIC_PLUGINS,
-  plugin,
+  runCommand,
 } from "../base.sz";
 
 fn runApp(args: string[], root: string) any {
@@ -12,7 +11,7 @@ fn runApp(args: string[], root: string) any {
     `${root}/lang/transplit/bun-z-plugin.mjs`,
     `${root}/tools/organic/infra/app_deploy.sz`,
   ].concat(args);
-  return plugin(ORGANIC_PLUGINS.execute).command("run", {
+  return runCommand({
     command: "bun",
     args: fullArgs,
     cwd: root,

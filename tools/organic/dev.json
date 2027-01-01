@@ -1,0 +1,54 @@
+{
+  "name": "solenopsys-local",
+  "resources": {
+    "memoryMiB": 4096,
+    "cpuBudget": 4,
+    "storageMiB": 8192
+  },
+  "storage": {
+    "directory": "./.organic/solenopsys-local",
+    "format": "raw",
+    "preallocate": false
+  },
+  "logging": {
+    "maxTotalMiB": 512
+  },
+  "network": {
+    "subnet": "10.100.0.0/24",
+    "hostAddress": "10.100.0.1",
+    "externalAccess": false
+  },
+  "defaults": {
+    "image": "platform/detonation/zig-out/z/detonation-kernel",
+    "vcpu": 1,
+    "memoryMiB": 384,
+    "diskMiB": 512,
+    "bare": true,
+    "basePort": 15430
+  },
+  "groups": {
+    "gates": {
+      "count": 1,
+      "connectTo": ["evolution", "expansion"]
+    },
+    "evolution": {
+      "count": 1,
+      "diskMiB": 512
+    },
+    "expansion": {
+      "count": 1,
+      "diskMiB": 512
+    },
+    "users": {
+      "count": 1,
+      "memoryMiB": 384,
+      "connectTo": ["gates"],
+      "workloads": [
+        {
+          "name": "test-client",
+          "countPerNode": 5
+        }
+      ]
+    }
+  }
+}

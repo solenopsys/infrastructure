@@ -1,0 +1,263 @@
+//! Declarative stdio JSON-RPC 2.0 MCP server connector for `organic dev mcp <stand> [--writable]`.
+const std = @import("std");
+const Stand = @import("stand.nz");
+const Str = []const u8;
+const Value = std.json.Value;
+const eq = std.mem.eql;
+
+pub const Options = struct {
+    stand: Str,
+    root: Str = ".",
+    writable: bool = false,
+};
+
+const ArgKind = enum { string, integer };
+const ArgBinding = struct { key: Str, kind: ArgKind, required: bool = false };
+
+const ToolSpec = struct {
+    name: Str,
+    method: Str,
+    description: Str,
+    schema: Str,
+    read_only: bool,
+    args: []const ArgBinding = &.{},
+};
+
+const tool_specs = [_]ToolSpec{
+    .{
+        .name = "get_topology",
+        .method = "topology",
+        .description = "Groups, nodes, IP addresses, links, and budget configuration for this stand.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+        .read_only = true,
+    },
+    .{
+        .name = "get_status",
+        .method = "status",
+        .description = "Live status of nodes, persistent disks, and configured workloads.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+        .read_only = true,
+    },
+    .{
+        .name = "query_logs",
+        .method = "logs",
+        .description = "Filtered, bounded log query with cursor pagination.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"level\":{\"type\":\"string\"},\"last\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"cursor\":{\"type\":\"integer\"}}}",
+        .read_only = true,
+        .args = &.{
+            .{ .key = "node", .kind = .string },
+            .{ .key = "group", .kind = .string },
+            .{ .key = "source", .kind = .string },
+            .{ .key = "level", .kind = .string },
+            .{ .key = "last", .kind = .string },
+            .{ .key = "limit", .kind = .integer },
+            .{ .key = "cursor", .kind = .integer },
+        },
+    },
+    .{
+        .name = "get_metrics",
+        .method = "metrics",
+        .description = "Actual memory, disk, and log consumption against stand budgets.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+        .read_only = true,
+    },
+    .{
+        .name = "restart_node",
+        .method = "restart",
+        .description = "Restart a single node in this stand while preserving its persistent disk (requires --writable).",
+        .schema = "{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"string\"}},\"required\":[\"node\"]}",
+        .read_only = false,
+        .args = &.{.{ .key = "node", .kind = .string, .required = true }},
+    },
+    .{
+        .name = "run_workload",
+        .method = "run_workload",
+        .description = "Run a declared smoke/test workload against active nodes (requires --writable).",
+        .schema = "{\"type\":\"object\",\"properties\":{\"workload\":{\"type\":\"string\"}}}",
+        .read_only = false,
+        .args = &.{.{ .key = "workload", .kind = .string }},
+    },
+    .{
+        .name = "get_test_results",
+        .method = "test_results",
+        .description = "Read the latest persisted workload/test results for this stand.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+        .read_only = true,
+    },
+};
+
+const RpcCtx = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    manager: *const Stand.StandManager,
+    opts: Options,
+    id: Value,
+    req: Value,
+};
+
+const RpcRoute = struct {
+    method: Str,
+    handler: *const fn (RpcCtx) anyerror!Str,
+};
+
+const rpc_routes = [_]RpcRoute{
+    .{ .method = "initialize", .handler = rpcInitialize },
+    .{ .method = "ping", .handler = rpcPing },
+    .{ .method = "tools/list", .handler = rpcToolsList },
+    .{ .method = "tools/call", .handler = rpcToolsCall },
+};
+
+fn field(obj: Value, key: Str) ?Value {
+    return if (obj == .object) obj.object.get(key) else null;
+}
+
+fn stringField(obj: Value, key: Str) ?Str {
+    const v = field(obj, key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn jsonRpcResult(a: std.mem.Allocator, id: Value, result_json: Str) !Str {
+    const id_json = try std.json.Stringify.valueAlloc(a, id, .{});
+    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_json, result_json });
+}
+
+fn jsonRpcError(a: std.mem.Allocator, id: Value, code: i32, msg: Str) !Str {
+    const id_json = try std.json.Stringify.valueAlloc(a, id, .{});
+    const msg_json = try std.json.Stringify.valueAlloc(a, msg, .{});
+    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{s}}}}}", .{ id_json, code, msg_json });
+}
+
+fn toolTextResult(a: std.mem.Allocator, text: Str, is_error: bool) !Str {
+    return std.json.Stringify.valueAlloc(a, .{
+        .content = [_]struct { type: Str, text: Str }{.{ .type = "text", .text = text }},
+        .isError = is_error,
+    }, .{});
+}
+
+fn rpcInitialize(ctx: RpcCtx) !Str {
+    const res = try std.json.Stringify.valueAlloc(ctx.a, .{
+        .protocolVersion = "2024-11-05",
+        .capabilities = .{ .tools = .{} },
+        .serverInfo = .{ .name = "organic-dev-mcp", .version = "0.1.0" },
+    }, .{});
+    return jsonRpcResult(ctx.a, ctx.id, res);
+}
+
+fn rpcPing(ctx: RpcCtx) !Str {
+    return jsonRpcResult(ctx.a, ctx.id, "{}");
+}
+
+fn rpcToolsList(ctx: RpcCtx) !Str {
+    var list: std.ArrayList(Value) = .empty;
+    for (tool_specs) |spec| {
+        const schema = try std.json.parseFromSliceLeaky(Value, ctx.a, spec.schema, .{});
+        var map = std.json.ObjectMap.empty;
+        try map.put(ctx.a, "name", .{ .string = spec.name });
+        try map.put(ctx.a, "description", .{ .string = spec.description });
+        try map.put(ctx.a, "inputSchema", schema);
+        try list.append(ctx.a, .{ .object = map });
+    }
+    const res = try std.json.Stringify.valueAlloc(ctx.a, .{ .tools = list.items }, .{});
+    return jsonRpcResult(ctx.a, ctx.id, res);
+}
+
+fn findTool(name: Str) ?ToolSpec {
+    for (tool_specs) |spec| {
+        if (eq(u8, spec.name, name)) return spec;
+    }
+    return null;
+}
+
+fn rpcToolsCall(ctx: RpcCtx) !Str {
+    const params = field(ctx.req, "params") orelse return jsonRpcError(ctx.a, ctx.id, -32602, "Missing params");
+    const tool_name = stringField(params, "name") orelse return jsonRpcError(ctx.a, ctx.id, -32602, "Missing tool name");
+    const spec = findTool(tool_name) orelse return jsonRpcError(ctx.a, ctx.id, -32601, "Unknown tool");
+    if (!spec.read_only and !ctx.opts.writable) {
+        return jsonRpcResult(ctx.a, ctx.id, try toolTextResult(
+            ctx.a,
+            "{\"ok\":false,\"error\":\"ReadOnlyMode\",\"hint\":\"Restart organic dev mcp with --writable to permit mutations\"}",
+            true,
+        ));
+    }
+
+    const args = field(params, "arguments") orelse Value{ .object = std.json.ObjectMap.empty };
+    var call_args = std.json.ObjectMap.empty;
+    try call_args.put(ctx.a, "root", .{ .string = ctx.opts.root });
+    try call_args.put(ctx.a, "stand", .{ .string = ctx.opts.stand });
+
+    for (spec.args) |binding| {
+        if (field(args, binding.key)) |v| {
+            switch (binding.kind) {
+                .string => if (v == .string) try call_args.put(ctx.a, binding.key, v),
+                .integer => if (v == .integer) try call_args.put(ctx.a, binding.key, v),
+            }
+        } else if (binding.required) {
+            return jsonRpcError(ctx.a, ctx.id, -32602, "Missing required argument");
+        }
+    }
+
+    const out = try ctx.manager.dispatch(ctx.a, ctx.io, ctx.environ, spec.method, .{ .object = call_args });
+    return jsonRpcResult(ctx.a, ctx.id, try toolTextResult(ctx.a, out, std.mem.indexOf(u8, out, "\"ok\":false") != null));
+}
+
+pub fn handleLine(
+    a: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    manager: *const Stand.StandManager,
+    opts: Options,
+    line: Str,
+) !?Str {
+    const trimmed = std.mem.trim(u8, line, " \r\n\t");
+    if (trimmed.len == 0) return null;
+    const req = std.json.parseFromSliceLeaky(Value, a, trimmed, .{}) catch {
+        return try jsonRpcError(a, .null, -32700, "Parse error");
+    };
+    if (req != .object) return try jsonRpcError(a, .null, -32600, "Invalid Request");
+    const method = stringField(req, "method") orelse return try jsonRpcError(a, field(req, "id") orelse .null, -32600, "Missing method");
+    const id = field(req, "id") orelse return null;
+
+    const ctx = RpcCtx{ .a = a, .io = io, .environ = environ, .manager = manager, .opts = opts, .id = id, .req = req };
+    inline for (rpc_routes) |route| {
+        if (eq(u8, method, route.method)) return try route.handler(ctx);
+    }
+    return try jsonRpcError(a, id, -32601, "Method not found");
+}
+
+pub fn serve(init: std.process.Init, args: []const Str) !void {
+    if (args.len == 0) {
+        std.debug.print("usage: organic dev mcp <stand> [--writable] [--root <dir>]\n", .{});
+        std.process.exit(2);
+    }
+    var opts = Options{ .stand = args[0] };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (eq(u8, args[i], "--writable")) opts.writable = true else if (eq(u8, args[i], "--root") and i + 1 < args.len) {
+            i += 1;
+            opts.root = args[i];
+        }
+    }
+
+    var backends = Stand.StandManager.DefaultBackends{};
+    const manager = backends.manager();
+    var buf: [65536]u8 = undefined;
+    var used: usize = 0;
+    while (true) {
+        const n = std.posix.read(0, buf[used..]) catch break;
+        if (n == 0) break;
+        used += n;
+        while (std.mem.indexOfScalar(u8, buf[0..used], '\n')) |nl| {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            if (try handleLine(arena.allocator(), init.io, init.environ_map, &manager, opts, buf[0..nl])) |reply| {
+                _ = std.os.linux.write(1, reply.ptr, reply.len);
+                _ = std.os.linux.write(1, "\n", 1);
+            }
+            const rest = used - (nl + 1);
+            std.mem.copyForwards(u8, buf[0..rest], buf[nl + 1 .. used]);
+            used = rest;
+        }
+        if (used == buf.len) used = 0;
+    }
+}

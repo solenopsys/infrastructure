@@ -1,0 +1,245 @@
+//! RVSTART2 content store. Struct field order preserves the canonical JSON byte format.
+const std = @import("std");
+const Ed = std.crypto.sign.Ed25519;
+const Str = []const u8;
+const cwd = std.Io.Dir.cwd();
+const chunk = 1 << 20;
+const Image = struct { chunks: []const Str, size: usize };
+const Images = struct { disk: Image, hw: Image, kernel: Image, network: Image, owner: Image };
+const Manifest = struct { format: Str = "RVSTART2", images: Images, target: Str = "revolution-x86_64-kvm-rvbuddy1" };
+const Boot = struct { boot_ok: bool, format: Str = "RVBOOT2", start_hashes: [1]Str };
+pub const Files = struct {
+    disk: ?Str = null,
+    hw: ?Str = null,
+    kernel: ?Str = null,
+    network: ?Str = null,
+    owner: ?Str = null,
+    pub const defaults: Files = .{
+        .kernel = "platform/detonation/zig-out/z/detonation-kernel",
+        .disk = "platform/revolution/zig-out/z/virtio-blk.mcb",
+        .network = "platform/revolution/zig-out/z/virtio-net.mcb",
+        .owner = "platform/revolution/zig-out/z/disk-owner.mcb",
+        .hw = "platform/revolution/zig-out/z/hw.mcb",
+    };
+};
+pub const Store = @This();
+a: std.mem.Allocator,
+io: std.Io,
+root: Str,
+publisher: ?Str = null,
+original: ?Str = null,
+
+pub fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+pub fn check(ok: bool) !void {
+    if (!ok) return error.InvalidBootData;
+}
+pub fn hash(s: Str) !Str {
+    if (s.len != 64 or std.mem.findNone(u8, s, "0123456789abcdef") != null) return error.InvalidHash;
+    return s;
+}
+pub fn digest(data: Str) [64]u8 {
+    var buf: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &buf, .{});
+    return std.fmt.bytesToHex(buf, .lower);
+}
+pub fn path(s: Store, name: Str) !Str {
+    return std.fs.path.join(s.a, &.{ s.root, name });
+}
+pub fn json(s: Store, item: anytype) !Str {
+    return std.json.Stringify.valueAlloc(s.a, item, .{});
+}
+pub fn parse(s: Store, comptime T: type, data: Str) !T {
+    return std.json.parseFromSliceLeaky(T, s.a, std.mem.trimEnd(u8, data, "\x00"), .{ .allocate = .alloc_always });
+}
+pub fn exists(s: Store, name: Str) !bool {
+    cwd.access(s.io, try s.path(name), .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+pub fn read(s: Store, name: Str, limit: usize) !Str {
+    return cwd.readFileAlloc(s.io, try s.path(name), s.a, .limited(limit + 1));
+}
+pub fn syncDir(s: Store, dir: Str) !void {
+    const d = try cwd.openDir(s.io, dir, .{ .iterate = true });
+    defer d.close(s.io);
+    if (std.os.linux.fsync(d.handle) != 0) return error.SyncFailed;
+}
+pub fn publish(s: Store, name: Str, data: Str) !void {
+    const dest = try s.path(name);
+    var f = try cwd.createFileAtomic(s.io, dest, .{ .replace = true, .permissions = .fromMode(0o600) });
+    defer f.deinit(s.io);
+    try f.file.writeStreamingAll(s.io, data);
+    try f.file.sync(s.io);
+    try f.replace(s.io);
+    try s.syncDir(std.fs.path.dirname(dest) orelse ".");
+}
+pub fn init(s: Store) !void {
+    _ = try cwd.createDirPathStatus(s.io, try s.path("blocks"), .fromMode(0o700));
+    try s.syncDir(s.root);
+}
+fn blockSize(n: usize) usize {
+    return @max(4096, std.math.ceilPowerOfTwoAssert(usize, n));
+}
+fn get(s: Store, key: Str, source: ?Store) !Str {
+    const name = try std.fs.path.join(s.a, &.{ "blocks", try hash(key) });
+    const data = s.read(name, chunk) catch |err| blk: {
+        if (err != error.FileNotFound or source == null) return err;
+        const bytes = try source.?.read(name, chunk);
+        if (!eq(&digest(bytes), key) or bytes.len == 0 or blockSize(bytes.len) != bytes.len) return error.CorruptBlock;
+        try s.publish(name, bytes);
+        break :blk bytes;
+    };
+    if (!eq(&digest(data), key)) return error.CorruptBlock;
+    return data;
+}
+pub fn put(s: Store, data: Str) !Str {
+    try check(data.len > 0 and data.len <= chunk);
+    const buf = try s.a.alloc(u8, blockSize(data.len));
+    @memcpy(buf[0..data.len], data);
+    @memset(buf[data.len..], 0);
+    const key = try s.a.dupe(u8, &digest(buf));
+    const name = try std.fs.path.join(s.a, &.{ "blocks", key });
+    if (!try s.exists(name)) try s.publish(name, buf);
+    _ = try s.get(key, null);
+    return key;
+}
+pub fn boot(s: Store, version: Str, ok: bool) !Str {
+    return s.put(try s.json(Boot{ .boot_ok = ok, .start_hashes = .{try hash(version)} }));
+}
+pub fn versionOf(s: Store, key: Str, ok: bool) !Str {
+    const b = try s.parse(Boot, try s.get(key, null));
+    try check(eq(b.format, "RVBOOT2") and b.boot_ok == ok);
+    return hash(b.start_hashes[0]);
+}
+fn manifest(s: Store, key: Str, source: ?Store) !Images {
+    const m = try s.parse(Manifest, try s.get(key, source));
+    try check(eq(m.format, "RVSTART2") and eq(m.target, "revolution-x86_64-kvm-rvbuddy1"));
+    return m.images;
+}
+fn limitFor(comptime role: Str) usize {
+    return if (eq(role, "kernel")) 64 * chunk else if (eq(role, "network")) 32 * chunk else chunk;
+}
+fn int(comptime T: type, data: Str, pos: usize) T {
+    return std.mem.readInt(T, data[pos..][0..@sizeOf(T)], .little);
+}
+fn validate(comptime role: Str, data: Str) !void {
+    try check(data.len >= 32 and data.len <= limitFor(role));
+    if (comptime eq(role, "kernel")) {
+        try check(data.len >= 64 and eq(data[0..6], "\x7fELF\x02\x01") and int(u32, data, 16) == 0x3e0002);
+        const entry = int(u64, data, 24);
+        const off = int(u64, data, 32);
+        const n: usize = int(u16, data, 56);
+        try check(int(u16, data, 54) == 56 and off <= data.len and n * 56 <= data.len - off);
+        var end: usize = 0x100000;
+        var valid = false;
+        for (0..n) |i| {
+            const p = data[off + i * 56 ..];
+            if (int(u32, p, 0) != 1) continue;
+            const addr = int(u64, p, 16);
+            const bytes = int(u64, p, 32);
+            const mem = int(u64, p, 40);
+            try check(addr >= end and addr == int(u64, p, 24) and addr <= 0x4000000 and mem <= 0x4000000 - addr);
+            try check(bytes <= mem and bytes <= data.len and int(u64, p, 8) <= data.len - bytes);
+            if (int(u32, p, 4) & 1 != 0 and entry >= addr and entry < addr + bytes) valid = true;
+            end = addr + mem;
+        }
+        return check(valid);
+    }
+    const header: usize = int(u16, data, 6);
+    const size: usize = int(u32, data, 12);
+    const mem: usize = int(u32, data, 16);
+    const flags = int(u32, data, 24);
+    const base = int(u32, data, 28);
+    try check(eq(data[0..4], "MCB1") and int(u32, data, 8) == 0x10002 and int(u32, data, 20) < size and size <= mem and mem <= 16 * chunk);
+    try check(header + mem <= limitFor(role) and header + size <= data.len);
+    if (int(u16, data, 4) == 1) {
+        const address: usize = if (eq(role, "owner")) 0x4100000 else if (eq(role, "hw")) 0x4200000 else if (eq(role, "disk")) 0x4300000 else 0x4400000;
+        return check((header == 32 or header == 4096) and ((flags == 1 and base == 0) or (flags == 2 and base == address + header)));
+    }
+    try check(int(u16, data, 4) == 2 and header == 4096 and flags == 4);
+    const count: usize = int(u32, data, 36);
+    try check(int(u32, data, 32) == header + mem and count <= size / 8 and int(u32, data, 40) == data.len and header + mem + 4 * count == data.len and int(u32, data, 44) == 0);
+    for (0..count) |i| {
+        const loc: usize = int(u32, data, header + mem + 4 * i);
+        try check(loc % 8 == 0 and loc + 8 <= size);
+    }
+}
+pub fn stage(s: Store, workspace: Str, files: Files, base: ?Str) !Str {
+    var images: Images = if (base) |key| try s.manifest(key, null) else undefined;
+    var changed = false;
+    inline for ([_]Str{ "disk", "hw", "kernel", "network", "owner" }) |field_name| {
+        const role = field_name;
+        const override = @field(files, role);
+        if (override != null or base == null) {
+            changed = true;
+            const file = override orelse @field(Files.defaults, role).?;
+            const data = try cwd.readFileAlloc(s.io, try std.fs.path.resolveAlloc(s.a, &.{ workspace, file }), s.a, .limited(limitFor(role) + 1));
+            try validate(role, data);
+            const keys = try s.a.alloc(Str, (data.len + chunk - 1) / chunk);
+            for (keys, 0..) |*k, i| k.* = try s.put(data[i * chunk .. @min(data.len, (i + 1) * chunk)]);
+            @field(images, role) = .{ .chunks = keys, .size = data.len };
+        }
+    }
+    try check(changed);
+    const key = try s.put(try s.json(Manifest{ .images = images }));
+    try s.resolve(key, null, false);
+    return key;
+}
+pub fn resolve(s: Store, key: Str, source: ?Store, output: bool) !void {
+    _ = try hash(key);
+    if (s.publisher) |pubkey| {
+        if (!eq(s.original orelse return error.NoOriginal, key)) {
+            const name = try std.mem.concat(s.a, u8, &.{ key, ".sig" });
+            const sig = try (source orelse s).read(name, 64);
+            try check(sig.len == 64);
+            const public = try Ed.PublicKey.fromBytes(try decodeKey(pubkey));
+            try Ed.Signature.fromBytes(sig[0..64].*).verifyStrict(&try message(key), public);
+            if (source != null) try s.publish(name, sig);
+        }
+    }
+    const images = try s.manifest(key, source);
+    if (output) try cwd.createDirPath(s.io, try s.path("current"));
+    inline for ([_]Str{ "disk", "hw", "kernel", "network", "owner" }) |field_name| {
+        const image = @field(images, field_name);
+        try check(image.size > 0 and image.size <= limitFor(field_name) and image.chunks.len == (image.size + chunk - 1) / chunk);
+        const data = try s.a.alloc(u8, image.size);
+        for (image.chunks, 0..) |k, i| {
+            const block = try s.get(k, source);
+            const dest = data[i * chunk .. @min(data.len, (i + 1) * chunk)];
+            try check(block.len == blockSize(dest.len) and std.mem.allEqual(u8, block[dest.len..], 0));
+            @memcpy(dest, block[0..dest.len]);
+        }
+        try validate(field_name, data);
+        if (output) try s.publish("current/" ++ field_name, data);
+    }
+}
+fn decodeKey(key: Str) ![32]u8 {
+    var bytes: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, try hash(key));
+    return bytes;
+}
+const prefix = "Revolution/RVSTART2\x00";
+fn message(key: Str) ![prefix.len + 32]u8 {
+    return prefix.* ++ try decodeKey(key);
+}
+pub fn pem(s: Store, file: Str, comptime private: bool) ![32]u8 {
+    const der = if (private) "\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20" else "\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
+    const label = if (private) "PRIVATE KEY" else "PUBLIC KEY";
+    const begin = "-----BEGIN " ++ label ++ "-----";
+    const end = "-----END " ++ label ++ "-----";
+    const text = std.mem.trim(u8, try cwd.readFileAlloc(s.io, file, s.a, .limited(4096)), " \r\n");
+    try check(std.mem.startsWith(u8, text, begin) and std.mem.endsWith(u8, text, end) and text.len > begin.len + end.len);
+    var buf: [der.len + 32]u8 = undefined;
+    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    try check(try decoder.decode(&buf, text[begin.len .. text.len - end.len]) == buf.len and eq(buf[0..der.len], der));
+    return buf[der.len..].*;
+}
+pub fn sign(s: Store, version: Str, file: Str) !void {
+    const pair = try Ed.KeyPair.generateDeterministic(try s.pem(file, true));
+    const sig = try pair.sign(&try message(version), null);
+    try s.publish(try std.mem.concat(s.a, u8, &.{ version, ".sig" }), &sig.toBytes());
+}

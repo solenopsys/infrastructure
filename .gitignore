@@ -9,6 +9,7 @@ zig-pkg/
 # Python bytecode
 __pycache__/
 *.py[cod]
+.organic/
 pre-docs/
 work/
 rd/

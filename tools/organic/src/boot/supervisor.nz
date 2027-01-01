@@ -1,0 +1,286 @@
+//! One foreground Organic process per managed node. Only this process owns OSIndex.
+const std = @import("std");
+const Store = @import("store.nz");
+const Index = @import("index.nz");
+const ctl = @import("control.nz");
+const linux = std.os.linux;
+const Str = []const u8;
+const eq = Store.eq;
+const cwd = std.Io.Dir.cwd();
+const Value = std.json.Value;
+const Arena = std.heap.ArenaAllocator;
+const Supervisor = @This();
+const Args = struct {
+    node: Str,
+    port: u16,
+    organic: Str,
+    launcher: Str = "tools/organic/zig-out/z/detonation-kvm",
+    publisher: ?Str = null,
+    timeout: u32 = 60,
+    window: u32 = 10,
+};
+args: Args,
+env: *const std.process.Environ.Map,
+idx: Index,
+child: ?std.process.Child = null,
+running: ?Str = null,
+
+var quitting = std.atomic.Value(bool).init(false);
+fn shutdown(_: linux.SIG) callconv(.c) void {
+    quitting.store(true, .release);
+}
+fn now(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+fn sleep(io: std.Io, ms: i64) !void {
+    try std.Io.sleep(io, .fromMilliseconds(ms), .awake);
+}
+fn status(self: *Supervisor, stage: Str, reason: ?Str) !void {
+    const s = self.idx.store;
+    var st = ctl.Status{ .stage = stage, .running = self.running, .supervisor = linux.getpid(), .@"error" = reason };
+    st.update(self.idx);
+    const data = try s.json(st);
+    try s.publish("status.json", data);
+    std.debug.print("{s}\n", .{data});
+}
+fn alive(self: *Supervisor) bool {
+    const child = self.child orelse return false;
+    var result: i32 = 0;
+    if (linux.waitpid(child.id.?, &result, linux.W.NOHANG) == @as(usize, @intCast(child.id.?))) {
+        self.child = null;
+        return false;
+    }
+    return true;
+}
+fn stop(self: *Supervisor) void {
+    const s = self.idx.store;
+    if (self.alive()) {
+        _ = ctl.qmp(s, "quit") catch {};
+        const until = now(s.io) + 5000;
+        while (self.alive() and now(s.io) < until) sleep(s.io, 50) catch break;
+        if (self.child) |*child| child.kill(s.io);
+    }
+    self.child = null;
+    self.running = null;
+}
+fn launch(self: *Supervisor, key: Str, id: Str) !void {
+    const s = self.idx.store;
+    const a = s.a;
+    const io = s.io;
+    try s.resolve(key, null, true);
+    cwd.deleteFile(io, try s.path("qmp.sock")) catch |err| if (err != error.FileNotFound) return err;
+    const log = try cwd.createFile(io, try s.path("console.log"), .{ .truncate = false });
+    defer log.close(io);
+    if (linux.lseek(log.handle, 0, 2) > std.math.maxInt(i64)) return error.SeekFailed;
+    var env = try self.env.clone(a);
+    try env.put("DETONATION_KVM_NODES", "1");
+    try env.put("REVOLUTION_SUPERVISOR_PID", try std.fmt.allocPrint(a, "{d}", .{linux.getpid()}));
+    try env.put("REVOLUTION_BOOT_UUID", id);
+    self.child = try std.process.spawn(io, .{
+        .argv = &.{ try cwd.realPathFileAlloc(io, self.args.launcher, a), try s.path("current/kernel"), try s.path("current/owner"), try s.path("current/disk"), try s.path("current/network"), try s.path("current/hw"), try cwd.realPathFileAlloc(io, "rutines/wt/src/tls/test_certs.nz", a), try cwd.realPathFileAlloc(io, "tools/organic/zig-out/z/eth-bridge", a), self.args.node, try std.fmt.allocPrint(a, "{d}", .{self.args.port}), "--managed" },
+        .cwd = .{ .path = self.args.node },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+    });
+    self.running = key;
+}
+fn rpc(self: *Supervisor, s: Store, op: Str, deadline: i64) !Value {
+    const timeout = @max(1, @min(deadline - now(s.io), @as(i64, if (eq(op, "bootstrap-detonation")) 15000 else 3000)));
+    const result = try std.process.run(s.a, s.io, .{
+        .argv = &.{ self.args.organic, "node", op, try s.json(.{ .dir = self.args.node }) },
+        .timeout = std.Io.Timeout.toDeadline(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(timeout) } }, s.io),
+    });
+    if (!result.term.success()) return error.RpcFailed;
+    // cli-ui may emit a trailing null from the VM's return value.
+    var text = std.mem.trim(u8, result.stdout, " \r\n");
+    if (std.mem.endsWith(u8, text, "\nnull")) text = text[0 .. text.len - 4];
+    const val = try s.parse(Value, text);
+    if (!try field(bool, s, val, "ok")) return error.RpcFailed;
+    return val;
+}
+fn field(comptime T: type, s: Store, obj: Value, key: Str) !T {
+    if (obj != .object) return error.InvalidReply;
+    const v = obj.object.get(key) orelse return error.MissingField;
+    return std.json.parseFromValueLeaky(T, s.a, v, .{ .ignore_unknown_fields = true });
+}
+fn health(self: *Supervisor, id: Str, restored: *bool, deadline: i64) !void {
+    var arena = Arena.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var s = self.idx.store;
+    s.a = arena.allocator();
+    if (!try field(bool, s, try ctl.qmp(s, "query-status"), "running")) return error.NotRunning;
+    if (!eq(try field(Str, s, try ctl.qmp(s, "query-uuid"), "UUID"), id)) return error.WrongInstance;
+    const info = try self.rpc(s, "rvs1-status", deadline);
+    const prof = try s.parse(Value, try s.read("../management.json", 65536));
+    if (!eq(try field(Str, s, info, "authority_pubkey"), try field(Str, s, prof, "authority_pubkey"))) return error.WrongIdentity;
+    const bare = try field(bool, s, prof, "bare_mode");
+    if (bare and !restored.*) {
+        _ = try self.rpc(s, "bootstrap-detonation", deadline);
+        restored.* = true;
+        return error.Bootstrapping;
+    }
+    const sets = try field([]const struct { id: u64, running: bool }, s, info, "sets");
+    for ([_]u64{ 1, 2, 12, 26, 11, 25 }) |wanted| {
+        if (!bare and (wanted == 11 or wanted == 25)) continue;
+        for (sets) |set| {
+            if (set.id == wanted and set.running) break;
+        } else return error.ServiceUnavailable;
+    }
+    if (!try field(bool, s, info, "cluster_ready") or !try field(bool, s, info, "scripts_ready")) return error.NotReady;
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(self.args.port) };
+    const stream = try addr.connect(s.io, .{ .mode = .stream });
+    defer stream.close(s.io);
+    var line = ctl.Line{ .fd = stream.socket.handle };
+    try line.send("GET /hw HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    if (std.mem.indexOf(u8, try line.read(), " 200 ") == null) return error.HttpProbeFailed;
+    while (true) {
+        if (std.mem.trim(u8, try line.read(), "\r").len == 0) break;
+    }
+    if (line.start == line.end and (try line.read()).len == 0) return error.EmptyHttpResponse;
+}
+fn boot(self: *Supervisor, key: Str) !void {
+    const s = self.idx.store;
+    const attempt = self.idx.state.attempt;
+    const generation = self.idx.state.generation;
+    const raw = attempt orelse try s.a.dupe(u8, &Index.uuid(s.io));
+    if (raw.len != 32) return error.InvalidAttempt;
+    const id = try std.mem.join(s.a, "-", &.{ raw[0..8], raw[8..12], raw[12..16], raw[16..20], raw[20..] });
+    try self.status("starting", null);
+    try self.launch(key, id);
+    try self.status("diagnostics", null);
+    const deadline = now(s.io) + @as(i64, self.args.timeout) * 1000;
+    var since: ?i64 = null;
+    var restored = false;
+    var failure: anyerror = error.Timeout;
+    try sleep(s.io, 800);
+    while (now(s.io) < deadline) {
+        if (quitting.load(.acquire)) return error.Stopping;
+        if (!self.alive()) return error.VmExited;
+        self.health(id, &restored, deadline) catch |err| {
+            if (since != null) return err;
+            failure = err;
+            try sleep(s.io, 500);
+            continue;
+        };
+        const t = now(s.io);
+        if (t >= deadline or !self.alive()) return error.Timeout;
+        if (since == null) since = t;
+        if (attempt) |nonce| {
+            if (t - since.? < @as(i64, self.args.window) * 1000) {
+                try sleep(s.io, 500);
+                continue;
+            }
+            try self.idx.confirm(key, nonce, generation);
+        }
+        return;
+    }
+    return failure;
+}
+fn change(self: *Supervisor, line: *ctl.Line) !Str {
+    const s = self.idx.store;
+    const msg = try s.parse(ctl.Switch, try line.read());
+    const key = if (eq(msg.op, "os-rollback")) try self.idx.previous() else if (eq(msg.op, "os-switch")) msg.version orelse return error.MissingVersion else return error.UnknownCommand;
+    const next = try self.idx.prepare(key, msg.generation);
+    const disk_path = self.env.get("DETONATION_DISK_PATH") orelse try s.path("../node-0.raw");
+    const disk = try cwd.openFile(s.io, disk_path, .{});
+    defer disk.close(s.io);
+    _ = try ctl.qmp(s, "stop");
+    errdefer {
+        self.idx.read() catch {
+            quitting.store(true, .release);
+        };
+        if (self.idx.state.phase == .stable) _ = ctl.qmp(s, "cont") catch {};
+    }
+    try disk.sync(s.io);
+    try self.idx.arm(next);
+    try self.status("restarting", null);
+    return s.json(.{ .ok = true, .version = key, .attempt = next.attempt, .generation = self.idx.state.generation });
+}
+fn control(self: *Supervisor, server: *std.Io.net.Server) !void {
+    const io = self.idx.store.io;
+    while (!quitting.load(.acquire)) {
+        if (!self.alive()) return error.VmExited;
+        var fds = [_]std.posix.pollfd{.{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 300) == 0) continue;
+        const stream = try server.accept(io);
+        defer stream.close(io);
+        var line = ctl.Line{ .fd = stream.socket.handle };
+        var arena = Arena.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var request = self.*;
+        request.idx.store.a = arena.allocator();
+        const reply = request.change(&line) catch |err| try request.idx.store.json(.{ .ok = false, .@"error" = @errorName(err) });
+        line.send(reply) catch {};
+        if (request.idx.state.phase == .armed) return;
+    }
+}
+pub fn serve(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    _ = linux.syscall1(.umask, 0o077);
+    const io = init.io;
+    const a = init.arena.allocator();
+    const node = args.next() orelse return error.MissingNode;
+    try cwd.createDirPath(io, node);
+    var cfg = Args{ .node = try cwd.realPathFileAlloc(io, node, a), .organic = try std.process.executablePathAlloc(io, a), .port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10) };
+    while (args.next()) |opt| {
+        const value = args.next() orelse return error.MissingValue;
+        if (eq(opt, "--publisher")) cfg.publisher = value else if (eq(opt, "--launcher")) cfg.launcher = value else if (eq(opt, "--timeout")) cfg.timeout = try std.fmt.parseInt(u32, value, 10) else if (eq(opt, "--window")) cfg.window = try std.fmt.parseInt(u32, value, 10) else return error.BadOption;
+    }
+    if (cfg.port == 0 or cfg.window == 0 or cfg.window >= cfg.timeout) return error.InvalidConfig;
+    const s = Store{ .a = a, .io = io, .root = try std.fs.path.join(a, &.{ cfg.node, "boot" }) };
+    try s.init();
+    const lock = try cwd.createFile(io, try s.path("owner.lock"), .{ .truncate = false });
+    defer lock.close(io);
+    if (!try lock.tryLock(io, .exclusive)) return error.NodeAlreadyManaged;
+    const path = try s.path("control.sock");
+    cwd.deleteFile(io, path) catch |err| if (err != error.FileNotFound) return err;
+    const addr = try std.Io.net.UnixAddress.init(path);
+    var server = try addr.listen(io, .{ .kernel_backlog = 1 });
+    defer cwd.deleteFile(io, path) catch {};
+    defer server.deinit(io);
+    const action = linux.Sigaction{ .handler = .{ .handler = shutdown }, .mask = linux.sigemptyset(), .flags = 0 };
+    for ([_]linux.SIG{ .TERM, .INT }) |sig| if (linux.sigaction(sig, &action, null) != 0) return error.SignalSetup;
+    {
+        var temp = Arena.init(std.heap.page_allocator);
+        defer temp.deinit();
+        var idx = Index{ .store = s };
+        idx.store.a = temp.allocator();
+        const publisher = if (cfg.publisher) |file| try a.dupe(u8, &std.fmt.bytesToHex(try s.pem(file, false), .lower)) else null;
+        try idx.provision(publisher);
+        try s.syncDir(cfg.node);
+    }
+    while (!quitting.load(.acquire)) {
+        var arena = Arena.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var sup = Supervisor{ .args = cfg, .env = init.environ_map, .idx = .{ .store = s } };
+        sup.idx.store.a = arena.allocator();
+        defer sup.stop();
+        const key = try sup.idx.select();
+        sup.boot(key) catch |err| {
+            sup.stop();
+            if (quitting.load(.acquire)) return sup.status("stopped", null);
+            const trial = sup.idx.state.phase == .trying;
+            try sup.idx.read();
+            if (!trial) {
+                try sup.status("failed", @errorName(err));
+                return err;
+            }
+            if (sup.idx.state.phase == .trying) try sup.idx.reject(@errorName(err));
+            try sup.status("recovering", @errorName(err));
+            continue;
+        };
+        try sup.status("ready", null);
+        // Release temporary image buffers while the guest runs.
+        _ = arena.reset(.free_all);
+        try sup.idx.read();
+        sup.running = try sup.idx.stable();
+        sup.control(&server) catch |err| {
+            sup.stop();
+            try sup.status("failed", @errorName(err));
+            return err;
+        };
+        sup.stop();
+        if (quitting.load(.acquire)) try sup.status("stopped", null);
+    }
+}

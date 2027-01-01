@@ -1,0 +1,175 @@
+//! Unit tests for `organic dev` state invariants, interface connectors, StandManager, and MCP server.
+const std = @import("std");
+const State = @import("state.nz");
+const If = @import("interfaces.nz");
+const Disks = @import("disks.nz");
+const Cgroup = @import("cgroup.nz");
+const Logs = @import("logs.nz");
+const Stand = @import("stand.nz");
+const Mcp = @import("mcp.nz");
+const io = std.testing.io;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+fn baseConfig(dir: []const u8) State.DevConfig {
+    return .{
+        .name = "solenopsys-test",
+        .resources = .{ .memoryMiB = 4096, .cpuBudget = 4, .storageMiB = 8192 },
+        .storage = .{ .directory = dir, .format = "raw", .preallocate = false },
+        .logging = .{ .maxTotalMiB = 256 },
+        .network = .{ .subnet = "10.100.0.0/24", .hostAddress = "10.100.0.1", .externalAccess = false },
+        .defaults = .{ .vcpu = 1, .memoryMiB = 256, .diskMiB = 128, .basePort = 16000 },
+        .groups = .{
+            .gates = .{ .count = 1, .connectTo = &.{"evolution"} },
+            .evolution = .{ .count = 2, .diskMiB = 256 },
+            .expansion = .{ .count = 1 },
+            .users = .{ .count = 1, .memoryMiB = 128 },
+        },
+    };
+}
+
+/// In-memory mock NodeRuntime proving StandManager is cleanly decoupled from KVM.
+const MockRuntime = struct {
+    restarted: u32 = 0,
+    next_pid: i32 = 9000,
+
+    pub fn interface(self: *MockRuntime) If.NodeRuntime {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = If.NodeRuntime.VTable{
+        .checkHost = checkHost,
+        .start = start,
+        .waitReady = waitReady,
+        .stop = stop,
+        .isAlive = isAlive,
+        .bootStage = bootStage,
+        .httpReady = httpReady,
+        .rssKiB = rssKiB,
+    };
+
+    fn checkHost(_: *anyopaque, _: std.Io) anyerror!void {}
+    fn start(ptr: *anyopaque, a: std.mem.Allocator, _: std.Io, _: *const std.process.Environ.Map, _: *State.StandState, node: *State.NodeRecord, _: If.NodeRuntime.StartOptions) anyerror!void {
+        const self: *MockRuntime = @ptrCast(@alignCast(ptr));
+        self.restarted += 1;
+        self.next_pid += 1;
+        node.pid = self.next_pid;
+        node.runId = try a.dupe(u8, "mock-run");
+    }
+    fn waitReady(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: State.NodeRecord, _: i64) anyerror!void {}
+    fn stop(_: *anyopaque, _: std.Io, _: ?i32) void {}
+    fn isAlive(_: *anyopaque, pid: ?i32) bool {
+        return pid != null;
+    }
+    fn bootStage(_: *anyopaque, _: std.mem.Allocator, _: std.Io, node: State.NodeRecord) []const u8 {
+        return if (node.pid != null) "ready" else "stopped";
+    }
+    fn httpReady(_: *anyopaque, _: std.Io, _: u16) bool {
+        return true;
+    }
+    fn rssKiB(_: *anyopaque, _: std.mem.Allocator, _: std.Io, pid: ?i32) u64 {
+        return if (pid != null) 65536 else 0;
+    }
+};
+
+test "reconcile budgets, stable identities, scale-down preservation and disk invariants" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var cfg = baseConfig("./.organic/solenopsys-test");
+    const st1 = try State.reconcile(a, io, root, null, cfg);
+    try expectEqual(@as(u32, 5), st1.budget.activeNodes);
+    try expectEqual(@as(u32, 256 + 256 + 256 + 256 + 128), st1.budget.allocatedMemoryMiB);
+    try State.prepareDisks(io, st1, false, &.{});
+    try State.saveState(a, io, st1);
+
+    const evo2_id = st1.nodes[2].id;
+    const evo2_ip = st1.nodes[2].ip;
+    const evo2_disk = st1.nodes[2].diskPath;
+
+    cfg.groups.evolution.?.count = 1;
+    const st2 = try State.reconcile(a, io, root, null, cfg);
+    try expectEqual(@as(u32, 4), st2.budget.activeNodes);
+    try expectEqual(@as(u32, 5), st2.budget.totalNodes);
+    try expect(!st2.nodes[2].active);
+    try expect(State.exists(io, evo2_disk));
+    try State.saveState(a, io, st2);
+
+    cfg.groups.evolution.?.count = 2;
+    const st3 = try State.reconcile(a, io, root, null, cfg);
+    try expect(st3.nodes[2].active);
+    try expectEqualStrings(evo2_id, st3.nodes[2].id);
+    try expectEqualStrings(evo2_ip, st3.nodes[2].ip);
+
+    var bad_mem = cfg;
+    bad_mem.resources.memoryMiB = 512;
+    try expectError(error.MemoryBudgetExceeded, State.reconcile(a, io, root, null, bad_mem));
+
+    var bad_disk = cfg;
+    bad_disk.resources.storageMiB = 512;
+    try expectError(error.StorageBudgetExceeded, State.reconcile(a, io, root, null, bad_disk));
+
+    var resized = cfg;
+    resized.groups.evolution.?.diskMiB = 512;
+    try expectError(error.DiskResizeRequiresExplicitOperation, State.reconcile(a, io, root, null, resized));
+
+    try std.Io.Dir.cwd().deleteFile(io, evo2_disk);
+    var prev_names = [_][]const u8{ st3.nodes[0].name, st3.nodes[1].name, st3.nodes[2].name, st3.nodes[3].name, st3.nodes[4].name };
+    try expectError(error.MissingRegisteredDisk, State.prepareDisks(io, st3, true, &prev_names));
+}
+
+test "StandManager interface connectors and MCP read-only/writable routing" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const cfg = baseConfig("./.organic/solenopsys-test");
+    const st = try State.reconcile(a, io, root, null, cfg);
+    try State.prepareDisks(io, st, false, &.{});
+    try State.saveState(a, io, st);
+
+    var disks = Disks.RawDiskStore{};
+    var limiter = Cgroup.CgroupV2Limiter{};
+    var logs = Logs.FileLogSink{};
+    var mock_rt = MockRuntime{};
+    const manager = Stand.StandManager{
+        .disks = disks.interface(),
+        .limiter = limiter.interface(),
+        .logs = logs.interface(),
+        .runtime = mock_rt.interface(),
+    };
+
+    const env = std.process.Environ.Map.init(a);
+    const ro_opts = Mcp.Options{ .stand = "solenopsys-test", .root = root, .writable = false };
+    const rw_opts = Mcp.Options{ .stand = "solenopsys-test", .root = root, .writable = true };
+
+    const init_reply = (try Mcp.handleLine(a, io, &env, &manager, ro_opts, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")).?;
+    try expect(std.mem.indexOf(u8, init_reply, "organic-dev-mcp") != null);
+
+    const list_reply = (try Mcp.handleLine(a, io, &env, &manager, ro_opts, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    for ([_][]const u8{ "get_topology", "get_status", "query_logs", "get_metrics", "restart_node", "run_workload", "get_test_results" }) |name| {
+        try expect(std.mem.indexOf(u8, list_reply, name) != null);
+    }
+
+    const topo_reply = (try Mcp.handleLine(a, io, &env, &manager, ro_opts, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_topology\",\"arguments\":{}}}")).?;
+    try expect(std.mem.indexOf(u8, topo_reply, "gates-01") != null);
+
+    const blocked_reply = (try Mcp.handleLine(a, io, &env, &manager, ro_opts, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"restart_node\",\"arguments\":{\"node\":\"gates-01\"}}}")).?;
+    try expect(std.mem.indexOf(u8, blocked_reply, "ReadOnlyMode") != null);
+    try expectEqual(@as(u32, 0), mock_rt.restarted);
+
+    const ok_restart = (try Mcp.handleLine(a, io, &env, &manager, rw_opts, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"restart_node\",\"arguments\":{\"node\":\"gates-01\"}}}")).?;
+    try expect(std.mem.indexOf(u8, ok_restart, "restarted") != null);
+    try expectEqual(@as(u32, 1), mock_rt.restarted);
+}

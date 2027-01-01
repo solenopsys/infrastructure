@@ -1,0 +1,244 @@
+const std = @import("std");
+const ctl = @import("control.nz");
+const Index = @import("index.nz");
+const Store = @import("store.nz");
+const Str = []const u8;
+const expect = std.testing.expect;
+const same = std.testing.expectEqualStrings;
+const fails = std.testing.expectError;
+const io = std.testing.io;
+const cwd = std.Io.Dir.cwd();
+
+test "RVOS2 single attempt, interruption, confirmation, rollback and corruption" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const s = Store{ .a = a, .io = io, .root = dir };
+    var idx = Index{ .store = s };
+    try s.init();
+    // Synthetic executable with one load segment and one shared full chunk.
+    const data = try a.alloc(u8, 1048608);
+    @memset(data, 0);
+    @memcpy(data[0..6], "\x7fELF\x02\x01");
+    std.mem.writeInt(u32, data[16..20], 0x3e0002, .little);
+    data[26] = 16;
+    data[32] = 64;
+    data[54] = 56;
+    data[56] = 1;
+    data[64] = 1;
+    data[68] = 5;
+    data[82] = 16;
+    data[90] = 16;
+    data[97] = 16;
+    data[105] = 16;
+    try s.publish("kernel", data);
+    var mcb: [33]u8 = @splat(0);
+    @memcpy(mcb[0..4], "MCB1");
+    mcb[4] = 1;
+    mcb[6] = 32;
+    for ([_]usize{ 8, 10, 12, 16, 24 }) |p| mcb[p] = 1;
+    mcb[8] = 2;
+    try s.publish("driver", &mcb);
+    const one = try s.stage(dir, .{ .kernel = "kernel", .owner = "driver", .hw = "driver", .network = "driver", .disk = "driver" }, null);
+    try idx.initialize(one, null);
+    data[data.len - 1] = 2;
+    try s.publish("kernel", data);
+    const two = try s.stage(dir, .{ .kernel = "kernel" }, one);
+    try expect(!Store.eq(one, two));
+    try same(one, try idx.select());
+    try s.resolve(two, null, true);
+    try same(data, try s.read("current/kernel", data.len));
+    try idx.arm(try idx.prepare(two, 1));
+    try fails(error.StaleGeneration, idx.prepare(two, 1));
+    try same(two, try idx.select());
+    try fails(error.StaleConfirmation, idx.confirm(two, "stale", 3));
+    try fails(error.StaleConfirmation, idx.confirm(one, idx.state.attempt.?, 3));
+    try fails(error.StaleConfirmation, idx.confirm(two, idx.state.attempt.?, 2));
+    try s.publish("os.1", "torn");
+    try same(one, try idx.select());
+    try expect(std.mem.indexOf(u8, idx.state.result, "interrupted") != null);
+    try idx.arm(try idx.prepare(two, 4));
+    try same(two, try idx.select());
+    try idx.confirm(two, idx.state.attempt.?, 6);
+    try same(two, try idx.select());
+    try same(one, try idx.previous());
+    try idx.arm(try idx.prepare(try idx.previous(), 7));
+    try same(one, try idx.select());
+    try idx.confirm(one, idx.state.attempt.?, 9);
+    try same(two, try idx.previous());
+    const block = try std.mem.concat(a, u8, &.{ "blocks/", two });
+    const old = try s.read(block, 4096);
+    try cwd.deleteFile(io, try s.path(block));
+    try fails(error.FileNotFound, idx.prepare(two, 10));
+    try s.publish(block, old);
+    try idx.arm(try idx.prepare(two, 10));
+    try s.publish(block, "broken");
+    try same(one, try idx.select());
+    try s.publish(block, old);
+    try s.publish(try std.mem.concat(a, u8, &.{ "blocks/", one }), "broken");
+    try same(two, try idx.select());
+    try s.publish("os.0", "broken");
+    try s.publish("os.1", "broken");
+    try fails(error.RecoveryRequired, idx.select());
+}
+
+test "RVOS2 signed bundle import and tamper rejection" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const Ed = std.crypto.sign.Ed25519;
+    const seed: [32]u8 = @splat(0x42);
+    const kp = try Ed.KeyPair.generateDeterministic(seed);
+    const encoder = std.base64.standard.Encoder;
+    const priv_der = "\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20" ++ seed;
+    const pub_der = "\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00" ++ kp.public_key.bytes;
+    var priv_b64: [encoder.calcSize(priv_der.len)]u8 = undefined;
+    var pub_b64: [encoder.calcSize(pub_der.len)]u8 = undefined;
+    const priv_pem = try std.fmt.allocPrint(a, "-----BEGIN PRIVATE KEY-----\n{s}\n-----END PRIVATE KEY-----\n", .{encoder.encode(&priv_b64, priv_der)});
+    const pub_pem = try std.fmt.allocPrint(a, "-----BEGIN PUBLIC KEY-----\n{s}\n-----END PUBLIC KEY-----\n", .{encoder.encode(&pub_b64, pub_der)});
+
+    const root_store = Store{ .a = a, .io = io, .root = dir };
+    try root_store.init();
+    try root_store.publish("sign.pem", priv_pem);
+    try root_store.publish("key.pem", pub_pem);
+
+    const data = try a.alloc(u8, 4096);
+    @memset(data, 0);
+    @memcpy(data[0..6], "\x7fELF\x02\x01");
+    std.mem.writeInt(u32, data[16..20], 0x3e0002, .little);
+    data[26] = 16;
+    data[32] = 64;
+    data[54] = 56;
+    data[56] = 1;
+    data[64] = 1;
+    data[68] = 5;
+    data[82] = 16;
+    data[90] = 16;
+    data[97] = 16;
+    data[105] = 16;
+    try root_store.publish("kernel", data);
+    var mcb: [33]u8 = @splat(0);
+    @memcpy(mcb[0..4], "MCB1");
+    mcb[4] = 1;
+    mcb[6] = 32;
+    for ([_]usize{ 8, 10, 12, 16, 24 }) |p| mcb[p] = 1;
+    mcb[8] = 2;
+    try root_store.publish("driver", &mcb);
+
+    const pub_bytes = try root_store.pem(try root_store.path("key.pem"), false);
+    const pub_hex = try a.dupe(u8, &std.fmt.bytesToHex(pub_bytes, .lower));
+    const node_boot = Store{ .a = a, .io = io, .root = try root_store.path("node/boot") };
+    try node_boot.init();
+    var idx = Index{ .store = node_boot };
+    const v1 = try node_boot.stage(dir, .{ .kernel = "kernel", .owner = "driver", .hw = "driver", .network = "driver", .disk = "driver" }, null);
+    try idx.initialize(v1, pub_hex);
+    try idx.read();
+
+    data[data.len - 1] = 7;
+    try root_store.publish("kernel", data);
+    const bundle = Store{ .a = a, .io = io, .root = try root_store.path("bundle") };
+    try bundle.init();
+    const v2 = try bundle.stage(dir, .{ .kernel = "kernel", .owner = "driver", .hw = "driver", .network = "driver", .disk = "driver" }, null);
+    try bundle.sign(v2, try root_store.path("sign.pem"));
+    try bundle.publish("version", v2);
+
+    // Valid signed import succeeds.
+    try idx.store.resolve(v2, bundle, false);
+    // Tampered signature in bundle is rejected.
+    const sig_name = try std.mem.concat(a, u8, &.{ v2, ".sig" });
+    var zeros: [64]u8 = @splat(0);
+    try bundle.publish(sig_name, &zeros);
+    try expect(idx.store.resolve(v2, bundle, false) == error.SignatureVerificationFailed);
+    // Missing signature after arming triggers fallback to v1 on select().
+    try idx.arm(try idx.prepare(v2, 1));
+    try cwd.deleteFile(io, try idx.store.path(sig_name));
+    try same(v1, try idx.select());
+}
+
+const organic = "tools/organic/zig-out/z/organic";
+fn start(s: Store) !std.process.Child {
+    var env = try std.process.Environ.createMap(std.testing.environ, s.a);
+    try env.put("DETONATION_BARE", "1");
+    try env.put("DETONATION_QEMU_DISK_MIB", "512");
+    return std.process.spawn(io, .{ .argv = &.{ organic, "--supervise", s.root, "19368", "--timeout", "30", "--window", "3" }, .environ_map = &env });
+}
+fn cli(s: Store, op: Str, payload: anytype) !std.json.Value {
+    const result = try std.process.run(s.a, io, .{ .argv = &.{ organic, "node", op, try s.json(payload) } });
+    const text = std.mem.trim(u8, result.stdout, " \r\n");
+    const obj = try s.parse(std.json.Value, if (std.mem.endsWith(u8, text, "\nnull")) text[0 .. text.len - 4] else text);
+    try expect(result.term.success() and obj.object.get("ok").?.bool);
+    return obj;
+}
+fn wait(s: Store, child: std.process.Child, stage: Str, min: u64) !ctl.Status {
+    for (0..480) |_| {
+        try std.Io.sleep(io, .fromMilliseconds(150), .awake);
+        if (!try s.exists("boot/status.json")) continue;
+        const st = try s.parse(ctl.Status, try s.read("boot/status.json", 16384));
+        if (st.supervisor != child.id or st.generation < min) continue;
+        if (Store.eq(st.stage, "failed")) return error.SupervisorFailed;
+        if (Store.eq(st.stage, stage)) {
+            const obj = try cli(s, "os-status", .{ .dir = s.root });
+            return try std.json.parseFromValueLeaky(ctl.Status, s.a, obj, .{});
+        }
+    }
+    return error.Timeout;
+}
+fn stop(child: *std.process.Child) !void {
+    if (child.id) |id| {
+        _ = std.os.linux.kill(id, .TERM);
+        try expect((try child.wait(io)).success());
+    }
+}
+test "KVM managed upgrade and recovery" {
+    if (std.testing.environ.getPosix("ORGANIC_TEST_KVM") == null) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const s = Store{ .a = arena.allocator(), .io = io, .root = buf[0..try tmp.dir.realPath(io, &buf)] };
+    const data = try cwd.readFileAlloc(io, Store.Files.defaults.kernel.?, s.a, .limited(67108865));
+    const offset = std.mem.indexOf(u8, data, "BUDDY DISK BOOT PASS") orelse return error.NoMarker;
+    @memcpy(data[offset..][0..5], "TRIAL");
+    try s.publish("candidate", data);
+    var child = try start(s);
+    defer stop(&child) catch child.kill(io);
+    const first = try wait(s, child, "ready", 1);
+    const seed = try s.read("node-0.seed", 32);
+    const bundle = try s.path("bundle");
+    const packed_info = try cli(s, "os-pack", .{ .bundle = bundle, .images = .{ .kernel = try s.path("candidate") } });
+    const key = packed_info.object.get("version").?.string;
+    const staged = try cli(s, "os-stage", .{ .dir = s.root, .bundle = bundle });
+    try same(key, staged.object.get("version").?.string);
+    _ = try cli(s, "os-switch", .{ .dir = s.root, .version = key, .generation = first.generation });
+    const second = try wait(s, child, "ready", 4);
+    try same(key, second.stable.?);
+    try same(first.stable.?, second.previous.?);
+    try expect(std.mem.indexOf(u8, try s.read("boot/console.log", 1 << 24), "TRIAL DISK BOOT PASS") != null);
+    try stop(&child);
+    child = try start(s);
+    const cold = try wait(s, child, "ready", 4);
+    try same(key, cold.running.?);
+    _ = try cli(s, "os-rollback", .{ .dir = s.root, .generation = cold.generation });
+    const reverted = try wait(s, child, "ready", 7);
+    try same(first.stable.?, reverted.stable.?);
+    _ = try cli(s, "os-switch", .{ .dir = s.root, .generation = reverted.generation, .version = key });
+    const trial = try wait(s, child, "diagnostics", 9);
+    try same(key, trial.running.?);
+    var boot = s;
+    boot.root = try s.path("boot");
+    _ = try ctl.qmp(boot, "stop");
+    const restored = try wait(s, child, "ready", 10);
+    try same(first.stable.?, restored.running.?);
+    try expect(std.mem.startsWith(u8, restored.result, "rollback:"));
+    try same(seed, try s.read("node-0.seed", 32));
+    try expect(std.mem.indexOf(u8, try s.read("boot/console.log", 1 << 24), "reopened=true") != null);
+}

@@ -7,7 +7,7 @@ pub const package = {
         abi: { path: "../../libs/revolution-abi" },
         sql: { path: "../../rd/donors/sql", lazy: true },
     },
-    paths: ["build.sz", "src", "programs", "tools"],
+    paths: ["build.sz", "src", "programs"],
 }
 
 pub fn build(b) {
@@ -299,32 +299,28 @@ pub fn build(b) {
         target: qemu_target,
         optimize: "ReleaseSmall",
         imports: mcbBaseImports,
-        linker_script: "tools/native_block.ld",
-        pack_script: "tools/pack_mcb.py",
+        linker_script: "programs/native_block.ld",
     }))
     const virtio_net_mcb = b.exportArtifact("virtio_net_mcb", b.mcb("virtio-net", {
         root: "programs/drivers/network/virtio_net.nz",
         target: qemu_target,
         optimize: "ReleaseSmall",
         imports: Object.assign({}, mcbBaseImports, { device_config: device_config }),
-        linker_script: "tools/native_block.ld",
-        pack_script: "tools/pack_mcb.py",
+        linker_script: "programs/native_block.ld",
     }))
     const virtio_blk_mcb = b.exportArtifact("virtio_blk_mcb", b.mcb("virtio-blk", {
         root: "programs/drivers/storage/virtio_blk.nz",
         target: qemu_target,
         optimize: "ReleaseSmall",
         imports: Object.assign({}, mcbBaseImports, { dma_ring: dma_ring, device_config: device_config }),
-        linker_script: "tools/native_block.ld",
-        pack_script: "tools/pack_mcb.py",
+        linker_script: "programs/native_block.ld",
     }))
     const disk_owner_mcb = b.exportArtifact("disk_boot_owner", b.mcb("disk-owner", {
         root: "programs/disk_owner.nz",
         target: qemu_target,
         optimize: "ReleaseSmall",
         imports: Object.assign({}, mcbBaseImports, { disk_boot_abi: disk_boot_abi, rutineset: qemu_rutineset }),
-        linker_script: "tools/native_block.ld",
-        pack_script: "tools/pack_mcb.py",
+        linker_script: "programs/native_block.ld",
     }))
 
     const mcb_step = b.step("mcb", "Build x86_64 Revolution MCB1 driver blocks")

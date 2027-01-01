@@ -1,0 +1,143 @@
+//! Abstract interfaces (vtables) for `organic dev` subsystems.
+const std = @import("std");
+const State = @import("state.nz");
+const Str = []const u8;
+
+pub const LogEntry = struct {
+    hostTime: i64,
+    group: Str,
+    node: Str,
+    source: Str,
+    level: Str,
+    runId: Str,
+    message: Str,
+};
+
+pub const LogQuery = struct {
+    node: ?Str = null,
+    group: ?Str = null,
+    source: ?Str = null,
+    level: ?Str = null,
+    cutoffMs: ?i64 = null,
+};
+
+/// Persistent disk storage backend interface.
+pub const DiskStore = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        prepare: *const fn (*anyopaque, std.Io, State.StandState, bool, []const Str) anyerror!void,
+        sizeBytes: *const fn (*anyopaque, std.Io, Str) u64,
+    };
+
+    pub fn prepare(self: DiskStore, io: std.Io, state: State.StandState, existed_before: bool, prev_names: []const Str) !void {
+        return self.vtable.prepare(self.ptr, io, state, existed_before, prev_names);
+    }
+
+    pub fn sizeBytes(self: DiskStore, io: std.Io, path: Str) u64 {
+        return self.vtable.sizeBytes(self.ptr, io, path);
+    }
+};
+
+/// Host resource isolation backend interface (e.g. cgroups v2).
+pub const ResourceLimiter = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        prepare: *const fn (*anyopaque, std.mem.Allocator, std.Io, State.StandState) Str,
+        attachPid: *const fn (*anyopaque, std.mem.Allocator, std.Io, Str, i32) void,
+        cleanup: *const fn (*anyopaque, std.mem.Allocator, std.Io, Str) void,
+    };
+
+    pub fn prepare(self: ResourceLimiter, a: std.mem.Allocator, io: std.Io, state: State.StandState) Str {
+        return self.vtable.prepare(self.ptr, a, io, state);
+    }
+
+    pub fn attachPid(self: ResourceLimiter, a: std.mem.Allocator, io: std.Io, stand_name: Str, pid: i32) void {
+        self.vtable.attachPid(self.ptr, a, io, stand_name, pid);
+    }
+
+    pub fn cleanup(self: ResourceLimiter, a: std.mem.Allocator, io: std.Io, stand_name: Str) void {
+        self.vtable.cleanup(self.ptr, a, io, stand_name);
+    }
+};
+
+/// Unified log storage & query backend interface.
+pub const LogSink = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        append: *const fn (*anyopaque, std.mem.Allocator, std.Io, State.NodeRecord, Str, Str, Str) void,
+        query: *const fn (*anyopaque, std.mem.Allocator, std.Io, State.StandState, LogQuery) anyerror![]const LogEntry,
+        bytesUsed: *const fn (*anyopaque, std.mem.Allocator, std.Io, State.NodeRecord) u64,
+    };
+
+    pub fn append(self: LogSink, a: std.mem.Allocator, io: std.Io, node: State.NodeRecord, source: Str, level: Str, msg: Str) void {
+        self.vtable.append(self.ptr, a, io, node, source, level, msg);
+    }
+
+    pub fn query(self: LogSink, a: std.mem.Allocator, io: std.Io, state: State.StandState, q: LogQuery) ![]const LogEntry {
+        return self.vtable.query(self.ptr, a, io, state, q);
+    }
+
+    pub fn bytesUsed(self: LogSink, a: std.mem.Allocator, io: std.Io, node: State.NodeRecord) u64 {
+        return self.vtable.bytesUsed(self.ptr, a, io, node);
+    }
+};
+
+/// VM/supervisor node execution backend interface.
+pub const NodeRuntime = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const StartOptions = struct {
+        timeoutSec: u32 = 60,
+        windowSec: u32 = 3,
+    };
+
+    pub const VTable = struct {
+        checkHost: *const fn (*anyopaque, std.Io) anyerror!void,
+        start: *const fn (*anyopaque, std.mem.Allocator, std.Io, *const std.process.Environ.Map, *State.StandState, *State.NodeRecord, StartOptions) anyerror!void,
+        waitReady: *const fn (*anyopaque, std.mem.Allocator, std.Io, State.NodeRecord, i64) anyerror!void,
+        stop: *const fn (*anyopaque, std.Io, ?i32) void,
+        isAlive: *const fn (*anyopaque, ?i32) bool,
+        bootStage: *const fn (*anyopaque, std.mem.Allocator, std.Io, State.NodeRecord) Str,
+        httpReady: *const fn (*anyopaque, std.Io, u16) bool,
+        rssKiB: *const fn (*anyopaque, std.mem.Allocator, std.Io, ?i32) u64,
+    };
+
+    pub fn checkHost(self: NodeRuntime, io: std.Io) !void {
+        return self.vtable.checkHost(self.ptr, io);
+    }
+
+    pub fn start(self: NodeRuntime, a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, stand: *State.StandState, node: *State.NodeRecord, opts: StartOptions) !void {
+        return self.vtable.start(self.ptr, a, io, env, stand, node, opts);
+    }
+
+    pub fn waitReady(self: NodeRuntime, a: std.mem.Allocator, io: std.Io, node: State.NodeRecord, timeout_ms: i64) !void {
+        return self.vtable.waitReady(self.ptr, a, io, node, timeout_ms);
+    }
+
+    pub fn stop(self: NodeRuntime, io: std.Io, pid: ?i32) void {
+        self.vtable.stop(self.ptr, io, pid);
+    }
+
+    pub fn isAlive(self: NodeRuntime, pid: ?i32) bool {
+        return self.vtable.isAlive(self.ptr, pid);
+    }
+
+    pub fn bootStage(self: NodeRuntime, a: std.mem.Allocator, io: std.Io, node: State.NodeRecord) Str {
+        return self.vtable.bootStage(self.ptr, a, io, node);
+    }
+
+    pub fn httpReady(self: NodeRuntime, io: std.Io, port: u16) bool {
+        return self.vtable.httpReady(self.ptr, io, port);
+    }
+
+    pub fn rssKiB(self: NodeRuntime, a: std.mem.Allocator, io: std.Io, pid: ?i32) u64 {
+        return self.vtable.rssKiB(self.ptr, a, io, pid);
+    }
+};

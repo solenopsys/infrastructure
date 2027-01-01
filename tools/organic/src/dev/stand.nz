@@ -1,0 +1,497 @@
+//! StandManager composes DiskStore, ResourceLimiter, LogSink, and NodeRuntime connectors
+//! and exposes a declarative method table (zero if/else dispatch chains).
+const std = @import("std");
+const State = @import("state.nz");
+const If = @import("interfaces.nz");
+const Disks = @import("disks.nz");
+const Cgroup = @import("cgroup.nz");
+const Logs = @import("logs.nz");
+const Kvm = @import("kvm_runtime.nz");
+const cwd = std.Io.Dir.cwd();
+const Str = []const u8;
+const Value = std.json.Value;
+const mib: u64 = 1024 * 1024;
+
+pub const OpRequest = struct {
+    root: Str = ".",
+    config: ?Str = null,
+    configObj: ?Value = null,
+    stand: ?Str = null,
+    node: ?Str = null,
+    group: ?Str = null,
+    source: ?Str = null,
+    level: ?Str = null,
+    last: ?Str = null,
+    limit: u32 = 200,
+    cursor: u32 = 0,
+    confirm: bool = false,
+    workload: ?Str = null,
+    timeoutSec: u32 = 60,
+    windowSec: u32 = 3,
+    waitReady: bool = true,
+};
+
+pub const CallEnv = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    root: Str,
+    req: OpRequest,
+};
+
+pub const StandManager = struct {
+    disks: If.DiskStore,
+    limiter: If.ResourceLimiter,
+    logs: If.LogSink,
+    runtime: If.NodeRuntime,
+
+    pub const DefaultBackends = struct {
+        disks: Disks.RawDiskStore = .{},
+        limiter: Cgroup.CgroupV2Limiter = .{},
+        logs: Logs.FileLogSink = .{},
+        runtime: Kvm.KvmSupervisorRuntime = .{},
+
+        pub fn manager(self: *DefaultBackends) StandManager {
+            return .{
+                .disks = self.disks.interface(),
+                .limiter = self.limiter.interface(),
+                .logs = self.logs.interface(),
+                .runtime = self.runtime.interface(),
+            };
+        }
+    };
+
+    const MethodHandler = *const fn (*const StandManager, CallEnv) anyerror!Str;
+    const Route = struct { name: Str, handler: MethodHandler };
+
+    pub const routes = [_]Route{
+        .{ .name = "up", .handler = opUp },
+        .{ .name = "status", .handler = opStatus },
+        .{ .name = "topology", .handler = opTopology },
+        .{ .name = "metrics", .handler = opMetrics },
+        .{ .name = "logs", .handler = opLogs },
+        .{ .name = "stop", .handler = opStopNode },
+        .{ .name = "restart", .handler = opRestartNode },
+        .{ .name = "down", .handler = opDown },
+        .{ .name = "purge", .handler = opPurge },
+        .{ .name = "run_workload", .handler = opRunWorkload },
+        .{ .name = "test_results", .handler = opTestResults },
+        .{ .name = "list", .handler = opList },
+    };
+
+    pub fn dispatch(
+        self: *const StandManager,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        method: Str,
+        payload: Value,
+    ) !Str {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const result = self.routeCall(a, io, environ, method, payload) catch |err| {
+            return std.json.Stringify.valueAlloc(allocator, .{ .ok = false, .@"error" = @errorName(err) }, .{});
+        };
+        return allocator.dupe(u8, result);
+    }
+
+    fn routeCall(
+        self: *const StandManager,
+        a: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        method: Str,
+        payload: Value,
+    ) !Str {
+        const req = try std.json.parseFromValueLeaky(OpRequest, a, payload, .{ .ignore_unknown_fields = true });
+        const root = try cwd.realPathFileAlloc(io, req.root, a);
+        const env = CallEnv{ .a = a, .io = io, .environ = environ, .root = root, .req = req };
+        inline for (routes) |route| {
+            if (std.mem.eql(u8, method, route.name)) return route.handler(self, env);
+        }
+        return error.UnknownDevMethod;
+    }
+
+    fn nowMs(io: std.Io) i64 {
+        return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, 1_000_000));
+    }
+
+    fn loadStand(env: CallEnv) !State.StandState {
+        const name = env.req.stand orelse return error.MissingStand;
+        const dir = try State.resolveStandDir(env.a, env.io, env.root, name);
+        return (try State.loadState(env.a, env.io, dir)) orelse return error.StandStateMissing;
+    }
+
+    fn parseDurationMs(text: Str) ?i64 {
+        if (text.len < 2) return null;
+        const n = std.fmt.parseInt(i64, text[0 .. text.len - 1], 10) catch return null;
+        if (n <= 0) return null;
+        return switch (text[text.len - 1]) {
+            's' => n * 1000,
+            'm' => n * 60_000,
+            'h' => n * 3_600_000,
+            else => null,
+        };
+    }
+
+    fn opList(_: *const StandManager, env: CallEnv) !Str {
+        const reg = try State.loadRegistry(env.a, env.io, env.root);
+        return std.json.Stringify.valueAlloc(env.a, .{ .ok = true, .stands = reg.stands }, .{});
+    }
+
+    fn opUp(self: *const StandManager, env: CallEnv) !Str {
+        try self.runtime.checkHost(env.io);
+
+        var cfg: State.DevConfig = undefined;
+        var cfg_path: ?Str = null;
+        if (env.req.configObj) |obj| {
+            cfg = try std.json.parseFromValueLeaky(State.DevConfig, env.a, obj, .{ .ignore_unknown_fields = true });
+            cfg_path = env.req.config;
+        } else if (env.req.config) |path| {
+            const resolved = try std.fs.path.resolveAlloc(env.a, &.{ env.root, path });
+            const raw = try cwd.readFileAlloc(env.io, resolved, env.a, .limited(2 * 1024 * 1024));
+            cfg = try std.json.parseFromSliceLeaky(State.DevConfig, env.a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            cfg_path = resolved;
+        } else return error.MissingConfig;
+
+        const missing = try State.requiredArtifacts(env.a, env.io, env.root, cfg.defaults.image);
+        if (missing.len > 0) {
+            return std.json.Stringify.valueAlloc(env.a, .{
+                .ok = false,
+                .@"error" = "MissingArtifacts",
+                .missing = missing,
+                .hint = "Build guest and host artifacts first (lang/Z/z build platform/detonation vm && lang/Z/z build tools/organic kvm)",
+            }, .{});
+        }
+
+        const storage_dir = try std.fs.path.resolveAlloc(env.a, &.{ env.root, cfg.storage.directory });
+        const prev_state = try State.loadState(env.a, env.io, storage_dir);
+        var prev_names: std.ArrayList(Str) = .empty;
+        if (prev_state) |prev| for (prev.nodes) |n| try prev_names.append(env.a, n.name);
+
+        var state = try State.reconcile(env.a, env.io, env.root, cfg_path, cfg);
+        try self.disks.prepare(env.io, state, prev_state != null, prev_names.items);
+
+        const cgroup_status = self.limiter.prepare(env.a, env.io, state);
+        var started: std.ArrayList(usize) = .empty;
+        errdefer for (started.items) |idx| {
+            self.runtime.stop(env.io, state.nodes[idx].pid);
+            state.nodes[idx].pid = null;
+        };
+
+        for (state.nodes) |*node| {
+            if (!node.active and self.runtime.isAlive(node.pid)) {
+                self.runtime.stop(env.io, node.pid);
+                node.pid = null;
+            }
+        }
+
+        const start_opts = If.NodeRuntime.StartOptions{
+            .timeoutSec = env.req.timeoutSec,
+            .windowSec = env.req.windowSec,
+        };
+        for ([_]Str{ "expansion", "evolution", "gates", "users" }) |grp| {
+            for (state.nodes, 0..) |*node, i| {
+                if (!node.active or !std.mem.eql(u8, node.group, grp) or self.runtime.isAlive(node.pid)) continue;
+                try self.runtime.start(env.a, env.io, env.environ, &state, node, start_opts);
+                if (node.pid) |p| self.limiter.attachPid(env.a, env.io, state.name, p);
+                self.logs.append(env.a, env.io, node.*, "qemu", "info", try std.fmt.allocPrint(env.a, "supervisor started pid={d} port={d} ip={s}", .{ node.pid orelse 0, node.port, node.ip }));
+                try started.append(env.a, i);
+            }
+        }
+
+        if (env.req.waitReady) {
+            const timeout_ms = @as(i64, env.req.timeoutSec + 15) * 1000;
+            for (started.items) |idx| {
+                self.runtime.waitReady(env.a, env.io, state.nodes[idx], timeout_ms) catch |err| {
+                    self.logs.append(env.a, env.io, state.nodes[idx], "qemu", "error", @errorName(err));
+                    return err;
+                };
+                self.logs.append(env.a, env.io, state.nodes[idx], "qemu", "info", "node reached ready stage");
+            }
+        }
+
+        state.updatedAtMs = nowMs(env.io);
+        try State.saveState(env.a, env.io, state);
+        return std.json.Stringify.valueAlloc(env.a, .{
+            .ok = true,
+            .stand = state.name,
+            .storageDir = state.storageDir,
+            .cgroup = cgroup_status,
+            .networkMode = if (state.network.externalAccess) "user-nat" else "isolated-loopback",
+            .budget = state.budget,
+            .nodes = state.nodes,
+        }, .{});
+    }
+
+    fn opTopology(_: *const StandManager, env: CallEnv) !Str {
+        const state = try loadStand(env);
+        return std.json.Stringify.valueAlloc(env.a, .{
+            .ok = true,
+            .stand = state.name,
+            .storageDir = state.storageDir,
+            .network = state.network,
+            .resources = state.resources,
+            .budget = state.budget,
+            .nodes = state.nodes,
+        }, .{});
+    }
+
+    fn opStatus(self: *const StandManager, env: CallEnv) !Str {
+        const state = try loadStand(env);
+        const NodeView = struct {
+            id: Str,
+            name: Str,
+            group: Str,
+            active: bool,
+            ip: Str,
+            mac: Str,
+            port: u16,
+            pid: ?i32,
+            running: bool,
+            stage: Str,
+            httpReady: bool,
+            diskPath: Str,
+            diskExists: bool,
+            diskBytes: u64,
+            rssMiB: u64,
+            workloads: []const State.WorkloadConfig,
+        };
+        var out: std.ArrayList(NodeView) = .empty;
+        var running_count: u32 = 0;
+        var total_rss_kib: u64 = 0;
+        for (state.nodes) |node| {
+            const alive = self.runtime.isAlive(node.pid);
+            if (alive) running_count += 1;
+            const rss = self.runtime.rssKiB(env.a, env.io, node.pid);
+            total_rss_kib += rss;
+            const d_exists = State.exists(env.io, node.diskPath);
+            try out.append(env.a, .{
+                .id = node.id,
+                .name = node.name,
+                .group = node.group,
+                .active = node.active,
+                .ip = node.ip,
+                .mac = node.mac,
+                .port = node.port,
+                .pid = if (alive) node.pid else null,
+                .running = alive,
+                .stage = self.runtime.bootStage(env.a, env.io, node),
+                .httpReady = alive and self.runtime.httpReady(env.io, node.port),
+                .diskPath = node.diskPath,
+                .diskExists = d_exists,
+                .diskBytes = if (d_exists) self.disks.sizeBytes(env.io, node.diskPath) else 0,
+                .rssMiB = rss / 1024,
+                .workloads = node.workloads,
+            });
+        }
+        return std.json.Stringify.valueAlloc(env.a, .{
+            .ok = true,
+            .stand = state.name,
+            .storageDir = state.storageDir,
+            .runningNodes = running_count,
+            .activeNodes = state.budget.activeNodes,
+            .totalRssMiB = total_rss_kib / 1024,
+            .budget = state.budget,
+            .nodes = out.items,
+        }, .{});
+    }
+
+    fn opMetrics(self: *const StandManager, env: CallEnv) !Str {
+        const state = try loadStand(env);
+        const NodeMetric = struct {
+            name: Str,
+            group: Str,
+            running: bool,
+            vcpu: u32,
+            memoryLimitMiB: u32,
+            rssKiB: u64,
+            diskLogicalBytes: u64,
+            logBytes: u64,
+        };
+        var metrics: std.ArrayList(NodeMetric) = .empty;
+        var total_rss_kib: u64 = 0;
+        var total_disk_bytes: u64 = 0;
+        var total_log_bytes: u64 = 0;
+        for (state.nodes) |node| {
+            const rss = self.runtime.rssKiB(env.a, env.io, node.pid);
+            const disk_b = self.disks.sizeBytes(env.io, node.diskPath);
+            const log_b = self.logs.bytesUsed(env.a, env.io, node);
+            total_rss_kib += rss;
+            total_disk_bytes += disk_b;
+            total_log_bytes += log_b;
+            try metrics.append(env.a, .{
+                .name = node.name,
+                .group = node.group,
+                .running = self.runtime.isAlive(node.pid),
+                .vcpu = node.vcpu,
+                .memoryLimitMiB = node.memoryMiB,
+                .rssKiB = rss,
+                .diskLogicalBytes = disk_b,
+                .logBytes = log_b,
+            });
+        }
+        const log_limit = @as(u64, state.logging.maxTotalMiB) * mib;
+        return std.json.Stringify.valueAlloc(env.a, .{
+            .ok = true,
+            .stand = state.name,
+            .timestampMs = nowMs(env.io),
+            .budget = state.budget,
+            .totalRssMiB = total_rss_kib / 1024,
+            .totalDiskMiB = total_disk_bytes / mib,
+            .totalLogBytes = total_log_bytes,
+            .logBudgetBytes = log_limit,
+            .logOverflow = total_log_bytes > log_limit,
+            .nodes = metrics.items,
+        }, .{});
+    }
+
+    fn opLogs(self: *const StandManager, env: CallEnv) !Str {
+        const state = try loadStand(env);
+        const cutoff = if (env.req.last) |d| if (parseDurationMs(d)) |ms| nowMs(env.io) - ms else null else null;
+        const entries = try self.logs.query(env.a, env.io, state, .{
+            .node = env.req.node,
+            .group = env.req.group,
+            .source = env.req.source,
+            .level = env.req.level,
+            .cutoffMs = cutoff,
+        });
+        const total = entries.len;
+        const start: usize = @min(@as(usize, env.req.cursor), total);
+        const limit: usize = if (env.req.limit == 0) 200 else @min(@as(usize, env.req.limit), 2000);
+        const end: usize = @min(start + limit, total);
+        return std.json.Stringify.valueAlloc(env.a, .{
+            .ok = true,
+            .stand = state.name,
+            .total = total,
+            .cursor = start,
+            .nextCursor = if (end < total) end else null,
+            .entries = entries[start..end],
+        }, .{});
+    }
+
+    fn opStopNode(self: *const StandManager, env: CallEnv) !Str {
+        var state = try loadStand(env);
+        const target = env.req.node orelse return error.MissingNode;
+        for (state.nodes) |*node| {
+            if (!std.mem.eql(u8, node.name, target)) continue;
+            self.runtime.stop(env.io, node.pid);
+            node.pid = null;
+            self.logs.append(env.a, env.io, node.*, "qemu", "info", "node stopped");
+            state.updatedAtMs = nowMs(env.io);
+            try State.saveState(env.a, env.io, state);
+            return std.json.Stringify.valueAlloc(env.a, .{ .ok = true, .stand = state.name, .node = node.name, .status = "stopped" }, .{});
+        }
+        return error.NodeNotFound;
+    }
+
+    fn opRestartNode(self: *const StandManager, env: CallEnv) !Str {
+        try self.runtime.checkHost(env.io);
+        var state = try loadStand(env);
+        const target = env.req.node orelse return error.MissingNode;
+        for (state.nodes) |*node| {
+            if (!std.mem.eql(u8, node.name, target)) continue;
+            if (!State.exists(env.io, node.diskPath)) return error.MissingRegisteredDisk;
+            self.runtime.stop(env.io, node.pid);
+            node.pid = null;
+            try self.runtime.start(env.a, env.io, env.environ, &state, node, .{
+                .timeoutSec = env.req.timeoutSec,
+                .windowSec = env.req.windowSec,
+            });
+            if (node.pid) |p| self.limiter.attachPid(env.a, env.io, state.name, p);
+            if (env.req.waitReady) {
+                try self.runtime.waitReady(env.a, env.io, node.*, @as(i64, env.req.timeoutSec + 15) * 1000);
+            }
+            self.logs.append(env.a, env.io, node.*, "qemu", "info", "node restarted");
+            state.updatedAtMs = nowMs(env.io);
+            try State.saveState(env.a, env.io, state);
+            return std.json.Stringify.valueAlloc(env.a, .{ .ok = true, .stand = state.name, .node = node.name, .pid = node.pid, .diskPath = node.diskPath, .status = "restarted" }, .{});
+        }
+        return error.NodeNotFound;
+    }
+
+    fn opDown(self: *const StandManager, env: CallEnv) !Str {
+        var state = try loadStand(env);
+        var stopped: u32 = 0;
+        for (state.nodes) |*node| {
+            if (self.runtime.isAlive(node.pid)) {
+                self.runtime.stop(env.io, node.pid);
+                stopped += 1;
+                self.logs.append(env.a, env.io, node.*, "qemu", "info", "node stopped by dev down");
+            }
+            node.pid = null;
+        }
+        self.limiter.cleanup(env.a, env.io, state.name);
+        state.updatedAtMs = nowMs(env.io);
+        try State.saveState(env.a, env.io, state);
+        return std.json.Stringify.valueAlloc(env.a, .{
+            .ok = true,
+            .stand = state.name,
+            .stopped = stopped,
+            .disksPreserved = true,
+            .storageDir = state.storageDir,
+        }, .{});
+    }
+
+    fn opPurge(self: *const StandManager, env: CallEnv) !Str {
+        if (!env.req.confirm) return error.ConfirmationRequired;
+        const state = try loadStand(env);
+        for (state.nodes) |node| {
+            if (self.runtime.isAlive(node.pid)) return error.StandStillRunning;
+        }
+        const organic_root = try std.fs.path.join(env.a, &.{ env.root, ".organic" });
+        if (!std.mem.startsWith(u8, state.storageDir, organic_root)) return error.UnsafePurgePath;
+        try cwd.deleteTree(env.io, state.storageDir);
+        try State.unregisterStand(env.a, env.io, env.root, state.name);
+        return std.json.Stringify.valueAlloc(env.a, .{ .ok = true, .stand = state.name, .purged = state.storageDir }, .{});
+    }
+
+    fn opRunWorkload(self: *const StandManager, env: CallEnv) !Str {
+        const state = try loadStand(env);
+        const Check = struct { node: Str, group: Str, port: u16, httpOk: bool, alive: bool };
+        var checks: std.ArrayList(Check) = .empty;
+        var passed: u32 = 0;
+        var failed: u32 = 0;
+        for (state.nodes) |node| {
+            if (!node.active) continue;
+            const alive = self.runtime.isAlive(node.pid);
+            const http_ok = alive and self.runtime.httpReady(env.io, node.port);
+            if (http_ok) passed += 1 else failed += 1;
+            try checks.append(env.a, .{ .node = node.name, .group = node.group, .port = node.port, .httpOk = http_ok, .alive = alive });
+        }
+        const json = try std.json.Stringify.valueAlloc(env.a, .{
+            .ok = failed == 0 and passed > 0,
+            .stand = state.name,
+            .workload = env.req.workload orelse "connectivity-smoke",
+            .timestampMs = nowMs(env.io),
+            .passed = passed,
+            .failed = failed,
+            .checks = checks.items,
+        }, .{ .whitespace = .indent_2 });
+        try State.atomicWrite(env.io, try std.fs.path.join(env.a, &.{ state.storageDir, "logs", "test-results.json" }), json);
+        return json;
+    }
+
+    fn opTestResults(_: *const StandManager, env: CallEnv) !Str {
+        const state = try loadStand(env);
+        const path = try std.fs.path.join(env.a, &.{ state.storageDir, "logs", "test-results.json" });
+        return cwd.readFileAlloc(env.io, path, env.a, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => try std.json.Stringify.valueAlloc(env.a, .{ .ok = true, .stand = state.name, .results = null }, .{}),
+            else => return err,
+        };
+    }
+};
+
+/// Default entry point used by Organic's ConnectorRegistry and MCP server.
+pub fn callDefault(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    method: Str,
+    payload: Value,
+) !Str {
+    var backends = StandManager.DefaultBackends{};
+    const mgr = backends.manager();
+    return mgr.dispatch(allocator, io, environ, method, payload);
+}

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Image = @import("host/linux/image.nz");
 const Str = []const u8;
 const cwd = std.Io.Dir.cwd();
 
@@ -32,7 +33,6 @@ const ArtifactSpec = struct {
     entry_disabled: bool = false,
     asm_files: []const Str = &.{},
     linker_script: ?Str = null,
-    pack_script: ?Str = null,
     argv: []const Str = &.{},
     deps: []const Str = &.{},
 };
@@ -222,7 +222,6 @@ const build_sdk_prelude =
     \\    entry_disabled: Boolean(cfg && cfg.entry_disabled),
     \\    asm_files: __resolvePaths(cfg && cfg.asm_files),
     \\    linker_script: (cfg && cfg.linker_script) ? __joinPath(__dir, cfg.linker_script) : null,
-    \\    pack_script: (cfg && cfg.pack_script) ? __joinPath(__dir, cfg.pack_script) : null,
     \\    argv: (cfg && cfg.argv) ? cfg.argv : [],
     \\    deps: __resolveDeps(cfg && cfg.deps)
     \\  };
@@ -607,17 +606,21 @@ const Driver = struct {
         // Reuse only within this build. A previous invocation may have used
         // different compiler_rt sources, including target-specific .az imports.
         if (self.built_artifacts.contains(archive_path)) return archive_path;
+        try self.ensureParentDir(archive_path);
+        const tmp = try self.fmt("{s}.{d}", .{ archive_path, std.os.linux.getpid() });
+        const obj = try self.fmt("{s}.o", .{tmp});
+        defer cwd.deleteFile(self.io, obj) catch {};
+        errdefer cwd.deleteFile(self.io, tmp) catch {};
         var argv: std.ArrayList(Str) = .empty;
         try argv.appendSlice(self.gpa, &.{
-            "python3",
-            try self.fmt("{s}/routine.py", .{self.host_tools}),
-            "memlib",
-            self.compiler,
-            target,
-            archive_path,
+            self.compiler, "build-obj", try self.fmt("{s}/compiler_rt_memory.nz", .{self.zig_lib_dir}),
+            "-target", target, "-fsingle-threaded", "-OReleaseSmall", "-fno-llvm", "-fno-lld",
+            "-fno-compiler-rt", try self.fmt("-femit-bin={s}", .{obj}),
         });
-        if (pic) try argv.append(self.gpa, "--pic");
+        if (pic) try argv.append(self.gpa, "-fPIC");
         _ = try self.run(argv.items, null);
+        _ = try self.run(&.{ "ar", "rcs", tmp, obj }, null);
+        try cwd.rename(tmp, cwd, archive_path, self.io);
         try self.built_artifacts.put(archive_path, {});
         return archive_path;
     }
@@ -715,16 +718,20 @@ const Driver = struct {
         }
 
         if (std.mem.eql(u8, art.kind, "routine")) {
-            const hash = try self.run(&.{
-                "python3",
-                try self.fmt("{s}/routine.py", .{self.host_tools}),
-                "build",
-                self.compiler,
-                art.source,
-                out_dir,
-                art.name,
-            }, null);
-            std.debug.print("Z routine {s} -> {s}", .{ art.name, hash });
+            const tmp = try self.fmt("{s}/.obj/{s}", .{ out_dir, art.id });
+            try cwd.createDirPath(self.io, tmp);
+            const obj = try self.fmt("{s}/program.o", .{tmp});
+            const elf = try self.fmt("{s}/program.elf", .{tmp});
+            const target = "x86_64-freestanding";
+            _ = try self.run(&.{ self.compiler, "build-obj", art.source, "-target", target,
+                "-fsingle-threaded", "-fPIC", "-OReleaseSmall", "-fno-llvm", "-fno-lld",
+                "-fno-compiler-rt", try self.fmt("-femit-bin={s}", .{obj}) }, null);
+            const archive = try self.ensureMemoryLib(out_dir, target, true);
+            _ = try self.run(&.{ "ld", "-pie", "--gc-sections", "--no-dynamic-linker", "--no-undefined",
+                "-T", try self.fmt("{s}/routine.ld", .{self.host_tools}), "-o", elf, obj, archive }, null);
+            const img = try Image.extract(self.gpa, try cwd.readFileAlloc(self.io, elf, self.gpa, .unlimited), true);
+            const hash = try img.publish(self.gpa, self.io, out_dir, art.name);
+            std.debug.print("Z routine {s} -> {s}\n", .{ art.name, hash });
             return;
         }
 
@@ -842,8 +849,7 @@ const Driver = struct {
             try ld_cmd.appendSlice(self.gpa, &.{ "-o", elf_path, obj_path, memlib });
             _ = try self.run(ld_cmd.items, null);
 
-            const pack_script = art.pack_script orelse return error.MissingPackScript;
-            _ = try self.run(&.{ "python3", pack_script, elf_path, artifact_path }, null);
+            try Image.packMcb(self.gpa, self.io, elf_path, artifact_path);
             return;
         }
 
@@ -920,6 +926,15 @@ pub fn main(init: std.process.Init) !void {
     const transplit = args.next() orelse return error.MissingTransplit;
     const host_tools = args.next() orelse return error.MissingHostTools;
     const op = args.next() orelse return error.ExpectedOperation;
+    if (std.mem.eql(u8, op, "pack-mcb") or std.mem.eql(u8, op, "verify-routine")) {
+        const input = args.next() orelse return error.MissingInput;
+        const output = args.next() orelse return error.MissingOutput;
+        if (args.next() != null) return error.UnexpectedArgument;
+        if (std.mem.eql(u8, op, "pack-mcb")) return Image.packMcb(gpa, init.io, input, output);
+        const img = try Image.verify(gpa, init.io, input, output);
+        std.debug.print("{d} bytes, {d} bytes in memory, entry {d}, {d} relocations\n", .{ img.bytes.len, img.memory, img.entry, img.offsets.len });
+        return;
+    }
     const dir = args.next() orelse ".";
 
     var mode: Str = "all";

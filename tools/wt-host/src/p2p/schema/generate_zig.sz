@@ -1,0 +1,31 @@
+// Generate the WT Cap'n Proto struct layout table using the capnp compiler.
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const schema = join(import.meta.dir, "p2p.capnp");
+const out = join(import.meta.dir, "generated.zig");
+const proc = Bun.spawnSync(["capnp", "compile", "-ocapnp", schema], { stdout: "pipe", stderr: "pipe" });
+if (proc.exitCode != 0) {
+  throw new Error(proc.stderr.toString());
+}
+const stdout = proc.stdout.toString();
+const re = /^struct ([A-Za-z_][A-Za-z0-9_]*) @[^\n]*\{  # (\d+) bytes, (\d+) ptrs/gm;
+const lines = [
+  "//! Generated from p2p.capnp by generate_zig.sz. Do not edit by hand.",
+  "pub const Layout = struct { data_words: u16, pointer_words: u16 };",
+];
+var count = 0;
+var match: any = re.exec(stdout);
+while (match != null) {
+  const name = match[1];
+  const dataWords = Math.floor((Number(match[2]) + 7) / 8);
+  const pointerWords = Number(match[3]);
+  lines.push(`pub const ${name} = Layout{ .data_words = ${dataWords}, .pointer_words = ${pointerWords} };`);
+  count += 1;
+  match = re.exec(stdout);
+}
+if (count == 0) {
+  throw new Error("capnp emitted no struct layout annotations");
+}
+writeFileSync(out, lines.join("\n") + "\n", "utf8");
+console.log(`generated ${out} (${count} structs)`);

@@ -10,7 +10,7 @@ pub const package = {
         quic_transport: { path: "../../rutines/quic-transport" },
         wt: { path: "../../rutines/wt" },
     },
-    paths: ["build.sz", "src", "services", "tools", "README.md"],
+    paths: ["build.sz", "src", "services", "README.md"],
 }
 
 pub fn build(b) {
@@ -273,49 +273,18 @@ pub fn build(b) {
         deps: [cert_zbc],
     }))
 
-    const eth_bridge = b.exe("eth-bridge", {
-        root: "tools/eth_bridge.nz",
-        optimize: "ReleaseFast",
-    })
-    const kvm_launcher = b.exe("detonation-kvm", {
-        root: "tools/detonation_kvm.nz",
-        optimize: "ReleaseFast",
-    })
-
     const owner_mcb = revolution.artifact("disk_boot_owner")
     const blk_mcb = revolution.artifact("virtio_blk_mcb")
     const net_mcb = revolution.artifact("virtio_net_mcb")
     const hw_mcb = revolution.artifact("hw_mcb")
 
-    const vm_step = b.step("vm", "Build Detonation x86_64 KVM kernel, MCB drivers, and host launcher")
+    const vm_step = b.step("vm", "Build Detonation x86_64 KVM kernel and MCB drivers")
     vm_step.dependOn(det_kernel)
     vm_step.dependOn(owner_mcb)
     vm_step.dependOn(blk_mcb)
     vm_step.dependOn(net_mcb)
     vm_step.dependOn(hw_mcb)
-    vm_step.dependOn(eth_bridge)
-    vm_step.dependOn(kvm_launcher)
 
     const kernel_step = b.step("kernel", "Build the Detonation x86_64 KVM kernel")
     kernel_step.dependOn(det_kernel)
-
-    const node_dir = b.option("node-dir", "Directory for x86_64 KVM standalone node state") or ".zig-cache/detonation-kvm-node"
-    const wt_port = b.option("wt-port", "Host UDP port for WT + HTTP/3 ingress (0 = ephemeral)") or "0"
-    const run_kvm = b.cmd("qemu-node-kvm", {
-        argv: [
-            kvm_launcher.path,
-            det_kernel.path,
-            owner_mcb.path,
-            blk_mcb.path,
-            net_mcb.path,
-            hw_mcb.path,
-            b.path("../../rutines/wt/src/tls/test_certs.nz"),
-            eth_bridge.path,
-            node_dir,
-            wt_port,
-        ],
-        deps: [kvm_launcher, det_kernel, owner_mcb, blk_mcb, net_mcb, hw_mcb, eth_bridge],
-        stream: true,
-    })
-    b.step("qemu-node-kvm", "Boot Detonation node on x86_64 KVM microvm with WT + HTTP/3").dependOn(run_kvm)
 }

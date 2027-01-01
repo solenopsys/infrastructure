@@ -5,6 +5,7 @@ import {
   optionalString,
   ORGANIC_PLUGINS,
   plugin,
+  runCommand,
   requiredString,
 } from "../base.sz";
 
@@ -301,22 +302,67 @@ fn osCommand(name: string, description: string, usage: string) any {
     description,
     usage: `organic node ${name} '${usage}'`,
     execute: fn(input: any) {
-      const result = plugin(ORGANIC_PLUGINS.execute).command("run", {
-        command: "python3",
-        args: ["platform/revolution/tools/os_update.py", name, JSON.stringify(input)],
-        cwd: optionalString(input, "root") orelse ".",
-      });
-      if (result.stdout) {
-        return JSON.parse(result.stdout);
-      }
-      throw new Error(result.stderr or result.error or "Boot command failed");
+      return plugin("boot").command(name, input);
     },
   };
 }
 
+fn serviceBlock(input: any, out: any) any {
+  const source = requiredString(input, "source");
+  const root = optionalString(input, "root") orelse ".";
+  const legacy = source.length >= 3 and source.slice(source.length - 3) == ".ts";
+  var args = [source];
+  if (legacy) {
+    const fullPath = plugin("host").command("resolve", [root, source]);
+    const text = plugin("host").command("read", { path: fullPath });
+    args = [text, "ts"];
+  }
+  const compiler = optionalString(input, "transplit") orelse (if (legacy) "lang/transplit/zig-out/bin/transplit" else "lang/Z/.zig-cache/host/transplit-z");
+  const js = runCommand({ command: compiler, args, cwd:root });
+  if (js.exitCode != 0) { throw new Error(js.stderr); }
+  return plugin("bytecode").command("service", {source:js.stdout, out});
+}
+
+const compileService = {
+  name: "compile-service",
+  description: "Compile a single-file service to a zRun block.",
+  usage: "organic node compile-service '{\"source\":\"platform/detonation/services/orders.sz\",\"out\":\"orders.zbc\"}'",
+  execute: fn(input: any) {
+    return serviceBlock(input, requiredString(input, "out"));
+  },
+};
+
+const deployService = {
+  name: "deploy-service",
+  description: "Publish a trusted zRun service to Mosaic and register its descriptor.",
+  usage: "organic node deploy-service '{\"profile\":\"management.json\",\"name\":\"orders\",\"source\":\"platform/detonation/services/orders.sz\",\"replicas\":1}'",
+  execute: fn(input: any) {
+    const name = requiredString(input, "name");
+    if (name.length > 64 or name == "mosaic" or name == "ptah" or name == "config" or name == "cluster" or name == "hw") {
+      throw new Error("Invalid or reserved service name");
+    }
+    for (i in 0..name.length) {
+      const n = name.charCodeAt(i);
+      if (not (n == 45 or n == 95 or (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122))) {
+        throw new Error("Invalid service name");
+      }
+    }
+    const block = serviceBlock(input, null);
+    const replicas = String(input.replicas orelse 3);
+    const put = nrpc(input, "mosaic", "put", [block.block, replicas]);
+    if (put.hash != block.hash) { throw new Error("Mosaic hash mismatch"); }
+    const descriptor = {hash:block.hash, length:block.length};
+    const result = nrpc(input, "config", "set", ["/services/" + name, descriptor]);
+    if (result and result.error) { throw new Error(result.error); }
+    return {ok:true, name, descriptor};
+  },
+};
+
 pub fn createSection() any {
   return createCommandProcessor("node", [
     status,
+    compileService,
+    deployService,
     startSet,
     stopSet,
     setQuota,

@@ -89,9 +89,9 @@ supervisor imports the initial trusted kernel, Owner, storage driver, network
 driver and HW routine once. Later starts read the node's own OS index, so
 rebuilding the workspace does not replace the installed release.
 
-Run from the infrastructure root with Python 3, KVM, QEMU, Organic, the execute
-and RVS1 plugins and the Detonation gateway installed. Rebuild the launcher and
-command bytecode when upgrading an existing checkout.
+Run from the infrastructure root with KVM, QEMU, Organic, the RVS1 plugin,
+and the Detonation gateway installed. Rebuild the launcher and command bytecode
+when upgrading an existing checkout.
 
 ```sh
 (cd platform/detonation && ../../lang/Z/z build . vm)
@@ -103,7 +103,7 @@ Start a new local environment with `"$organic" infra up`. An unmanaged VM needs
 one planned shutdown and start under the supervisor. Do not run `infra up` to
 stage updates on a live environment, as it restarts the topology. For a
 standalone node the equivalent foreground command is
-`DETONATION_BARE=1 python3 platform/revolution/tools/os_update.py serve /path/to/node 14431`.
+`DETONATION_BARE=1 "$organic" --supervise /path/to/node 14431`.
 Use one supervisor per directory and a dedicated port.
 
 ### Upload and switch
@@ -156,16 +156,15 @@ with mutually compatible persistent formats. Old blocks are retained.
 
 By default the host account is trusted to supply images. To require signed
 updates, set `bootPublisher` in the topology to an Ed25519 public PEM path at
-first provisioning, or pass `--publisher path.pem` to `serve`. Use `sign_key`
-in `os-pack` with the corresponding private PEM on the build host. This option
-requires Python's `cryptography` package. The initial local release is trusted,
-and subsequent releases must have a valid signature over the start manifest
-hash. Keep the signing key off the node. Commands operate locally on the KVM
-host with the node owner's permissions.
+first provisioning, or pass `--publisher path.pem` to `--supervise`. Use `sign_key`
+in `os-pack` with the corresponding private PEM on the build host. The initial
+local release is trusted, and subsequent releases must have a valid signature
+over the start manifest hash. Keep the signing key off the node. Commands
+operate locally on the KVM host with the node owner's permissions.
 
 Run the model tests and the disposable Organic/KVM integration test with
 
 ```sh
-python3 platform/revolution/tools/test_boot_update.py
-python3 platform/revolution/tools/qemu_os_update_test.py --port 19254
+lang/Z/z build tools/organic test
+ORGANIC_TEST_KVM=1 lang/Z/z build tools/organic test
 ```

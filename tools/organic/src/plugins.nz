@@ -1,33 +1,98 @@
+//! Organic ConnectorRegistry wiring built-in and shared-library (.so) Connectors uniformly.
 const std = @import("std");
 const abi = @import("plugin_abi");
 const buddy = @import("buddy");
 const zrun = @import("zrun");
 const cli_ui = @import("cli-ui");
+const Conn = @import("connector.nz");
+const Host = @import("host.nz");
+const Boot = @import("boot/control.nz");
+const Execute = @import("execute.nz");
+const DevStand = @import("dev/stand.nz");
+const Str = []const u8;
+const Value = std.json.Value;
 
 pub const NrpcConfig = struct {
-    address: []const u8 = "127.0.0.1",
+    address: Str = "127.0.0.1",
     port: u16 = 4434,
-    server_name: []const u8 = "localhost",
-    ca_file: []const u8 = "ca.crt",
-    alpn: []const u8 = "solenopsys-rpc/1",
-    identity: []const u8 = "organic",
-    service_target: []const u8 = "services",
+    server_name: Str = "localhost",
+    ca_file: Str = "ca.crt",
+    alpn: Str = "solenopsys-rpc/1",
+    identity: Str = "organic",
+    service_target: Str = "services",
     timeout_ms: u32 = 5_000,
-    service: []const u8 = "",
+    service: Str = "",
+};
+
+const SharedLibConnector = struct {
+    allocator: std.mem.Allocator,
+    handle: ?*anyopaque,
+    descriptor: *const abi.Plugin,
+
+    fn connector(self: *SharedLibConnector) Conn.Connector {
+        return .{
+            .name = std.mem.span(self.descriptor.name),
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    const vtable = Conn.Connector.VTable{
+        .call = callImpl,
+        .deinit = deinitImpl,
+    };
+
+    fn callImpl(ptr: *anyopaque, ctx: Conn.CallContext, _: Str, _: Value) anyerror!Str {
+        const self: *SharedLibConnector = @ptrCast(@alignCast(ptr));
+        var response_ptr: [*]u8 = undefined;
+        var response_len: usize = 0;
+        if (self.descriptor.call(ctx.raw_request.ptr, ctx.raw_request.len, &response_ptr, &response_len) != 0)
+            return error.PluginCallFailed;
+        defer self.descriptor.free_response(response_ptr, response_len);
+        return ctx.allocator.dupe(u8, response_ptr[0..response_len]);
+    }
+
+    fn deinitImpl(ptr: *anyopaque) void {
+        const self: *SharedLibConnector = @ptrCast(@alignCast(ptr));
+        _ = dlclose(self.handle);
+        self.allocator.destroy(self);
+    }
 };
 
 pub const Context = struct {
-    buddy_path: []const u8,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    rendered: bool = false,
+    buddy_path: Str,
     allocator: std.mem.Allocator,
     nrpc: NrpcConfig = .{},
-    loaded: std.ArrayList(LoadedPlugin) = .empty,
+    registry: Conn.Registry,
+    dev_backends: DevStand.StandManager.DefaultBackends = .{},
+    dev_manager: DevStand.StandManager = undefined,
 
-    pub fn deinit(self: *Context) void {
-        for (self.loaded.items) |plugin| _ = dlclose(plugin.handle);
-        self.loaded.deinit(self.allocator);
+    pub fn init(self: *Context) !void {
+        self.registry = Conn.Registry.init(self.allocator);
+        self.dev_manager = self.dev_backends.manager();
+        const builtins = [_]Conn.Connector{
+            Host.connector(),
+            bootConnector(),
+            devConnector(&self.dev_manager),
+            executeConnector(),
+            cliUiConnector(self),
+            wtConnector(),
+            buddyConnector(self),
+            nrpcConnector(self),
+            bytecodeConnector(),
+            lz4Connector(),
+        };
+        for (builtins) |c| try self.registry.register(c);
     }
 
-    pub fn loadPath(self: *Context, path: []const u8) !void {
+    pub fn deinit(self: *Context) void {
+        self.registry.deinit();
+    }
+
+    pub fn loadPath(self: *Context, path: Str) !void {
         const sentinel_path = try std.fmt.allocPrintSentinel(self.allocator, "{s}", .{path}, 0);
         const handle = dlopen(sentinel_path, RTLD_NOW | RTLD_LOCAL) orelse {
             std.debug.print("organic: cannot load plugin {s}: {s}\n", .{ path, dlerror() orelse "unknown loader error" });
@@ -45,18 +110,19 @@ pub const Context = struct {
             std.debug.print("organic: plugin {s} has an unsupported ABI or empty name\n", .{path});
             return error.InvalidPlugin;
         }
-        const name = std.mem.span(descriptor.name);
-        for (self.loaded.items) |loaded| {
-            if (std.mem.eql(u8, name, std.mem.span(loaded.descriptor.name))) {
-                _ = dlclose(handle);
-                std.debug.print("organic: duplicate plugin name {s}\n", .{name});
-                return error.DuplicatePlugin;
+        const wrapper = try self.allocator.create(SharedLibConnector);
+        wrapper.* = .{ .allocator = self.allocator, .handle = handle, .descriptor = descriptor };
+        self.registry.register(wrapper.connector()) catch |err| {
+            _ = dlclose(handle);
+            self.allocator.destroy(wrapper);
+            if (err == error.DuplicatePlugin) {
+                std.debug.print("organic: duplicate plugin name {s}\n", .{std.mem.span(descriptor.name)});
             }
-        }
-        try self.loaded.append(self.allocator, .{ .handle = handle, .descriptor = descriptor });
+            return err;
+        };
     }
 
-    pub fn loadDirectory(self: *Context, io: std.Io, path: []const u8) !void {
+    pub fn loadDirectory(self: *Context, io: std.Io, path: Str) !void {
         const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
@@ -71,7 +137,107 @@ pub const Context = struct {
     }
 };
 
-const LoadedPlugin = struct { handle: ?*anyopaque, descriptor: *const abi.Plugin };
+pub fn call(raw_context: ?*anyopaque, allocator: std.mem.Allocator, request_json: Str) !Str {
+    const context: *Context = @ptrCast(@alignCast(raw_context orelse return error.MissingPluginContext));
+    const parsed = try std.json.parseFromSlice(Value, allocator, request_json, .{});
+    defer parsed.deinit();
+    const request = parsed.value;
+    const plugin_name = stringField(request, "plugin") orelse return error.MissingPluginName;
+    const method = stringField(request, "method") orelse return error.MissingPluginMethod;
+    const payload = objectField(request, "payload") orelse .null;
+    return context.registry.dispatch(plugin_name, method, .{
+        .allocator = allocator,
+        .io = context.io,
+        .environ = context.environ,
+        .raw_request = request_json,
+    }, payload);
+}
+
+// --- Built-in Connector Adapters ---
+
+var unit_state: u8 = 0;
+
+fn bootConnector() Conn.Connector {
+    const Impl = struct {
+        fn callFn(_: *anyopaque, ctx: Conn.CallContext, method: Str, payload: Value) anyerror!Str {
+            return Boot.call(ctx.allocator, ctx.io, method, payload);
+        }
+    };
+    return .{ .name = "boot", .ptr = &unit_state, .vtable = &.{ .call = Impl.callFn } };
+}
+
+fn devConnector(manager: *DevStand.StandManager) Conn.Connector {
+    const Impl = struct {
+        fn callFn(ptr: *anyopaque, ctx: Conn.CallContext, method: Str, payload: Value) anyerror!Str {
+            const mgr: *const DevStand.StandManager = @ptrCast(@alignCast(ptr));
+            return mgr.dispatch(ctx.allocator, ctx.io, ctx.environ, method, payload);
+        }
+    };
+    return .{ .name = "dev", .ptr = manager, .vtable = &.{ .call = Impl.callFn } };
+}
+
+fn executeConnector() Conn.Connector {
+    const methods = [_]Conn.MethodEntry{
+        .{ .name = "run", .handler = struct {
+            fn f(_: *anyopaque, ctx: Conn.CallContext, payload: Value) anyerror!Str {
+                return Execute.run(ctx.allocator, ctx.io, ctx.environ, payload);
+            }
+        }.f },
+    };
+    return Conn.tableConnector("execute", &methods, &unit_state);
+}
+
+fn cliUiConnector(ctx_ptr: *Context) Conn.Connector {
+    const methods = [_]Conn.MethodEntry{
+        .{ .name = "render", .handler = struct {
+            fn f(ptr: *anyopaque, ctx: Conn.CallContext, _: Value) anyerror!Str {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                self.rendered = true;
+                return ctx.allocator.dupe(u8, try cli_ui.call(ctx.raw_request));
+            }
+        }.f },
+    };
+    return Conn.tableConnector("cli-ui", &methods, ctx_ptr);
+}
+
+fn wtConnector() Conn.Connector {
+    const methods = [_]Conn.MethodEntry{.{ .name = "parseLocator", .handler = wtParseLocator }};
+    return Conn.tableConnector("wt", &methods, &unit_state);
+}
+
+fn buddyConnector(ctx_ptr: *Context) Conn.Connector {
+    const methods = [_]Conn.MethodEntry{
+        .{ .name = "put", .handler = buddyPut },
+        .{ .name = "get", .handler = buddyGet },
+        .{ .name = "delete", .handler = buddyDelete },
+        .{ .name = "flush", .handler = buddyFlush },
+    };
+    return Conn.tableConnector("buddy", &methods, ctx_ptr);
+}
+
+fn nrpcConnector(ctx_ptr: *Context) Conn.Connector {
+    const methods = [_]Conn.MethodEntry{.{ .name = "call", .handler = nrpcInvoke }};
+    return Conn.tableConnector("nrpc", &methods, ctx_ptr);
+}
+
+fn bytecodeConnector() Conn.Connector {
+    const methods = [_]Conn.MethodEntry{
+        .{ .name = "compile", .handler = bytecodeCompile },
+        .{ .name = "service", .handler = bytecodeService },
+    };
+    return Conn.tableConnector("bytecode", &methods, &unit_state);
+}
+
+fn lz4Connector() Conn.Connector {
+    const methods = [_]Conn.MethodEntry{
+        .{ .name = "compress", .handler = lz4Compress },
+        .{ .name = "decompress", .handler = lz4Decompress },
+        .{ .name = "compressBatch", .handler = lz4CompressBatch },
+    };
+    return Conn.tableConnector("lz4", &methods, &unit_state);
+}
+
+// --- Shared Library C ABI ---
 
 const RTLD_LOCAL: c_int = 0;
 const RTLD_NOW: c_int = 2;
@@ -80,34 +246,7 @@ extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn dlclose(handle: ?*anyopaque) c_int;
 extern "c" fn dlerror() ?[*:0]const u8;
 
-pub fn call(raw_context: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) ![]const u8 {
-    const context: *Context = @ptrCast(@alignCast(raw_context orelse return error.MissingPluginContext));
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, request_json, .{});
-    defer parsed.deinit();
-    const request = parsed.value;
-    const plugin_name = stringField(request, "plugin") orelse return error.MissingPluginName;
-    const method = stringField(request, "method") orelse return error.MissingPluginMethod;
-    const payload = objectField(request, "payload") orelse .null;
-    if (std.mem.eql(u8, plugin_name, "cli-ui")) {
-        if (!std.mem.eql(u8, method, "render")) return error.UnknownCliUiMethod;
-        return try allocator.dupe(u8, try cli_ui.call(request_json));
-    }
-    for (context.loaded.items) |loaded| {
-        if (!std.mem.eql(u8, plugin_name, std.mem.span(loaded.descriptor.name))) continue;
-        var response_ptr: [*]u8 = undefined;
-        var response_len: usize = 0;
-        if (loaded.descriptor.call(request_json.ptr, request_json.len, &response_ptr, &response_len) != 0) return error.PluginCallFailed;
-        defer loaded.descriptor.free_response(response_ptr, response_len);
-        return try allocator.dupe(u8, response_ptr[0..response_len]);
-    }
-
-    if (std.mem.eql(u8, plugin_name, "wt")) return wtCall(allocator, method, payload);
-    if (std.mem.eql(u8, plugin_name, "buddy")) return buddyCall(allocator, context.buddy_path, method, payload);
-    if (std.mem.eql(u8, plugin_name, "nrpc")) return nrpcCall(allocator, context.nrpc, method, payload);
-    if (std.mem.eql(u8, plugin_name, "bytecode")) return bytecodeCall(allocator, method, payload);
-    if (std.mem.eql(u8, plugin_name, "lz4")) return lz4Call(allocator, method, payload);
-    return error.UnknownPlugin;
-}
+// --- LZ4 Connector Implementation ---
 
 const Lz4Api = struct {
     compressBound: *const fn (c_int) callconv(.c) c_int,
@@ -129,119 +268,129 @@ fn loadLz4() !Lz4Api {
     return api;
 }
 
-fn lz4Call(allocator: std.mem.Allocator, method: []const u8, payload: std.json.Value) ![]const u8 {
-    const lz4 = try loadLz4();
-    if (std.mem.eql(u8, method, "compressBatch")) return lz4CompressBatch(allocator, lz4, payload);
+fn decodeBase64Field(a: std.mem.Allocator, payload: Value) ![]u8 {
     const data_b64 = stringField(payload, "data") orelse return error.MissingLz4Data;
     const decoder = std.base64.standard.Decoder;
-    const raw_len = try decoder.calcSizeForSlice(data_b64);
-    const raw = try allocator.alloc(u8, raw_len);
-    defer allocator.free(raw);
+    const raw = try a.alloc(u8, try decoder.calcSizeForSlice(data_b64));
+    errdefer a.free(raw);
     try decoder.decode(raw, data_b64);
-
-    const encoder = std.base64.standard.Encoder;
-    if (std.mem.eql(u8, method, "compress")) {
-        const src_len: c_int = @intCast(raw.len);
-        const bound = lz4.compressBound(src_len);
-        if (bound <= 0) return error.Lz4CompressFailed;
-        const out_buf = try allocator.alloc(u8, @intCast(bound));
-        defer allocator.free(out_buf);
-        const written = lz4.compressDefault(raw.ptr, out_buf.ptr, src_len, bound);
-        if (written <= 0) return error.Lz4CompressFailed;
-        const compressed = out_buf[0..@intCast(written)];
-        const b64 = try allocator.alloc(u8, encoder.calcSize(compressed.len));
-        defer allocator.free(b64);
-        _ = encoder.encode(b64, compressed);
-        return std.fmt.allocPrint(allocator, "{{\"data\":\"{s}\",\"raw_size\":{d},\"compressed_size\":{d}}}", .{ b64, raw.len, compressed.len });
-    } else if (std.mem.eql(u8, method, "decompress")) {
-        const kib: i64 = 1024;
-        const mib: i64 = 1024 * kib;
-        const max_lz4_raw_size: i64 = 64 * mib;
-        const expected = intField(payload, "raw_size") orelse return error.MissingLz4RawSize;
-        if (expected <= 0 or expected > max_lz4_raw_size) return error.InvalidLz4RawSize;
-        const out_buf = try allocator.alloc(u8, @intCast(expected));
-        defer allocator.free(out_buf);
-        const written = lz4.decompressSafe(raw.ptr, out_buf.ptr, @intCast(raw.len), @intCast(expected));
-        if (written < 0) return error.Lz4DecompressFailed;
-        const restored = out_buf[0..@intCast(written)];
-        const b64 = try allocator.alloc(u8, encoder.calcSize(restored.len));
-        defer allocator.free(b64);
-        _ = encoder.encode(b64, restored);
-        return std.fmt.allocPrint(allocator, "{{\"data\":\"{s}\",\"raw_size\":{d}}}", .{ b64, restored.len });
-    }
-    return error.UnknownLz4Method;
+    return raw;
 }
 
-fn lz4CompressBatch(allocator: std.mem.Allocator, lz4: Lz4Api, payload: std.json.Value) ![]const u8 {
+fn lz4Compress(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    const lz4 = try loadLz4();
+    const raw = try decodeBase64Field(ctx.allocator, payload);
+    defer ctx.allocator.free(raw);
+    const src_len: c_int = @intCast(raw.len);
+    const bound = lz4.compressBound(src_len);
+    if (bound <= 0) return error.Lz4CompressFailed;
+    const out_buf = try ctx.allocator.alloc(u8, @intCast(bound));
+    defer ctx.allocator.free(out_buf);
+    const written = lz4.compressDefault(raw.ptr, out_buf.ptr, src_len, bound);
+    if (written <= 0) return error.Lz4CompressFailed;
+    const compressed = out_buf[0..@intCast(written)];
+    const encoder = std.base64.standard.Encoder;
+    const b64 = try ctx.allocator.alloc(u8, encoder.calcSize(compressed.len));
+    defer ctx.allocator.free(b64);
+    _ = encoder.encode(b64, compressed);
+    return std.fmt.allocPrint(ctx.allocator, "{{\"data\":\"{s}\",\"raw_size\":{d},\"compressed_size\":{d}}}", .{ b64, raw.len, compressed.len });
+}
+
+fn lz4Decompress(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    const lz4 = try loadLz4();
+    const raw = try decodeBase64Field(ctx.allocator, payload);
+    defer ctx.allocator.free(raw);
+    const expected = intField(payload, "raw_size") orelse return error.MissingLz4RawSize;
+    if (expected <= 0 or expected > 64 * 1024 * 1024) return error.InvalidLz4RawSize;
+    const out_buf = try ctx.allocator.alloc(u8, @intCast(expected));
+    defer ctx.allocator.free(out_buf);
+    const written = lz4.decompressSafe(raw.ptr, out_buf.ptr, @intCast(raw.len), @intCast(expected));
+    if (written < 0) return error.Lz4DecompressFailed;
+    const restored = out_buf[0..@intCast(written)];
+    const encoder = std.base64.standard.Encoder;
+    const b64 = try ctx.allocator.alloc(u8, encoder.calcSize(restored.len));
+    defer ctx.allocator.free(b64);
+    _ = encoder.encode(b64, restored);
+    return std.fmt.allocPrint(ctx.allocator, "{{\"data\":\"{s}\",\"raw_size\":{d}}}", .{ b64, restored.len });
+}
+
+fn lz4CompressBatch(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    const lz4 = try loadLz4();
     const obj = switch (payload) {
         .object => |v| v,
         else => return error.MissingLz4Data,
     };
-    const chunks_val = obj.get("chunks") orelse return error.MissingLz4Data;
-    const chunks = switch (chunks_val) {
-        .array => |a| a.items,
+    const chunks = switch (obj.get("chunks") orelse return error.MissingLz4Data) {
+        .array => |arr| arr.items,
         else => return error.MissingLz4Data,
     };
     const decoder = std.base64.standard.Decoder;
     const encoder = std.base64.standard.Encoder;
-
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.append(allocator, '[');
+    errdefer out.deinit(ctx.allocator);
+    try out.append(ctx.allocator, '[');
     for (chunks, 0..) |item, i| {
-        if (i != 0) try out.append(allocator, ',');
+        if (i != 0) try out.append(ctx.allocator, ',');
         const b64_in = switch (item) {
             .string => |s| s,
             else => return error.MissingLz4Data,
         };
-        const raw_len = try decoder.calcSizeForSlice(b64_in);
-        const raw = try allocator.alloc(u8, raw_len);
-        defer allocator.free(raw);
+        const raw = try ctx.allocator.alloc(u8, try decoder.calcSizeForSlice(b64_in));
+        defer ctx.allocator.free(raw);
         try decoder.decode(raw, b64_in);
-
         const src_len: c_int = @intCast(raw.len);
         const bound = lz4.compressBound(src_len);
         if (bound <= 0) return error.Lz4CompressFailed;
-        const comp_buf = try allocator.alloc(u8, @intCast(bound));
-        defer allocator.free(comp_buf);
+        const comp_buf = try ctx.allocator.alloc(u8, @intCast(bound));
+        defer ctx.allocator.free(comp_buf);
         const written = lz4.compressDefault(raw.ptr, comp_buf.ptr, src_len, bound);
         if (written <= 0) return error.Lz4CompressFailed;
         const compressed = comp_buf[0..@intCast(written)];
-
-        const b64_out = try allocator.alloc(u8, encoder.calcSize(compressed.len));
-        defer allocator.free(b64_out);
+        const b64_out = try ctx.allocator.alloc(u8, encoder.calcSize(compressed.len));
+        defer ctx.allocator.free(b64_out);
         _ = encoder.encode(b64_out, compressed);
-
-        const entry = try std.fmt.allocPrint(allocator, "{{\"data\":\"{s}\",\"raw_size\":{d},\"compressed_size\":{d}}}", .{ b64_out, raw.len, compressed.len });
-        defer allocator.free(entry);
-        try out.appendSlice(allocator, entry);
+        const entry = try std.fmt.allocPrint(ctx.allocator, "{{\"data\":\"{s}\",\"raw_size\":{d},\"compressed_size\":{d}}}", .{ b64_out, raw.len, compressed.len });
+        defer ctx.allocator.free(entry);
+        try out.appendSlice(ctx.allocator, entry);
     }
-    try out.append(allocator, ']');
-    return out.toOwnedSlice(allocator);
+    try out.append(ctx.allocator, ']');
+    return out.toOwnedSlice(ctx.allocator);
 }
 
-fn intField(value: std.json.Value, name: []const u8) ?i64 {
-    if (value != .object) return null;
-    const field = value.object.get(name) orelse return null;
-    return if (field == .integer) field.integer else null;
-}
+// --- Bytecode Connector Implementation ---
 
-fn bytecodeCall(allocator: std.mem.Allocator, method: []const u8, payload: std.json.Value) ![]const u8 {
-    if (!std.mem.eql(u8, method, "compile")) return error.UnknownBytecodeMethod;
+fn compileProgramBytes(allocator: std.mem.Allocator, payload: Value) ![]const u8 {
     const source = stringField(payload, "source") orelse return error.MissingBytecodeSource;
     var program = try zrun.compiler.compile(allocator, source);
     defer program.deinit(allocator);
     const unit = try zrun.artifact.unitFromProgram(allocator, program);
-    const bytes = try zrun.artifact.encode(allocator, unit);
-    const encoder = std.base64.standard.Encoder;
-    const encoded = try allocator.alloc(u8, encoder.calcSize(bytes.len));
-    _ = encoder.encode(encoded, bytes);
-    return std.json.Stringify.valueAlloc(allocator, .{
-        .format = "zrun-bc01",
-        .encoding = "base64",
-        .bytecode = encoded,
-    }, .{});
+    return zrun.artifact.encode(allocator, unit);
 }
+
+fn bytecodeCompile(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    const bytes = try compileProgramBytes(ctx.allocator, payload);
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try ctx.allocator.alloc(u8, encoder.calcSize(bytes.len));
+    _ = encoder.encode(encoded, bytes);
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{ .format = "zrun-bc01", .encoding = "base64", .bytecode = encoded }, .{});
+}
+
+fn bytecodeService(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    const bytes = try compileProgramBytes(ctx.allocator, payload);
+    if (bytes.len > 4096 or !std.mem.startsWith(u8, bytes, "ZRUNBC01")) return error.InvalidServiceBytecode;
+    var block: [4096]u8 = @splat(0);
+    @memcpy(block[0..bytes.len], bytes);
+    const hash = @import("boot/store.nz").digest(&block);
+    if (stringField(payload, "out")) |path| {
+        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = bytes });
+        return std.json.Stringify.valueAlloc(ctx.allocator, .{ .ok = true, .hash = &hash, .length = bytes.len, .out = path }, .{});
+    }
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try ctx.allocator.alloc(u8, encoder.calcSize(block.len));
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{ .hash = &hash, .length = bytes.len, .block = encoder.encode(encoded, &block) }, .{});
+}
+
+// --- NRPC / WT / Buddy Connector Implementations ---
 
 const GatewayCall = extern struct {
     service: [*:0]const u8,
@@ -259,12 +408,11 @@ var gateway_batch_cache: ?GatewayBatchFn = null;
 
 fn loadGatewayBatch() !GatewayBatchFn {
     if (gateway_batch_cache) |f| return f;
-    const candidates = [_][*:0]const u8{
+    for ([_][*:0]const u8{
         "rutines/quic-transport/zig-out/lib/libdetonation_gateway.so",
         "../../rutines/quic-transport/zig-out/lib/libdetonation_gateway.so",
         "libdetonation_gateway.so",
-    };
-    for (candidates) |path| {
+    }) |path| {
         if (dlopen(path, RTLD_NOW | RTLD_LOCAL)) |handle| {
             if (dlsym(handle, "detonation_nrpc_batch")) |sym| {
                 const f: GatewayBatchFn = @ptrCast(sym);
@@ -276,33 +424,25 @@ fn loadGatewayBatch() !GatewayBatchFn {
     return error.NrpcGatewayNotAvailable;
 }
 
-fn nrpcCall(allocator: std.mem.Allocator, config: NrpcConfig, method: []const u8, payload: std.json.Value) ![]const u8 {
-    if (!std.mem.eql(u8, method, "call")) return error.UnknownNrpcMethod;
+fn nrpcInvoke(ptr: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    const self: *Context = @ptrCast(@alignCast(ptr));
     const batch_fn = try loadGatewayBatch();
     const request = switch (payload) {
-        .object => |value| value,
+        .object => |v| v,
         else => return error.InvalidNrpcPayload,
     };
-    const service = stringField(payload, "service") orelse config.service;
+    const service = stringField(payload, "service") orelse self.nrpc.service;
     if (service.len == 0) return error.MissingNrpcService;
     const service_method = stringField(payload, "method") orelse return error.MissingNrpcServiceMethod;
     const args = request.get("args") orelse return error.MissingNrpcArguments;
-    const body = try std.json.Stringify.valueAlloc(allocator, args, .{});
-    defer allocator.free(body);
+    const body = try std.json.Stringify.valueAlloc(ctx.allocator, args, .{});
+    defer ctx.allocator.free(body);
 
-    const auth = stringField(payload, "auth") orelse "";
-    const addr_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{config.address}, 0);
-    const ca_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{config.ca_file}, 0);
-    const auth_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{auth}, 0);
-    const svc_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{service}, 0);
-    const meth_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{service_method}, 0);
-
-    const out_buf = try allocator.alloc(u8, 2 * 1024 * 1024);
-    defer allocator.free(out_buf);
-
+    const out_buf = try ctx.allocator.alloc(u8, 2 * 1024 * 1024);
+    defer ctx.allocator.free(out_buf);
     var calls = [_]GatewayCall{.{
-        .service = svc_z,
-        .method = meth_z,
+        .service = try std.fmt.allocPrintSentinel(ctx.allocator, "{s}", .{service}, 0),
+        .method = try std.fmt.allocPrintSentinel(ctx.allocator, "{s}", .{service_method}, 0),
         .payload = body.ptr,
         .length = body.len,
         .raw = false,
@@ -310,30 +450,34 @@ fn nrpcCall(allocator: std.mem.Allocator, config: NrpcConfig, method: []const u8
         .capacity = out_buf.len,
         .written = 0,
     }};
-    const status = batch_fn(addr_z, config.port, ca_z, auth_z, &calls, 1, 1200);
+    const status = batch_fn(
+        try std.fmt.allocPrintSentinel(ctx.allocator, "{s}", .{self.nrpc.address}, 0),
+        self.nrpc.port,
+        try std.fmt.allocPrintSentinel(ctx.allocator, "{s}", .{self.nrpc.ca_file}, 0),
+        try std.fmt.allocPrintSentinel(ctx.allocator, "{s}", .{stringField(payload, "auth") orelse ""}, 0),
+        &calls,
+        1,
+        1200,
+    );
     if (status != 0) return error.NrpcCallFailed;
-    return allocator.dupe(u8, out_buf[0..calls[0].written]);
+    return ctx.allocator.dupe(u8, out_buf[0..calls[0].written]);
 }
 
-fn wtCall(allocator: std.mem.Allocator, method: []const u8, payload: std.json.Value) ![]const u8 {
-    if (!std.mem.eql(u8, method, "parseLocator")) return error.UnknownWtMethod;
+fn wtParseLocator(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
     const input = stringField(payload, "url") orelse return error.MissingWtUrl;
     const is_https = std.mem.startsWith(u8, input, "https://");
     const is_moqt = std.mem.startsWith(u8, input, "moqt://");
     if (!is_https and !is_moqt) return error.InvalidWtUrl;
-    const rest = input[if (is_https) "https://".len else "moqt://".len ..];
+    const rest = input[if (is_https) "https://".len else "moqt://".len..];
     const slash_idx = std.mem.indexOfScalar(u8, rest, '/');
     const authority = if (slash_idx) |i| rest[0..i] else rest;
     const path = if (slash_idx) |i| rest[i..] else "/";
     const colon_idx = std.mem.lastIndexOfScalar(u8, authority, ':');
     const host = if (colon_idx) |i| authority[0..i] else authority;
-    const port: u16 = if (colon_idx) |i|
-        std.fmt.parseInt(u16, authority[i + 1 ..], 10) catch return error.InvalidWtUrl
-    else
-        443;
-    const https_uri = try std.fmt.allocPrint(allocator, "https://{s}:{d}{s}", .{ host, port, path });
-    defer allocator.free(https_uri);
-    return std.json.Stringify.valueAlloc(allocator, .{
+    const port: u16 = if (colon_idx) |i| std.fmt.parseInt(u16, authority[i + 1 ..], 10) catch return error.InvalidWtUrl else 443;
+    const https_uri = try std.fmt.allocPrint(ctx.allocator, "https://{s}:{d}{s}", .{ host, port, path });
+    defer ctx.allocator.free(https_uri);
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{
         .scheme = if (is_https) "https" else "moqt",
         .transport = if (is_https) "webtransport" else "quic",
         .host = host,
@@ -343,58 +487,60 @@ fn wtCall(allocator: std.mem.Allocator, method: []const u8, payload: std.json.Va
     }, .{});
 }
 
-fn buddyCall(allocator: std.mem.Allocator, path: []const u8, method: []const u8, payload: std.json.Value) ![]const u8 {
-    const sentinel_path = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
-    var store = try buddy.Store.openFile(allocator, sentinel_path, 4);
-    defer store.deinit();
-
-    if (std.mem.eql(u8, method, "put")) {
-        const data = stringField(payload, "data") orelse return error.MissingBuddyBlocksData;
-        const digest = try store.put(data);
-        try store.flush();
-        const hash = std.fmt.bytesToHex(digest, .lower);
-        return std.json.Stringify.valueAlloc(allocator, .{ .hash = hash }, .{});
-    }
-    if (std.mem.eql(u8, method, "get")) {
-        const hash = stringField(payload, "hash") orelse return error.MissingBuddyBlocksHash;
-        const digest = try parseDigest(hash);
-        const data = (try store.get(digest)) orelse return error.BuddyBlocksNotFound;
-        defer allocator.free(data);
-        return std.json.Stringify.valueAlloc(allocator, .{ .data = data }, .{});
-    }
-    if (std.mem.eql(u8, method, "delete")) {
-        const hash = stringField(payload, "hash") orelse return error.MissingBuddyBlocksHash;
-        const digest = try parseDigest(hash);
-        const deleted = try store.delete(digest);
-        try store.flush();
-        return std.json.Stringify.valueAlloc(allocator, .{ .deleted = deleted }, .{});
-    }
-    if (std.mem.eql(u8, method, "flush")) {
-        try store.flush();
-        return "{}";
-    }
-    return error.UnknownBuddyBlocksMethod;
+fn openBuddy(ptr: *anyopaque, allocator: std.mem.Allocator) !buddy.Store {
+    const self: *Context = @ptrCast(@alignCast(ptr));
+    return buddy.Store.openFile(allocator, try std.fmt.allocPrintSentinel(allocator, "{s}", .{self.buddy_path}, 0), 4);
 }
 
-fn parseDigest(hex: []const u8) ![32]u8 {
+fn buddyPut(ptr: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    var store = try openBuddy(ptr, ctx.allocator);
+    defer store.deinit();
+    const data = stringField(payload, "data") orelse return error.MissingBuddyBlocksData;
+    const digest = try store.put(data);
+    try store.flush();
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{ .hash = std.fmt.bytesToHex(digest, .lower) }, .{});
+}
+
+fn buddyGet(ptr: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    var store = try openBuddy(ptr, ctx.allocator);
+    defer store.deinit();
+    const data = (try store.get(try parseDigest(stringField(payload, "hash") orelse return error.MissingBuddyBlocksHash))) orelse return error.BuddyBlocksNotFound;
+    defer ctx.allocator.free(data);
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{ .data = data }, .{});
+}
+
+fn buddyDelete(ptr: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
+    var store = try openBuddy(ptr, ctx.allocator);
+    defer store.deinit();
+    const deleted = try store.delete(try parseDigest(stringField(payload, "hash") orelse return error.MissingBuddyBlocksHash));
+    try store.flush();
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{ .deleted = deleted }, .{});
+}
+
+fn buddyFlush(ptr: *anyopaque, ctx: Conn.CallContext, _: Value) !Str {
+    var store = try openBuddy(ptr, ctx.allocator);
+    defer store.deinit();
+    try store.flush();
+    return ctx.allocator.dupe(u8, "{}");
+}
+
+fn parseDigest(hex: Str) ![32]u8 {
     if (hex.len != 64) return error.InvalidBuddyBlocksHash;
     var digest: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&digest, hex) catch return error.InvalidBuddyBlocksHash;
     return digest;
 }
 
-fn objectField(value: std.json.Value, key: []const u8) ?std.json.Value {
-    const object = switch (value) {
-        .object => |item| item,
-        else => return null,
-    };
-    return object.get(key);
+fn objectField(value: Value, key: Str) ?Value {
+    return if (value == .object) value.object.get(key) else null;
 }
 
-fn stringField(value: std.json.Value, key: []const u8) ?[]const u8 {
+fn stringField(value: Value, key: Str) ?Str {
     const field = objectField(value, key) orelse return null;
-    return switch (field) {
-        .string => |item| item,
-        else => null,
-    };
+    return if (field == .string) field.string else null;
+}
+
+fn intField(value: Value, key: Str) ?i64 {
+    const field = objectField(value, key) orelse return null;
+    return if (field == .integer) field.integer else null;
 }

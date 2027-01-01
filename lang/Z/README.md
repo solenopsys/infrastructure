@@ -2,7 +2,7 @@
 
 ## Bootstrap and project builds
 
-Use x86-64 Linux, Python 3 and a compatible Z compiler. From the repository
+Use x86-64 Linux and a compatible Z compiler. From the repository
 root, supply a seed on the first build. Keep a copy outside the cache.
 
 ```sh
@@ -92,7 +92,7 @@ This target uses GNU
 ```sh
 lang/Z/z build platform/revolution routine
 out=platform/revolution/zig-out/z
-python3 lang/Z/host/linux/routine.py verify "$out/blocks" "$(cat "$out/roots/hw")"
+lang/Z/z verify-routine "$out/blocks" "$(cat "$out/roots/hw")"
 ```
 
 Upload the files in `blocks/` directly to Buddy. Each filename is the
@@ -172,10 +172,9 @@ zc="$PWD/lang/Z/.zig-cache/host/zc"
 "$zc" test lang/Z/native.nz -fno-llvm -fno-lld
 "$zc" test lang/Z/lib/compiler_rt.nz -fno-llvm -fno-lld
 lang/Z/host/linux/test.sh
-python3 lang/Z/host/linux/test_targets.py  # optional, requires unicorn==2.1.4
-python3 lang/Z/host/linux/test_routine.py  # optional, requires unicorn==2.1.4
+# Optional native execution tests require KVM and the Unicorn 2.1.4 shared library
+(cd lang/Z && "$zc" test host/linux/tests.nz -lc -lunicorn -fno-llvm -fno-lld)
 "$zc" test lang/Z/examples/asm/main.nz -fno-llvm -fno-lld
-python3 lang/Z/host/linux/test_az.py --with-driver  # requires unicorn==2.1.4 and pyelftools
 ```
 
 Compiler and linker sources are adapted from [Zig 0.17.1](https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz)

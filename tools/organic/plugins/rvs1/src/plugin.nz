@@ -360,14 +360,14 @@ fn runVerifyBare(a: std.mem.Allocator, io: std.Io, batch_fn: BatchFn, payload: s
     const port_str = try std.fmt.allocPrint(a, "{d}", .{port});
     var child = try std.process.spawn(io, .{
         .argv = &.{
-            "platform/detonation/zig-out/z/detonation-kvm",
+            "tools/organic/zig-out/z/detonation-kvm",
             "platform/detonation/zig-out/z/detonation-kernel",
             "platform/revolution/zig-out/z/disk-owner.mcb",
             "platform/revolution/zig-out/z/virtio-blk.mcb",
             "platform/revolution/zig-out/z/virtio-net.mcb",
             "platform/revolution/zig-out/z/hw.mcb",
             "rutines/wt/src/tls/test_certs.nz",
-            "platform/detonation/zig-out/z/eth-bridge",
+            "tools/organic/zig-out/z/eth-bridge",
             node_dir,
             port_str,
         },

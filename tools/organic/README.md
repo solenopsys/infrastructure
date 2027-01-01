@@ -11,6 +11,22 @@ organic <section> <command> --help
 organic --verbose <section> <command> [JSON arguments]
 ```
 
+## Local Dev Stands (`organic dev`)
+
+Organic manages local multi-node Solenopsys stands (`gates`, `evolution`, `expansion`, `users`) directly on Linux KVM without Python or Bun at runtime:
+
+```sh
+organic dev up tools/organic/dev.json
+organic dev status solenopsys-local
+organic dev logs solenopsys-local --group gates --limit 50
+organic dev metrics solenopsys-local --json
+organic dev workload solenopsys-local
+organic dev restart solenopsys-local gates-01
+organic dev mcp solenopsys-local            # stdio MCP server (read-only by default; add --writable for mutations)
+organic dev down solenopsys-local           # stops VMs, preserves persistent RAW disks, state & logs
+organic dev purge solenopsys-local --yes    # explicitly removes a stopped stand
+```
+
 Build command bytecode from the separate `next-arh` checkout. The TypeScript examples below use its `libs/zrun/host` SDK:
 
 ```sh
