@@ -1,0 +1,49 @@
+{
+  "search": {
+    "button": "Поиск по документации",
+    "placeholder": "Поиск по названию и разделу",
+    "empty": "Страниц с таким названием нет"
+  },
+  "header": {
+    "sections": "Разделы",
+    "blocks": "Блоки",
+    "toc": "Оглавление"
+  },
+  "sidebar": {
+    "navLabel": "Документация",
+    "nested": "Вложенные страницы",
+    "localBuild": "Локальная сборка",
+    "liveWt": "Live WT",
+    "pagesCount": "{count} стр."
+  },
+  "toc": {
+    "title": "На этой странице",
+    "pageBlocks": "Блоки страницы",
+    "dataFormat": "Формат данных"
+  },
+  "nav": {
+    "prev": "Назад",
+    "next": "Далее"
+  },
+  "copy": {
+    "link": "Скопировать ссылку",
+    "code": "Скопировать код",
+    "hash": "Скопировать SHA-256",
+    "done": "Скопировано",
+    "failed": "Не удалось скопировать"
+  },
+  "inspector": {
+    "title": "Блоки страницы",
+    "tree": "Дерево",
+    "document": "Документ",
+    "ast": "AST {n}",
+    "meta": "GZIP · {gzip} Б · Buddy · {buddy} КиБ · Converged WASM Zuno · {rules} правил · WT · {wt}"
+  },
+  "state": {
+    "loading": "Загрузка блоков…",
+    "loadError": "Не удалось открыть статью",
+    "bootError": "Не удалось запустить Converged Docs",
+    "backHome": "К началу",
+    "close": "Закрыть"
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "root": "Мои файлы",
+  "header": {
+    "newFolder": "Новая папка",
+    "uploadFolder": "Загрузить папку",
+    "uploadFiles": "Загрузить файлы"
+  },
+  "panel": {
+    "itemsCount": "{count} элементов",
+    "refresh": "Обновить",
+    "download": "Скачать",
+    "delete": "Удалить",
+    "dropHint": "Перетащите файлы для загрузки"
+  },
+  "columns": {
+    "name": "Имя",
+    "type": "Тип",
+    "size": "Размер",
+    "created": "Добавлен",
+    "folder": "Папка",
+    "file": "Файл"
+  },
+  "table": {
+    "empty": "Нет файлов",
+    "loading": "Загрузка…",
+    "loadMore": "Загрузить ещё"
+  },
+  "transfers": {
+    "title": "Передачи",
+    "doneBadge": "{done} / {total} готово",
+    "readProgress": "{read} / {total} прочитано",
+    "queued": "В очереди",
+    "saving": "Сохранение…",
+    "done": "Готово",
+    "cancelled": "Отменено",
+    "error": "Ошибка",
+    "cancel": "Отмена",
+    "retry": "Повторить",
+    "dismiss": "Скрыть",
+    "downloadPrefix": "Загрузка · {name}",
+    "dlChoosing": "Выберите место сохранения",
+    "dlMetadata": "Чтение метаданных файла",
+    "dlProgress": "Скачивание {bytes} / {totalBytes} · {blocks} / {totalBlocks} блоков",
+    "dlSaving": "Сохранение файла…",
+    "dlSaved": "Сохранено в выбранное место",
+    "dlStarted": "Загрузка начата",
+    "dlError": "Ошибка скачивания · {error}"
+  },
+  "modals": {
+    "newFolderTitle": "Новая папка",
+    "folderPlaceholder": "Имя папки",
+    "createFolder": "Создать папку",
+    "deleteTitle": "Удалить элемент",
+    "deleteMessage": "Удалить «{name}»? Это действие нельзя отменить.",
+    "deleteConfirm": "Удалить",
+    "cancel": "Отмена"
+  }
+}

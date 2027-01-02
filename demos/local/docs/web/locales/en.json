@@ -1,0 +1,49 @@
+{
+  "search": {
+    "button": "Search documentation",
+    "placeholder": "Search by title or section",
+    "empty": "No matching pages found"
+  },
+  "header": {
+    "sections": "Sections",
+    "blocks": "Blocks",
+    "toc": "Table of contents"
+  },
+  "sidebar": {
+    "navLabel": "Documentation",
+    "nested": "Nested pages",
+    "localBuild": "Local build",
+    "liveWt": "Live WT",
+    "pagesCount": "{count} pages"
+  },
+  "toc": {
+    "title": "On this page",
+    "pageBlocks": "Page blocks",
+    "dataFormat": "Data format"
+  },
+  "nav": {
+    "prev": "Previous",
+    "next": "Next"
+  },
+  "copy": {
+    "link": "Copy link",
+    "code": "Copy code",
+    "hash": "Copy SHA-256",
+    "done": "Copied",
+    "failed": "Copy failed"
+  },
+  "inspector": {
+    "title": "Page Blocks",
+    "tree": "Tree",
+    "document": "Document",
+    "ast": "AST {n}",
+    "meta": "GZIP · {gzip} B · Buddy · {buddy} KiB · Converged WASM Zuno · {rules} rules · WT · {wt}"
+  },
+  "state": {
+    "loading": "Loading blocks…",
+    "loadError": "Failed to open article",
+    "bootError": "Failed to start Converged Docs",
+    "backHome": "Back to start",
+    "close": "Close"
+  }
+}

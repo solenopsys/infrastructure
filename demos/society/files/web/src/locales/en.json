@@ -1,0 +1,58 @@
+{
+  "root": "My files",
+  "header": {
+    "newFolder": "New folder",
+    "uploadFolder": "Upload folder",
+    "uploadFiles": "Upload files"
+  },
+  "panel": {
+    "itemsCount": "{count} items",
+    "refresh": "Refresh",
+    "download": "Download",
+    "delete": "Delete",
+    "dropHint": "Drop files to upload"
+  },
+  "columns": {
+    "name": "Name",
+    "type": "Type",
+    "size": "Size",
+    "created": "Added",
+    "folder": "Folder",
+    "file": "File"
+  },
+  "table": {
+    "empty": "No results",
+    "loading": "Loading…",
+    "loadMore": "Load more"
+  },
+  "transfers": {
+    "title": "Transfers",
+    "doneBadge": "{done} / {total} done",
+    "readProgress": "{read} / {total} read",
+    "queued": "Queued",
+    "saving": "Saving…",
+    "done": "Done",
+    "cancelled": "Cancelled",
+    "error": "Error",
+    "cancel": "Cancel",
+    "retry": "Retry",
+    "dismiss": "Dismiss",
+    "downloadPrefix": "Download · {name}",
+    "dlChoosing": "Choose where to save",
+    "dlMetadata": "Reading file information",
+    "dlProgress": "Downloading {bytes} / {totalBytes} · {blocks} / {totalBlocks} blocks",
+    "dlSaving": "Saving file…",
+    "dlSaved": "Saved to the chosen location",
+    "dlStarted": "Download started",
+    "dlError": "Download failed · {error}"
+  },
+  "modals": {
+    "newFolderTitle": "New folder",
+    "folderPlaceholder": "Folder name",
+    "createFolder": "Create folder",
+    "deleteTitle": "Delete item",
+    "deleteMessage": "Delete \"{name}\"? This cannot be undone.",
+    "deleteConfirm": "Delete",
+    "cancel": "Cancel"
+  }
+}

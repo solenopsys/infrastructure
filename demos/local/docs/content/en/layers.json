@@ -1,0 +1,9 @@
+{
+  "nodes": [
+    ["layers", {"title":"Platform Layers","labels":[
+      ["Applications", "Converged · Evolution"],
+      ["Services & Data", "Detonation · Behemoth"],
+      ["Infrastructure", "Revolution OS · Buddy"]
+    ]}]
+  ]
+}

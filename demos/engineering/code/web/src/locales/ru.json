@@ -1,0 +1,23 @@
+{
+  "header": {
+    "repoPlaceholder": "Имя репозитория…",
+    "open": "Открыть",
+    "commitsCount": "{count} коммитов"
+  },
+  "commits": {
+    "subtitle": "История коммитов",
+    "colMessage": "Коммит",
+    "colAuthor": "Автор",
+    "colHash": "Хэш",
+    "colTime": "Время",
+    "empty": "Нет коммитов",
+    "loading": "Загрузка…",
+    "loadMore": "Загрузить ещё"
+  },
+  "explorer": {
+    "filesTitle": "Файлы",
+    "closeFile": "Закрыть файл",
+    "emptyTitle": "Выберите файл в проводнике",
+    "emptyDescription": "Открывайте каталоги в левой панели или выберите файл .nz / .sz / .xz для подсветки через Tree-sitter."
+  }
+}

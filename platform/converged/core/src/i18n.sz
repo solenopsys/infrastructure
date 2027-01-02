@@ -1,0 +1,303 @@
+/// Converged i18n engine backed by WASM Effector stores (`$locale`, `$messages`, `$translation`).
+///
+/// Architecture aligned with Solenopsys `libraries/i18n` and `landing`:
+/// - Namespaced JSON message catalogs (`namespace -> locale -> messages`) so shell and surfaces never clobber each other.
+/// - Synchronous `registerMessages` for bundled JSON + async `setMessageSource` / `loadMessages` for remote/block catalogs.
+/// - BCP 47 locale normalization (`ru_RU` -> `ru`, `en-US` -> `en`, `pt_br` -> `pt-BR`) and fallback to `defaultLocale`.
+/// - `{param}` interpolation leaving unknown placeholders verbatim so bugs stay visible.
+import { combine, createEvent, createStore } from "./state.sz";
+
+pub const LOCALE_STORAGE_KEY = "solenopsys:locale";
+
+pub const LANGUAGE_NAMES: any = {
+    ru: "Русский",
+    en: "English",
+    zh: "中文",
+    es: "Español",
+    "pt-BR": "Português (Brasil)",
+    ko: "한국어",
+    ja: "日本語",
+    de: "Deutsch",
+    fr: "Français",
+    tr: "Türkçe",
+};
+
+const PLACEHOLDER_RE = new RegExp("\\{(\\w+)\\}", "g");
+
+pub fn interpolate(template: string, params: any = undefined) string {
+    if (not params) {
+        return template;
+    }
+    return template.replace(PLACEHOLDER_RE, fn(whole: string, name: string) {
+        const value = params[name];
+        return if (value == undefined) whole else String(value);
+    });
+}
+
+pub fn localeDisplayName(code: string) string {
+    return LANGUAGE_NAMES[code] orelse code.toUpperCase();
+}
+
+/// Match BCP 47 input (e.g. `en-US`, `ru_RU`, `pt-br`) against supported locale codes.
+pub fn normalizeLocale(value: any, supported: string[]) any {
+    if (typeof value != "string" or not value.trim()) {
+        return null;
+    }
+    const clean = value.trim().replaceAll("_", "-").toLowerCase();
+    for (loc in supported) {
+        if (loc.toLowerCase() == clean) {
+            return loc;
+        }
+    }
+    const primary = clean.split("-")[0];
+    for (loc in supported) {
+        if (loc.toLowerCase().split("-")[0] == primary) {
+            return loc;
+        }
+    }
+    return null;
+}
+
+/// Resolve best initial locale from priority chain: URL `?lang=` -> localStorage -> browser languages -> defaultLocale.
+pub fn resolveLocale(supported: string[], defaultLocale: string, hints: any = {}) string {
+    const candidates: any[] = [];
+    if (hints.urlLang) { candidates.push(hints.urlLang); }
+    if (hints.stored) { candidates.push(hints.stored); }
+    if (Array.isArray(hints.browser)) {
+        for (b in hints.browser) { candidates.push(b); }
+    }
+    for (pref in candidates) {
+        const matched = normalizeLocale(pref, supported);
+        if (matched) {
+            return matched;
+        }
+    }
+    return defaultLocale;
+}
+
+fn readMessagePath(messages: any, path: string) any {
+    if (not messages or typeof messages != "object") {
+        return undefined;
+    }
+    if (typeof messages[path] == "string") {
+        return messages[path];
+    }
+    var cur: any = messages;
+    for (seg in path.split(".")) {
+        if (not cur or typeof cur != "object") {
+            return undefined;
+        }
+        cur = cur[seg];
+    }
+    return if (typeof cur == "string") cur else undefined;
+}
+
+fn detectBrowserLocales() string[] {
+    if (typeof navigator == "undefined") {
+        return [];
+    }
+    if (Array.isArray(navigator.languages) and navigator.languages.length > 0) {
+        return Array.from(navigator.languages);
+    }
+    if (navigator.language) {
+        return [navigator.language];
+    }
+    return [];
+}
+
+fn readStoredLocale(storageKey: string) any {
+    try {
+        if (typeof localStorage != "undefined") {
+            return localStorage.getItem(storageKey);
+        }
+    } catch {}
+    return null;
+}
+
+fn writeDomLocale(code: string, storageKey: string) {
+    if (typeof document != "undefined" and document.documentElement) {
+        document.documentElement.lang = code;
+    }
+    try {
+        if (typeof localStorage != "undefined") {
+            localStorage.setItem(storageKey, code);
+        }
+    } catch {}
+}
+
+/// Create a WASM Effector-backed localization controller.
+pub fn createI18n(config: any = {}) any {
+    const locales: string[] = if (Array.isArray(config.locales) and config.locales.length > 0)
+        config.locales
+    else
+        ["en", "ru"];
+    const defaultLocale: string = if (config.defaultLocale and locales.includes(config.defaultLocale))
+        config.defaultLocale
+    else
+        locales[0];
+    const storageKey: string = config.storageKey orelse LOCALE_STORAGE_KEY;
+    const persist: bool = if (config.persist == undefined) true else Boolean(config.persist);
+
+    const urlLang = config.urlLang orelse (
+        if (typeof location != "undefined") new URL(location.href).searchParams.get("lang") else null
+    );
+    const initial = if (config.initialLocale)
+        (normalizeLocale(config.initialLocale, locales) orelse defaultLocale)
+    else
+        resolveLocale(locales, defaultLocale, {
+            urlLang: urlLang,
+            stored: if (persist) readStoredLocale(storageKey) else null,
+            browser: detectBrowserLocales(),
+        });
+
+    const localeChanged = createEvent();
+    const messagesRegistered = createEvent();
+    const catalogCleared = createEvent();
+
+    const $locale = createStore(initial).on(localeChanged, fn(_, next) => next);
+    const $messages = createStore({})
+        .on(messagesRegistered, fn(catalog, payload) {
+            const ns = payload.namespace;
+            const loc = payload.locale;
+            const prevNs = catalog[ns] orelse {};
+            const prevLoc = prevNs[loc] orelse {};
+            const nextLoc = Object.assign({}, prevLoc, payload.messages);
+            const nextNs = Object.assign({}, prevNs);
+            nextNs[loc] = nextLoc;
+            const nextCatalog = Object.assign({}, catalog);
+            nextCatalog[ns] = nextNs;
+            return nextCatalog;
+        })
+        .reset(catalogCleared);
+
+    const $translation = combine([$locale, $messages], fn(loc, catalog) => ({
+        locale: loc,
+        catalog: catalog,
+    }));
+
+    var messageSource: any = config.source orelse null;
+    const pending = new Map();
+
+    const unsubPersist = $locale.watch(fn(code) {
+        if (persist) {
+            writeDomLocale(code, storageKey);
+        }
+    });
+
+    const setLocale = fn(next: string) string {
+        const matched = normalizeLocale(next, locales);
+        if (not matched) {
+            throw new Error(`[i18n] Unsupported locale "${next}"; available: ${locales.join(", ")}`);
+        }
+        if ($locale.get() != matched) {
+            localeChanged.emit(matched);
+        }
+        return matched;
+    };
+
+    const registerMessages = fn(namespace: string, forLocale: string, messages: any) {
+        if (not messages or typeof messages != "object") {
+            return;
+        }
+        messagesRegistered.emit({
+            namespace: namespace,
+            locale: forLocale,
+            messages: messages,
+        });
+    };
+
+    /// Register a whole `{ [locale]: json }` map for one namespace at once.
+    const registerNamespace = fn(namespace: string, localeMap: any) {
+        if (not localeMap or typeof localeMap != "object") {
+            return;
+        }
+        for (loc in Object.keys(localeMap)) {
+            registerMessages(namespace, loc, localeMap[loc]);
+        }
+    };
+
+    const setMessageSource = fn(nextSource: any) {
+        messageSource = nextSource;
+    };
+
+    const loadMessages = async fn(namespace: string, forLocale: string = "") Promise<void> {
+        const target = forLocale or $locale.get();
+        const key = `${target}/${namespace}`;
+        const existing = pending.get(key);
+        if (existing) {
+            return existing;
+        }
+        if (not messageSource) {
+            throw new Error("[i18n] No message source: call setMessageSource before loadMessages");
+        }
+        const task = Promise.resolve(messageSource(namespace, target))
+            .then(fn(msgs) {
+                if (msgs) {
+                    registerMessages(namespace, target, msgs);
+                }
+            })
+            .catch(fn(err) {
+                pending.delete(key);
+                throw err;
+            });
+        pending.set(key, task);
+        return task;
+    };
+
+    const translateFrom = fn(catalog: any, activeLoc: string, namespace: string, key: string, params: any = undefined) string {
+        const nsCatalog = catalog and catalog[namespace];
+        const template = readMessagePath(nsCatalog and nsCatalog[activeLoc], key)
+            orelse readMessagePath(nsCatalog and nsCatalog[defaultLocale], key);
+        if (template == undefined) {
+            return key;
+        }
+        return interpolate(template, params);
+    };
+
+    const translate = fn(namespace: string, key: string, params: any = undefined) string {
+        return translateFrom($messages.get(), $locale.get(), namespace, key, params);
+    };
+
+    const translator = fn(namespace: string) any {
+        return fn(key: string, params: any = undefined) string {
+            return translate(namespace, key, params);
+        };
+    };
+
+    // Pre-register any initial namespaces passed in config.messages: `{ [namespace]: { [locale]: json } }`
+    if (config.messages and typeof config.messages == "object") {
+        for (ns in Object.keys(config.messages)) {
+            registerNamespace(ns, config.messages[ns]);
+        }
+    }
+
+    const dispose = fn() {
+        unsubPersist();
+        pending.clear();
+        $translation.dispose();
+        $messages.dispose();
+        $locale.dispose();
+        localeChanged.dispose();
+        messagesRegistered.dispose();
+        catalogCleared.dispose();
+    };
+
+    return {
+        locales: locales,
+        defaultLocale: defaultLocale,
+        $locale: $locale,
+        $messages: $messages,
+        $translation: $translation,
+        localeChanged: localeChanged,
+        setLocale: setLocale,
+        getLocale: fn() => $locale.get(),
+        registerMessages: registerMessages,
+        registerNamespace: registerNamespace,
+        setMessageSource: setMessageSource,
+        loadMessages: loadMessages,
+        translate: translate,
+        translateFrom: translateFrom,
+        translator: translator,
+        dispose: dispose,
+    };
+}

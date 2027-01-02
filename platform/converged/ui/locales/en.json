@@ -1,0 +1,13 @@
+{
+  "close": "Close",
+  "cancel": "Cancel",
+  "confirm": "Confirm",
+  "create": "Create",
+  "delete": "Delete",
+  "refresh": "Refresh",
+  "search": "Search",
+  "loading": "Loading…",
+  "language": "Interface language",
+  "themeLight": "Switch to light theme",
+  "themeDark": "Switch to dark theme"
+}

@@ -1,0 +1,226 @@
+/// Shared Converged application bootstrap, WASM Effector theme controller,
+/// and unified AppContext (Theme + SPA Router + BlockClient + WebTransport Live Bridge).
+import {
+    createBlockClient,
+    createEvent,
+    createI18n,
+    createRouter,
+    createSignalChannel,
+    createStore,
+    createWtSignalBridge,
+    initCore,
+} from "@converged/core";
+import { applyThemeMode, DEFAULT_THEME_STORAGE_KEY, getThemeMode } from "../../design-system/tokens.sz";
+import uiEn from "../locales/en.json";
+import uiRu from "../locales/ru.json";
+import { injectTheme } from "./theme.sz";
+
+/// Reactive WASM Effector theme controller (`light` / `dark`), synchronized with DOM & localStorage.
+pub fn createThemeController(opts: any = {}) any {
+    const storageKey = opts.storageKey orelse DEFAULT_THEME_STORAGE_KEY;
+    const defaultMode = opts.defaultMode orelse "light";
+    const initial = getThemeMode(storageKey, defaultMode);
+
+    const toggled = createEvent();
+    const setMode = createEvent();
+    const $theme = createStore(initial)
+        .on(toggled, fn(cur) => if (cur == "dark") "light" else "dark")
+        .on(setMode, fn(_, next) => if (next == "light") "light" else "dark");
+
+    const unsub = $theme.watch(fn(mode) {
+        applyThemeMode(mode, storageKey);
+    });
+
+    return {
+        $theme: $theme,
+        toggled: toggled,
+        setMode: setMode,
+        toggle: fn() => toggled.emit(null),
+        dispose: fn() {
+            unsub();
+            $theme.dispose();
+            toggled.dispose();
+            setMode.dispose();
+        },
+    };
+}
+
+/// Shared Converged runtime context for any SPA application:
+/// - `theme`: WASM Effector light/dark theme controller
+/// - `router`: WASM Effector History API SPA router (auto-bound to `window.popstate`) + `setQuery(patch)`
+/// - `blocks`: Content-addressed BuddyBlock client (SHA-256 + Memory + browser Cache API)
+/// - `wt`: Live Detonation WebTransport messaging bridge (`?wt=https://...` or `connectLive(url)`)
+pub fn createAppContext(opts: any = {}) any {
+    const appId = opts.appId orelse "app";
+    const theme = createThemeController({
+        storageKey: opts.storageKey orelse DEFAULT_THEME_STORAGE_KEY,
+        defaultMode: opts.defaultTheme orelse "light",
+    });
+    const router = createRouter({
+        origin: opts.origin,
+        initialUrl: opts.initialUrl,
+        pushHistory: opts.pushHistory,
+    });
+    const unbindRouter = router.bindWindow();
+
+    const blocks = createBlockClient({
+        baseUrl: opts.blocksBaseUrl orelse "/api/blocks",
+        cacheName: opts.cacheName orelse `converged-${appId}-blocks-v1`,
+        useCacheApi: opts.useCacheApi,
+    });
+
+    const initialLoc = router.$location.get();
+    const initialMessages: any = Object.assign({ ui: { en: uiEn, ru: uiRu } }, opts.messages orelse {});
+    const i18n = createI18n({
+        locales: opts.locales orelse ["ru", "en"],
+        defaultLocale: opts.defaultLocale orelse "ru",
+        storageKey: opts.localeStorageKey,
+        urlLang: initialLoc.params and initialLoc.params.lang,
+        initialLocale: opts.initialLocale,
+        messages: initialMessages,
+    });
+
+    const liveStatusChanged = createEvent();
+    const liveStatsChanged = createEvent();
+    const $wtStatus = createStore("local").on(liveStatusChanged, fn(_, s) => s);
+    const $wtStats = createStore({
+        rxFrames: 0,
+        txFrames: 0,
+        rxDelivered: 0,
+        reconnects: 0,
+    }).on(liveStatsChanged, fn(_, s) => s);
+
+    const ownedChannels: any[] = [];
+    const topicNames: string[] = [];
+    var wtBridge: any = null;
+    var wtUnsubs: any[] = [];
+
+    const onTopic = fn(topic: string, handler: any) any {
+        const ch = createSignalChannel(topic);
+        ownedChannels.push(ch);
+        if (not topicNames.includes(topic)) {
+            topicNames.push(topic);
+        }
+        const unsub = ch.subscribe(handler);
+        if (wtBridge) {
+            wtBridge.topic(topic);
+        }
+        return unsub;
+    };
+
+    const connectLive = fn(url: string, wtOpts: any = undefined) any {
+        if (wtBridge) {
+            wtBridge.dispose();
+            wtBridge = null;
+        }
+        for (u in wtUnsubs) {
+            u();
+        }
+        wtUnsubs = [];
+
+        const bridge = createWtSignalBridge({
+            url: url,
+            clientId: appId,
+            autoReconnect: true,
+            options: wtOpts,
+        });
+        wtBridge = bridge;
+        for (t in topicNames) {
+            bridge.topic(t);
+        }
+        wtUnsubs.push(bridge.status.watch(fn(s) => liveStatusChanged.emit(s)));
+        wtUnsubs.push(bridge.stats.watch(fn(s) => liveStatsChanged.emit(s)));
+        bridge.connect().catch(fn() {});
+        return bridge;
+    };
+
+    // Update one or more URL query parameters via the WASM SPA router without page reload.
+    const setQuery = fn(patch: any, navOpts: any = undefined) any {
+        const cur = router.$location.get();
+        const params = new URLSearchParams(cur.search);
+        for (key in Object.keys(patch)) {
+            const val = patch[key];
+            if (val == null or val == undefined or val == "") {
+                params.delete(key);
+            } else {
+                params.set(key, String(val));
+            }
+        }
+        const qs = params.toString();
+        const nextHref = `${cur.pathname}${if (qs) `?${qs}` else ""}`;
+        return router.navigate(nextHref, navOpts);
+    };
+
+    // Auto-connect WebTransport if `?wt=https://...` is present in URL or passed in opts.
+    const autoWt = opts.wtUrl orelse (initialLoc.params and initialLoc.params.wt) orelse "";
+    if (autoWt) {
+        connectLive(autoWt);
+    }
+
+    const dispose = fn() {
+        unbindRouter();
+        for (u in wtUnsubs) {
+            u();
+        }
+        wtUnsubs = [];
+        if (wtBridge) {
+            wtBridge.dispose();
+            wtBridge = null;
+        }
+        for (ch in ownedChannels) {
+            ch.dispose();
+        }
+        ownedChannels.length = 0;
+        $wtStatus.dispose();
+        $wtStats.dispose();
+        liveStatusChanged.dispose();
+        liveStatsChanged.dispose();
+        router.dispose();
+        i18n.dispose();
+        theme.dispose();
+    };
+
+    return {
+        appId: appId,
+        theme: theme,
+        i18n: i18n,
+        router: router,
+        blocks: blocks,
+        $wtStatus: $wtStatus,
+        $wtStats: $wtStats,
+        onTopic: onTopic,
+        connectLive: connectLive,
+        setQuery: setQuery,
+        dispose: dispose,
+    };
+}
+
+/// Standard Converged browser app bootstrap:
+/// initializes `converged-core.wasm`, injects Design System tokens (dark/light),
+/// applies persisted theme mode, and mounts the root React component.
+pub async fn mountConvergedApp(config: any) Promise<any> {
+    const React = config.React;
+    const createRoot = config.createRoot;
+    const App = config.App;
+    const rootId = config.rootId orelse "root";
+    const storageKey = config.storageKey orelse DEFAULT_THEME_STORAGE_KEY;
+    const defaultTheme = config.defaultTheme orelse "light";
+    const extraCss = config.extraCss orelse "";
+    const wasmSource = config.wasmSource;
+
+    const rootEl = document.getElementById(rootId);
+    try {
+        await initCore(wasmSource);
+        injectTheme(document, extraCss);
+        applyThemeMode(getThemeMode(storageKey, defaultTheme), storageKey);
+        const root = createRoot(rootEl);
+        root.render(React.createElement(App, config.props orelse null));
+        return root;
+    } catch |err| {
+        if (rootEl) {
+            const msg = if (err and err.message) err.message else String(err);
+            rootEl.textContent = `Cannot start Converged: ${msg}`;
+        }
+        throw err;
+    }
+}

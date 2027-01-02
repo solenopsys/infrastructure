@@ -13,7 +13,7 @@ fn mimeFor(filePath: string) string {
   if (ext == ".js" or ext == ".mjs") { return "application/javascript; charset=utf-8"; }
   if (ext == ".css") { return "text/css; charset=utf-8"; }
   if (ext == ".wasm") { return "application/wasm"; }
-  if (ext == ".json") { return "application/json; charset=utf-8"; }
+  if (ext == ".json" or ext == ".map") { return "application/json; charset=utf-8"; }
   if (ext == ".svg") { return "image/svg+xml"; }
   if (ext == ".woff2") { return "font/woff2"; }
   if (ext == ".png") { return "image/png"; }
@@ -26,7 +26,7 @@ fn mimeFor(filePath: string) string {
 fn isCompressibleWebAsset(filePath: string) bool {
   const ext = extname(filePath).toLowerCase();
   return ext == ".html" or ext == ".js" or ext == ".mjs" or ext == ".css" or
-    ext == ".wasm" or ext == ".json" or ext == ".svg" or ext == ".txt" or ext == ".xml";
+    ext == ".wasm" or ext == ".json" or ext == ".map" or ext == ".svg" or ext == ".txt" or ext == ".xml";
 }
 
 fn walkFiles(dir: string) string[] {

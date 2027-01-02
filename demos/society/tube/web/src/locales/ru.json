@@ -1,0 +1,35 @@
+{
+  "header": {
+    "itemsCount": "{count} записей",
+    "refresh": "Обновить"
+  },
+  "upload": {
+    "title": "Поделиться медиа",
+    "subtitle": "Выберите видео или изображение для хранения в BuddyBlocks",
+    "pickFile": "Выбрать медиафайл…",
+    "titlePlaceholder": "Название публикации",
+    "submit": "Загрузить",
+    "cancel": "Отмена",
+    "preparing": "Создание превью…",
+    "uploading": "Загрузка {uploaded} / {total}",
+    "publishing": "Публикация…",
+    "done": "Успешно опубликовано",
+    "cancelled": "Загрузка отменена",
+    "error": "Ошибка",
+    "errNoTitle": "Укажите название.",
+    "errTitleLong": "Название слишком длинное.",
+    "errMime": "Выберите файл MP4, WebM, JPEG, PNG, WebP или GIF.",
+    "errEmpty": "Выбранный файл пуст.",
+    "errTooLarge": "Файл слишком велик для одного метаблока."
+  },
+  "feed": {
+    "title": "Медиатека",
+    "subtitle": "{count} сохранённых записей",
+    "loadError": "Не удалось загрузить ленту: {error}",
+    "emptyTitle": "Пока ничего нет.",
+    "emptyDescription": "Загрузите первое видео или фотографию.",
+    "video": "ВИДЕО",
+    "photo": "ФОТО",
+    "loadMore": "Загрузить ещё"
+  }
+}

@@ -246,8 +246,12 @@ fn uploadSpa(profile: Profile, replicas: f64) void {
   const dist = join(DEMO_DIR, "web/dist");
   const fileSpecs: any[] = [
     [["/", "/index.html"], "index.html", "text/html; charset=utf-8"],
-    [["/styles.css"], "styles.css", "text/css; charset=utf-8"],
     [["/main.js"], "main.js", "application/javascript; charset=utf-8"],
+    [["/main.js.map"], "main.js.map", "application/json; charset=utf-8"],
+    [["/converged-core.js"], "converged-core.js", "application/javascript; charset=utf-8"],
+    [["/converged-core.js.map"], "converged-core.js.map", "application/json; charset=utf-8"],
+    [["/converged-ui.js"], "converged-ui.js", "application/javascript; charset=utf-8"],
+    [["/converged-ui.js.map"], "converged-ui.js.map", "application/json; charset=utf-8"],
     [["/converged-core.wasm"], "converged-core.wasm", "application/wasm"],
   ];
   const files: any = {};

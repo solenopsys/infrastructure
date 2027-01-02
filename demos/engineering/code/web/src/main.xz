@@ -2,60 +2,47 @@ import React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  createAppContext,
+  createEffect,
+  createEvent,
   createInfinity,
   createRegistry,
+  createSignalChannel,
+  createStore,
   createUI,
+  cx,
   defineSurface,
-  initCore,
-  injectTheme,
-} from "../../../../platform/converged/ui/src/index.sz";
+  fetchJson,
+  formatDateTime,
+  mountConvergedApp,
+  sample,
+} from "@converged/ui";
 import { detectDialect, highlightCode, plainLines } from "./highlight.sz";
+import codeRu from "./locales/ru.json";
+import codeEn from "./locales/en.json";
 
 const {
   AppShell,
   TopBar,
   Toolbar,
   Panel,
+  SplitPane,
   Breadcrumbs,
   TreeList,
   CodeViewer,
+  ThemeToggle,
+  Row,
+  Stack,
   Button,
   Input,
   Badge,
+  ConnectionBadge,
   StatusBanner,
+  EmptyState,
   InfinityView,
+  useTranslation,
   useUnit,
 } = createUI(React);
-
-type Commit {
-  id: string
-  repository: string
-  parent: string
-  tree: string
-  author: string
-  message: string
-  time_ns: string
-}
-
-type Entry {
-  name: string
-  kind: string
-  hash: string
-}
-
-type TrailItem {
-  name: string
-  hash: string
-}
-
-async fn api(path: string) {
-  const response = await fetch(path);
-  const data = await response.json();
-  if (not response.ok) {
-    throw new Error(data.error or "Request failed");
-  }
-  return data;
-}
 
 fn HighlightedCode(props) {
   const name = props.name;
@@ -95,122 +82,299 @@ fn HighlightedCode(props) {
   );
 }
 
-fn App() {
-  const [repository, setRepository] = useState("demo");
-  const [input, setInput] = useState("demo");
-  const [commit, setCommit] = useState(null);
-  const [path, setPath] = useState([]);
-  const [entries, setEntries] = useState([]);
-  const [file, setFile] = useState(null);
-  const [err, setError] = useState("");
-  const table = useMemo(fn() => createInfinity({
+fn createCodeModel() any {
+  const ctx = createAppContext({
+    appId: "code",
+    blocksBaseUrl: "/api/blocks",
+    messages: { code: { ru: codeRu, en: codeEn } },
+  });
+  const initRepo = (ctx.router.$location.get().params and ctx.router.$location.get().params.repo) or "demo";
+  const repoInputChanged = createEvent();
+  const repoSubmitted = createEvent();
+  const commitSelected = createEvent();
+  const entryClicked = createEvent();
+  const breadcrumbClicked = createEvent();
+  const fileClosed = createEvent();
+  const fileChannel = createSignalChannel("code.file.opened");
+
+  const repoInputStore = createStore(initRepo).on(repoInputChanged, fn(_, v) => v);
+  const repoStore = createStore(initRepo);
+  const commitStore = createStore(null).on(commitSelected, fn(_, c) => c);
+  const pathStore = createStore([]);
+  const entriesStore = createStore([]);
+  const fileStore = createStore(null).reset(fileClosed);
+  const errorStore = createStore("");
+
+  const table = createInfinity({
     id: "code.commits",
     key: fn(r) => r.id,
     columns: [
-      { id: "message", title: "Commit", value: fn(r) => r.message },
-      { id: "author", title: "Author", value: fn(r) => r.author or "—" },
-      { id: "id", title: "Hash", value: fn(r) => r.id.slice(7, 19) },
-      { id: "time", title: "Time", value: fn(r) => new Date(Number(BigInt(r.time_ns) / BigInt(1000000))).toLocaleString() },
+      { id: "message", title: fn() => ctx.i18n.t("code", "commits.colMessage"), value: fn(r) => r.message },
+      { id: "author", title: fn() => ctx.i18n.t("code", "commits.colAuthor"), value: fn(r) => r.author or "—" },
+      { id: "id", title: fn() => ctx.i18n.t("code", "commits.colHash"), value: fn(r) => r.id.slice(7, 19) },
+      { id: "time", title: fn() => ctx.i18n.t("code", "commits.colTime"), value: fn(r) => formatDateTime(Number(BigInt(r.time_ns) / BigInt(1000000))) },
     ],
     load: async fn(req) {
       const { offset, limit, filters } = req;
-      return api(`/api/commits?${new URLSearchParams({ repo: filters.repo or "demo", offset: String(offset), limit: String(limit) })}`);
+      return fetchJson(`/api/commits?${new URLSearchParams({ repo: filters.repo or "demo", offset: String(offset), limit: String(limit) })}`);
     },
-  }), []);
-  const surface = useMemo(fn() {
-    const definition = defineSurface({ id: "code", title: "Code", components: { InfinityView }, projections: { commits: table } });
-    const registry = createRegistry();
-    registry.register(definition);
-    return registry.get(definition.id);
-  }, [table]);
-  const state = useUnit(table.state);
-  useEffect(fn() {
-    table.setFilters({ repo: repository });
-    setCommit(null);
-    setPath([]);
-    setFile(null);
-    return fn() => table.dispose();
-  }, [repository, table]);
-  const openTree = async fn(name: string, hash: string, trail: TrailItem[]) {
-    setError("");
-    try {
-      const result = await api(`/api/tree?${new URLSearchParams({ hash })}`);
-      setEntries(result.entries);
-      setPath([...trail, { name, hash }]);
-      setFile(null);
-    } catch |e| {
-      setError(String(e));
-    }
-  };
-  const select = fn(c: Commit) {
-    setCommit(c);
-    openTree("/", c.tree, []);
-  };
-  const openEntry = async fn(entry: Entry) {
-    if (entry.kind == "dir") {
-      return openTree(entry.name, entry.hash, path);
-    }
-    try {
-      const result = await api(`/api/file?${new URLSearchParams({ hash: entry.hash })}`);
-      setFile({ name: entry.name, content: result.content });
-      setError("");
-    } catch |e| {
-      setError(String(e));
-    }
-  };
-  return (
-    <AppShell>
-      <TopBar
-        eyebrow="CONVERGED / CODE"
-        title="Repository browser"
-        subtitle="Content-addressed trees & commits · WASM Zuno + Tree-sitter"
-        actions={
-          <Toolbar onSubmit={fn(e) { e.preventDefault(); setRepository(input); }} className="p-1.5">
-            <Input value={input} onChange={fn(e) => setInput(e.target.value)} placeholder="Repository" />
-            <Button variant="primary" size="sm" type="submit">Open</Button>
-          </Toolbar>
-        }
-      />
+  });
 
+  const openTreeFx = createEffect(async fn(params: any) {
+    const result = await fetchJson(`/api/tree?${new URLSearchParams({ hash: params.hash })}`);
+    return {
+      entries: result.entries or [],
+      path: [...(params.trail or []), { name: params.name, hash: params.hash }],
+    };
+  });
+
+  const openFileFx = createEffect(async fn(entry: any) {
+    const result = await fetchJson(`/api/file?${new URLSearchParams({ hash: entry.hash })}`);
+    return { name: entry.name, hash: entry.hash, content: result.content };
+  });
+
+  const setRepoFx = createEffect(async fn(repo: string) {
+    const clean = repo.trim() or "demo";
+    ctx.setQuery({ repo: if (clean == "demo") null else clean, commit: null });
+    await table.setFilters({ repo: clean });
+    return clean;
+  });
+
+  const unsubCommitUrl = commitSelected.subscribe(fn(c) {
+    if (c and c.id) { ctx.setQuery({ commit: c.id }); }
+  });
+
+  const unsubWt = ctx.onTopic("code.updated", fn() {
+    table.refresh();
+  });
+
+  const unsubPop = ctx.router.popstateOccurred.subscribe(fn(loc) {
+    const r = (loc.params and loc.params.repo) or "demo";
+    if (r != repoStore.get()) {
+      repoInputStore.set(r);
+      setRepoFx.run(r).catch(fn() {});
+    }
+  });
+
+  sample({
+    clock: repoSubmitted,
+    source: repoInputStore,
+    target: setRepoFx,
+  });
+
+  repoStore.on(setRepoFx.doneData, fn(_, r) => r);
+  commitStore.reset(setRepoFx.doneData);
+  pathStore
+    .on(openTreeFx.doneData, fn(_, res) => res.path)
+    .reset(setRepoFx.doneData);
+  entriesStore
+    .on(openTreeFx.doneData, fn(_, res) => res.entries)
+    .reset(setRepoFx.doneData);
+  fileStore
+    .on(openFileFx.doneData, fn(_, f) => f)
+    .reset(openTreeFx.doneData)
+    .reset(setRepoFx.doneData);
+  errorStore
+    .on(openTreeFx.doneData, fn() => "")
+    .on(openFileFx.doneData, fn() => "")
+    .on(openTreeFx.failData, fn(_, m) => m)
+    .on(openFileFx.failData, fn(_, m) => m);
+
+  sample({
+    clock: commitSelected,
+    filter: fn(c) => Boolean(c),
+    fn: fn(c) => ({ name: "/", hash: c.tree, trail: [] }),
+    target: openTreeFx,
+  });
+
+  sample({
+    clock: breadcrumbClicked,
+    source: pathStore,
+    fn: fn(curPath, payload) => ({
+      name: payload.label,
+      hash: payload.hash,
+      trail: curPath.slice(0, payload.idx),
+    }),
+    target: openTreeFx,
+  });
+
+  sample({
+    clock: entryClicked,
+    source: pathStore,
+    filter: fn(_, entry) => entry and entry.kind == "dir",
+    fn: fn(curPath, entry) => ({ name: entry.name, hash: entry.hash, trail: curPath }),
+    target: openTreeFx,
+  });
+
+  sample({
+    clock: entryClicked,
+    filter: fn(entry) => entry and entry.kind != "dir",
+    target: openFileFx,
+  });
+
+  sample({
+    clock: openFileFx.doneData,
+    fn: fn(f) => ({ name: f.name, hash: f.hash }),
+    target: fileChannel,
+  });
+
+  const definition = defineSurface({ id: "code", title: "Code", components: { InfinityView }, projections: { commits: table } });
+  const registry = createRegistry();
+  registry.register(definition);
+
+  return {
+    ctx: ctx,
+    theme: ctx.theme,
+    surface: registry.get(definition.id),
+    table: table,
+    repoInputStore: repoInputStore,
+    repoStore: repoStore,
+    commitStore: commitStore,
+    pathStore: pathStore,
+    entriesStore: entriesStore,
+    fileStore: fileStore,
+    errorStore: errorStore,
+    repoInputChanged: repoInputChanged,
+    repoSubmitted: repoSubmitted,
+    commitSelected: commitSelected,
+    entryClicked: entryClicked,
+    breadcrumbClicked: breadcrumbClicked,
+    fileClosed: fileClosed,
+    setRepoFx: setRepoFx,
+    dispose: fn() {
+      unsubCommitUrl();
+      unsubWt();
+      unsubPop();
+      table.dispose();
+      ctx.dispose();
+      openTreeFx.dispose();
+      openFileFx.dispose();
+      setRepoFx.dispose();
+      fileChannel.dispose();
+      repoInputStore.dispose();
+      repoStore.dispose();
+      commitStore.dispose();
+      pathStore.dispose();
+      entriesStore.dispose();
+      fileStore.dispose();
+      errorStore.dispose();
+      repoInputChanged.dispose();
+      repoSubmitted.dispose();
+      commitSelected.dispose();
+      entryClicked.dispose();
+      breadcrumbClicked.dispose();
+      fileClosed.dispose();
+    },
+  };
+}
+
+fn App() {
+  const model = useMemo(fn() => createCodeModel(), []);
+  const { t, locale } = useTranslation(model.ctx.i18n, "code");
+  const themeMode = useUnit(model.theme.$theme);
+  const wtStatus = useUnit(model.ctx.$wtStatus);
+  const wtStats = useUnit(model.ctx.$wtStats);
+  const repoInput = useUnit(model.repoInputStore);
+  const repository = useUnit(model.repoStore);
+  const commit = useUnit(model.commitStore);
+  const path = useUnit(model.pathStore);
+  const entries = useUnit(model.entriesStore);
+  const file = useUnit(model.fileStore);
+  const errMsg = useUnit(model.errorStore);
+  const state = useUnit(model.table.state);
+
+  useEffect(fn() {
+    model.setRepoFx.run(model.repoStore.get()).catch(fn() {});
+    return fn() => model.dispose();
+  }, [model]);
+
+  // Auto-open the latest commit so the file explorer sidebar is immediately visible
+  useEffect(fn() {
+    if (not commit and state.items and state.items.length > 0) {
+      model.commitSelected.emit(state.items[0]);
+    }
+  }, [commit, state.items, model]);
+
+  return (
+    <AppShell
+      appName="Code"
+      locale={locale}
+      locales={model.ctx.i18n.locales}
+      onSelectLocale={fn(loc) => model.ctx.i18n.setLocale(loc)}
+      theme={themeMode}
+      onToggleTheme={model.theme.toggle}
+      wtStatus={wtStatus}
+      wtStats={wtStats}
+      headerCenter={
+        <form
+          onSubmit={fn(e) { e.preventDefault(); model.repoSubmitted.emit(null); }}
+          className={cx("flex items-center gap-2 w-full max-w-[360px]")}
+        >
+          <Input
+            className="flex-1 bg-panel"
+            value={repoInput}
+            onChange={fn(e) => model.repoInputChanged.emit(e.target.value)}
+            placeholder={t("header.repoPlaceholder")}
+          />
+          <Button variant="primary" size="sm" icon="code" type="submit">{t("header.open")}</Button>
+        </form>
+      }
+      headerActions={<Badge tone="neutral">{t("header.commitsCount", { count: state.total })}</Badge>}
+    >
       <Panel
         title={repository}
-        subtitle="Commit history"
-        actions={<Badge tone="neutral">{state.total} commits</Badge>}
+        subtitle={t("commits.subtitle")}
+        actions={<Badge tone="accent">{t("header.commitsCount", { count: state.total })}</Badge>}
       >
-        <surface.components.InfinityView
-          controller={surface.projections.commits}
+        <model.surface.components.InfinityView
+          controller={model.surface.projections.commits}
           selectedKey={commit?.id}
-          onSelect={select}
+          emptyLabel={t("commits.empty")}
+          loadingLabel={t("commits.loading")}
+          loadMoreLabel={t("commits.loadMore")}
+          onSelect={fn(c) => model.commitSelected.emit(c)}
         />
       </Panel>
 
       {commit and (
-        <Panel title={commit.message} subtitle={commit.id}>
-          <Breadcrumbs
-            items={path.map(fn(p) => ({ id: p.hash, label: p.name, hash: p.hash }))}
-            onNavigate={fn(item, idx) => openTree(item.label, item.hash, path.slice(0, idx))}
-          />
-          {err and <StatusBanner tone="danger" message={err} />}
-          {if (file) (
-            <HighlightedCode name={file.name} content={file.content} />
-          ) else (
-            <TreeList
-              entries={entries.map(fn(e) => ({ ...e, key: e.name, meta: e.hash.slice(0, 12) }))}
-              onSelect={openEntry}
+        <Panel
+          title={commit.message}
+          subtitle={commit.id}
+          actions={file and <Button variant="ghost" size="sm" onClick={fn() => model.fileClosed.emit(null)}>{t("explorer.closeFile")}</Button>}
+        >
+          <Stack gap="gap-3">
+            <Breadcrumbs
+              items={path.map(fn(p) => ({ id: p.hash, label: p.name, hash: p.hash }))}
+              onNavigate={fn(item, idx) => model.breadcrumbClicked.emit({ label: item.label, hash: item.hash, idx: idx })}
             />
-          )}
+            {errMsg and <StatusBanner tone="danger" message={errMsg} />}
+            <SplitPane
+              secondaryPosition="left"
+              secondaryWidth="w-full lg:w-[272px]"
+              secondary={
+                <TreeList
+                  title={t("explorer.filesTitle")}
+                  entries={entries.map(fn(e) => ({ ...e, key: e.name, meta: e.hash.slice(0, 8) }))}
+                  selectedKey={file?.name}
+                  onSelect={fn(entry) => model.entryClicked.emit(entry)}
+                />
+              }
+              primary={
+                if (file) (
+                  <HighlightedCode name={file.name} content={file.content} />
+                ) else (
+                  <EmptyState
+                    title={t("explorer.emptyTitle")}
+                    description={t("explorer.emptyDescription")}
+                  />
+                )
+              }
+            />
+          </Stack>
         </Panel>
       )}
     </AppShell>
   );
 }
 
-async fn start() {
-  await initCore();
-  injectTheme();
-  createRoot(document.getElementById("root")).render(<App />);
-}
-
-start().catch(fn(err) {
-  document.getElementById("root").textContent = `Cannot start Converged: ${err.message}`;
-});
+mountConvergedApp({ React, createRoot, App });

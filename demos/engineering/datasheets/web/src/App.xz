@@ -1,6 +1,7 @@
 import React from "react";
 import { useEffect, useMemo } from "react";
 import {
+  createAppContext,
   createEffect,
   createEvent,
   createInfinity,
@@ -10,8 +11,12 @@ import {
   createUI,
   cx,
   defineSurface,
+  fetchJson,
+  formatBytes,
   sample,
-} from "../../../../platform/converged/ui/src/index.sz";
+} from "@converged/ui";
+import datasheetsRu from "./locales/ru.json";
+import datasheetsEn from "./locales/en.json";
 
 const {
   AppShell,
@@ -20,31 +25,28 @@ const {
   Panel,
   SplitPane,
   DetailBar,
+  LinkButton,
+  ThemeToggle,
   Row,
   Stack,
   Button,
   Input,
   Select,
   Badge,
+  ConnectionBadge,
   StatusBanner,
   InfinityView,
+  useTranslation,
   useUnit,
 } = createUI(React);
 
-fn formatBytes(n: f64) string {
-  if (not n) {
-    return "—";
-  }
-  if (n < 1024) {
-    return `${n} B`;
-  }
-  if (n < 1024 * 1024) {
-    return `${(n / 1024).toFixed(1)} KB`;
-  }
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 fn createDatasheetsModel() any {
+  const ctx = createAppContext({
+    appId: "datasheets",
+    blocksBaseUrl: "/api/blocks",
+    messages: { datasheets: { ru: datasheetsRu, en: datasheetsEn } },
+  });
+  const initParams = ctx.router.$location.get().params or {};
   const queryChanged = createEvent();
   const modeChanged = createEvent();
   const searchSubmitted = createEvent();
@@ -52,18 +54,18 @@ fn createDatasheetsModel() any {
   const previewClosed = createEvent();
   const partChannel = createSignalChannel("datasheets.part.selected");
 
-  const queryStore = createStore("").on(queryChanged, fn(_, value) => value);
-  const modeStore = createStore("prefix").on(modeChanged, fn(_, value) => value);
+  const queryStore = createStore(initParams.q or "").on(queryChanged, fn(_, value) => value);
+  const modeStore = createStore(initParams.mode or "prefix").on(modeChanged, fn(_, value) => value);
   const selectedStore = createStore(null)
     .on(partSelected, fn(_, part) => part)
     .reset(previewClosed);
 
   const loadClusterFx = createEffect(async fn() {
-    const res = await fetch("/api/cluster");
-    if (not res.ok) {
+    try {
+      return await fetchJson("/api/cluster");
+    } catch {
       return null;
     }
-    return await res.json();
   });
   const clusterStore = createStore(null).on(loadClusterFx.doneData, fn(prev, data) => data orelse prev);
 
@@ -72,11 +74,11 @@ fn createDatasheetsModel() any {
     key: fn(row) => row.key,
     pageSize: 30,
     columns: [
-      { id: "mpn", title: "MPN", value: fn(row) => row.value.mpn },
-      { id: "manufacturer", title: "Manufacturer", value: fn(row) => row.value.manufacturer },
-      { id: "category", title: "Category", value: fn(row) => row.value.category or "—" },
-      { id: "description", title: "Description", value: fn(row) => row.value.description },
-      { id: "pdf", title: "PDF", value: fn(row) => formatBytes(row.value.pdf_size) },
+      { id: "mpn", title: fn() => ctx.i18n.t("datasheets", "columns.mpn"), value: fn(row) => row.value.mpn },
+      { id: "manufacturer", title: fn() => ctx.i18n.t("datasheets", "columns.manufacturer"), value: fn(row) => row.value.manufacturer },
+      { id: "category", title: fn() => ctx.i18n.t("datasheets", "columns.category"), value: fn(row) => row.value.category or "—" },
+      { id: "description", title: fn() => ctx.i18n.t("datasheets", "columns.description"), value: fn(row) => row.value.description },
+      { id: "pdf", title: fn() => ctx.i18n.t("datasheets", "columns.pdf"), value: fn(row) => if (row.value.pdf_size) formatBytes(row.value.pdf_size) else "—" },
     ],
     load: async fn(req) {
       const { offset, limit, filters } = req;
@@ -86,17 +88,30 @@ fn createDatasheetsModel() any {
         limit: String(limit),
         offset: String(offset),
       });
-      const res = await fetch(`/api/search?${params}`);
-      if (not res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const data = await res.json();
+      const data = await fetchJson(`/api/search?${params}`);
       return { items: data.items or [], total: data.total or 0 };
     },
   });
 
   const applyFiltersFx = createEffect(async fn(filters) {
+    ctx.setQuery({
+      q: filters.q or null,
+      mode: if (filters.mode and filters.mode != "prefix") filters.mode else null,
+    });
     return await table.setFilters(filters);
+  });
+
+  const unsubWt = ctx.onTopic("datasheets.updated", fn() {
+    table.refresh();
+  });
+
+  const unsubPop = ctx.router.popstateOccurred.subscribe(fn(loc) {
+    const p = loc.params or {};
+    const nextQ = p.q or "";
+    const nextMode = p.mode or "prefix";
+    queryStore.set(nextQ);
+    modeStore.set(nextMode);
+    table.setFilters({ q: nextQ, mode: nextMode });
   });
 
   sample({
@@ -121,6 +136,8 @@ fn createDatasheetsModel() any {
   registry.register(definition);
 
   return {
+    ctx: ctx,
+    theme: ctx.theme,
     surface: registry.get(definition.id),
     table: table,
     queryStore: queryStore,
@@ -134,7 +151,10 @@ fn createDatasheetsModel() any {
     previewClosed: previewClosed,
     loadClusterFx: loadClusterFx,
     dispose: fn() {
+      unsubWt();
+      unsubPop();
       table.dispose();
+      ctx.dispose();
       applyFiltersFx.dispose();
       loadClusterFx.dispose();
       partChannel.dispose();
@@ -151,23 +171,27 @@ fn createDatasheetsModel() any {
   };
 }
 
-const MODE_OPTIONS = [
-  { value: "prefix", label: "MPN Prefix (Behemoth Index)" },
-  { value: "description", label: "Description" },
-  { value: "manufacturer", label: "Manufacturer" },
-];
-
 pub fn App() {
   const model = useMemo(fn() => createDatasheetsModel(), []);
+  const { t, locale } = useTranslation(model.ctx.i18n, "datasheets");
+  const themeMode = useUnit(model.theme.$theme);
+  const wtStatus = useUnit(model.ctx.$wtStatus);
+  const wtStats = useUnit(model.ctx.$wtStats);
   const query = useUnit(model.queryStore);
   const mode = useUnit(model.modeStore);
   const selected = useUnit(model.selectedStore);
   const cluster = useUnit(model.clusterStore);
   const { items, total, loading, error: err } = useUnit(model.table.state);
 
+  const modeOptions = [
+    { value: "prefix", label: t("search.modes.prefix") },
+    { value: "description", label: t("search.modes.description") },
+    { value: "manufacturer", label: t("search.modes.manufacturer") },
+  ];
+
   useEffect(fn() {
     model.loadClusterFx.run().catch(fn() {});
-    model.table.refresh();
+    model.table.setFilters({ q: model.queryStore.get(), mode: model.modeStore.get() });
     return fn() => model.dispose();
   }, [model]);
 
@@ -180,41 +204,44 @@ pub fn App() {
   const selectedRow = items.find(fn(row) => row.value == selected);
 
   return (
-    <AppShell>
-      <TopBar
-        eyebrow="CONVERGED / DATASHEETS"
-        title="Solenopsys Datasheets"
-        subtitle="Detonation 3-Node Cluster · BuddyBlocks (LZ4) · Behemoth Index · WASM Effector + Zuno"
-        actions={cluster and (
-          <Badge tone="ok" dot={true}>
-            <span>
-              Node <strong>#{cluster.node}</strong> · {cluster.nodes_online}/3 online
-              {if (cluster.mosaic_blocks_by_node) ` · Mosaic [${cluster.mosaic_blocks_by_node.join(" / ")}]` else ""}
-            </span>
-          </Badge>
-        )}
-      />
-
+    <AppShell
+      appName="Datasheets"
+      locale={locale}
+      locales={model.ctx.i18n.locales}
+      onSelectLocale={fn(loc) => model.ctx.i18n.setLocale(loc)}
+      theme={themeMode}
+      onToggleTheme={model.theme.toggle}
+      wtStatus={wtStatus}
+      wtStats={wtStats}
+      headerActions={cluster and (
+        <Badge tone="ok" dot={true}>
+          <span>
+            {t("cluster.node")} <strong>#{cluster.node}</strong> · {t("cluster.online", { online: cluster.nodes_online })}
+            {if (cluster.mosaic_blocks_by_node) ` · ${t("cluster.mosaic", { blocks: cluster.mosaic_blocks_by_node.join(" / ") })}` else ""}
+          </span>
+        </Badge>
+      )}
+    >
       <Toolbar onSubmit={onSubmit}>
         <Input
           className="flex-1 min-w-[240px]"
           value={query}
           onChange={fn(e) => model.queryChanged.emit(e.target.value)}
-          placeholder="Search MPN prefix (e.g. STM32, LM358, 25SVPF) or keyword..."
+          placeholder={t("search.placeholder")}
           autoFocus={true}
         />
         <Select
           value={mode}
-          options={MODE_OPTIONS}
+          options={modeOptions}
           onChange={fn(e) => model.modeChanged.emit(e.target.value)}
         />
-        <Button variant="primary" type="submit" loading={loading}>
-          Search
+        <Button variant="primary" icon="search" type="submit" loading={loading}>
+          {t("search.button")}
         </Button>
       </Toolbar>
 
       <Row justify="justify-between" className="text-xs text-muted">
-        <span>Showing {items.length} of {total} matches</span>
+        <span>{t("search.showing", { shown: items.length, total: total })}</span>
         {err and <StatusBanner tone="danger" message={err} />}
       </Row>
 
@@ -223,6 +250,9 @@ pub fn App() {
           <model.surface.components.InfinityView
             controller={model.surface.projections.parts}
             selectedKey={selectedRow?.key}
+            emptyLabel={t("table.empty")}
+            loadingLabel={t("table.loading")}
+            loadMoreLabel={t("table.loadMore")}
             onSelect={fn(row) => model.partSelected.emit(row.value)}
           />
         }
@@ -233,33 +263,28 @@ pub fn App() {
             actions={
               <Row gap="gap-1.5">
                 {pdfUrl and (
-                  <a
-                    href={pdfUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={cx("px-2.5 py-1 text-xs rounded-sm bg-accent text-accent-fg font-medium")}
-                  >
-                    Open PDF
-                  </a>
+                  <LinkButton href={pdfUrl} target="_blank" icon="external" variant="primary" size="sm">
+                    {t("detail.openPdf")}
+                  </LinkButton>
                 )}
                 <Button variant="ghost" size="sm" onClick={fn() => model.previewClosed.emit(null)}>
-                  Close
+                  {t("detail.close")}
                 </Button>
               </Row>
             }
           >
             <Stack gap="gap-3">
               <Row wrap={true} gap="gap-2">
-                <Badge tone="accent">{selected.category or "Component"}</Badge>
-                <Badge tone="neutral">{formatBytes(selected.pdf_size)} · LZ4 BuddyBlocks</Badge>
+                <Badge tone="accent">{selected.category or t("detail.componentFallback")}</Badge>
+                <Badge tone="neutral">{formatBytes(selected.pdf_size)} · BuddyBlocks</Badge>
               </Row>
               <p className={cx("m-0 text-sm text-ink leading-relaxed")}>
-                {selected.description or "No description available."}
+                {selected.description or t("detail.noDescription")}
               </p>
               {selected.pdf_sha256 and (
                 <DetailBar
-                  title="Datasheet PDF Block (SHA-256)"
-                  subtitle="Stored in Detonation BuddyBlocks; opens externally in PDF viewer"
+                  title={t("detail.blockTitle")}
+                  subtitle={t("detail.blockSubtitle")}
                   hash={selected.pdf_sha256}
                 />
               )}

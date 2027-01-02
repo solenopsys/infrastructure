@@ -1,0 +1,35 @@
+{
+  "header": {
+    "itemsCount": "{count} items",
+    "refresh": "Refresh"
+  },
+  "upload": {
+    "title": "Share media",
+    "subtitle": "Choose a video or image stored on BuddyBlocks",
+    "pickFile": "Select media file…",
+    "titlePlaceholder": "Give it a title",
+    "submit": "Upload",
+    "cancel": "Cancel",
+    "preparing": "Creating thumbnail…",
+    "uploading": "Uploading {uploaded} / {total}",
+    "publishing": "Publishing…",
+    "done": "Published successfully",
+    "cancelled": "Upload cancelled",
+    "error": "Error",
+    "errNoTitle": "Add a title.",
+    "errTitleLong": "Title is too long.",
+    "errMime": "Choose an MP4, WebM, JPEG, PNG, WebP or GIF file.",
+    "errEmpty": "The selected file is empty.",
+    "errTooLarge": "This file is too large for one metadata block."
+  },
+  "feed": {
+    "title": "Media Collection",
+    "subtitle": "{count} moments saved",
+    "loadError": "Could not load the feed: {error}",
+    "emptyTitle": "Nothing here yet.",
+    "emptyDescription": "Be the first to share a video or photograph.",
+    "video": "VIDEO",
+    "photo": "PHOTO",
+    "loadMore": "Load more"
+  }
+}

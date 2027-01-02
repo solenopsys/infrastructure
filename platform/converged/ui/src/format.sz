@@ -1,0 +1,60 @@
+/// Shared formatting and HTTP JSON helpers for Converged UI applications.
+
+pub fn formatBytes(value: any) string {
+    const n = Number(value);
+    if (not Number.isFinite(n) or n < 0) {
+        return "—";
+    }
+    if (n < 1024) {
+        return `${Math.round(n)} B`;
+    }
+    if (n < 1048576) {
+        return `${(n / 1024).toFixed(1)} KB`;
+    }
+    if (n < 1073741824) {
+        return `${(n / 1048576).toFixed(1)} MB`;
+    }
+    return `${(n / 1073741824).toFixed(2)} GB`;
+}
+
+pub fn formatDate(value: any) string {
+    if (not value) {
+        return "—";
+    }
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) {
+        return "—";
+    }
+    return d.toLocaleDateString();
+}
+
+pub fn formatDateTime(value: any) string {
+    if (not value) {
+        return "—";
+    }
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) {
+        return "—";
+    }
+    return d.toLocaleString();
+}
+
+pub fn errorMessage(err: any) string {
+    if (err != null and typeof err == "object" and typeof err.message == "string") {
+        return err.message;
+    }
+    return String(err);
+}
+
+pub async fn fetchJson(path: string, init: any = undefined) Promise<any> {
+    const response = await fetch(path, init);
+    var data: any = null;
+    try {
+        data = await response.json();
+    } catch {}
+    if (not response.ok) {
+        const msg = (data and (data.error or data.message)) or `HTTP ${response.status}`;
+        throw new Error(msg);
+    }
+    return data;
+}

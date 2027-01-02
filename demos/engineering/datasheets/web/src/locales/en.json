@@ -1,0 +1,37 @@
+{
+  "cluster": {
+    "node": "Node",
+    "online": "{online}/3 online",
+    "mosaic": "Mosaic [{blocks}]"
+  },
+  "search": {
+    "placeholder": "Search MPN prefix (e.g. STM32, LM358, 25SVPF) or keyword...",
+    "button": "Search",
+    "showing": "Showing {shown} of {total} matches",
+    "modes": {
+      "prefix": "MPN Prefix (Behemoth Index)",
+      "description": "Description",
+      "manufacturer": "Manufacturer"
+    }
+  },
+  "columns": {
+    "mpn": "MPN",
+    "manufacturer": "Manufacturer",
+    "category": "Category",
+    "description": "Description",
+    "pdf": "PDF"
+  },
+  "table": {
+    "empty": "No results",
+    "loading": "Loading…",
+    "loadMore": "Load more"
+  },
+  "detail": {
+    "openPdf": "Open PDF",
+    "close": "Close",
+    "componentFallback": "Component",
+    "noDescription": "No description available.",
+    "blockTitle": "Datasheet PDF Block (SHA-256)",
+    "blockSubtitle": "Stored in Detonation BuddyBlocks; opens externally in PDF viewer"
+  }
+}

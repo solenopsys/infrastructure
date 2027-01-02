@@ -1,0 +1,37 @@
+{
+  "cluster": {
+    "node": "Узел",
+    "online": "{online}/3 онлайн",
+    "mosaic": "Mosaic [{blocks}]"
+  },
+  "search": {
+    "placeholder": "Поиск по префиксу MPN (STM32, LM358, 25SVPF) или ключевому слову…",
+    "button": "Найти",
+    "showing": "Показано {shown} из {total} совпадений",
+    "modes": {
+      "prefix": "Префикс MPN (индекс Behemoth)",
+      "description": "Описание",
+      "manufacturer": "Производитель"
+    }
+  },
+  "columns": {
+    "mpn": "MPN",
+    "manufacturer": "Производитель",
+    "category": "Категория",
+    "description": "Описание",
+    "pdf": "PDF"
+  },
+  "table": {
+    "empty": "Совпадений не найдено",
+    "loading": "Загрузка…",
+    "loadMore": "Загрузить ещё"
+  },
+  "detail": {
+    "openPdf": "Открыть PDF",
+    "close": "Закрыть",
+    "componentFallback": "Компонент",
+    "noDescription": "Описание отсутствует.",
+    "blockTitle": "PDF-блок даташита (SHA-256)",
+    "blockSubtitle": "Хранится в Detonation BuddyBlocks; открывается во внешнем просмотрщике PDF"
+  }
+}

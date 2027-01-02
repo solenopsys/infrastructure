@@ -1,14 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.xz";
-import { initCore, injectTheme } from "../../../../platform/converged/ui/src/index.sz";
+import { mountConvergedApp } from "@converged/ui";
 
-async fn start() {
-  await initCore();
-  injectTheme();
-  createRoot(document.getElementById("root")).render(<App />);
-}
-
-start().catch(fn(err) {
-  document.getElementById("root").textContent = `Cannot start Converged: ${err.message}`;
-});
+mountConvergedApp({ React, createRoot, App });

@@ -1,0 +1,81 @@
+/// Converged Design System canonical tokens (`guidelines.json` v2 — Solenopsys Emerald).
+/// Unified across Docs, Tube, Files, Datasheets, Code, Console, and Native Converged.
+
+pub const DEFAULT_THEME_STORAGE_KEY = "solenopsys-theme";
+
+pub const THEMES: any = {
+    light: {
+        bg: "#ffffff",
+        panel: "#f8fafb",
+        surface: "#f2f5f7",
+        border: "#e4e8ec",
+        text: "#17212f",
+        textSecondary: "#394655",
+        muted: "#6b7889",
+        accent: "#008565",
+        accentFg: "#ffffff",
+        accentSoft: "#def6ed",
+        backdrop: "rgba(16, 29, 48, 0.42)",
+        ok: "#008565",
+        warn: "#d97706",
+        danger: "#dc2626",
+    },
+    dark: {
+        bg: "#10161d",
+        panel: "#131c24",
+        surface: "#1e2934",
+        border: "#283642",
+        text: "#edf3f7",
+        textSecondary: "#c5d1dd",
+        muted: "#98aabc",
+        accent: "#53deb4",
+        accentFg: "#0b241d",
+        accentSoft: "#133930",
+        backdrop: "rgba(8, 12, 18, 0.65)",
+        ok: "#53deb4",
+        warn: "#f59e0b",
+        danger: "#f87171",
+    },
+};
+
+pub const TOKENS: any = {
+    radii: { sm: "6px", md: "9px", lg: "14px", xl: "16px", pill: "9999px" },
+    fonts: {
+        sans: "Inter, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif",
+        mono: "\"SFMono-Regular\", \"JetBrains Mono\", Consolas, \"Liberation Mono\", ui-monospace, monospace",
+    },
+    breakpoints: { sm: 640, md: 768, lg: 1024, xl: 1280, "2xl": 1536 },
+    themes: THEMES,
+};
+
+pub fn getThemeMode(storageKey: string = DEFAULT_THEME_STORAGE_KEY, fallback: string = "light") string {
+    if (typeof document != "undefined" and document.documentElement and document.documentElement.dataset.theme) {
+        const cur = document.documentElement.dataset.theme;
+        if (cur == "light" or cur == "dark") {
+            return cur;
+        }
+    }
+    try {
+        if (typeof localStorage != "undefined") {
+            const saved = localStorage.getItem(storageKey);
+            if (saved == "light" or saved == "dark") {
+                return saved;
+            }
+        }
+    } catch {}
+    return fallback;
+}
+
+pub fn applyThemeMode(mode: string, storageKey: string = DEFAULT_THEME_STORAGE_KEY) string {
+    const resolved = if (mode == "dark") "dark" else "light";
+    if (typeof document != "undefined" and document.documentElement) {
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.classList.toggle("dark", resolved == "dark");
+    }
+    try {
+        if (typeof localStorage != "undefined") {
+            localStorage.setItem(storageKey, resolved);
+        }
+    } catch {}
+    return resolved;
+}

@@ -1,0 +1,77 @@
+import { beforeAll, expect, test } from "bun:test"
+import {
+    createI18n,
+    initCore,
+    interpolate,
+    localeDisplayName,
+    normalizeLocale,
+    resolveLocale,
+} from "../src/index.sz"
+
+beforeAll(async fn() {
+    const buf = await Bun.file(new URL("../wasm/out/converged-core.wasm", import.meta.url)).arrayBuffer()
+    return initCore(buf)
+})
+
+test("BCP 47 locale normalization, resolution, and interpolation", fn() {
+    const supported = ["ru", "en", "pt-BR"]
+    expect(normalizeLocale("en-US", supported)).toBe("en")
+    expect(normalizeLocale("ru_RU", supported)).toBe("ru")
+    expect(normalizeLocale("pt_br", supported)).toBe("pt-BR")
+    expect(normalizeLocale("xx", supported)).toBe(null)
+
+    expect(resolveLocale(supported, "ru", { urlLang: "en-GB", stored: "ru", browser: ["pt-BR"] })).toBe("en")
+    expect(resolveLocale(supported, "ru", { stored: "pt-BR", browser: ["en"] })).toBe("pt-BR")
+    expect(resolveLocale(supported, "ru", { browser: ["fr", "en-US"] })).toBe("en")
+    expect(resolveLocale(supported, "ru", { browser: ["fr"] })).toBe("ru")
+
+    expect(localeDisplayName("ru")).toBe("Русский")
+    expect(localeDisplayName("en")).toBe("English")
+    expect(interpolate("Showing {count} of {total} ({missing})", { count: 5, total: 10 })).toBe("Showing 5 of 10 ({missing})")
+})
+
+test("WASM Effector i18n switches locales, isolates namespaces, falls back, and loads async catalogs", async fn() {
+    const i18n = createI18n({
+        locales: ["ru", "en"],
+        defaultLocale: "ru",
+        persist: false,
+        initialLocale: "ru",
+        messages: {
+            shell: {
+                ru: { nav: { search: "Поиск" }, onlyRu: "Только RU" },
+                en: { nav: { search: "Search" } },
+            },
+        },
+    })
+
+    const t = i18n.translator("shell")
+    expect(i18n.$locale.get()).toBe("ru")
+    expect(t("nav.search")).toBe("Поиск")
+
+    const snapshots: string[] = []
+    const unsub = i18n.$translation.subscribe(fn() {
+        snapshots.push(i18n.$translation.get().locale)
+    })
+
+    i18n.setLocale("en")
+    expect(i18n.$locale.get()).toBe("en")
+    expect(t("nav.search")).toBe("Search")
+    // Falls back to defaultLocale when missing in active locale
+    expect(t("onlyRu")).toBe("Только RU")
+    // Missing key returns key verbatim
+    expect(t("missing.key")).toBe("missing.key")
+
+    // Async message source loading into a separate namespace
+    i18n.setMessageSource(async fn(ns: string, loc: string) {
+        if (ns == "docs" and loc == "en") {
+            return { header: { blocks: "Blocks ({n})" } }
+        }
+        return undefined
+    })
+    await i18n.loadMessages("docs", "en")
+    expect(i18n.translate("docs", "header.blocks", { n: 4 })).toBe("Blocks (4)")
+    expect(snapshots.length).toBeGreaterThan(0)
+
+    unsub()
+    i18n.dispose()
+})

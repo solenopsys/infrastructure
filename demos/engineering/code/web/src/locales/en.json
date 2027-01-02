@@ -1,0 +1,23 @@
+{
+  "header": {
+    "repoPlaceholder": "Repository name…",
+    "open": "Open",
+    "commitsCount": "{count} commits"
+  },
+  "commits": {
+    "subtitle": "Commit history",
+    "colMessage": "Commit",
+    "colAuthor": "Author",
+    "colHash": "Hash",
+    "colTime": "Time",
+    "empty": "No commits",
+    "loading": "Loading…",
+    "loadMore": "Load more"
+  },
+  "explorer": {
+    "filesTitle": "Files",
+    "closeFile": "Close file",
+    "emptyTitle": "Select a file from the explorer",
+    "emptyDescription": "Browse folders in the left sidebar or click a .nz / .sz / .xz file to view with Tree-sitter highlighting."
+  }
+}
