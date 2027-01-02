@@ -6,7 +6,8 @@ const server = Bun.serve({
     const url = new URL(req.url);
     const path = if (url.pathname == "/") "/index.html" else url.pathname;
     const block = new RegExp("^/blocks/[0-9a-f]{64}$").test(path);
-    if (not block and not new RegExp("^/[a-zA-Z0-9_-]+[.](html|js|css|woff2|json|wasm)$").test(path)) {
+    const safeAsset = not path.includes("..") and new RegExp("^/[a-zA-Z0-9._-]+[.](html|js|css|woff2|json|wasm|map)$").test(path);
+    if (not block and not safeAsset) {
       return new Response("Not found", { status: 404 });
     }
     const file = Bun.file(join(import.meta.dir, "../dist", path));
@@ -15,6 +16,8 @@ const server = Bun.serve({
     const headers: any = { "Cache-Control": cache };
     if (path.endsWith(".wasm")) {
       headers["Content-Type"] = "application/wasm";
+    } else if (path.endsWith(".map")) {
+      headers["Content-Type"] = "application/json; charset=utf-8";
     }
     return new Response(file, { headers: headers });
   },

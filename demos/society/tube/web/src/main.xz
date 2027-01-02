@@ -2,15 +2,26 @@ import React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  createAppContext,
+  createEvent,
   createInfinity,
   createRegistry,
+  createSignalChannel,
+  createStore,
   createUI,
   cx,
   defineSurface,
-  initCore,
-  injectTheme,
-} from "../../../../platform/converged/ui/src/index.sz";
+  errorMessage,
+  fetchJson,
+  formatBytes,
+  formatDate,
+  formatDateTime,
+  mountConvergedApp,
+  sample,
+} from "@converged/ui";
 import { makeThumbnail } from "./thumbnail.sz";
+import tubeRu from "./locales/ru.json";
+import tubeEn from "./locales/en.json";
 
 const {
   AppShell,
@@ -19,35 +30,22 @@ const {
   StatCard,
   MediaGrid,
   MediaCard,
+  MediaPreview,
   ProgressBar,
   Modal,
+  FilePicker,
+  ThemeToggle,
   Row,
   Stack,
   Button,
   Input,
   Badge,
+  ConnectionBadge,
   StatusBanner,
   EmptyState,
+  useTranslation,
   useUnit,
 } = createUI(React);
-
-type Post {
-  id: string
-  title: string
-  kind: string
-  mime: string
-  size: string
-  meta: string
-  thumbnail: string
-  created: string
-}
-
-type Upload {
-  phase: string
-  uploaded: f64
-  total: f64
-  error: string?
-}
 
 const allowed: any = {
   "mp4": "video/mp4",
@@ -64,74 +62,135 @@ fn mimeFor(file: File) string {
   return if (Object.values(allowed).includes(mimeType)) mimeType else (allowed[file.name.split(".").pop()?.toLowerCase() or ""] or "");
 }
 
-async fn api(path: string, init: RequestInit? = undefined) {
-  const response = await fetch(path, init);
-  const body = await response.json();
-  if (not response.ok) {
-    throw new Error(body.error or `HTTP ${response.status}`);
-  }
-  return body;
-}
+fn createTubeModel() any {
+  const ctx = createAppContext({
+    appId: "tube",
+    blocksBaseUrl: "/api/blocks",
+    messages: { tube: { ru: tubeRu, en: tubeEn } },
+  });
+  const titleChanged = createEvent();
+  const postOpened = createEvent();
+  const postClosed = createEvent();
+  const uploadUpdated = createEvent();
+  const uploadReset = createEvent();
+  const mediaChannel = createSignalChannel("tube.media.opened");
 
-fn bytes(value: f64) string {
-  if (value < 1024) {
-    return `${value} B`;
-  }
-  if (value < 1048576) {
-    return `${(value / 1024).toFixed(1)} KB`;
-  }
-  if (value < 1073741824) {
-    return `${(value / 1048576).toFixed(1)} MB`;
-  }
-  return `${(value / 1073741824).toFixed(2)} GB`;
-}
+  const titleStore = createStore("").on(titleChanged, fn(_, v) => v);
+  const activeStore = createStore(null)
+    .on(postOpened, fn(_, post) => post)
+    .reset(postClosed);
+  const uploadStore = createStore({ phase: "idle", uploaded: 0, total: 0, error: "" })
+    .on(uploadUpdated, fn(_, next) => ({
+      phase: next.phase or "idle",
+      uploaded: next.uploaded or 0,
+      total: next.total or 0,
+      error: next.error or "",
+    }))
+    .reset(uploadReset);
 
-fn App() {
-  const [file, setFile] = useState(null);
-  const [title, setTitle] = useState("");
-  const [active, setActive] = useState(null);
-  const [upload, setUpload] = useState({ phase: "idle", uploaded: 0, total: 0 });
-  const worker = useRef(null);
-  const input = useRef(null);
-  const table = useMemo(fn() => createInfinity({
+  sample({
+    clock: postOpened,
+    fn: fn(post) => ({ id: post.id, title: post.title, kind: post.kind }),
+    target: mediaChannel,
+  });
+
+  const unsubOpenUrl = postOpened.subscribe(fn(post) {
+    if (post and post.id) { ctx.setQuery({ post: post.id }); }
+  });
+  const unsubCloseUrl = postClosed.subscribe(fn() {
+    ctx.setQuery({ post: null });
+  });
+
+  const table = createInfinity({
     id: "tube.feed",
     key: fn(p) => p.id,
     columns: [],
     pageSize: 30,
     load: fn(req) {
       const { offset, limit } = req;
-      return api(`/api/items?${new URLSearchParams({ offset: String(offset), limit: String(limit) })}`);
+      return fetchJson(`/api/items?${new URLSearchParams({ offset: String(offset), limit: String(limit) })}`);
     },
-  }), []);
-  const surface = useMemo(fn() {
-    const definition = defineSurface({ id: "tube", title: "Tube", components: {}, projections: { feed: table } });
-    const registry = createRegistry();
-    registry.register(definition);
-    return registry.get(definition.id);
-  }, [table]);
-  const feed = useUnit(surface.projections.feed.state);
-  useEffect(fn() {
+  });
+
+  // Live WebTransport refresh when new media arrives on the cluster
+  const unsubWt = ctx.onTopic("tube.updated", fn() {
     table.refresh();
-    return fn() {
+  });
+
+  // Browser back/forward sync for opened media post
+  const unsubPop = ctx.router.popstateOccurred.subscribe(fn(loc) {
+    const pid = (loc.params and loc.params.post) or "";
+    if (not pid) {
+      activeStore.set(null);
+    } else {
+      const found = table.state.get().items.find(fn(p) => p.id == pid);
+      if (found) { activeStore.set(found); }
+    }
+  });
+
+  const definition = defineSurface({ id: "tube", title: "Tube", components: {}, projections: { feed: table } });
+  const registry = createRegistry();
+  registry.register(definition);
+
+  return {
+    ctx: ctx,
+    theme: ctx.theme,
+    surface: registry.get(definition.id),
+    table: table,
+    titleStore: titleStore,
+    activeStore: activeStore,
+    uploadStore: uploadStore,
+    titleChanged: titleChanged,
+    postOpened: postOpened,
+    postClosed: postClosed,
+    uploadUpdated: uploadUpdated,
+    uploadReset: uploadReset,
+    dispose: fn() {
+      unsubOpenUrl();
+      unsubCloseUrl();
+      unsubWt();
+      unsubPop();
       table.dispose();
+      ctx.dispose();
+      mediaChannel.dispose();
+      titleStore.dispose();
+      activeStore.dispose();
+      uploadStore.dispose();
+      titleChanged.dispose();
+      postOpened.dispose();
+      postClosed.dispose();
+      uploadUpdated.dispose();
+      uploadReset.dispose();
+    },
+  };
+}
+
+fn App() {
+  const model = useMemo(fn() => createTubeModel(), []);
+  const { t, locale } = useTranslation(model.ctx.i18n, "tube");
+  const [file, setFile] = useState(null);
+  const worker = useRef(null);
+
+  const themeMode = useUnit(model.theme.$theme);
+  const wtStatus = useUnit(model.ctx.$wtStatus);
+  const wtStats = useUnit(model.ctx.$wtStats);
+  const title = useUnit(model.titleStore);
+  const active = useUnit(model.activeStore);
+  const upload = useUnit(model.uploadStore);
+  const feed = useUnit(model.surface.projections.feed.state);
+
+  useEffect(fn() {
+    model.table.refresh();
+    return fn() {
       if (worker.current) {
         worker.current.terminate();
       }
+      model.dispose();
     };
-  }, [table]);
-  useEffect(fn() {
-    if (not active) {
-      return;
-    }
-    const close = fn(e) {
-      if (e.key == "Escape") {
-        setActive(null);
-      }
-    };
-    window.addEventListener("keydown", close);
-    return fn() => window.removeEventListener("keydown", close);
-  }, [active]);
+  }, [model]);
+
   const busy = ["preparing", "uploading", "publishing"].includes(upload.phase);
+
   const startUpload = async fn() {
     if (not file or busy) {
       return;
@@ -139,26 +198,26 @@ fn App() {
     const name = title.trim();
     const mime = mimeFor(file);
     if (not name) {
-      setUpload({ phase: "error", uploaded: 0, total: file.size, error: "Add a title." });
+      model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: file.size, error: t("upload.errNoTitle") });
       return;
     }
     if (new TextEncoder().encode(name).length > 480) {
-      setUpload({ phase: "error", uploaded: 0, total: file.size, error: "Title is too long." });
+      model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: file.size, error: t("upload.errTitleLong") });
       return;
     }
     if (not mime) {
-      setUpload({ phase: "error", uploaded: 0, total: file.size, error: "Choose an MP4, WebM, JPEG, PNG, WebP or GIF file." });
+      model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: file.size, error: t("upload.errMime") });
       return;
     }
     if (not file.size) {
-      setUpload({ phase: "error", uploaded: 0, total: 0, error: "The selected file is empty." });
+      model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: 0, error: t("upload.errEmpty") });
       return;
     }
     if (Math.ceil(file.size / (1024 * 1024)) * 96 > 900000) {
-      setUpload({ phase: "error", uploaded: 0, total: file.size, error: "This file is too large for one metadata block." });
+      model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: file.size, error: t("upload.errTooLarge") });
       return;
     }
-    setUpload({ phase: "preparing", uploaded: 0, total: file.size });
+    model.uploadUpdated.emit({ phase: "preparing", uploaded: 0, total: file.size });
     try {
       const thumb = await makeThumbnail(file, mime);
       const process = new Worker("/transfer.worker.js", { type: "module" });
@@ -166,34 +225,31 @@ fn App() {
       process.onmessage = fn(event) {
         const message = event.data;
         if (message.type == "progress") {
-          setUpload({ phase: "uploading", uploaded: message.uploaded, total: file.size });
+          model.uploadUpdated.emit({ phase: "uploading", uploaded: message.uploaded, total: file.size });
         }
         if (message.type == "phase") {
-          setUpload({ phase: "publishing", uploaded: file.size, total: file.size });
+          model.uploadUpdated.emit({ phase: "publishing", uploaded: file.size, total: file.size });
         }
         if (message.type == "complete") {
           process.terminate();
           worker.current = null;
-          setUpload({ phase: "done", uploaded: file.size, total: file.size });
+          model.uploadUpdated.emit({ phase: "done", uploaded: file.size, total: file.size });
           setFile(null);
-          setTitle("");
-          if (input.current) {
-            input.current.value = "";
-          }
-          table.refresh();
+          model.titleChanged.emit("");
+          model.table.refresh();
         }
         if (message.type == "error") {
           process.terminate();
           worker.current = null;
-          setUpload({ phase: "error", uploaded: 0, total: file.size, error: message.error });
+          model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: file.size, error: message.error });
         }
       };
       process.onerror = fn(event) {
         process.terminate();
         worker.current = null;
-        setUpload({ phase: "error", uploaded: 0, total: file.size, error: event.message });
+        model.uploadUpdated.emit({ phase: "error", uploaded: 0, total: file.size, error: event.message });
       };
-      setUpload({ phase: "uploading", uploaded: 0, total: file.size });
+      model.uploadUpdated.emit({ phase: "uploading", uploaded: 0, total: file.size });
       process.postMessage({
         id: crypto.randomUUID(),
         title: name,
@@ -204,63 +260,65 @@ fn App() {
         duration: thumb.duration,
       });
     } catch |err| {
-      setUpload({
+      model.uploadUpdated.emit({
         phase: "error",
         uploaded: 0,
         total: file.size,
-        error: if (err != null and typeof err.message == "string") err.message else String(err),
+        error: errorMessage(err),
       });
     }
   };
+
   const cancel = fn() {
     if (worker.current) {
       worker.current.terminate();
     }
     worker.current = null;
-    setUpload({ phase: "cancelled", uploaded: 0, total: file?.size or 0 });
+    model.uploadUpdated.emit({ phase: "cancelled", uploaded: 0, total: file?.size or 0 });
   };
-  return (
-    <AppShell>
-      <TopBar
-        eyebrow="CONVERGED / TUBE"
-        title="Tube Media Collection"
-        subtitle="Videos & photos stored on BuddyBlocks · 100% Flex Converged UI"
-        actions={
-          <Row>
-            <StatCard label="Collection" value={String(feed.total).padStart(2, "0")} hint="moments saved" />
-            <Badge tone="ok" dot={true}>CONVERGED</Badge>
-          </Row>
-        }
-      />
 
-      <Panel title="Share something" subtitle="Choose a video or image and give it a name">
+  return (
+    <AppShell
+      appName="Tube"
+      locale={locale}
+      locales={model.ctx.i18n.locales}
+      onSelectLocale={fn(loc) => model.ctx.i18n.setLocale(loc)}
+      theme={themeMode}
+      onToggleTheme={model.theme.toggle}
+      wtStatus={wtStatus}
+      wtStats={wtStats}
+      headerActions={
+        <Row>
+          <Badge tone="accent">{t("header.itemsCount", { count: String(feed.total).padStart(2, "0") })}</Badge>
+          <Button size="sm" icon="refresh" onClick={fn() { model.table.refresh(); }}>{t("header.refresh")}</Button>
+        </Row>
+      }
+    >
+      <Panel title={t("upload.title")} subtitle={t("upload.subtitle")}>
         <Row wrap={true} gap="gap-3">
-          <label className={cx("inline-flex items-center gap-2 px-3 py-2 bg-surface border border-line rounded-sm cursor-pointer text-xs text-ink")}>
-            <span>{if (file) file.name else "Select media file…"}</span>
-            <input
-              ref={input}
-              hidden
-              type="file"
-              accept="video/mp4,video/webm,image/jpeg,image/png,image/webp,image/gif"
-              disabled={busy}
-              onChange={fn(e) {
-                setFile(if (e.target.files and e.target.files[0]) e.target.files[0] else null);
-                setUpload({ phase: "idle", uploaded: 0, total: 0 });
-              }}
-            />
-          </label>
+          <FilePicker
+            icon="film"
+            label={if (file) file.name else t("upload.pickFile")}
+            accept="video/mp4,video/webm,image/jpeg,image/png,image/webp,image/gif"
+            disabled={busy}
+            size="md"
+            onFiles={fn(list) {
+              setFile(list[0] or null);
+              model.uploadReset.emit(null);
+            }}
+          />
           <Input
             className="flex-1 min-w-[200px]"
             value={title}
             disabled={busy}
-            placeholder="Give it a title"
+            placeholder={t("upload.titlePlaceholder")}
             maxLength={120}
-            onChange={fn(e) => setTitle(e.target.value)}
+            onChange={fn(e) => model.titleChanged.emit(e.target.value)}
           />
-          <Button variant="primary" disabled={not file or busy} loading={busy} onClick={fn() { startUpload(); }}>
-            Upload
+          <Button variant="primary" icon="upload" disabled={not file or busy} loading={busy} onClick={fn() { startUpload(); }}>
+            {t("upload.submit")}
           </Button>
-          {upload.phase == "uploading" and <Button variant="ghost" size="sm" onClick={cancel}>Cancel</Button>}
+          {upload.phase == "uploading" and <Button variant="ghost" size="sm" onClick={cancel}>{t("upload.cancel")}</Button>}
         </Row>
 
         {upload.phase != "idle" and (
@@ -268,12 +326,12 @@ fn App() {
             <StatusBanner
               tone={if (upload.phase == "error") "danger" else if (upload.phase == "done") "ok" else "info"}
               message={
-                if (upload.phase == "preparing") "Creating thumbnail…"
-                else if (upload.phase == "uploading") `Uploading ${bytes(upload.uploaded)} / ${bytes(upload.total)}`
-                else if (upload.phase == "publishing") "Publishing…"
-                else if (upload.phase == "done") "Published successfully"
-                else if (upload.phase == "cancelled") "Upload cancelled"
-                else (upload.error or "Error")
+                if (upload.phase == "preparing") t("upload.preparing")
+                else if (upload.phase == "uploading") t("upload.uploading", { uploaded: formatBytes(upload.uploaded), total: formatBytes(upload.total) })
+                else if (upload.phase == "publishing") t("upload.publishing")
+                else if (upload.phase == "done") t("upload.done")
+                else if (upload.phase == "cancelled") t("upload.cancelled")
+                else (upload.error or t("upload.error"))
               }
             />
             {busy and <ProgressBar value={upload.uploaded} max={Math.max(upload.total, 1)} />}
@@ -282,31 +340,31 @@ fn App() {
       </Panel>
 
       <Panel
-        title="All uploads"
-        subtitle={`${feed.total} items`}
-        actions={<Button size="sm" onClick={fn() { table.refresh(); }}>Refresh</Button>}
+        title={t("feed.title")}
+        subtitle={t("feed.subtitle", { count: feed.total })}
+        actions={<Button size="sm" icon="refresh" onClick={fn() { model.table.refresh(); }}>{t("header.refresh")}</Button>}
       >
-        {feed.error and <StatusBanner tone="danger" message={`Could not load the feed: ${feed.error}`} />}
+        {feed.error and <StatusBanner tone="danger" message={t("feed.loadError", { error: feed.error })} />}
         {not feed.error and feed.initialized and feed.items.length == 0 and (
-          <EmptyState title="Nothing here yet." description="Be the first to share a video or photograph." />
+          <EmptyState title={t("feed.emptyTitle")} description={t("feed.emptyDescription")} />
         )}
         <MediaGrid>
           {feed.items.map(fn(post, i) => (
             <MediaCard
               key={post.id}
               indexLabel={String(i + 1).padStart(2, "0")}
-              kindLabel={if (post.kind == "video") "VIDEO" else "PHOTO"}
+              kindLabel={if (post.kind == "video") t("feed.video") else t("feed.photo")}
               title={post.title}
-              meta={`${if (post.created) new Date(post.created).toLocaleDateString() else ""} · ${bytes(Number(post.size))}`}
+              meta={`${formatDate(post.created)} · ${formatBytes(post.size)}`}
               thumbSrc={`/api/thumb/${post.id}`}
-              onClick={fn() => setActive(post)}
+              onClick={fn() => model.postOpened.emit(post)}
             />
           ))}
         </MediaGrid>
         {feed.hasMore and feed.initialized and (
           <Row justify="justify-center">
-            <Button disabled={feed.loading} loading={feed.loading} onClick={fn() { table.loadMore(); }}>
-              Load more
+            <Button disabled={feed.loading} loading={feed.loading} onClick={fn() { model.table.loadMore(); }}>
+              {t("feed.loadMore")}
             </Button>
           </Row>
         )}
@@ -314,41 +372,26 @@ fn App() {
 
       <Modal
         open={Boolean(active)}
-        title={if (active) `${if (active.kind == "video") "VIDEO" else "PHOTO"} / ${active.title}` else ""}
-        onClose={fn() => setActive(null)}
+        title={if (active) `${if (active.kind == "video") t("feed.video") else t("feed.photo")} / ${active.title}` else ""}
+        onClose={fn() => model.postClosed.emit(null)}
         footer={active and (
           <span className={cx("text-xs text-muted")}>
-            {if (active.created) new Date(active.created).toLocaleString() else ""} · {bytes(Number(active.size))}
+            {formatDateTime(active.created)} · {formatBytes(active.size)}
           </span>
         )}
       >
         {active and (
-          if (active.kind == "video") (
-            <video
-              key={active.id}
-              controls
-              autoPlay
-              playsInline
-              preload="metadata"
-              poster={`/api/thumb/${active.id}`}
-              src={`/api/media/${active.id}`}
-              className={cx("w-full rounded-sm bg-canvas")}
-            />
-          ) else (
-            <img src={`/api/media/${active.id}`} alt={active.title} className={cx("w-full rounded-sm bg-canvas")} />
-          )
+          <MediaPreview
+            key={active.id}
+            kind={active.kind}
+            src={`/api/media/${active.id}`}
+            poster={`/api/thumb/${active.id}`}
+            alt={active.title}
+          />
         )}
       </Modal>
     </AppShell>
   );
 }
 
-async fn start() {
-  await initCore();
-  injectTheme();
-  createRoot(document.getElementById("root")).render(<App />);
-}
-
-start().catch(fn(err) {
-  document.getElementById("root").textContent = `Cannot start Converged: ${err.message}`;
-});
+mountConvergedApp({ React, createRoot, App });

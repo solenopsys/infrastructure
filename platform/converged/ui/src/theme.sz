@@ -1,24 +1,48 @@
-import { isCoreReady, registerCSS, resetCSS } from "../../core/src/wasm.sz"
+import { isCoreReady, registerCSS, resetCSS } from "@converged/core"
 
-/// Converged Design System tokens & base rules (100% Converged UI Profile: Flex-only, zero table/grid/float).
+/// Converged Design System tokens & base rules (Solenopsys Emerald Light + Dark, 100% Flex Converged UI Profile).
 pub const DESIGN_TOKENS_CSS = `
-:root {
-  --cv-bg: #0e1116;
-  --cv-panel: #161b22;
-  --cv-surface: #1c222b;
-  --cv-border: #2b3240;
-  --cv-text: #e6edf3;
-  --cv-muted: #8b949e;
-  --cv-accent: #38bdf8;
-  --cv-accent-fg: #082f49;
-  --cv-ok: #22c55e;
-  --cv-warn: #f59e0b;
-  --cv-danger: #ef4444;
-  --cv-radius-sm: 4px;
-  --cv-radius-md: 6px;
-  --cv-radius-lg: 10px;
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --cv-bg: #ffffff;
+  --cv-panel: #f8fafb;
+  --cv-surface: #f2f5f7;
+  --cv-border: #e4e8ec;
+  --cv-text: #17212f;
+  --cv-text-secondary: #394655;
+  --cv-muted: #6b7889;
+  --cv-accent: #008565;
+  --cv-accent-fg: #ffffff;
+  --cv-accent-soft: #def6ed;
+  --cv-backdrop: rgba(16, 29, 48, 0.42);
+  --cv-dot: #d6e1e1;
+  --cv-ok: #008565;
+  --cv-warn: #d97706;
+  --cv-danger: #dc2626;
+  --cv-radius-sm: 6px;
+  --cv-radius-md: 9px;
+  --cv-radius-lg: 14px;
   --cv-font-sans: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --cv-font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --cv-font-mono: "SFMono-Regular", "JetBrains Mono", Consolas, "Liberation Mono", ui-monospace, monospace;
+}
+
+[data-theme="dark"], .dark {
+  color-scheme: dark;
+  --cv-bg: #10161d;
+  --cv-panel: #131c24;
+  --cv-surface: #1e2934;
+  --cv-border: #283642;
+  --cv-text: #edf3f7;
+  --cv-text-secondary: #c5d1dd;
+  --cv-muted: #98aabc;
+  --cv-accent: #53deb4;
+  --cv-accent-fg: #0b241d;
+  --cv-accent-soft: #133930;
+  --cv-backdrop: rgba(8, 12, 18, 0.65);
+  --cv-dot: #304047;
+  --cv-ok: #53deb4;
+  --cv-warn: #f59e0b;
+  --cv-danger: #f87171;
 }
 
 *, *::before, *::after {
@@ -34,6 +58,7 @@ html, body, #root {
   font-family: var(--cv-font-sans);
   font-size: 14px;
   line-height: 1.5;
+  letter-spacing: -0.012em;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -42,18 +67,24 @@ a {
   text-decoration: none;
 }
 
-a:hover {
+a:not(.no-underline):hover {
   text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--cv-accent);
+  outline-offset: 2px;
 }
 
 .infinity-view {
   display: flex;
   flex-direction: column;
-  background-color: var(--cv-panel);
+  background-color: var(--cv-bg);
   border: 1px solid var(--cv-border);
   border-radius: var(--cv-radius-md);
   overflow: auto;
-  max-height: calc(100vh - 210px);
+  max-height: calc(100vh - 240px);
+  scrollbar-width: thin;
 }
 
 .infinity-head {
@@ -62,7 +93,7 @@ a:hover {
   position: sticky;
   top: 0;
   z-index: 1;
-  background-color: var(--cv-surface);
+  background-color: var(--cv-panel);
   border-bottom: 1px solid var(--cv-border);
 }
 
@@ -76,7 +107,12 @@ a:hover {
   flex-direction: row;
   align-items: center;
   border-bottom: 1px solid var(--cv-border);
-  min-height: 40px;
+  min-height: 42px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.infinity-row:last-child {
+  border-bottom: 0;
 }
 
 .infinity-row.clickable {
@@ -89,15 +125,21 @@ a:hover {
 
 .infinity-row.selected,
 .infinity-row[data-selected="true"] {
-  background-color: rgba(56, 189, 248, 0.16);
+  background-color: var(--cv-accent-soft);
+}
+
+.infinity-row.selected .infinity-cell:first-child,
+.infinity-row[data-selected="true"] .infinity-cell:first-child {
+  color: var(--cv-accent);
+  font-weight: 600;
 }
 
 .infinity-cell {
   flex: 1 1 0%;
   min-width: 0;
-  padding: 9px 12px;
+  padding: 10px 14px;
   font-size: 13px;
-  color: var(--cv-text);
+  color: var(--cv-text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -108,11 +150,11 @@ a:hover {
   font-weight: 600;
   font-size: 11px;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
 }
 
 .infinity-empty {
-  padding: 24px 12px;
+  padding: 28px 14px;
   text-align: center;
   color: var(--cv-muted);
   font-size: 13px;
@@ -120,28 +162,50 @@ a:hover {
 
 .infinity-error {
   margin: 0;
-  padding: 8px 12px;
+  padding: 8px 14px;
   color: var(--cv-danger);
   font-size: 12px;
 }
 
 .infinity-more {
-  margin: 8px auto;
-  padding: 6px 14px;
-  background-color: var(--cv-surface);
+  margin: 10px auto;
+  padding: 7px 16px;
+  background-color: var(--cv-panel);
   color: var(--cv-text);
   border: 1px solid var(--cv-border);
   border-radius: var(--cv-radius-sm);
   cursor: pointer;
+  font-size: 13px;
 }
 
-.tok-keyword, .hl-keyword { color: #ff7b72; }
-.tok-string, .hl-string { color: #a5d6ff; }
-.tok-number, .hl-number { color: #79c0ff; }
-.tok-comment, .hl-comment { color: #8b949e; }
-.tok-type, .hl-type { color: #ffa657; }
-.tok-fn, .hl-function { color: #d2a8ff; }
-.tok-op, .hl-operator { color: #79c0ff; }
+.infinity-more:hover {
+  border-color: var(--cv-accent);
+  color: var(--cv-accent);
+}
+
+/* Syntax highlighting tokens (light mode default + dark mode override) */
+.tok-keyword, .hl-keyword { color: #b91c1c; font-weight: 500; }
+.tok-string, .hl-string { color: #007458; }
+.tok-number, .hl-number { color: #0369a1; }
+.tok-comment, .hl-comment { color: #6b7889; font-style: italic; }
+.tok-type, .hl-type { color: #b45309; }
+.tok-fn, .hl-function { color: #6d28d9; }
+.tok-op, .hl-operator { color: #0369a1; }
+
+[data-theme="dark"] .tok-keyword, [data-theme="dark"] .hl-keyword,
+.dark .tok-keyword, .dark .hl-keyword { color: #ff7b72; }
+[data-theme="dark"] .tok-string, [data-theme="dark"] .hl-string,
+.dark .tok-string, .dark .hl-string { color: #7ee8c7; }
+[data-theme="dark"] .tok-number, [data-theme="dark"] .hl-number,
+.dark .tok-number, .dark .hl-number { color: #79c0ff; }
+[data-theme="dark"] .tok-comment, [data-theme="dark"] .hl-comment,
+.dark .tok-comment, .dark .hl-comment { color: #8b949e; }
+[data-theme="dark"] .tok-type, [data-theme="dark"] .hl-type,
+.dark .tok-type, .dark .hl-type { color: #ffa657; }
+[data-theme="dark"] .tok-fn, [data-theme="dark"] .hl-function,
+.dark .tok-fn, .dark .hl-function { color: #d2a8ff; }
+[data-theme="dark"] .tok-op, [data-theme="dark"] .hl-operator,
+.dark .tok-op, .dark .hl-operator { color: #79c0ff; }
 `
 
 var collectedCSS = ""
@@ -173,7 +237,7 @@ fn ensureStyleTag(doc: any, id: string, initialText: string = "") any {
 }
 
 /// Inject Converged Design System CSS variables and base reset once into `<head>`.
-/// Optional `extraCss` lets applications extend/override `--cv-*` tokens (e.g. light/dark themes, `@font-face`).
+/// Optional `extraCss` lets applications extend/override `--cv-*` tokens (e.g. `@font-face`, custom diagrams).
 pub fn injectTheme(doc: any = undefined, extraCss: string = "") any {
     const target = resolveDoc(doc)
     const themeEl = ensureStyleTag(target, "converged-theme", DESIGN_TOKENS_CSS)

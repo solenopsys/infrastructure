@@ -2,12 +2,15 @@ import {
   batch,
   createEffect,
   createEvent,
+  createI18n,
   createSignalChannel,
   createStore,
   createWtSignalBridge,
   sample,
-} from "../../../../platform/converged/ui/src/index.sz";
+} from "@converged/ui";
 import { loadCatalog, loadDocument, urlFor } from "./blocks.sz";
+import docsEn from "./locales/en.json";
+import docsRu from "./locales/ru.json";
 
 fn applyDomTheme(theme: string) {
   if (typeof document != "undefined" and document.documentElement) {
@@ -16,7 +19,7 @@ fn applyDomTheme(theme: string) {
   }
   try {
     if (typeof localStorage != "undefined") {
-      localStorage.setItem("docs-theme", theme);
+      localStorage.setItem("solenopsys-theme", theme);
     }
   } catch {}
 }
@@ -50,6 +53,16 @@ pub fn createDocsModel(opts: any = {}) {
     else
       "light"
   );
+
+  const i18n = createI18n({
+    locales: opts.locales orelse ["ru", "en"],
+    defaultLocale: opts.defaultLocale orelse "ru",
+    initialLocale: opts.initialLocale,
+    persist: if (opts.persistLocale == undefined) true else Boolean(opts.persistLocale),
+    messages: {
+      docs: { ru: docsRu, en: docsEn },
+    },
+  });
 
   // Events (WASM graph nodes)
   const booted = createEvent();
@@ -86,8 +99,11 @@ pub fn createDocsModel(opts: any = {}) {
   var wtUnsubs: any[] = [];
 
   // Async WASM Effector effects
-  const loadCatalogFx = createEffect(async fn(rootOverride: any = null) {
-    return await loadCatalogFn(rootOverride);
+  const loadCatalogFx = createEffect(async fn(req: any = null) {
+    const isReqObj = req and typeof req == "object" and Object.prototype.hasOwnProperty.call(req, "rootOverride");
+    const rootOverride = if (isReqObj) req.rootOverride else req;
+    const loc = (req and typeof req == "object" and req.locale) or i18n.getLocale();
+    return await loadCatalogFn(rootOverride, loc);
   });
 
   const loadDocumentFx = createEffect(async fn(req: any) {
@@ -149,17 +165,28 @@ pub fn createDocsModel(opts: any = {}) {
   // Side effects via WASM Effector subscriptions & sample
   const unsubTheme = $theme.watch(fn(t) => onThemeChange(t));
 
-  // Initial boot -> fetch catalog
+  // Initial boot -> fetch catalog for active locale
   sample({
     clock: booted,
-    fn: fn() => null,
+    source: i18n.$locale,
+    fn: fn(loc) => ({ rootOverride: null, locale: loc }),
+    target: loadCatalogFx,
+  });
+
+  // Switching UI language -> switch documentation root tree in-place (multi-root MD!)
+  sample({
+    clock: i18n.localeChanged,
+    source: $catalog,
+    filter: fn(cat) => Boolean(cat),
+    fn: fn(_, nextLoc) => ({ rootOverride: null, locale: nextLoc }),
     target: loadCatalogFx,
   });
 
   // Live root update from WebTransport / WASM Signal Bus -> reload catalog in-place
   sample({
     clock: rootUpdatedChannel.event,
-    fn: fn(payload) => payload,
+    source: i18n.$locale,
+    fn: fn(loc, payload) => ({ rootOverride: payload, locale: loc }),
     target: loadCatalogFx,
   });
 
@@ -248,6 +275,7 @@ pub fn createDocsModel(opts: any = {}) {
       wtBridge = null;
     }
     rootUpdatedChannel.dispose();
+    i18n.dispose();
     loadCatalogFx.dispose();
     loadDocumentFx.dispose();
     $catalog.dispose();
@@ -271,7 +299,8 @@ pub fn createDocsModel(opts: any = {}) {
   };
 
   return {
-    // Stores
+    // Stores & i18n
+    i18n,
     $catalog,
     $doc,
     $pageId,
@@ -298,6 +327,7 @@ pub fn createDocsModel(opts: any = {}) {
     // Actions
     start,
     navigate,
+    setLocale: i18n.setLocale,
     handlePopstate,
     connectLive,
     dispose,

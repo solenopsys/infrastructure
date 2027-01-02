@@ -1,4 +1,5 @@
-import { createInfinityView, createUseUnit } from "../../core/src/react.sz"
+import { createInfinityView, createUseUnit, localeDisplayName } from "@converged/core"
+import { createIcons } from "./icons.sz"
 import { cx } from "./theme.sz"
 
 const BUTTON_VARIANTS: any = {
@@ -15,8 +16,8 @@ const BUTTON_SIZES: any = {
 
 const BADGE_TONES: any = {
     neutral: "bg-surface text-muted border border-line",
-    accent: "bg-accent text-accent-fg border border-transparent",
-    ok: "bg-surface text-ok border border-line",
+    accent: "bg-wash text-accent border border-transparent font-semibold",
+    ok: "bg-wash text-ok border border-transparent font-semibold",
     warn: "bg-surface text-warn border border-line",
     danger: "bg-surface text-danger border border-line",
 }
@@ -43,9 +44,207 @@ pub fn createUI(runtime: any) any {
     const hasHooks = typeof runtime.useSyncExternalStore == "function"
     const InfinityView = if (hasHooks) createInfinityView(runtime) else null
     const useUnit = if (hasHooks) createUseUnit(runtime) else null
+    const useTranslation = if (hasHooks) fn(i18n: any, namespace: string) any {
+        const snap = useUnit(i18n.$translation)
+        return {
+            locale: snap.locale,
+            t: fn(key: string, params: any = undefined) string => i18n.translateFrom(snap.catalog, snap.locale, namespace, key, params),
+        }
+    } else null
+    const { BrandMark, Icon } = createIcons(runtime)
+
+    /// Platform language switcher dropdown (`Globe` icon + short locale code + native names).
+    const LanguageMenu = fn(props: any) {
+        const { locale, locales, onSelect, label, className } = props
+        const list: string[] = if (Array.isArray(locales) and locales.length > 0) locales else ["ru", "en"]
+        const active = locale orelse list[0]
+        const statePair = if (typeof runtime.useState == "function") runtime.useState(false) else [false, fn() {}]
+        const open = statePair[0]
+        const setOpen = statePair[1]
+        const wrapRef = if (typeof runtime.useRef == "function") runtime.useRef(null) else { current: null }
+
+        if (typeof runtime.useEffect == "function") {
+            runtime.useEffect(fn() {
+                if (not open or typeof document == "undefined") {
+                    return
+                }
+                const onDocClick = fn(e) {
+                    if (wrapRef.current and not wrapRef.current.contains(e.target)) {
+                        setOpen(false)
+                    }
+                }
+                const onKey = fn(e) {
+                    if (e.key == "Escape") {
+                        setOpen(false)
+                    }
+                }
+                document.addEventListener("mousedown", onDocClick)
+                window.addEventListener("keydown", onKey)
+                return fn() {
+                    document.removeEventListener("mousedown", onDocClick)
+                    window.removeEventListener("keydown", onKey)
+                }
+            }, [open])
+        }
+
+        return h("div", { ref: wrapRef, className: cx("relative inline-flex items-center", className) },
+            h("button", {
+                "type": "button",
+                "aria-label": label orelse "Interface language",
+                "aria-expanded": open,
+                title: label orelse "Interface language",
+                onClick: fn() => setOpen(not open),
+                className: cx(
+                    "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-transparent bg-transparent text-body text-xs font-semibold hover:text-accent hover:bg-surface cursor-pointer transition select-none",
+                ),
+            },
+                Icon({ name: "globe", size: 16, className: cx("shrink-0") }),
+                h("span", { className: cx("uppercase tracking-wide") }, active.split("-")[0]),
+            ),
+            if (open)
+                h("div", {
+                    role: "menu",
+                    className: cx("absolute right-0 top-[100%] mt-1.5 min-w-[168px] bg-canvas border border-line rounded-lg shadow-lg p-1.5 z-50 flex flex-col gap-0.5"),
+                },
+                    ...list.map(fn(code) {
+                        const selected = code == active
+                        return h("button", {
+                            key: code,
+                            "type": "button",
+                            role: "menuitemradio",
+                            "aria-checked": selected,
+                            onClick: fn() {
+                                setOpen(false)
+                                if (onSelect and code != active) {
+                                    onSelect(code)
+                                }
+                            },
+                            className: cx(
+                                "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-left text-xs border-0 cursor-pointer transition",
+                                if (selected) "bg-wash text-accent font-semibold" else "bg-transparent text-ink hover:bg-surface",
+                            ),
+                        },
+                            h("span", null, localeDisplayName(code)),
+                            if (selected) Icon({ name: "check", size: 14, className: cx("text-accent shrink-0") }) else null,
+                        )
+                    }),
+                )
+            else
+                null,
+        )
+    }
+
+    /// Unified Solenopsys platform sticky header shared across all Converged web apps.
+    const PlatformHeader = fn(props: any) {
+        const {
+            brandTitle,
+            appName,
+            brandHref,
+            onBrandClick,
+            leftSlot,
+            center,
+            actions,
+            rightSlot,
+            locale,
+            locales,
+            onSelectLocale,
+            theme,
+            onToggleTheme,
+            wtStatus,
+            wtStats,
+            maxWidth,
+            className,
+        } = props
+        const brandEl = h("a", {
+            href: brandHref orelse "./",
+            onClick: onBrandClick,
+            className: cx("flex items-center w-max gap-2 font-bold text-[17px] md:text-[20px] tracking-tight text-ink hover:text-accent transition no-underline"),
+        },
+            BrandMark({ size: 30, className: cx("shrink-0") }),
+            h("span", null, brandTitle orelse "Solenopsys"),
+            if (appName)
+                h("span", { className: cx("hidden sm:inline-block text-[13px] font-medium text-muted pl-3 py-0.5 border-l border-line ml-1") }, appName)
+            else
+                null,
+        )
+        return h("header", {
+            className: cx("sticky top-0 z-40 bg-canvas border-b border-line w-full", className),
+        },
+            h("div", {
+                className: cx("flex items-center justify-between gap-3 md:gap-4 h-[58px] md:h-[67px] px-4 md:px-6 mx-auto w-full", maxWidth orelse "max-w-[1520px]"),
+            },
+                h("div", { className: cx("flex items-center gap-3 shrink-0") },
+                    leftSlot orelse null,
+                    brandEl,
+                ),
+                if (center)
+                    h("div", { className: cx("flex-1 flex items-center justify-end md:justify-center min-w-0 px-1 md:px-4") }, center)
+                else
+                    h("div", { className: cx("flex-1") }),
+                h("div", { className: cx("flex items-center justify-end gap-1.5 md:gap-2.5 shrink-0 text-body text-sm font-medium") },
+                    if (wtStatus and wtStatus != "local") ConnectionBadge({ status: wtStatus, rxFrames: wtStats and wtStats.rxFrames }) else null,
+                    actions orelse null,
+                    if (onSelectLocale) LanguageMenu({ locale: locale, locales: locales, onSelect: onSelectLocale }) else null,
+                    if (onToggleTheme) ThemeToggle({ theme: theme, onToggle: onToggleTheme }) else null,
+                    rightSlot orelse null,
+                ),
+            ),
+        )
+    }
 
     const AppShell = fn(props: any) {
-        const { className, children, maxWidth } = props
+        const {
+            appName,
+            brandTitle,
+            brandHref,
+            onBrandClick,
+            headerLeft,
+            headerCenter,
+            headerActions,
+            headerRight,
+            locale,
+            locales,
+            onSelectLocale,
+            theme,
+            onToggleTheme,
+            wtStatus,
+            wtStats,
+            fullBleed,
+            className,
+            children,
+            maxWidth,
+        } = props
+        const hasPlatformHeader = Boolean(appName or onToggleTheme or onSelectLocale or headerCenter or headerActions)
+        if (hasPlatformHeader) {
+            return h("div", {
+                className: cx("min-h-screen bg-canvas text-ink font-sans flex flex-col"),
+            },
+                PlatformHeader({
+                    brandTitle: brandTitle,
+                    appName: appName,
+                    brandHref: brandHref,
+                    onBrandClick: onBrandClick,
+                    leftSlot: headerLeft,
+                    center: headerCenter,
+                    actions: headerActions,
+                    rightSlot: headerRight,
+                    locale: locale,
+                    locales: locales,
+                    onSelectLocale: onSelectLocale,
+                    theme: theme,
+                    onToggleTheme: onToggleTheme,
+                    wtStatus: wtStatus,
+                    wtStats: wtStats,
+                    maxWidth: maxWidth orelse "max-w-[1520px]",
+                }),
+                if (fullBleed)
+                    children
+                else
+                    h("div", {
+                        className: cx("flex-1 flex flex-col gap-5 p-4 md:p-6 mx-auto w-full", maxWidth orelse "max-w-[1440px]", className),
+                    }, children),
+            )
+        }
         return h("div", {
             className: cx(
                 "min-h-screen bg-canvas text-ink font-sans flex flex-col gap-4 p-4 md:p-6 mx-auto w-full",
@@ -57,14 +256,14 @@ pub fn createUI(runtime: any) any {
 
     const TopBar = fn(props: any) {
         const { eyebrow, title, subtitle, actions, className } = props
-        return h("header", {
+        return h("div", {
             className: cx(
                 "flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-line",
                 className,
             ),
         },
             h("div", { className: cx("flex flex-col gap-0.5 min-w-0") },
-                if (eyebrow) h("span", { className: cx("text-xs uppercase tracking-wider text-muted font-semibold") }, eyebrow) else null,
+                if (eyebrow) h("span", { className: cx("text-[11px] uppercase tracking-wider text-accent font-semibold") }, eyebrow) else null,
                 h("h1", { className: cx("m-0 text-xl font-bold tracking-tight text-ink") }, title),
                 if (subtitle) h("p", { className: cx("m-0 text-xs text-muted") }, subtitle) else null,
             ),
@@ -76,15 +275,15 @@ pub fn createUI(runtime: any) any {
         const { title, subtitle, actions, className, bodyClassName, children } = props
         return h("section", {
             className: cx(
-                "bg-panel border border-line rounded-md overflow-hidden flex flex-col",
+                "bg-canvas border border-line rounded-lg overflow-hidden flex flex-col",
                 className,
             ),
         },
             if (title or actions)
                 h("div", {
-                    className: cx("flex items-center justify-between gap-2 px-3 py-2.5 bg-surface border-b border-line"),
+                    className: cx("flex items-center justify-between gap-2 px-4 py-3 bg-panel border-b border-line"),
                 },
-                    h("div", { className: cx("flex items-center gap-2 min-w-0") },
+                    h("div", { className: cx("flex items-center gap-2.5 min-w-0") },
                         if (title) h("strong", { className: cx("text-sm font-semibold text-ink truncate") }, title) else null,
                         if (subtitle) h("span", { className: cx("text-xs text-muted truncate") }, subtitle) else null,
                     ),
@@ -92,21 +291,27 @@ pub fn createUI(runtime: any) any {
                 )
             else
                 null,
-            h("div", { className: cx("p-3 flex-1 min-h-0 flex flex-col gap-2", bodyClassName) }, children),
+            h("div", { className: cx("p-4 flex-1 min-h-0 flex flex-col gap-3", bodyClassName) }, children),
         )
     }
 
-    /// 100% Flex split container (replaces CSS grid layouts across Datasheets/Code/Files).
+    /// 100% Flex split container (supports `secondaryPosition: "left" | "right"`).
     const SplitPane = fn(props: any) {
-        const { primary, secondary, secondaryWidth, gap, className } = props
+        const { primary, secondary, secondaryWidth, secondaryPosition, gap, className } = props
+        const isLeft = secondaryPosition == "left"
+        const primaryEl = h("div", { key: "primary", className: cx("flex-1 min-w-[320px] flex flex-col gap-3") }, primary)
+        const secondaryEl = if (secondary)
+            h("div", {
+                key: "secondary",
+                className: cx("flex flex-col gap-3 shrink-0", secondaryWidth orelse (if (isLeft) "w-full lg:w-[280px]" else "w-full lg:w-[440px]")),
+            }, secondary)
+        else
+            null
         return h("div", {
             className: cx("flex flex-row flex-wrap items-start w-full", gap orelse "gap-4", className),
         },
-            h("div", { className: cx("flex-1 min-w-[320px] flex flex-col gap-3") }, primary),
-            if (secondary)
-                h("div", { className: cx("flex flex-col gap-3 shrink-0", secondaryWidth orelse "w-full lg:w-[460px]") }, secondary)
-            else
-                null,
+            if (isLeft) secondaryEl else primaryEl,
+            if (isLeft) primaryEl else secondaryEl,
         )
     }
 
@@ -160,7 +365,7 @@ pub fn createUI(runtime: any) any {
     }
 
     const Button = fn(props: any) {
-        const { variant, size, loading, disabled, id, className, onClick, children } = props
+        const { variant, size, icon, loading, disabled, id, className, onClick, children } = props
         const vCls = BUTTON_VARIANTS[variant orelse "secondary"] orelse BUTTON_VARIANTS.secondary
         const sCls = BUTTON_SIZES[size orelse "md"] orelse BUTTON_SIZES.md
         return h("button", {
@@ -174,7 +379,10 @@ pub fn createUI(runtime: any) any {
                 sCls,
                 className,
             ),
-        }, if (loading) "Loading…" else children)
+        },
+            if (icon and not loading) Icon({ name: icon, size: if (size == "sm") 14 else 15, className: cx("shrink-0") }) else null,
+            if (loading) "Loading…" else children,
+        )
     }
 
     const Input = fn(props: any) {
@@ -301,13 +509,13 @@ pub fn createUI(runtime: any) any {
         )
     }
 
-    /// Path breadcrumbs navigation (extracted from Code & Files).
+    /// Path breadcrumbs navigation (Solenopsys Docs aesthetic).
     const Breadcrumbs = fn(props: any) {
         const { items, onNavigate, className } = props
         const nodes: any[] = []
         items.forEach(fn(item, idx) {
             if (idx > 0) {
-                nodes.push(h("span", { key: `sep-${idx}`, className: cx("text-xs text-muted select-none") }, "/"))
+                nodes.push(Icon({ key: `sep-${idx}`, name: "chevron-right", size: 13, className: cx("text-muted shrink-0") }))
             }
             const isLast = idx == items.length - 1
             nodes.push(h("button", {
@@ -315,48 +523,58 @@ pub fn createUI(runtime: any) any {
                 "type": "button",
                 onClick: fn() => onNavigate(item, idx),
                 className: cx(
-                    "px-2 py-1 text-xs rounded-sm border-0 cursor-pointer transition",
-                    if (isLast) "bg-surface text-ink font-semibold" else "bg-transparent text-muted hover:text-ink hover:bg-surface",
+                    "px-2.5 py-1 text-xs rounded-sm border-0 cursor-pointer transition",
+                    if (isLast) "bg-wash text-accent font-semibold" else "bg-transparent text-muted hover:text-ink hover:bg-surface",
                 ),
             }, item.label))
         })
         return h("nav", {
             "aria-label": "Breadcrumb",
-            className: cx("flex flex-row flex-wrap items-center gap-1 px-2.5 py-1.5 bg-panel border border-line rounded-md", className),
+            className: cx("flex flex-row flex-wrap items-center gap-1.5 px-3 py-2 bg-panel border border-line rounded-md", className),
         }, ...nodes)
     }
 
-    /// Directory/file tree entry list (extracted from Code & Files).
+    /// Directory/file tree sidebar (Solenopsys Docs sidebar rail aesthetic).
     const TreeList = fn(props: any) {
-        const { entries, selectedKey, onSelect, emptyText, className } = props
-        return h("div", {
+        const { title, entries, selectedKey, onSelect, emptyText, className } = props
+        return h("aside", {
             role: "list",
-            className: cx("flex flex-col bg-panel border border-line rounded-md overflow-hidden", className),
+            className: cx("flex flex-col bg-panel border border-line rounded-lg overflow-hidden", className),
         },
-            if (entries.length == 0)
-                h("div", { className: cx("px-3 py-6 text-center text-xs text-muted") }, emptyText orelse "Empty directory")
+            if (title)
+                h("div", { className: cx("px-3.5 py-2.5 border-b border-line text-[11px] uppercase tracking-wider text-muted font-semibold") }, title)
             else
-                entries.map(fn(entry, idx) {
-                    const key = entry.key orelse entry.id orelse entry.name orelse String(idx)
-                    const isDir = entry.kind == "dir" or entry.kind == "folder"
-                    const isSelected = selectedKey != undefined and selectedKey == key
-                    return h("button", {
-                        key: key,
-                        "type": "button",
-                        "data-selected": if (isSelected) "true" else "false",
-                        onClick: fn() => onSelect(entry),
-                        className: cx(
-                            "flex flex-row items-center justify-between gap-2 px-3 py-2 text-left text-sm border-0 border-b border-line cursor-pointer transition",
-                            if (isSelected) "bg-surface text-ink" else "bg-transparent text-ink hover:bg-surface",
-                        ),
-                    },
-                        h("span", { className: cx("flex items-center gap-2 min-w-0 truncate") },
-                            h("span", { className: cx("text-xs font-mono", if (isDir) "text-accent" else "text-muted") }, if (isDir) "▸" else "·"),
-                            h("span", { className: cx("truncate", if (isDir) "font-semibold" else "font-normal") }, entry.name),
-                        ),
-                        if (entry.meta) h("span", { className: cx("text-xs text-muted font-mono shrink-0") }, entry.meta) else null,
-                    )
-                })
+                null,
+            h("div", { className: cx("flex flex-col gap-0.5 p-2") },
+                if (entries.length == 0)
+                    h("div", { className: cx("px-3 py-6 text-center text-xs text-muted") }, emptyText orelse "Empty directory")
+                else
+                    entries.map(fn(entry, idx) {
+                        const key = entry.key orelse entry.id orelse entry.name orelse String(idx)
+                        const isDir = entry.kind == "dir" or entry.kind == "folder"
+                        const isSelected = selectedKey != undefined and selectedKey == key
+                        return h("button", {
+                            key: key,
+                            "type": "button",
+                            "data-selected": if (isSelected) "true" else "false",
+                            onClick: fn() => onSelect(entry),
+                            className: cx(
+                                "w-full flex flex-row items-center justify-between gap-2 px-3 py-2 rounded-md text-left text-sm border-0 cursor-pointer transition",
+                                if (isSelected) "bg-wash text-accent font-semibold" else "bg-transparent text-body hover:bg-surface hover:text-ink",
+                            ),
+                        },
+                            h("span", { className: cx("flex items-center gap-2.5 min-w-0 truncate") },
+                                Icon({
+                                    name: if (isDir) "folder" else "file",
+                                    size: 15,
+                                    className: cx("shrink-0", if (isDir or isSelected) "text-accent" else "text-muted"),
+                                }),
+                                h("span", { className: cx("truncate", if (isDir) "font-semibold text-ink" else null) }, entry.name),
+                            ),
+                            if (entry.meta) h("span", { className: cx("text-[11px] text-muted font-mono shrink-0") }, entry.meta) else null,
+                        )
+                    })
+            ),
         )
     }
 
@@ -465,27 +683,27 @@ pub fn createUI(runtime: any) any {
         }))
     }
 
-    /// 100% Flex CodeViewer with line numbers & syntax tokens (extracted from Code, zero `<table>`).
+    /// 100% Flex CodeViewer with line numbers & syntax tokens (Solenopsys Docs snippet aesthetic).
     const CodeViewer = fn(props: any) {
         const { filename, language, lines, badge, className } = props
         return h("section", {
-            className: cx("flex flex-col bg-panel border border-line rounded-md overflow-hidden", className),
+            className: cx("flex flex-col bg-panel border border-line rounded-lg overflow-hidden", className),
         },
-            h("div", { className: cx("flex flex-row items-center justify-between gap-2 px-3 py-2 bg-surface border-b border-line") },
+            h("div", { className: cx("flex flex-row items-center justify-between gap-2 px-4 py-2.5 bg-canvas border-b border-line") },
                 h("strong", { className: cx("text-xs font-mono font-semibold text-ink truncate") }, filename orelse "source"),
                 h("div", { className: cx("flex items-center gap-2 shrink-0") },
                     h("span", { className: cx("text-xs text-muted") }, `${lines.length} lines`),
                     if (badge or language) Badge({ tone: "accent", children: badge orelse language }) else null,
                 ),
             ),
-            h("div", { className: cx("flex flex-col bg-canvas font-mono text-xs overflow-auto max-h-[560px] py-2") },
+            h("div", { className: cx("flex flex-col bg-panel font-mono text-[13px] leading-relaxed overflow-auto max-h-[600px] py-3") },
                 ...lines.map(fn(line) {
                     const tokens = line.tokens orelse []
                     return h("div", {
                         key: line.num,
-                        className: cx("flex flex-row items-start px-3 py-0.5 hover:bg-surface"),
+                        className: cx("flex flex-row items-start px-4 py-0.5 hover:bg-surface"),
                     },
-                        h("span", { className: cx("w-10 shrink-0 text-right pr-3 text-muted select-none") }, String(line.num)),
+                        h("span", { className: cx("w-10 shrink-0 text-right pr-4 text-muted select-none") }, String(line.num)),
                         h("span", { className: cx("flex-1 whitespace-pre text-ink") },
                             if (tokens.length == 0)
                                 (line.text orelse " ")
@@ -603,13 +821,27 @@ pub fn createUI(runtime: any) any {
 
     const Modal = fn(props: any) {
         const { open, title, onClose, footer, className, children } = props
+        if (typeof runtime.useEffect == "function") {
+            runtime.useEffect(fn() {
+                if (not open or not onClose or typeof window == "undefined") {
+                    return
+                }
+                const onKey = fn(e) {
+                    if (e.key == "Escape") {
+                        onClose()
+                    }
+                }
+                window.addEventListener("keydown", onKey)
+                return fn() => window.removeEventListener("keydown", onKey)
+            }, [open, onClose])
+        }
         if (not open) {
             return null
         }
         return h("div", {
             role: "dialog",
             "aria-modal": true,
-            className: cx("fixed inset-0 z-50 bg-backdrop flex items-center justify-center p-4"),
+            className: cx("fixed inset-0 z-50 bg-backdrop backdrop-blur-sm flex items-center justify-center p-4"),
             onClick: fn(e) {
                 if (e.target == e.currentTarget and onClose) {
                     onClose()
@@ -617,16 +849,195 @@ pub fn createUI(runtime: any) any {
             },
         },
             h("div", {
-                className: cx("bg-panel border border-line rounded-lg shadow-lg w-full max-w-[640px] overflow-hidden flex flex-col", className),
+                className: cx("bg-panel border border-line rounded-lg shadow-lg w-full max-w-[640px] max-h-[86vh] overflow-hidden flex flex-col", className),
             },
-                h("div", { className: cx("flex items-center justify-between px-4 py-3 bg-surface border-b border-line") },
+                h("div", { className: cx("flex items-center justify-between px-4 py-3 bg-panel border-b border-line") },
                     h("strong", { className: cx("text-sm font-semibold text-ink truncate") }, title),
-                    if (onClose) Button({ variant: "ghost", size: "sm", onClick: onClose, children: "Close" }) else null,
+                    if (onClose) h("button", {
+                        "type": "button",
+                        "aria-label": "Close",
+                        onClick: onClose,
+                        className: cx("inline-flex items-center justify-center p-1.5 rounded-sm text-muted hover:text-accent hover:bg-surface cursor-pointer transition border-0 bg-transparent"),
+                    }, Icon({ name: "x", size: 18 })) else null,
                 ),
-                h("div", { className: cx("p-4 flex flex-col gap-3") }, children),
+                h("div", { className: cx("p-4 flex flex-col gap-3 overflow-auto") }, children),
                 if (footer) h("div", { className: cx("flex items-center justify-end gap-2 px-4 py-3 bg-surface border-t border-line") }, footer) else null,
             )
         )
+    }
+
+    /// Link styled identically to `Button` (for external PDF/media downloads & SPA links).
+    const LinkButton = fn(props: any) {
+        const { href, target, rel, variant, size, icon, className, onClick, children } = props
+        const vCls = BUTTON_VARIANTS[variant orelse "secondary"] orelse BUTTON_VARIANTS.secondary
+        const sCls = BUTTON_SIZES[size orelse "md"] orelse BUTTON_SIZES.md
+        return h("a", {
+            href: href,
+            target: target,
+            rel: rel orelse (if (target == "_blank") "noreferrer" else undefined),
+            onClick: onClick,
+            className: cx(
+                "inline-flex items-center justify-center gap-1.5 font-medium cursor-pointer transition select-none no-underline",
+                vCls,
+                sCls,
+                className,
+            ),
+        },
+            if (icon) Icon({ name: icon, size: if (size == "sm") 14 else 15, className: cx("shrink-0") }) else null,
+            children,
+        )
+    }
+
+    /// Unified file/directory picker button (replaces custom hidden file inputs across apps).
+    const FilePicker = fn(props: any) {
+        const { label, accept, multiple, directory, disabled, variant, size, icon, className, inputRef, onFiles, resetOnSelect } = props
+        const vCls = BUTTON_VARIANTS[variant orelse "secondary"] orelse BUTTON_VARIANTS.secondary
+        const sCls = BUTTON_SIZES[size orelse "sm"] orelse BUTTON_SIZES.sm
+        const inputProps: any = {
+            ref: inputRef,
+            hidden: true,
+            "type": "file",
+            accept: accept,
+            multiple: Boolean(multiple or directory),
+            disabled: Boolean(disabled),
+            onChange: fn(e) {
+                const list = Array.from(e.target.files orelse [])
+                if (onFiles) {
+                    onFiles(list)
+                }
+                if (resetOnSelect != false) {
+                    e.target.value = ""
+                }
+            },
+        }
+        if (directory) {
+            inputProps.webkitdirectory = ""
+        }
+        return h("label", {
+            className: cx(
+                "inline-flex items-center justify-center gap-1.5 font-medium transition select-none",
+                if (disabled) "opacity-50 cursor-not-allowed" else "cursor-pointer",
+                vCls,
+                sCls,
+                className,
+            ),
+        },
+            Icon({ name: icon orelse (if (directory) "folder" else "upload"), size: if (size == "md") 15 else 14, className: cx("shrink-0") }),
+            h("span", { className: cx("truncate") }, label orelse "Select file…"),
+            h("input", inputProps),
+        )
+    }
+
+    /// Light/Dark design system theme switch icon button (matches Solenopsys Docs header).
+    const ThemeToggle = fn(props: any) {
+        const { theme, onToggle, className } = props
+        const isDark = (theme orelse "light") == "dark"
+        return h("button", {
+            "type": "button",
+            "aria-label": if (isDark) "Switch to light theme" else "Switch to dark theme",
+            title: if (isDark) "Light theme" else "Dark theme",
+            onClick: onToggle,
+            className: cx(
+                "inline-flex items-center justify-center p-2 rounded-md border-0 bg-transparent text-body hover:text-accent hover:bg-surface cursor-pointer transition",
+                className,
+            ),
+        }, Icon({ name: if (isDark) "sun" else "moon", size: 19 }))
+    }
+
+    /// Modal confirmation dialog (replaces blocking `window.confirm`).
+    const ConfirmModal = fn(props: any) {
+        const { open, title, message, confirmLabel, cancelLabel, tone, loading, onConfirm, onCancel } = props
+        return Modal({
+            open: open,
+            title: title orelse "Confirm action",
+            onClose: onCancel,
+            footer: Row({
+                gap: "gap-2",
+                children: [
+                    Button({ key: "cancel", variant: "ghost", size: "sm", disabled: loading, onClick: onCancel, children: cancelLabel orelse "Cancel" }),
+                    Button({
+                        key: "confirm",
+                        variant: tone orelse "danger",
+                        size: "sm",
+                        loading: loading,
+                        onClick: onConfirm,
+                        children: confirmLabel orelse "Confirm",
+                    }),
+                ],
+            }),
+            children: h("p", { className: cx("m-0 text-sm text-body leading-relaxed") }, message),
+        })
+    }
+
+    /// Modal text prompt dialog (replaces blocking `window.prompt`).
+    const PromptModal = fn(props: any) {
+        const { open, title, placeholder, submitLabel, cancelLabel, value, onChange, loading, onSubmit, onCancel } = props
+        return Modal({
+            open: open,
+            title: title orelse "Enter value",
+            onClose: onCancel,
+            footer: Row({
+                gap: "gap-2",
+                children: [
+                    Button({ key: "cancel", variant: "ghost", size: "sm", disabled: loading, onClick: onCancel, children: cancelLabel orelse "Cancel" }),
+                    Button({
+                        key: "submit",
+                        variant: "primary",
+                        size: "sm",
+                        loading: loading,
+                        disabled: not (value orelse "").trim(),
+                        onClick: fn() {
+                            if (onSubmit and (value orelse "").trim()) {
+                                onSubmit((value orelse "").trim())
+                            }
+                        },
+                        children: submitLabel orelse "Create",
+                    }),
+                ],
+            }),
+            children: h("form", {
+                onSubmit: fn(e) {
+                    e.preventDefault()
+                    if (onSubmit and (value orelse "").trim()) {
+                        onSubmit((value orelse "").trim())
+                    }
+                },
+                className: cx("flex flex-col gap-2"),
+            },
+                Input({
+                    value: value orelse "",
+                    onChange: fn(e) {
+                        if (onChange) {
+                            onChange(e.target.value)
+                        }
+                    },
+                    placeholder: placeholder,
+                    autoFocus: true,
+                    disabled: loading,
+                }),
+            ),
+        })
+    }
+
+    /// Unified video / image media preview surface.
+    const MediaPreview = fn(props: any) {
+        const { kind, src, poster, alt, className } = props
+        if (kind == "video") {
+            return h("video", {
+                controls: true,
+                autoPlay: true,
+                playsInline: true,
+                preload: "metadata",
+                poster: poster,
+                src: src,
+                className: cx("w-full rounded-sm bg-canvas max-h-[65vh]", className),
+            })
+        }
+        return h("img", {
+            src: src,
+            alt: alt orelse "",
+            className: cx("w-full rounded-sm bg-canvas max-h-[65vh]", className),
+        })
     }
 
     const CodeBlock = fn(props: any) {
@@ -643,7 +1054,12 @@ pub fn createUI(runtime: any) any {
     return {
         cx: cx,
         useUnit: useUnit,
+        useTranslation: useTranslation,
         InfinityView: InfinityView,
+        BrandMark: BrandMark,
+        Icon: Icon,
+        LanguageMenu: LanguageMenu,
+        PlatformHeader: PlatformHeader,
         AppShell: AppShell,
         TopBar: TopBar,
         Panel: Panel,
@@ -676,6 +1092,12 @@ pub fn createUI(runtime: any) any {
         StatusBanner: StatusBanner,
         EmptyState: EmptyState,
         Modal: Modal,
+        LinkButton: LinkButton,
+        FilePicker: FilePicker,
+        ThemeToggle: ThemeToggle,
+        ConfirmModal: ConfirmModal,
+        PromptModal: PromptModal,
+        MediaPreview: MediaPreview,
         CodeBlock: CodeBlock,
     }
 }

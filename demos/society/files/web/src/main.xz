@@ -2,15 +2,26 @@ import React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  createAppContext,
+  createEffect,
+  createEvent,
   createInfinity,
   createRegistry,
+  createSignalChannel,
+  createStore,
   createUI,
   defineSurface,
-  initCore,
-  injectTheme,
-} from "../../../../platform/converged/ui/src/index.sz";
+  errorMessage,
+  fetchJson,
+  formatBytes,
+  formatDate,
+  mountConvergedApp,
+  sample,
+} from "@converged/ui";
 import { putObject } from "./transfer.sz";
 import { downloadFile } from "./download.sz";
+import filesRu from "./locales/ru.json";
+import filesEn from "./locales/en.json";
 
 const {
   AppShell,
@@ -20,12 +31,18 @@ const {
   DropZone,
   DetailBar,
   TransferRow,
+  FilePicker,
+  ThemeToggle,
+  ConfirmModal,
+  PromptModal,
   Row,
   Stack,
   Button,
   Badge,
+  ConnectionBadge,
   StatusBanner,
   InfinityView,
+  useTranslation,
   useUnit,
 } = createUI(React);
 
@@ -61,32 +78,10 @@ type Download {
   url: string?
 }
 
-async fn json(path: string, init: RequestInit? = undefined) {
-  const response = await fetch(path, init);
-  const data = await response.json();
-  if (not response.ok) {
-    throw new Error(data.error or `HTTP ${response.status}`);
-  }
-  return data;
-}
-
-fn formatSize(value: f64) string {
-  if (value < 1024) {
-    return `${value} B`;
-  }
-  if (value < 1048576) {
-    return `${(value / 1024).toFixed(1)} KB`;
-  }
-  if (value < 1073741824) {
-    return `${(value / 1048576).toFixed(1)} MB`;
-  }
-  return `${(value / 1073741824).toFixed(2)} GB`;
-}
-
-async fn createFolder(name: string, parent: string) {
+async fn createFolderRecord(name: string, parent: string) {
   const id = crypto.randomUUID();
   const meta = await putObject({ schema: "files/folder-v1", name });
-  await json("/api/entries", {
+  await fetchJson("/api/entries", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id, parent, name, kind: "folder", meta, created: new Date().toISOString() }),
@@ -97,7 +92,7 @@ async fn createFolder(name: string, parent: string) {
 async fn findFolder(parent: string, name: string) Promise<string?> {
   var offset = 0;
   while (true) {
-    const page = await json(`/api/entries?${new URLSearchParams({ parent, limit: "100", offset: String(offset) })}`);
+    const page = await fetchJson(`/api/entries?${new URLSearchParams({ parent, limit: "100", offset: String(offset) })}`);
     const found = page.items.find(fn(item: Entry) => item.kind == "folder" and item.name == name);
     if (found) {
       return found.id;
@@ -109,14 +104,209 @@ async fn findFolder(parent: string, name: string) Promise<string?> {
   }
 }
 
+fn createFilesModel() any {
+  const ctx = createAppContext({
+    appId: "files",
+    blocksBaseUrl: "/api/blocks",
+    messages: { files: { ru: filesRu, en: filesEn } },
+  });
+  const breadcrumbClicked = createEvent();
+  const entrySelected = createEvent();
+  const errorChanged = createEvent();
+  const busyChanged = createEvent();
+  const dragChanged = createEvent();
+  const folderModalOpened = createEvent();
+  const folderModalClosed = createEvent();
+  const folderNameChanged = createEvent();
+  const deleteModalOpened = createEvent();
+  const deleteModalClosed = createEvent();
+  const entryChannel = createSignalChannel("files.entry.selected");
+
+  const initialDir = (ctx.router.$location.get().params and ctx.router.$location.get().params.dir) or "";
+  const initialPath = if (initialDir and initialDir != "root")
+    [{ id: "root", name: "My files" }, { id: initialDir, name: initialDir.slice(0, 8) }]
+  else
+    [{ id: "root", name: "My files" }];
+
+  const pathStore = createStore(initialPath)
+    .on(breadcrumbClicked, fn(cur, idx) => cur.slice(0, idx + 1))
+    .on(entrySelected, fn(cur, row) {
+      if (row and row.kind == "folder" and cur[cur.length - 1].id == row.parent) {
+        return [...cur, { id: row.id, name: row.name }];
+      }
+      return cur;
+    });
+
+  const unsubPathUrl = pathStore.subscribe(fn() {
+    const cur = pathStore.get();
+    const dir = cur[cur.length - 1].id;
+    ctx.setQuery({ dir: if (dir == "root") null else dir });
+  });
+
+  const unsubPop = ctx.router.popstateOccurred.subscribe(fn(loc) {
+    const dir = (loc.params and loc.params.dir) or "root";
+    const cur = pathStore.get();
+    if (cur[cur.length - 1].id == dir) { return; }
+    const existingIdx = cur.findIndex(fn(p) => p.id == dir);
+    if (existingIdx >= 0) {
+      pathStore.set(cur.slice(0, existingIdx + 1));
+    } else if (dir == "root") {
+      pathStore.set([{ id: "root", name: "My files" }]);
+    } else {
+      pathStore.set([{ id: "root", name: "My files" }, { id: dir, name: dir.slice(0, 8) }]);
+    }
+  });
+
+  const selectedStore = createStore(null)
+    .on(entrySelected, fn(_, row) => row)
+    .on(breadcrumbClicked, fn() => null);
+
+  const errorStore = createStore("").on(errorChanged, fn(_, msg) => msg or "");
+  const busyStore = createStore(false).on(busyChanged, fn(_, b) => Boolean(b));
+  const dragStore = createStore(false).on(dragChanged, fn(_, d) => Boolean(d));
+  const folderModalStore = createStore(false)
+    .on(folderModalOpened, fn() => true)
+    .on(folderModalClosed, fn() => false);
+  const folderNameStore = createStore("")
+    .on(folderNameChanged, fn(_, v) => v)
+    .reset(folderModalOpened)
+    .reset(folderModalClosed);
+  const deleteModalStore = createStore(false)
+    .on(deleteModalOpened, fn() => true)
+    .on(deleteModalClosed, fn() => false);
+
+  const table = createInfinity({
+    id: "files.entries",
+    key: fn(r) => r.id,
+    pageSize: 30,
+    columns: [
+      { id: "name", title: fn() => ctx.i18n.t("files", "columns.name"), value: fn(r) => `${if (r.kind == "folder") "▸" else "·"}  ${r.name}` },
+      { id: "type", title: fn() => ctx.i18n.t("files", "columns.type"), value: fn(r) => if (r.kind == "folder") ctx.i18n.t("files", "columns.folder") else (r.mime or ctx.i18n.t("files", "columns.file")) },
+      { id: "size", title: fn() => ctx.i18n.t("files", "columns.size"), value: fn(r) => if (r.kind == "folder") "—" else formatBytes(r.size) },
+      { id: "created", title: fn() => ctx.i18n.t("files", "columns.created"), value: fn(r) => formatDate(r.created) },
+    ],
+    load: fn(req) {
+      const { offset, limit, filters } = req;
+      return fetchJson(`/api/entries?${new URLSearchParams({ parent: filters.parent or "root", offset: String(offset), limit: String(limit) })}`);
+    },
+  });
+
+  const createFolderFx = createEffect(async fn(params: any) {
+    await createFolderRecord(params.name, params.parent);
+    await table.refresh();
+    return true;
+  });
+
+  const deleteEntryFx = createEffect(async fn(entry: Entry) {
+    await fetchJson(`/api/entries/${entry.id}`, { method: "DELETE" });
+    await table.refresh();
+    return entry.id;
+  });
+
+  folderModalStore.on(createFolderFx.doneData, fn() => false);
+  deleteModalStore.on(deleteEntryFx.doneData, fn() => false);
+  selectedStore.on(deleteEntryFx.doneData, fn() => null);
+  errorStore
+    .on(createFolderFx.failData, fn(_, m) => m)
+    .on(deleteEntryFx.failData, fn(_, m) => m);
+
+  sample({
+    clock: entrySelected,
+    filter: fn(row) => Boolean(row),
+    fn: fn(row) => ({ id: row.id, name: row.name, kind: row.kind, meta: row.meta }),
+    target: entryChannel,
+  });
+
+  const unsubWt = ctx.onTopic("files.updated", fn() {
+    table.refresh();
+  });
+
+  const definition = defineSurface({ id: "files", title: "Files", components: { InfinityView }, projections: { entries: table } });
+  const registry = createRegistry();
+  registry.register(definition);
+
+  return {
+    ctx: ctx,
+    theme: ctx.theme,
+    surface: registry.get(definition.id),
+    table: table,
+    pathStore: pathStore,
+    selectedStore: selectedStore,
+    errorStore: errorStore,
+    busyStore: busyStore,
+    dragStore: dragStore,
+    folderModalStore: folderModalStore,
+    folderNameStore: folderNameStore,
+    deleteModalStore: deleteModalStore,
+    breadcrumbClicked: breadcrumbClicked,
+    entrySelected: entrySelected,
+    errorChanged: errorChanged,
+    busyChanged: busyChanged,
+    dragChanged: dragChanged,
+    folderModalOpened: folderModalOpened,
+    folderModalClosed: folderModalClosed,
+    folderNameChanged: folderNameChanged,
+    deleteModalOpened: deleteModalOpened,
+    deleteModalClosed: deleteModalClosed,
+    createFolderFx: createFolderFx,
+    deleteEntryFx: deleteEntryFx,
+    dispose: fn() {
+      unsubPathUrl();
+      unsubPop();
+      unsubWt();
+      table.dispose();
+      ctx.dispose();
+      createFolderFx.dispose();
+      deleteEntryFx.dispose();
+      entryChannel.dispose();
+      pathStore.dispose();
+      selectedStore.dispose();
+      errorStore.dispose();
+      busyStore.dispose();
+      dragStore.dispose();
+      folderModalStore.dispose();
+      folderNameStore.dispose();
+      deleteModalStore.dispose();
+      breadcrumbClicked.dispose();
+      entrySelected.dispose();
+      errorChanged.dispose();
+      busyChanged.dispose();
+      dragChanged.dispose();
+      folderModalOpened.dispose();
+      folderModalClosed.dispose();
+      folderNameChanged.dispose();
+      deleteModalOpened.dispose();
+      deleteModalClosed.dispose();
+    },
+  };
+}
+
 fn App() {
-  const [path, setPath] = useState([{ id: "root", name: "My files" }]);
+  const model = useMemo(fn() => createFilesModel(), []);
+  const { t, locale } = useTranslation(model.ctx.i18n, "files");
+  const themeMode = useUnit(model.theme.$theme);
+  const wtStatus = useUnit(model.ctx.$wtStatus);
+  const wtStats = useUnit(model.ctx.$wtStats);
+  const path = useUnit(model.pathStore);
+  const selected = useUnit(model.selectedStore);
+  const errMsg = useUnit(model.errorStore);
+  const busy = useUnit(model.busyStore);
+  const drag = useUnit(model.dragStore);
+  const folderModalOpen = useUnit(model.folderModalStore);
+  const folderName = useUnit(model.folderNameStore);
+  const deleteModalOpen = useUnit(model.deleteModalStore);
+  const creatingFolder = useUnit(model.createFolderFx.pending);
+  const deletingEntry = useUnit(model.deleteEntryFx.pending);
+  const listing = useUnit(model.table.state);
+
   const parent = path[path.length - 1].id;
   const [transfers, setTransfers] = useState([]);
   const transfersRef = useRef([]);
   const [downloads, setDownloads] = useState([]);
   const downloadControllers = useRef(new Map());
   const downloadUrls = useRef(new Set());
+  const workers = useRef(new Map());
+
   useEffect(fn() => fn() {
     for (controller in downloadControllers.current.values()) {
       controller.abort();
@@ -124,45 +314,21 @@ fn App() {
     for (url in downloadUrls.current) {
       URL.revokeObjectURL(url);
     }
-  }, []);
-  const workers = useRef(new Map());
-  const [selected, setSelected] = useState(null);
-  const [err, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [drag, setDrag] = useState(false);
-  const picker = useRef(null);
-  const folderPicker = useRef(null);
-  const table = useMemo(fn() => createInfinity({
-    id: "files.entries",
-    key: fn(r) => r.id,
-    pageSize: 30,
-    columns: [
-      { id: "name", title: "Name", value: fn(r) => `${if (r.kind == "folder") "▸" else "·"}  ${r.name}` },
-      { id: "type", title: "Type", value: fn(r) => if (r.kind == "folder") "Folder" else (r.mime or "File") },
-      { id: "size", title: "Size", value: fn(r) => if (r.kind == "folder") "—" else formatSize(Number(r.size)) },
-      { id: "created", title: "Added", value: fn(r) => if (r.created) new Date(r.created).toLocaleDateString() else "—" },
-    ],
-    load: fn(req) {
-      const { offset, limit, filters } = req;
-      return json(`/api/entries?${new URLSearchParams({ parent: filters.parent or "root", offset: String(offset), limit: String(limit) })}`);
-    },
-  }), []);
-  const surface = useMemo(fn() {
-    const s = defineSurface({ id: "files", title: "Files", components: { InfinityView }, projections: { entries: table } });
-    const r = createRegistry();
-    r.register(s);
-    return r.get(s.id);
-  }, [table]);
-  const listing = useUnit(table.state);
+    for (worker in workers.current.values()) {
+      worker.terminate();
+    }
+    model.dispose();
+  }, [model]);
+
   useEffect(fn() {
-    table.setFilters({ parent });
-    setSelected(null);
-    return fn() => table.dispose();
-  }, [parent, table]);
-  const update = fn(id: string, patch: any) {
+    model.table.setFilters({ parent });
+  }, [parent, model]);
+
+  const updateTransfer = fn(id: string, patch: any) {
     transfersRef.current = transfersRef.current.map(fn(t) => if (t.id == id) { ...t, ...patch } else t);
     setTransfers([...transfersRef.current]);
   };
+
   const pump = fn() {
     while (workers.current.size < 3) {
       const next = transfersRef.current.find(fn(t) => t.status == "queued");
@@ -171,29 +337,29 @@ fn App() {
       }
       const worker = new Worker("/transfer.worker.js", { type: "module" });
       workers.current.set(next.id, worker);
-      update(next.id, { status: "uploading" });
+      updateTransfer(next.id, { status: "uploading" });
       worker.onmessage = fn(event) {
         const m = event.data;
         if (m.type == "progress") {
-          update(next.id, { read: m.read });
+          updateTransfer(next.id, { read: m.read });
         }
         if (m.type == "phase") {
-          update(next.id, { status: "saving" });
+          updateTransfer(next.id, { status: "saving" });
         }
         if (m.type == "complete" or m.type == "error") {
           const prior = transfersRef.current.find(fn(t) => t.id == next.id);
-          update(next.id, {
+          updateTransfer(next.id, {
             status: if (m.type == "complete") "done" else if (prior?.status == "cancelled") "cancelled" else "error",
             error: m.error,
           });
           worker.terminate();
           workers.current.delete(next.id);
-          table.refresh();
+          model.table.refresh();
           pump();
         }
       };
       worker.onerror = fn(event) {
-        update(next.id, { status: "error", error: event.message });
+        updateTransfer(next.id, { status: "error", error: event.message });
         worker.terminate();
         workers.current.delete(next.id);
         pump();
@@ -201,12 +367,13 @@ fn App() {
       worker.postMessage({ type: "start", id: next.id, parent: next.parent, file: next.file, created: next.created });
     }
   };
+
   const enqueue = async fn(files: File[]) {
     if (not files.length) {
       return;
     }
-    setError("");
-    setBusy(true);
+    model.errorChanged.emit("");
+    model.busyChanged.emit(true);
     const folders = new Map();
     const queued: Transfer[] = [];
     try {
@@ -222,7 +389,7 @@ fn App() {
             dir = cached;
             continue;
           }
-          dir = (await findFolder(dir, name)) or (await createFolder(name, dir));
+          dir = (await findFolder(dir, name)) or (await createFolderRecord(name, dir));
           folders.set(key, dir);
         }
         queued.push({
@@ -238,50 +405,15 @@ fn App() {
       }
       transfersRef.current = [...transfersRef.current, ...queued];
       setTransfers([...transfersRef.current]);
-      table.refresh();
+      model.table.refresh();
       pump();
     } catch |e| {
-      setError(if (e != null and typeof e.message == "string") e.message else String(e));
+      model.errorChanged.emit(errorMessage(e));
     } finally {
-      setBusy(false);
+      model.busyChanged.emit(false);
     }
   };
-  const select = fn(row: Entry) {
-    setSelected(row);
-    if (row.kind == "folder") {
-      setPath(fn(current) => if (current[current.length - 1].id == row.parent) [...current, { id: row.id, name: row.name }] else current);
-    }
-  };
-  const makeFolder = async fn() {
-    const name = prompt("Folder name");
-    if (not name) {
-      return;
-    }
-    try {
-      setBusy(true);
-      await createFolder(name, parent);
-      await table.refresh();
-    } catch |e| {
-      setError(if (e != null and typeof e.message == "string") e.message else String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const deleteSelected = async fn() {
-    if (not selected) {
-      return;
-    }
-    if (not confirm(`Delete ${selected.name}?`)) {
-      return;
-    }
-    try {
-      await json(`/api/entries/${selected.id}`, { method: "DELETE" });
-      setSelected(null);
-      await table.refresh();
-    } catch |e| {
-      setError(if (e != null and typeof e.message == "string") e.message else String(e));
-    }
-  };
+
   const saveSelected = async fn() {
     if (not selected or selected.kind != "file") {
       return;
@@ -291,7 +423,7 @@ fn App() {
     const controller = new AbortController();
     downloadControllers.current.set(id, controller);
     setDownloads(fn(current) => [...current, { id, name: entry.name, status: "choosing" }]);
-    setError("");
+    model.errorChanged.emit("");
     const updateDownload = fn(patch: any) => setDownloads(fn(current) => current.map(fn(item) => if (item.id == id) { ...item, ...patch } else item));
     try {
       var handle: any = undefined;
@@ -307,6 +439,7 @@ fn App() {
       const result = await downloadFile(entry, {
         handle,
         signal: controller.signal,
+        blockClient: model.ctx.blocks,
         onProgress: fn(progress) => updateDownload({ status: progress.stage, progress }),
       });
       if (result.kind == "saved") {
@@ -325,12 +458,13 @@ fn App() {
     } catch |e| {
       updateDownload({
         status: if (e?.name == "AbortError") "cancelled" else "error",
-        error: if (e?.name == "AbortError") undefined else if (e != null and typeof e.message == "string") e.message else String(e),
+        error: if (e?.name == "AbortError") undefined else errorMessage(e),
       });
     } finally {
       downloadControllers.current.delete(id);
     }
   };
+
   const dismissDownload = fn(item: Download) {
     if (item.url) {
       URL.revokeObjectURL(item.url);
@@ -338,81 +472,90 @@ fn App() {
     }
     setDownloads(fn(current) => current.filter(fn(value) => value.id != item.id));
   };
-  const cancel = fn(t: Transfer) {
+
+  const cancelTransfer = fn(t: Transfer) {
     const worker = workers.current.get(t.id);
     if (worker) {
       worker.terminate();
       workers.current.delete(t.id);
     }
-    update(t.id, { status: "cancelled" });
+    updateTransfer(t.id, { status: "cancelled" });
     pump();
   };
-  const retry = fn(t: Transfer) {
-    update(t.id, { status: "queued", read: 0, error: undefined });
+
+  const retryTransfer = fn(t: Transfer) {
+    updateTransfer(t.id, { status: "queued", read: 0, error: undefined });
     pump();
+  };
+
+  const controlsDisabled = busy or creatingFolder or deletingEntry;
+  const partLabel = fn(part) => if (part.id == "root") t("root") else part.name;
+  const transferStatusLabel = fn(tr) {
+    const base = if (tr.status == "uploading") t("transfers.readProgress", { read: formatBytes(tr.read), total: formatBytes(tr.total) })
+      else if (tr.status == "queued") t("transfers.queued")
+      else if (tr.status == "saving") t("transfers.saving")
+      else if (tr.status == "done") t("transfers.done")
+      else if (tr.status == "cancelled") t("transfers.cancelled")
+      else if (tr.status == "error") t("transfers.error")
+      else tr.status;
+    return `${base}${if (tr.error) ` · ${tr.error}` else ""}`;
   };
 
   return (
-    <AppShell>
-      <TopBar
-        eyebrow="CONVERGED / FILES"
-        title="Files"
-        subtitle="Content-addressed distributed storage · BuddyBlocks + WASM Zuno"
-        actions={
-          <Row>
-            <Button size="sm" onClick={fn() { makeFolder(); }} disabled={busy}>New folder</Button>
-            <Button size="sm" onClick={fn() { if (folderPicker.current) { folderPicker.current.click(); } }} disabled={busy}>Upload folder</Button>
-            <Button variant="primary" size="sm" onClick={fn() { if (picker.current) { picker.current.click(); } }} disabled={busy}>Upload files</Button>
-          </Row>
-        }
-      />
-
-      <input
-        ref={picker}
-        hidden
-        type="file"
-        multiple
-        onChange={fn(e) { enqueue(Array.from(e.target.files or [])); e.target.value = ""; }}
-      />
-      <input
-        ref={folderPicker}
-        hidden
-        type="file"
-        multiple
-        {...({ webkitdirectory: "" })}
-        onChange={fn(e) { enqueue(Array.from(e.target.files or [])); e.target.value = ""; }}
-      />
-
+    <AppShell
+      appName="Files"
+      locale={locale}
+      locales={model.ctx.i18n.locales}
+      onSelectLocale={fn(loc) => model.ctx.i18n.setLocale(loc)}
+      theme={themeMode}
+      onToggleTheme={model.theme.toggle}
+      wtStatus={wtStatus}
+      wtStats={wtStats}
+      headerActions={
+        <Row>
+          <Button size="sm" icon="plus" onClick={fn() => model.folderModalOpened.emit(null)} disabled={controlsDisabled}>{t("header.newFolder")}</Button>
+          <FilePicker label={t("header.uploadFolder")} directory={true} disabled={controlsDisabled} onFiles={enqueue} />
+          <FilePicker label={t("header.uploadFiles")} multiple={true} variant="primary" disabled={controlsDisabled} onFiles={enqueue} />
+        </Row>
+      }
+    >
       <Breadcrumbs
-        items={path.map(fn(part) => ({ id: part.id, label: part.name }))}
-        onNavigate={fn(_, i) => setPath(path.slice(0, i + 1))}
+        items={path.map(fn(part) => ({ id: part.id, label: partLabel(part) }))}
+        onNavigate={fn(_, i) => model.breadcrumbClicked.emit(i)}
       />
 
-      {err and <StatusBanner tone="danger" message={err} />}
+      {errMsg and <StatusBanner tone="danger" message={errMsg} />}
 
       <DropZone
         active={drag}
-        hint="Drop files to upload"
-        onDragOver={fn(e) { e.preventDefault(); setDrag(true); }}
-        onDragLeave={fn(e) { if (not e.currentTarget.contains(e.relatedTarget)) { setDrag(false); } }}
-        onDrop={fn(e) { e.preventDefault(); setDrag(false); enqueue(Array.from(e.dataTransfer.files)); }}
+        hint={t("panel.dropHint")}
+        onDragOver={fn(e) { e.preventDefault(); model.dragChanged.emit(true); }}
+        onDragLeave={fn(e) { if (not e.currentTarget.contains(e.relatedTarget)) { model.dragChanged.emit(false); } }}
+        onDrop={fn(e) { e.preventDefault(); model.dragChanged.emit(false); enqueue(Array.from(e.dataTransfer.files)); }}
       >
         <Panel
-          title={path[path.length - 1].name}
-          subtitle={`${listing.total} items`}
+          title={partLabel(path[path.length - 1])}
+          subtitle={t("panel.itemsCount", { count: listing.total })}
           actions={
             <Row gap="gap-1.5">
-              <Button size="sm" onClick={fn() { table.refresh(); }}>Refresh</Button>
-              {selected and selected.kind == "file" and <Button size="sm" variant="primary" onClick={fn() { saveSelected(); }}>Download</Button>}
-              {selected and <Button size="sm" variant="danger" onClick={fn() { deleteSelected(); }}>Delete</Button>}
+              <Button size="sm" icon="refresh" onClick={fn() { model.table.refresh(); }}>{t("panel.refresh")}</Button>
+              {selected and selected.kind == "file" and <Button size="sm" icon="download" variant="primary" onClick={fn() { saveSelected(); }}>{t("panel.download")}</Button>}
+              {selected and <Button size="sm" icon="trash" variant="danger" onClick={fn() => model.deleteModalOpened.emit(null)}>{t("panel.delete")}</Button>}
             </Row>
           }
         >
-          <surface.components.InfinityView controller={surface.projections.entries} selectedKey={selected?.id} onSelect={select} />
+          <model.surface.components.InfinityView
+            controller={model.surface.projections.entries}
+            selectedKey={selected?.id}
+            emptyLabel={t("table.empty")}
+            loadingLabel={t("table.loading")}
+            loadMoreLabel={t("table.loadMore")}
+            onSelect={fn(row) => model.entrySelected.emit(row)}
+          />
           {selected and selected.kind == "file" and (
             <DetailBar
               title={selected.name}
-              subtitle={`${selected.mime or "application/octet-stream"} · ${formatSize(Number(selected.size))}`}
+              subtitle={`${selected.mime or "application/octet-stream"} · ${formatBytes(selected.size)}`}
               hash={selected.meta}
             />
           )}
@@ -421,26 +564,26 @@ fn App() {
 
       {(transfers.length > 0 or downloads.length > 0) and (
         <Panel
-          title="Transfers"
+          title={t("transfers.title")}
           actions={transfers.length > 0 and (
             <Badge tone="accent">
-              {transfers.filter(fn(t) => t.status == "done").length} / {transfers.length} done
+              {t("transfers.doneBadge", { done: transfers.filter(fn(tr) => tr.status == "done").length, total: transfers.length })}
             </Badge>
           )}
         >
           <Stack gap="gap-2">
-            {transfers.map(fn(t) => (
+            {transfers.map(fn(tr) => (
               <TransferRow
-                key={t.id}
-                title={t.name}
-                status={`${if (t.status == "uploading") `${formatSize(t.read)} / ${formatSize(t.total)} read` else t.status}${if (t.error) ` · ${t.error}` else ""}`}
-                value={if (t.status == "done") Math.max(t.total, 1) else t.read}
-                max={Math.max(t.total, 1)}
-                tone={if (t.status == "done") "ok" else if (t.status == "error") "danger" else "accent"}
+                key={tr.id}
+                title={tr.name}
+                status={transferStatusLabel(tr)}
+                value={if (tr.status == "done") Math.max(tr.total, 1) else tr.read}
+                max={Math.max(tr.total, 1)}
+                tone={if (tr.status == "done") "ok" else if (tr.status == "error") "danger" else "accent"}
                 actions={
                   <Row gap="gap-1">
-                    {["queued", "uploading"].includes(t.status) and <Button size="sm" variant="ghost" onClick={fn() => cancel(t)}>Cancel</Button>}
-                    {["error", "cancelled"].includes(t.status) and <Button size="sm" onClick={fn() => retry(t)}>Retry</Button>}
+                    {["queued", "uploading"].includes(tr.status) and <Button size="sm" variant="ghost" onClick={fn() => cancelTransfer(tr)}>{t("transfers.cancel")}</Button>}
+                    {["error", "cancelled"].includes(tr.status) and <Button size="sm" onClick={fn() => retryTransfer(tr)}>{t("transfers.retry")}</Button>}
                   </Row>
                 }
               />
@@ -448,16 +591,21 @@ fn App() {
             {downloads.map(fn(item) => (
               <TransferRow
                 key={item.id}
-                title={`Download · ${item.name}`}
+                title={t("transfers.downloadPrefix", { name: item.name })}
                 status={
-                  if (item.status == "choosing") "Choose where to save"
-                  else if (item.status == "metadata") "Reading file information"
-                  else if (item.status == "downloading" and item.progress) `Downloading ${formatSize(item.progress.bytes)} / ${formatSize(item.progress.totalBytes)} · ${item.progress.blocks} / ${item.progress.totalBlocks} blocks`
-                  else if (item.status == "saving") "Saving file…"
-                  else if (item.status == "saved") "Saved to the chosen location"
-                  else if (item.status == "started") "Download started"
-                  else if (item.status == "error") `Download failed · ${item.error}`
-                  else "Cancelled"
+                  if (item.status == "choosing") t("transfers.dlChoosing")
+                  else if (item.status == "metadata") t("transfers.dlMetadata")
+                  else if (item.status == "downloading" and item.progress) t("transfers.dlProgress", {
+                    bytes: formatBytes(item.progress.bytes),
+                    totalBytes: formatBytes(item.progress.totalBytes),
+                    blocks: item.progress.blocks,
+                    totalBlocks: item.progress.totalBlocks,
+                  })
+                  else if (item.status == "saving") t("transfers.dlSaving")
+                  else if (item.status == "saved") t("transfers.dlSaved")
+                  else if (item.status == "started") t("transfers.dlStarted")
+                  else if (item.status == "error") t("transfers.dlError", { error: item.error })
+                  else t("transfers.cancelled")
                 }
                 value={if (item.status == "saved" or item.status == "started") Math.max(item.progress?.totalBytes or 0, 1) else (item.progress?.bytes or 0)}
                 max={Math.max(item.progress?.totalBytes or 0, 1)}
@@ -470,10 +618,10 @@ fn App() {
                         if (ctrl) {
                           ctrl.abort();
                         }
-                      }}>Cancel</Button>
+                      }}>{t("transfers.cancel")}</Button>
                     )}
                     {["saved", "started", "error", "cancelled"].includes(item.status) and (
-                      <Button size="sm" variant="ghost" onClick={fn() => dismissDownload(item)}>Dismiss</Button>
+                      <Button size="sm" variant="ghost" onClick={fn() => dismissDownload(item)}>{t("transfers.dismiss")}</Button>
                     )}
                   </Row>
                 }
@@ -482,16 +630,33 @@ fn App() {
           </Stack>
         </Panel>
       )}
+
+      <PromptModal
+        open={folderModalOpen}
+        title={t("modals.newFolderTitle")}
+        placeholder={t("modals.folderPlaceholder")}
+        submitLabel={t("modals.createFolder")}
+        cancelLabel={t("modals.cancel")}
+        value={folderName}
+        loading={creatingFolder}
+        onChange={fn(v) => model.folderNameChanged.emit(v)}
+        onSubmit={fn(name) { model.createFolderFx.run({ name: name, parent: parent }).catch(fn() {}); }}
+        onCancel={fn() => model.folderModalClosed.emit(null)}
+      />
+
+      <ConfirmModal
+        open={deleteModalOpen and Boolean(selected)}
+        title={t("modals.deleteTitle")}
+        message={if (selected) t("modals.deleteMessage", { name: selected.name }) else ""}
+        confirmLabel={t("modals.deleteConfirm")}
+        cancelLabel={t("modals.cancel")}
+        tone="danger"
+        loading={deletingEntry}
+        onConfirm={fn() { if (selected) { model.deleteEntryFx.run(selected).catch(fn() {}); } }}
+        onCancel={fn() => model.deleteModalClosed.emit(null)}
+      />
     </AppShell>
   );
 }
 
-async fn start() {
-  await initCore();
-  injectTheme();
-  createRoot(document.getElementById("root")).render(<App />);
-}
-
-start().catch(fn(err) {
-  document.getElementById("root").textContent = `Cannot start Converged: ${err.message}`;
-});
+mountConvergedApp({ React, createRoot, App });

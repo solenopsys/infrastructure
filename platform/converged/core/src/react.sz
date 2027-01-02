@@ -11,7 +11,7 @@ pub fn createUseUnit(React: any) any {
 /// Uses 100% Flex layout (Converged UI Profile: zero `<table>` / `display: table`).
 pub fn createInfinityView(React: any) any {
     return fn(props: any) {
-        const { controller, onSelect, selectedKey, className } = props
+        const { controller, onSelect, selectedKey, className, emptyLabel, loadingLabel, loadMoreLabel } = props
         const state = React.useSyncExternalStore(controller.state.subscribe, controller.state.get, controller.state.get)
         const ref = React.useRef(null)
         const [height, setHeight] = React.useState(420)
@@ -57,7 +57,7 @@ pub fn createInfinityView(React: any) any {
             key: c.id,
             role: "columnheader",
             className: "infinity-cell infinity-th",
-        }, c.title))
+        }, if (typeof c.title == "function") c.title() else c.title))
 
         const bodyRows = state.items.slice(visible.start, visible.end).map(fn(row) {
             const key = controller.definition.key(row)
@@ -79,7 +79,7 @@ pub fn createInfinityView(React: any) any {
         })
 
         const emptyRow = if (not state.loading and state.items.length == 0)
-            React.createElement("div", { key: "empty", className: "infinity-empty" }, state.error orelse "No results")
+            React.createElement("div", { key: "empty", className: "infinity-empty" }, state.error orelse (emptyLabel orelse "No results"))
         else
             null
 
@@ -112,7 +112,7 @@ pub fn createInfinityView(React: any) any {
                     className: "infinity-more",
                     disabled: state.loading,
                     onClick: fn() => controller.loadMore(),
-                }, if (state.loading) "Loading…" else "Load more")
+                }, if (state.loading) (loadingLabel orelse "Loading…") else (loadMoreLabel orelse "Load more"))
             else
                 null
         )

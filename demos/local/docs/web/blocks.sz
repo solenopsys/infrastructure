@@ -3,7 +3,7 @@
 import {
   createBlockClient,
   decodeFramedGzipBlock,
-} from "../../../../platform/converged/core/src/index.sz";
+} from "@converged/core";
 
 const defaultClient = createBlockClient({
   baseUrl: "./blocks",
@@ -51,8 +51,9 @@ pub fn parseInternalHref(href: string) {
   return null;
 }
 
-pub async fn loadCatalog(rootOverride: any = null) {
+pub async fn loadCatalog(rootOverride: any = null, requestedLocale: string = "") {
   var root: any = null;
+  var activeLocale = requestedLocale;
   if (rootOverride and typeof rootOverride == "string") {
     root = { root: rootOverride, documents: 0, blocks: 0 };
   } else if (rootOverride and rootOverride.root) {
@@ -62,14 +63,24 @@ pub async fn loadCatalog(rootOverride: any = null) {
     if (not info.ok) { throw new Error("Нет корня документации"); }
     root = await info.json();
   }
-  const catalogBlock = await loadBlock(root.root, "tree");
+  const availableLocales: string[] = if (Array.isArray(root.locales) and root.locales.length > 0)
+    root.locales
+  else
+    [root.defaultLocale or "ru"];
+  const defaultLoc = root.defaultLocale or availableLocales[0];
+  if (not activeLocale or not (root.roots and root.roots[activeLocale])) {
+    activeLocale = defaultLoc;
+  }
+  const localeEntry = if (root.roots and root.roots[activeLocale]) root.roots[activeLocale] else null;
+  const treeHash = (localeEntry and localeEntry.root) or root.root;
+  const catalogBlock = await loadBlock(treeHash, "tree");
   const tree = catalogBlock.value.tree;
   const pages = flatten(tree);
-  if (not root.documents) {
-    root = { ...root, documents: pages.length };
-  }
+  const docsCount = (localeEntry and localeEntry.documents) or pages.length;
   return {
-    root,
+    root: { ...root, root: treeHash, documents: docsCount },
+    locale: activeLocale,
+    locales: availableLocales,
     tree,
     pages,
     catalogBlock,

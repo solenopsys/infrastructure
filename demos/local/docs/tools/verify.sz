@@ -35,17 +35,27 @@ fn links(node, page, pages) {
 }
 
 const index = await Bun.file("dist/root.json").json();
-const tree = await read("dist", index.root, "tree");
-const pages = flatten(tree.tree);
-assert.equal(pages.length, index.documents);
-for (page in pages) {
-  const doc = await read("dist", page.document, "document");
-  assert.ok(doc.parts.length);
-  for (part in doc.parts) {
-    const ast = await read("dist", part, "ast");
-    for (node in ast.nodes) { links(node, page, pages); }
+const rootEntries = if (index.roots)
+  Object.keys(index.roots).map(fn(loc) => ({ locale: loc, root: index.roots[loc].root, documents: index.roots[loc].documents }))
+else
+  [{ locale: "default", root: index.root, documents: index.documents }];
+
+var primaryPages: any[] = [];
+for (entry in rootEntries) {
+  const tree = await read("dist", entry.root, "tree");
+  const pages = flatten(tree.tree);
+  assert.equal(pages.length, entry.documents);
+  if (entry.root == index.root) { primaryPages = pages; }
+  for (page in pages) {
+    const doc = await read("dist", page.document, "document");
+    assert.ok(doc.parts.length);
+    for (part in doc.parts) {
+      const ast = await read("dist", part, "ast");
+      for (node in ast.nodes) { links(node, page, pages); }
+    }
   }
 }
+const pages = primaryPages;
 assert.equal(seen.size, index.blocks);
 assert.equal(linkTo("javascript:alert(1)", "test.md"), null);
 assert.deepEqual(parseInternalHref("?page=start.md#sec"), { id: "start.md", hash: "sec" });
@@ -75,19 +85,25 @@ const themes: string[] = [];
 var catalogLoads = 0;
 const model = createDocsModel({
   initialTheme: "light",
+  initialLocale: "ru",
+  persistLocale: false,
   pushUrl: fn(id, hash, replace) {
     pushedUrls.push({ id, hash, replace });
   },
   onThemeChange: fn(t) {
     themes.push(t);
   },
-  loadCatalog: async fn(rootOverride) {
+  loadCatalog: async fn(rootOverride, requestedLocale) {
     catalogLoads += 1;
-    const activeRoot = (rootOverride and rootOverride.root) or (typeof rootOverride == "string" and rootOverride) or index.root;
+    const loc = requestedLocale or index.defaultLocale or "ru";
+    const locRoot = (index.roots and index.roots[loc] and index.roots[loc].root) or index.root;
+    const activeRoot = (rootOverride and rootOverride.root) or (typeof rootOverride == "string" and rootOverride) or locRoot;
     const catalogBlock = await decode(activeRoot, new Uint8Array(await Bun.file("dist/blocks/" + activeRoot).arrayBuffer()));
     const flat = flatten(catalogBlock.value.tree);
     return {
-      root: { ...index, root: activeRoot },
+      root: { ...index, root: activeRoot, documents: flat.length },
+      locale: loc,
+      locales: index.locales or ["ru"],
       tree: catalogBlock.value.tree,
       pages: flat,
       catalogBlock: catalogBlock,
@@ -143,14 +159,25 @@ model.themeToggled.emit(null);
 assert.equal(model.$theme.get(), "dark");
 assert.deepEqual(themes, ["light", "dark"]);
 
+// Live locale switch across multi-root Markdown trees (RU -> EN)
+if (index.roots and index.roots.en) {
+  const enSwitch = waitDone(model.loadDocumentFx.doneData);
+  model.setLocale("en");
+  await enSwitch;
+  assert.equal(model.i18n.getLocale(), "en");
+  assert.equal(model.$catalog.get().root.root, index.roots.en.root);
+  assert.equal(model.$doc.get().page.title, "Platform Overview");
+}
+
 // Live root update via WASM Signal Bus (same path as WebTransport `wt_ingest_frame`)
+const beforeSignalLoads = catalogLoads;
 const liveDocReload = waitDone(model.loadDocumentFx.doneData);
 signalEmit("docs.root.updated", { root: index.root });
 await liveDocReload;
-assert.equal(catalogLoads, 2);
+assert.equal(catalogLoads, beforeSignalLoads + 1);
 
 model.dispose();
-console.log("Verified Converged WASM Zuno CSS, Effector SPA navigation, and live signal bus");
+console.log("Verified Converged WASM Zuno CSS, Effector SPA navigation, multi-locale MD roots, and live signal bus");
 
 const dir = mkdtempSync(join(tmpdir(), "organic-docs-"));
 try {

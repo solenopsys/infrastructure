@@ -62,6 +62,15 @@ import {
     isSpaClickEvent as _isSpaClickEvent,
     createRouter as _createRouter,
 } from "./router.sz"
+import {
+    LOCALE_STORAGE_KEY as _LOCALE_STORAGE_KEY,
+    LANGUAGE_NAMES as _LANGUAGE_NAMES,
+    interpolate as _interpolate,
+    localeDisplayName as _localeDisplayName,
+    normalizeLocale as _normalizeLocale,
+    resolveLocale as _resolveLocale,
+    createI18n as _createI18n,
+} from "./i18n.sz"
 
 pub const batch = _batch
 pub const combine = _combine
@@ -120,6 +129,13 @@ pub const registerBlockServiceWorker = _registerBlockServiceWorker
 pub const parseLocation = _parseLocation
 pub const isSpaClickEvent = _isSpaClickEvent
 pub const createRouter = _createRouter
+pub const LOCALE_STORAGE_KEY = _LOCALE_STORAGE_KEY
+pub const LANGUAGE_NAMES = _LANGUAGE_NAMES
+pub const interpolate = _interpolate
+pub const localeDisplayName = _localeDisplayName
+pub const normalizeLocale = _normalizeLocale
+pub const resolveLocale = _resolveLocale
+pub const createI18n = _createI18n
 
 pub const core = {
     batch: _batch,
@@ -179,4 +195,11 @@ pub const core = {
     parseLocation: _parseLocation,
     isSpaClickEvent: _isSpaClickEvent,
     createRouter: _createRouter,
+    LOCALE_STORAGE_KEY: _LOCALE_STORAGE_KEY,
+    LANGUAGE_NAMES: _LANGUAGE_NAMES,
+    interpolate: _interpolate,
+    localeDisplayName: _localeDisplayName,
+    normalizeLocale: _normalizeLocale,
+    resolveLocale: _resolveLocale,
+    createI18n: _createI18n,
 }

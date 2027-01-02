@@ -1,15 +1,17 @@
 import React from "react";
 import { useState } from "react";
 import { Check, Copy, ArrowRight } from "lucide-react";
-import { cx, isSpaClickEvent } from "../../../../platform/converged/ui/src/index.sz";
+import { cx, isSpaClickEvent } from "@converged/ui";
 import { linkTo, parseInternalHref } from "./blocks.sz";
 import { Layers } from "./layers.xz";
 
 pub fn CopyButton(props) {
   const [state, set] = useState("");
+  const doneLabel = props.doneLabel or "Скопировано";
+  const failedLabel = props.failedLabel or "Не удалось скопировать";
   const copy = async fn() {
-    try { await navigator.clipboard.writeText(props.value); set("Скопировано"); }
-    catch { set("Не удалось скопировать"); }
+    try { await navigator.clipboard.writeText(props.value); set(doneLabel); }
+    catch { set(failedLabel); }
     setTimeout(fn() => set(""), 1600);
   };
   return <button
@@ -19,7 +21,7 @@ pub fn CopyButton(props) {
     aria-label={props.label}
     onClick={copy}
   >
-    {if (state == "Скопировано") <Check size={16}/> else <Copy size={16}/>}
+    {if (state == doneLabel) <Check size={16}/> else <Copy size={16}/>}
     {state and <span role="status" className={cx("absolute right-0 top-[100%] font-sans text-xs rounded-sm px-2.5 py-1.5 bg-ink text-canvas whitespace-nowrap z-10")}>{state}</span>}
   </button>;
 }
@@ -66,7 +68,7 @@ fn tagClassName(tag: string, isFirstParagraph: bool) string {
 }
 
 fn NodeView(props) {
-  const { node, path, onNavigate, isFirst } = props;
+  const { node, path, onNavigate, isFirst, t } = props;
   if (typeof node == "string") { return node; }
   if (not Array.isArray(node)) { return null; }
   const [tag, attrs] = node;
@@ -75,14 +77,19 @@ fn NodeView(props) {
     return <div className={cx("my-6 border border-line rounded-lg overflow-hidden bg-panel")}>
       <div className={cx("flex items-center pl-4 pr-3 py-1.5 text-xs text-muted border-b border-line")}>
         <span>{attrs.language or "text"}</span>
-        <CopyButton label="Скопировать код" value={value}/>
+        <CopyButton
+          label={if (t) t("copy.code") else "Copy code"}
+          doneLabel={if (t) t("copy.done") else "Copied"}
+          failedLabel={if (t) t("copy.failed") else "Copy failed"}
+          value={value}
+        />
       </div>
       <pre className={cx("m-0 overflow-auto font-mono text-[13px] leading-relaxed px-5 py-4")}><code>{value}</code></pre>
     </div>;
   }
   if (tag == "layers") { return <Layers data={attrs}/>; }
   if (tag == "flowchart") { return <Graph graph={attrs}/>; }
-  const children = node.slice(2).map(fn(child, i) => <NodeView key={i} node={child} path={path} onNavigate={onNavigate} isFirst={false}/>);
+  const children = node.slice(2).map(fn(child, i) => <NodeView key={i} node={child} path={path} onNavigate={onNavigate} isFirst={false} t={t}/>);
   if (tag == "a") {
     const href = linkTo(attrs.href, path);
     const onClick = fn(e) {
@@ -130,6 +137,6 @@ fn NodeView(props) {
 
 pub fn MarkdownRenderer(props) {
   return <div className={cx("docs-prose text-[15px] md:text-base leading-loose text-body break-anywhere")}>
-    {props.nodes.map(fn(n, i) => <NodeView key={i} node={n} path={props.path} onNavigate={props.onNavigate} isFirst={i == 0}/>)}
+    {props.nodes.map(fn(n, i) => <NodeView key={i} node={n} path={props.path} onNavigate={props.onNavigate} isFirst={i == 0} t={props.t}/>)}
   </div>;
 }

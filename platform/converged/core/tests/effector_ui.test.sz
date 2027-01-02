@@ -222,7 +222,8 @@ test("Converged UI kit injects theme tokens and compiles every component class v
     }
     injectTheme(mockDoc)
     expect(styleMap.get("converged-theme").textContent).toBe(DESIGN_TOKENS_CSS)
-    expect(styleMap.get("converged-theme").textContent).toContain("--cv-accent: #38bdf8;")
+    expect(styleMap.get("converged-theme").textContent).toContain("--cv-accent: #008565;")
+    expect(styleMap.get("converged-theme").textContent).toContain("--cv-accent: #53deb4;")
     expect(styleMap.has("converged-zuno")).toBe(true)
 
     // Mock React createElement to render the entire UI library without jsdom
@@ -240,7 +241,10 @@ test("Converged UI kit injects theme tokens and compiles every component class v
 
     const UI = createUI(mockReact)
     const nodes = [
-        UI.AppShell({ children: "shell" }),
+        UI.PlatformHeader({ appName: "Docs", theme: "light", locale: "ru", locales: ["ru", "en"], onSelectLocale: fn() {}, onToggleTheme: fn() {} }),
+        UI.LanguageMenu({ locale: "ru", locales: ["ru", "en"], onSelect: fn() {} }),
+        UI.Icon({ name: "folder", size: 16 }),
+        UI.AppShell({ appName: "Demo", theme: "light", onToggleTheme: fn() {}, children: "shell" }),
         UI.TopBar({ eyebrow: "CONVERGED", title: "Demo", subtitle: "Sub", actions: "act" }),
         UI.Toolbar({ onSubmit: fn() {}, children: "tools" }),
         UI.Panel({ title: "Panel", subtitle: "meta", actions: "btn", children: "body" }),
@@ -280,10 +284,16 @@ test("Converged UI kit injects theme tokens and compiles every component class v
         UI.StatusBanner({ tone: "danger", title: "Error", message: "boom" }),
         UI.EmptyState({ title: "Nothing", description: "Try again", action: "Retry" }),
         UI.Modal({ open: true, title: "Confirm", onClose: fn() {}, footer: "OK", children: "Are you sure?" }),
+        UI.LinkButton({ href: "/api/doc.pdf", target: "_blank", variant: "primary", size: "sm", children: "Open PDF" }),
+        UI.FilePicker({ label: "Select media…", accept: "video/mp4", onFiles: fn() {} }),
+        UI.ThemeToggle({ theme: "dark", onToggle: fn() {} }),
+        UI.ConfirmModal({ open: true, title: "Delete", message: "Delete item?", onConfirm: fn() {}, onCancel: fn() {} }),
+        UI.PromptModal({ open: true, title: "New folder", value: "docs", onChange: fn() {}, onSubmit: fn() {}, onCancel: fn() {} }),
+        UI.MediaPreview({ kind: "video", src: "/api/media/1", poster: "/api/thumb/1" }),
         UI.CodeBlock({ code: "const x = 1;" }),
     ]
 
-    expect(nodes.length).toBe(31)
+    expect(nodes.length).toBe(40)
     const css = getCollectedCSS()
     expect(css).toContain(".bg-canvas { background-color: var(--cv-bg, #0e1116); }")
     expect(css).toContain(".bg-panel { background-color: var(--cv-panel, #161b22); }")

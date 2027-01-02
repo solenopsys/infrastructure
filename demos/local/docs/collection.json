@@ -1,5 +1,6 @@
 {
   "title": "Solenopsys",
+  "defaultLocale": "ru",
   "out": "dist",
   "store": "out/docs.buddy",
   "diagrams": {
@@ -7,62 +8,80 @@
     "membrane-routing": "../../../../business/solenopsys/content/docs/diagrams/membrane-routing.json",
     "platform-layers": "../../../../business/solenopsys/content/docs/diagrams/platform-layers.json"
   },
-  "tree": [
-    {"title": "Начало работы", "icon": "", "children": [
-      {"id": "overview.md", "title": "Обзор платформы", "icon": "home", "parts": ["content/overview.md", "content/layers.json", "content/architecture.md"]},
-      {"id": "start.md", "title": "Быстрый старт", "icon": "rocket", "parts": ["content/start.md"]}
-    ]},
-    {"title": "Компоненты", "icon": "", "optional": "../../../../business/solenopsys/content/docs/order.yaml", "children": [
-      {"title": "Язык Z", "icon": "code", "children": [
-        {"id": "z/overview.md", "parts": ["../../../../business/solenopsys/content/docs/z/overview.md"]},
-        {"id": "z/zrun.md", "parts": ["../../../../business/solenopsys/content/docs/z/zrun.md"]},
-        {"title": "Contract Z", "icon": "file", "children": [
-          {"id": "z/cz/overview.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/overview.md"]},
-          {"id": "z/cz/functions.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/functions.md"]},
-          {"id": "z/cz/values.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/values.md"]},
-          {"id": "z/cz/contracts.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/contracts.md"]},
-          {"id": "z/cz/wire.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/wire.md"]},
-          {"id": "z/cz/determinism.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/determinism.md"]},
-          {"id": "z/cz/memory.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/memory.md"]},
-          {"id": "z/cz/compiler.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/compiler.md"]},
-          {"id": "z/cz/runtime.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/runtime.md"]}
+  "locales": {
+    "ru": {
+      "title": "Solenopsys",
+      "tree": [
+        {"title": "Начало работы", "icon": "", "children": [
+          {"id": "overview.md", "title": "Обзор платформы", "icon": "home", "parts": ["content/overview.md", "content/layers.json", "content/architecture.md"]},
+          {"id": "start.md", "title": "Быстрый старт", "icon": "rocket", "parts": ["content/start.md"]}
+        ]},
+        {"title": "Компоненты", "icon": "", "optional": "../../../../business/solenopsys/content/docs/order.yaml", "children": [
+          {"title": "Язык Z", "icon": "code", "children": [
+            {"id": "z/overview.md", "parts": ["../../../../business/solenopsys/content/docs/z/overview.md"]},
+            {"id": "z/zrun.md", "parts": ["../../../../business/solenopsys/content/docs/z/zrun.md"]},
+            {"title": "Contract Z", "icon": "file", "children": [
+              {"id": "z/cz/overview.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/overview.md"]},
+              {"id": "z/cz/functions.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/functions.md"]},
+              {"id": "z/cz/values.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/values.md"]},
+              {"id": "z/cz/contracts.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/contracts.md"]},
+              {"id": "z/cz/wire.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/wire.md"]},
+              {"id": "z/cz/determinism.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/determinism.md"]},
+              {"id": "z/cz/memory.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/memory.md"]},
+              {"id": "z/cz/compiler.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/compiler.md"]},
+              {"id": "z/cz/runtime.md", "parts": ["../../../../business/solenopsys/content/docs/z/cz/runtime.md"]}
+            ]}
+          ]},
+          {"title": "Revolution OS", "icon": "cpu", "children": [
+            {"id": "revolution/architecture.md", "parts": ["../../../../business/solenopsys/content/docs/revolution/architecture.md"]},
+            {"id": "revolution/kernel-update.md", "parts": ["../../../../business/solenopsys/content/docs/revolution/kernel-update.md"]},
+            {"id": "revolution/ipc.md", "parts": ["../../../../business/solenopsys/content/docs/revolution/ipc.md"]}
+          ]},
+          {"title": "Buddy", "icon": "box", "children": [
+            {"id": "buddy/storage.md", "parts": ["../../../../business/solenopsys/content/docs/buddy/storage.md"]}
+          ]},
+          {"title": "Detonation", "icon": "net", "children": [
+            {"id": "detonation/ptah-and-cluster.md", "parts": ["../../../../business/solenopsys/content/docs/detonation/ptah-and-cluster.md"]},
+            {"id": "detonation/development.md", "parts": ["../../../../business/solenopsys/content/docs/detonation/development.md"]},
+            {"id": "detonation/organic.md", "parts": ["../../../../business/solenopsys/content/docs/detonation/organic.md"]}
+          ]},
+          {"title": "Behemoth", "icon": "db", "children": [
+            {"id": "behemoth/architecture.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/architecture.md"]},
+            {"id": "behemoth/storage.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/storage.md"]},
+            {"id": "behemoth/queries-and-graphs.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/queries-and-graphs.md"]},
+            {"title": "Metagraph", "icon": "net", "children": [
+              {"id": "behemoth/metagraph/format.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/metagraph/format.md"]},
+              {"id": "behemoth/metagraph/schema.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/metagraph/schema.md"]},
+              {"id": "behemoth/metagraph/normalization.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/metagraph/normalization.md"]}
+            ]}
+          ]},
+          {"title": "Сеть", "icon": "globe", "children": [
+            {"id": "network/expansion.md", "parts": ["../../../../business/solenopsys/content/docs/network/expansion.md"]},
+            {"id": "network/membrane.md", "parts": ["../../../../business/solenopsys/content/docs/network/membrane.md"]}
+          ]},
+          {"title": "Evolution", "icon": "layers", "children": [
+            {"id": "evolution/architecture.md", "parts": ["../../../../business/solenopsys/content/docs/evolution/architecture.md"]}
+          ]}
+        ]},
+        {"title": "Справочник", "icon": "", "children": [
+          {"id": "organic.md", "title": "Organic CLI", "icon": "terminal", "parts": ["content/organic.md"]},
+          {"id": "format.md", "title": "Формат блоков", "icon": "braces", "parts": ["content/format.md"]},
+          {"id": "intro.md", "parts": ["../../../../business/solenopsys/content/docs/intro.md"], "title": "Исходные материалы", "optional": "../../../../business/solenopsys/content/docs/intro.md", "icon": "book"}
         ]}
-      ]},
-      {"title": "Revolution OS", "icon": "cpu", "children": [
-        {"id": "revolution/architecture.md", "parts": ["../../../../business/solenopsys/content/docs/revolution/architecture.md"]},
-        {"id": "revolution/kernel-update.md", "parts": ["../../../../business/solenopsys/content/docs/revolution/kernel-update.md"]},
-        {"id": "revolution/ipc.md", "parts": ["../../../../business/solenopsys/content/docs/revolution/ipc.md"]}
-      ]},
-      {"title": "Buddy", "icon": "box", "children": [
-        {"id": "buddy/storage.md", "parts": ["../../../../business/solenopsys/content/docs/buddy/storage.md"]}
-      ]},
-      {"title": "Detonation", "icon": "net", "children": [
-        {"id": "detonation/ptah-and-cluster.md", "parts": ["../../../../business/solenopsys/content/docs/detonation/ptah-and-cluster.md"]},
-        {"id": "detonation/development.md", "parts": ["../../../../business/solenopsys/content/docs/detonation/development.md"]},
-        {"id": "detonation/organic.md", "parts": ["../../../../business/solenopsys/content/docs/detonation/organic.md"]}
-      ]},
-      {"title": "Behemoth", "icon": "db", "children": [
-        {"id": "behemoth/architecture.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/architecture.md"]},
-        {"id": "behemoth/storage.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/storage.md"]},
-        {"id": "behemoth/queries-and-graphs.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/queries-and-graphs.md"]},
-        {"title": "Metagraph", "icon": "net", "children": [
-          {"id": "behemoth/metagraph/format.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/metagraph/format.md"]},
-          {"id": "behemoth/metagraph/schema.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/metagraph/schema.md"]},
-          {"id": "behemoth/metagraph/normalization.md", "parts": ["../../../../business/solenopsys/content/docs/behemoth/metagraph/normalization.md"]}
+      ]
+    },
+    "en": {
+      "title": "Solenopsys",
+      "tree": [
+        {"title": "Getting Started", "icon": "", "children": [
+          {"id": "overview.md", "title": "Platform Overview", "icon": "home", "parts": ["content/en/overview.md", "content/en/layers.json", "content/en/architecture.md"]},
+          {"id": "start.md", "title": "Quick Start", "icon": "rocket", "parts": ["content/en/start.md"]}
+        ]},
+        {"title": "Reference", "icon": "", "children": [
+          {"id": "organic.md", "title": "Organic CLI", "icon": "terminal", "parts": ["content/en/organic.md"]},
+          {"id": "format.md", "title": "Block Format", "icon": "braces", "parts": ["content/en/format.md"]}
         ]}
-      ]},
-      {"title": "Сеть", "icon": "globe", "children": [
-        {"id": "network/expansion.md", "parts": ["../../../../business/solenopsys/content/docs/network/expansion.md"]},
-        {"id": "network/membrane.md", "parts": ["../../../../business/solenopsys/content/docs/network/membrane.md"]}
-      ]},
-      {"title": "Evolution", "icon": "layers", "children": [
-        {"id": "evolution/architecture.md", "parts": ["../../../../business/solenopsys/content/docs/evolution/architecture.md"]}
-      ]}
-    ]},
-    {"title": "Справочник", "icon": "", "children": [
-      {"id": "organic.md", "title": "Organic CLI", "icon": "terminal", "parts": ["content/organic.md"]},
-      {"id": "format.md", "title": "Формат блоков", "icon": "braces", "parts": ["content/format.md"]},
-      {"id": "intro.md", "parts": ["../../../../business/solenopsys/content/docs/intro.md"], "title": "Исходные материалы", "optional": "../../../../business/solenopsys/content/docs/intro.md", "icon": "book"}
-    ]}
-  ]
+      ]
+    }
+  }
 }

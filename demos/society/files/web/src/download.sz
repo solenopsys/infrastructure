@@ -46,6 +46,7 @@ type FileHandle {
 type DownloadOptions {
   handle: FileHandle?
   signal: AbortSignal?
+  blockClient: any?
   onProgress: fn(DownloadProgress) void
 }
 
@@ -108,13 +109,21 @@ pub async fn downloadFile(entry: DownloadEntry, options: DownloadOptions) Promis
         ) {
           throw new Error("Invalid block reference");
         }
-        const res = await fetch(`/api/blocks/${ref.hash}`, { signal });
-        if (not res.ok) {
-          throw new Error(`Cannot read block (HTTP ${res.status})`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (await hashBlock(bytes) != ref.hash or ref.bytes > bytes.length or bytes.subarray(ref.bytes).some(fn(x) => x != 0)) {
-          throw new Error("Block integrity check failed");
+        var bytes: Uint8Array = new Uint8Array(0);
+        if (options.blockClient) {
+          bytes = await options.blockClient.getBlock(ref.hash);
+          if (ref.bytes > bytes.length or bytes.subarray(ref.bytes).some(fn(x) => x != 0)) {
+            throw new Error("Block integrity check failed");
+          }
+        } else {
+          const res = await fetch(`/api/blocks/${ref.hash}`, { signal });
+          if (not res.ok) {
+            throw new Error(`Cannot read block (HTTP ${res.status})`);
+          }
+          bytes = new Uint8Array(await res.arrayBuffer());
+          if (await hashBlock(bytes) != ref.hash or ref.bytes > bytes.length or bytes.subarray(ref.bytes).some(fn(x) => x != 0)) {
+            throw new Error("Block integrity check failed");
+          }
         }
         index += 1;
         progress = { ...progress, bytes: progress.bytes + ref.bytes, blocks: index };

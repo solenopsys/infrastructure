@@ -1,49 +1,83 @@
 {
-  "schema": "converged/design-system-guidelines/v1",
+  "schema": "converged/design-system-guidelines/v2",
+  "brand": "Solenopsys Emerald",
+  "default_theme": "light",
   "grid": {
     "base_unit_px": 4,
     "scale_px": [4, 8, 12, 16, 24, 32, 48]
   },
+  "breakpoints_px": {
+    "sm": 640,
+    "md": 768,
+    "lg": 1024,
+    "xl": 1280,
+    "2xl": 1536
+  },
   "radii_px": {
-    "sm": 4,
-    "md": 6,
-    "lg": 10,
-    "pill": 999
+    "sm": 6,
+    "md": 9,
+    "lg": 14,
+    "xl": 16,
+    "pill": 9999
   },
   "typography": {
-    "font_sans": "system-ui, -apple-system, sans-serif",
-    "font_mono": "ui-monospace, SFMono-Regular, monospace",
+    "font_sans": "Inter, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif",
+    "font_mono": "\"SFMono-Regular\", \"JetBrains Mono\", Consolas, \"Liberation Mono\", ui-monospace, monospace",
     "sizes_px": {
       "xs": 12,
       "sm": 14,
       "md": 16,
       "lg": 20,
-      "xl": 24
+      "xl": 24,
+      "2xl": 30
     },
     "line_heights": {
       "tight": 1.25,
-      "normal": 1.5
+      "snug": 1.375,
+      "normal": 1.5,
+      "relaxed": 1.65
     }
   },
   "themes": {
+    "light": {
+      "bg": "#ffffff",
+      "panel": "#f8fafb",
+      "surface": "#f2f5f7",
+      "border": "#e4e8ec",
+      "text": "#17212f",
+      "text_secondary": "#394655",
+      "muted": "#6b7889",
+      "accent": "#008565",
+      "accent_fg": "#ffffff",
+      "accent_soft": "#def6ed",
+      "backdrop": "rgba(16, 29, 48, 0.42)",
+      "ok": "#008565",
+      "warn": "#d97706",
+      "danger": "#dc2626"
+    },
     "dark": {
-      "bg": "#0e1116",
-      "panel": "#161b22",
-      "border": "#2b3240",
-      "text": "#e6edf3",
-      "muted": "#8b949e",
-      "accent": "#38bdf8",
-      "accent_fg": "#082f49",
-      "ok": "#22c55e",
+      "bg": "#10161d",
+      "panel": "#131c24",
+      "surface": "#1e2934",
+      "border": "#283642",
+      "text": "#edf3f7",
+      "text_secondary": "#c5d1dd",
+      "muted": "#98aabc",
+      "accent": "#53deb4",
+      "accent_fg": "#0b241d",
+      "accent_soft": "#133930",
+      "backdrop": "rgba(8, 12, 18, 0.65)",
+      "ok": "#53deb4",
       "warn": "#f59e0b",
-      "danger": "#ef4444"
+      "danger": "#f87171"
     }
   },
-  "states": ["default", "hover", "active", "focus", "disabled"],
+  "states": ["default", "hover", "active", "focus", "focus-visible", "disabled", "selected", "open"],
   "accessibility": {
     "min_contrast_normal": 4.5,
     "min_contrast_large": 3.0,
     "focus_ring_px": 2
   },
+  "layout_profile": "flex-only",
   "native_profile_alignment": "platform/converged/native"
 }
