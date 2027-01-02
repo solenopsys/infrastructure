@@ -22,6 +22,8 @@ const Slot = struct {
     method_len: usize = 0,
     target: [app.max_path_len]u8 = undefined,
     target_len: usize = 0,
+    host: [app.max_host_len]u8 = undefined,
+    host_len: usize = 0,
     body: [4096]u8 = undefined,
     body_len: usize = 0,
 };
@@ -69,6 +71,7 @@ pub const Server = struct {
             _ = self.engine.start(.h3, .{
                 .method = req.method[0..req.method_len],
                 .target = req.target[0..req.target_len],
+                .host = req.host[0..req.host_len],
                 .body = req.body[0..req.body_len],
             }, makeSink(&sctx));
         }
@@ -122,9 +125,11 @@ pub const Server = struct {
                 .headers => |ev| {
                     var method: []const u8 = "GET";
                     var target: []const u8 = "/";
+                    var host: []const u8 = "";
                     for (ev.headers) |h| {
                         if (std.mem.eql(u8, h.name, ":method")) method = h.value;
                         if (std.mem.eql(u8, h.name, ":path")) target = h.value;
+                        if (std.mem.eql(u8, h.name, ":authority") or (host.len == 0 and std.ascii.eqlIgnoreCase(h.name, "host"))) host = h.value;
                     }
                     if (method.len > app.max_method_len or target.len > app.max_path_len) {
                         h3c.cancelRequest(ev.stream_id, @backingInt(wt.h3_connection.H3Error.request_rejected));
@@ -135,6 +140,8 @@ pub const Server = struct {
                         @memcpy(slot.method[0..slot.method_len], method[0..slot.method_len]);
                         slot.target_len = @min(target.len, app.max_path_len);
                         @memcpy(slot.target[0..slot.target_len], target[0..slot.target_len]);
+                        slot.host_len = @min(host.len, app.max_host_len);
+                        @memcpy(slot.host[0..slot.host_len], host[0..slot.host_len]);
                         slot.body_len = 0;
                     } else {
                         h3c.cancelRequest(ev.stream_id, @backingInt(wt.h3_connection.H3Error.request_rejected));

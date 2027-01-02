@@ -1,0 +1,95 @@
+// Expansion Core zRun service: global BlockDirectory & Cluster Registry inside expansion-* VM.
+// Keeps business logic strictly outside Expansion — only stores cluster topology and block replica locations.
+// Host bindings: __host(input: string) string, print(output: string) void
+
+const input = JSON.parse(__host(""));
+
+fn send(value: any) void {
+  print(JSON.stringify(value));
+}
+
+fn query(plan: any, rows: any[], limit: f64, offset: f64, operationId: string) any {
+  return {
+    entity: "sql",
+    key: "expdir1",
+    op: if (plan.kind == "select" or plan.kind == "count") "sqlRead" else "sqlWrite",
+    value: { plan, rows },
+    limit,
+    offset,
+    operationId,
+  };
+}
+
+if (input.phase == "result") {
+  send({ reply: input.result });
+} else {
+  const method = input.method or "";
+  const args = input.args or [];
+  const clusterFields = ["id", "name", "group", "region", "address", "port", "reputation"];
+  const replicaFields = ["id", "hash", "cluster_id"];
+  var plan: any = null;
+  var rows: any[] = [];
+  var operationId = "";
+  var limit = 64;
+  var offset = 0;
+
+  if (method == "migrate") {
+    plan = {
+      kind: "create",
+      tables: [
+        {
+          name: "clusters",
+          fields: clusterFields,
+          indexes: [{ name: "cluster_id_idx", fields: ["id"] }],
+        },
+        {
+          name: "replicas",
+          fields: replicaFields,
+          indexes: [{ name: "hash_idx", fields: ["hash", "cluster_id"] }],
+        },
+      ],
+    };
+    operationId = "expdir-schema-v1";
+  } else if (method == "registerCluster") {
+    const row = args[0];
+    if (Array.isArray(row) and row.length == clusterFields.length and String(row[0])) {
+      plan = { kind: "insert", table: "clusters", fields: clusterFields };
+      rows = [row];
+      operationId = "cluster:" + String(row[0]) + ":" + String(row[5]);
+    }
+  } else if (method == "listClusters") {
+    limit = Number(args[0] or 64);
+    offset = Number(args[1] or 0);
+    plan = { kind: "select", table: "clusters", order: ["id"] };
+  } else if (method == "announce") {
+    const hash = String(args[0] or "").toLowerCase();
+    const cid = String(args[1] or "");
+    if (hash.length == 64 and cid) {
+      const id = hash + ":" + cid;
+      plan = { kind: "insert", table: "replicas", fields: replicaFields };
+      rows = [[id, hash, cid]];
+      operationId = "rep:" + id;
+    }
+  } else if (method == "locate") {
+    const hash = String(args[0] or "").toLowerCase();
+    if (hash.length == 64) {
+      limit = Number(args[1] or 32);
+      plan = { kind: "select", table: "replicas", filter: "hash", order: ["hash", "cluster_id"] };
+      rows = [[hash]];
+    }
+  } else if (method == "withdraw") {
+    const hash = String(args[0] or "").toLowerCase();
+    const cid = String(args[1] or "");
+    if (hash.length == 64 and cid) {
+      plan = { kind: "delete", table: "replicas", filter: "id" };
+      rows = [[hash + ":" + cid]];
+      operationId = "withdraw:" + hash + ":" + cid;
+    }
+  }
+
+  if (plan) {
+    send({ query: query(plan, rows, limit, offset, operationId) });
+  } else {
+    send({ error: "invalid_arguments" });
+  }
+}

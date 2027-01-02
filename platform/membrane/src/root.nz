@@ -14,6 +14,7 @@ pub const types = @import("types.nz");
 pub const ring = @import("ring.nz");
 pub const admission = @import("admission.nz");
 pub const rutines = @import("rutines.nz");
+pub const tiered_cache = @import("tiered_cache.nz");
 
 pub const BlockResolution = union(enum) {
     /// Served directly from this Gate's or a peer Gate's Behemoth MemoryCache (0 Citadel calls).
@@ -172,6 +173,7 @@ test {
     _ = ring;
     _ = admission;
     _ = rutines;
+    _ = tiered_cache;
 }
 
 test "End-to-end Membrane XOR-DHT ring + Behemoth MemoryCache + Citadel Expansion donor P2P endpoints" {

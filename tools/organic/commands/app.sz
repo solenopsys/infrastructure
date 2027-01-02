@@ -1,6 +1,7 @@
-// Organic `app` section: declaratively deploy & verify applications on local infrastructure.
+// Organic `app` section: declaratively deploy & verify applications on `o dev` stands (or legacy infra).
 import {
   createCommandProcessor,
+  hostContext,
   optionalString,
   runCommand,
 } from "../base.sz";
@@ -16,6 +17,26 @@ fn runApp(args: string[], root: string) any {
     args: fullArgs,
     cwd: root,
   });
+}
+
+fn parseCliFlags() any {
+  const ctx = hostContext();
+  const params: string[] = (ctx and ctx.cli and ctx.cli.params) orelse [];
+  const out: any = { positional: [] };
+  var i = 0;
+  while (i < params.length) {
+    const p = params[i];
+    if (p == "--stand" or p == "--demo" or p == "--domain" or p == "--app" or p == "--target" or p == "--cluster" or p == "--config" or p == "--root") {
+      if (i + 1 < params.length) {
+        out[p.slice(2)] = params[i + 1];
+        i += 2;
+        continue;
+      }
+    }
+    out.positional.push(p);
+    i += 1;
+  }
+  return out;
 }
 
 fn formatOutput(result: any) any {
@@ -35,17 +56,27 @@ fn formatOutput(result: any) any {
 
 const deploy = {
   name: "deploy",
-  description: "Deploy an application from its manifest.json onto a Detonation cluster and register in Expansion.",
-  usage: "organic app deploy '{\"demo\":\"demos/datasheets\",\"cluster\":1}'",
+  description: "Deploy an application from manifest.json onto an `o dev` stand (or legacy cluster) and update the content-addressed domains/v1 block.",
+  usage: "organic app deploy --stand solenopsys-local --demo demos/local/docs [--domain docs.localhost]",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const demo = optionalString(input, "demo") orelse optionalString(input, "_args") orelse "";
-    const cluster = input.cluster orelse 1;
-    const args: string[] = ["deploy", "--demo", demo, "--cluster", String(cluster)];
-    const cfg = optionalString(input, "config");
-    if (cfg) {
-      args.push("--config", cfg);
+    const cli = parseCliFlags();
+    const root = optionalString(input, "root") orelse cli.root orelse ".";
+    const firstPos = if (cli.positional.length > 0) cli.positional[0] else "";
+    const demo = optionalString(input, "demo") orelse cli.demo orelse firstPos orelse optionalString(input, "_args") orelse "";
+    const stand = optionalString(input, "stand") orelse cli.stand orelse "";
+    const domain = optionalString(input, "domain") orelse cli.domain orelse "";
+    const target = optionalString(input, "target") orelse cli.target orelse "";
+    const cluster = input.cluster orelse cli.cluster orelse 1;
+    const args: string[] = ["deploy", "--demo", demo];
+    if (stand) {
+      args.push("--stand", stand);
+    } else {
+      args.push("--cluster", String(cluster));
     }
+    if (domain) { args.push("--domain", domain); }
+    if (target) { args.push("--target", target); }
+    const cfg = optionalString(input, "config") orelse cli.config;
+    if (cfg) { args.push("--config", cfg); }
     return runApp(args, root);
   },
   formatResult: formatOutput,
@@ -53,15 +84,16 @@ const deploy = {
 
 const list = {
   name: "list",
-  description: "List all applications registered in Expansion.",
-  usage: "organic app list",
+  description: "List deployed domains and applications from the active domains/v1 block (or legacy Expansion).",
+  usage: "organic app list [--stand solenopsys-local]",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
+    const cli = parseCliFlags();
+    const root = optionalString(input, "root") orelse cli.root orelse ".";
+    const stand = optionalString(input, "stand") orelse cli.stand orelse "";
     const args: string[] = ["list"];
-    const cfg = optionalString(input, "config");
-    if (cfg) {
-      args.push("--config", cfg);
-    }
+    if (stand) { args.push("--stand", stand); }
+    const cfg = optionalString(input, "config") orelse cli.config;
+    if (cfg) { args.push("--config", cfg); }
     return runApp(args, root);
   },
   formatResult: formatOutput,
@@ -69,16 +101,21 @@ const list = {
 
 const verify = {
   name: "verify",
-  description: "Verify deployed app SPA, API, and global SHA-256 block routing through Gate + Expansion.",
-  usage: "organic app verify '{\"app\":\"datasheets\"}'",
+  description: "Verify deployed app domain routing, L1/L2 Gate cache, Expansion batch-locate, and API proxying.",
+  usage: "organic app verify --stand solenopsys-local --domain docs.localhost",
   execute: fn(input: any) {
-    const root = optionalString(input, "root") orelse ".";
-    const app = optionalString(input, "app") orelse optionalString(input, "_args") orelse "";
-    const args: string[] = ["verify", "--app", app];
-    const cfg = optionalString(input, "config");
-    if (cfg) {
-      args.push("--config", cfg);
-    }
+    const cli = parseCliFlags();
+    const root = optionalString(input, "root") orelse cli.root orelse ".";
+    const stand = optionalString(input, "stand") orelse cli.stand orelse "";
+    const domain = optionalString(input, "domain") orelse cli.domain orelse "";
+    const firstPos = if (cli.positional.length > 0) cli.positional[0] else "";
+    const app = optionalString(input, "app") orelse cli.app orelse firstPos orelse optionalString(input, "_args") orelse "";
+    const args: string[] = ["verify"];
+    if (stand) { args.push("--stand", stand); }
+    if (domain) { args.push("--domain", domain); }
+    if (app) { args.push("--app", app); }
+    const cfg = optionalString(input, "config") orelse cli.config;
+    if (cfg) { args.push("--config", cfg); }
     return runApp(args, root);
   },
   formatResult: formatOutput,

@@ -1,11 +1,22 @@
-// Universal declarative application deployer driven purely by manifest.json + Expansion.
+// Universal declarative application deployer driven purely by manifest.json.
+// Supports both:
+//   1. `o dev` stands (`--stand <name>`):
+//      - Fault-isolated placement:
+//          * `scope: "global"` -> zRun services on `services-*` VM; static/content BuddyBlocks on passive `users-*` donors;
+//          * `scope: "local"`  -> blocks + optional services on owner `users-*` VM;
+//      - Expansion core (`expansion-*` VM): runs ONLY `expansion_dir.sz` (BlockDirectory + cluster registry), zero business logic;
+//      - Evolution (`evolution-*` VM): authoritative `/evolution/domains_root` SHA-256 pointing to `domains/v1` block
+//        (replicated pointer snapshot in `/expansion/domains_root`);
+//      - Gate is NEVER pushed config directly — it discovers the updated `domains/v1` block by SHA-256 via Expansion!
+//   2. Legacy `organic infra` (`--cluster <id>`).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
-import { padBuddy, prepareWebBlob, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
+import { fetchBlockRaw, padBuddy, prepareWebBlob, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const DEFAULT_CONFIG = join(ROOT, "tools/organic/infra/topology.json");
 const TRANSPLIT = process.env.ZTRANSPLIT orelse join(ROOT, "lang/Z/.zig-cache/host/transplit-z");
+const EXPANSION_DIR_SRC = join(ROOT, "tools/organic/infra/expansion_dir.sz");
 
 fn mimeFor(filePath: string) string {
   const ext = extname(filePath).toLowerCase();
@@ -29,6 +40,22 @@ fn isCompressibleWebAsset(filePath: string) bool {
     ext == ".wasm" or ext == ".json" or ext == ".map" or ext == ".svg" or ext == ".txt" or ext == ".xml";
 }
 
+fn isHex64(s: string) bool {
+  if (s.length != 64) { return false; }
+  var i = 0;
+  while (i < 64) {
+    const c = s.charCodeAt(i);
+    const ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70);
+    if (not ok) { return false; }
+    i += 1;
+  }
+  return true;
+}
+
+fn isPowerOfTwoBuddy(len: f64) bool {
+  return len >= 4096 and len <= 1048576 and (len & (len - 1)) == 0;
+}
+
 fn walkFiles(dir: string) string[] {
   const out: string[] = [];
   for (entry in readdirSync(dir)) {
@@ -46,15 +73,6 @@ fn walkFiles(dir: string) string[] {
   return out;
 }
 
-fn loadState(configPath: string) any {
-  const topo = JSON.parse(readFileSync(resolve(ROOT, configPath), "utf8"));
-  const sp = resolve(ROOT, topo.stateDir, "state.json");
-  if (not existsSync(sp)) {
-    throw new Error("Local infrastructure is not running. Run 'organic infra up' first.");
-  }
-  return JSON.parse(readFileSync(sp, "utf8"));
-}
-
 fn compileZrunService(sourcePath: string) Uint8Array {
   const comp = Bun.spawnSync([TRANSPLIT, "--zbc", sourcePath], { cwd: ROOT });
   if (comp.exitCode != 0) {
@@ -70,15 +88,391 @@ fn compileZrunService(sourcePath: string) Uint8Array {
   return bc;
 }
 
-async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<any> {
-  const st = loadState(configPath);
+fn decodeJsonBlock(bytes: Uint8Array) any {
+  var end = bytes.length;
+  while (end > 0 and bytes[end - 1] == 0) {
+    end -= 1;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes.subarray(0, end)));
+}
+
+// ---------- `o dev` Stand helpers ----------
+
+fn loadDevStand(standName: string) any {
+  const statePath = resolve(ROOT, ".organic", standName, "state.json");
+  if (not existsSync(statePath)) {
+    throw new Error(`Dev stand '${standName}' not found (${statePath}). Run 'organic dev up' first.`);
+  }
+  const st = JSON.parse(readFileSync(statePath, "utf8"));
+  const byName: any = {};
+  const byGroup: any = {};
+  for (n in st.nodes orelse []) {
+    if (not n.active) { continue; }
+    const profPath = join(n.nodeDir, "management.json");
+    if (not existsSync(profPath)) {
+      throw new Error(`Missing management.json for node '${n.name}'. Is the stand running?`);
+    }
+    const prof = JSON.parse(readFileSync(profPath, "utf8"));
+    const enriched = Object.assign({}, n, { profile: prof });
+    byName[n.name] = enriched;
+    if (not byGroup[n.group]) { byGroup[n.group] = []; }
+    byGroup[n.group].push(enriched);
+  }
+  return { state: st, byName, byGroup };
+}
+
+fn requireGroupNode(stand: any, group: string, preferredName: string = "") any {
+  if (preferredName and stand.byName[preferredName]) {
+    return stand.byName[preferredName];
+  }
+  const list = stand.byGroup[group] orelse [];
+  if (list.length == 0) {
+    throw new Error(`Stand '${stand.state.name}' has no active node in group '${group}'`);
+  }
+  return list[0];
+}
+
+fn configGetString(profile: any, pointer: string) string {
+  try {
+    const res = rpc(profile, [["config", "get", [pointer]]]);
+    const val = res[0];
+    if (typeof val == "string") { return val; }
+    if (val and typeof val.value == "string") { return val.value; }
+  } catch {}
+  return "";
+}
+
+// Idempotently deploy `expansion_dir.sz` onto `expansion-01` VM and register all stand nodes.
+fn ensureExpansionDirectory(stand: any, expNode: any) void {
+  var ready = false;
+  try {
+    const check = rpc(expNode.profile, [["expansion", "listClusters", [4, 0]]]);
+    if (check[0] and not check[0].error) { ready = true; }
+  } catch {}
+
+  if (not ready) {
+    const bc = compileZrunService(EXPANSION_DIR_SRC);
+    const block = padBuddy(bc);
+    const h = sha256Hex(block);
+    publishBlocks(expNode.profile, [[h, block]], 1);
+    rpc(expNode.profile, [["config", "set", ["/services/expansion", { hash: h, length: bc.length }]]]);
+    const mres = rpc(expNode.profile, [["expansion", "migrate", []]]);
+    if (mres[0] and mres[0].error) {
+      throw new Error(`expansion.migrate failed: ${JSON.stringify(mres[0])}`);
+    }
+  }
+
+  // Register every active node in Expansion's cluster table (idempotent by operationId).
+  const calls: any[] = [];
+  for (n in Object.values(stand.byName)) {
+    calls.push([
+      "expansion",
+      "registerCluster",
+      [[n.name, n.name, n.group, String(n.region orelse 1), "127.0.0.1", String(n.port), "900"]],
+    ]);
+  }
+  if (calls.length > 0) {
+    try { rpc(expNode.profile, calls); } catch {}
+  }
+}
+
+fn announceBlocksToExpansion(expProfile: any, donorName: string, hashes: string[]) void {
+  const unique = Array.from(new Set(hashes.map(fn(h: string) => h.toLowerCase())));
+  var i = 0;
+  while (i < unique.length) {
+    const chunk = unique.slice(i, i + 32);
+    const calls = chunk.map(fn(h: string) => ["expansion", "announce", [h, donorName]]);
+    rpc(expProfile, calls);
+    i += 32;
+  }
+}
+
+fn packStaticSpa(distDir: string, indexFile: string, webEncoding: string) any {
+  const files: any = {};
+  const blockItems: any[] = [];
+  const allFiles = walkFiles(distDir);
+  for (absFile in allFiles) {
+    const rel = relative(distDir, absFile).split("\\").join("/");
+    const raw = new Uint8Array(readFileSync(absFile));
+    if (raw.length == 0) { continue; }
+
+    // Already-packed content-addressed BuddyBlocks (e.g. `blocks/<64-hex>` in Docs):
+    // publish & announce raw directly without bloating `site/v1.files` — Gate serves `/blocks/<sha256>` natively!
+    const parts = rel.split("/");
+    const base = parts[parts.length - 1] or "";
+    if (parts.length == 2 and parts[0] == "blocks" and isHex64(base) and isPowerOfTwoBuddy(raw.length)) {
+      const actualHash = sha256Hex(raw);
+      if (actualHash == base.toLowerCase()) {
+        blockItems.push([actualHash, raw]);
+        continue;
+      }
+    }
+
+    const prep = prepareWebBlob(raw, isCompressibleWebAsset(absFile), webEncoding);
+    for (it in prep.items) {
+      blockItems.push(it);
+    }
+    const entry = Object.assign({ mime: mimeFor(absFile) }, prep.meta);
+    files[`/${rel}`] = entry;
+    if (rel == indexFile) {
+      files["/"] = entry;
+    }
+  }
+  return { files, blockItems };
+}
+
+async fn cmdDeployStand(standName: string, demoArg: string, domainOverride: string, targetOverride: string) Promise<any> {
+  const stand = loadDevStand(standName);
+  const evoNode = requireGroupNode(stand, "evolution");
+  const expNode = requireGroupNode(stand, "expansion");
+  const svcNode = requireGroupNode(stand, "services");
+  const userNode = requireGroupNode(stand, "users", targetOverride);
+
+  // 1. Ensure Expansion core directory service is initialized on expansion-01 VM
+  ensureExpansionDirectory(stand, expNode);
+
+  const demoPath = resolve(ROOT, demoArg);
+  const manifestPath = if (demoPath.endsWith(".json")) demoPath else join(demoPath, "manifest.json");
+  if (not existsSync(manifestPath)) {
+    throw new Error(`Manifest not found: ${manifestPath}`);
+  }
+  const appDir = resolve(manifestPath, "..");
+  const manifest: any = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const scope = manifest.scope orelse (if ((manifest.services orelse []).length == 0) "local" else "global");
+  const domain = (domainOverride or manifest.domain or `${manifest.name}.localhost`).toLowerCase();
+
+  // Strict fault-domain placement:
+  //   - `global` business services execute ONLY on `services-*` VM (NEVER on `expansion` or `evolution` or `users`!)
+  //   - `local` apps execute on owner `users-*` VM
+  const runtimeNode = if (scope == "local") userNode else svcNode;
+  const blockDonorNode = userNode;
+
+  const deployedServices: any[] = [];
+  const runtimeBlockHashes: string[] = [];
+
+  // 2. Compile & deploy declared zRun services to `runtimeNode` (`services-01` for global, `users-01` for local)
+  for (svc in manifest.services orelse []) {
+    const runtime = svc.runtime orelse "zrun";
+    if (runtime != "zrun") {
+      throw new Error(`Unsupported service runtime '${runtime}' in ${manifest.name}`);
+    }
+    const srcPath = resolve(appDir, svc.source);
+    const bc = compileZrunService(srcPath);
+    const block = padBuddy(bc);
+    const h = sha256Hex(block);
+    publishBlocks(runtimeNode.profile, [[h, block]], 1);
+    runtimeBlockHashes.push(h);
+    rpc(runtimeNode.profile, [["config", "set", [`/services/${svc.name}`, { hash: h, length: bc.length }]]]);
+    if (svc.migrate) {
+      const mres = rpc(runtimeNode.profile, [[svc.name, svc.migrate, []]]);
+      if (mres[0] and mres[0].error) {
+        throw new Error(`Service ${svc.name}.${svc.migrate} failed: ${JSON.stringify(mres[0])}`);
+      }
+    }
+    deployedServices.push({ name: svc.name, runtime, node: runtimeNode.name, group: runtimeNode.group, hash: h, length: bc.length });
+  }
+
+  // 3. Pack static_spa & publish BuddyBlocks to passive storage donor (`users-01`), plus `site/v1` to `runtimeNode`
+  var siteHash = "";
+  const donorHashes: string[] = [];
+  if (manifest.static_spa) {
+    const distDir = resolve(appDir, manifest.static_spa.dir);
+    if (not existsSync(distDir)) {
+      throw new Error(`static_spa dir not found: ${distDir}`);
+    }
+    const indexFile = manifest.static_spa.index orelse "index.html";
+    const webEncoding = manifest.static_spa.encoding orelse "br";
+    const packed = packStaticSpa(distDir, indexFile, webEncoding);
+
+    const routes = manifest.routes orelse manifest.static_spa.routes orelse [
+      { method: "GET", path: "/api/cluster", kind: "cluster_info" },
+    ];
+    const siteRoot = {
+      schema: "site/v1",
+      app: manifest.name,
+      scope,
+      domain,
+      files: packed.files,
+      routes,
+    };
+    const siteBlock = padBuddy(new TextEncoder().encode(JSON.stringify(siteRoot)));
+    siteHash = sha256Hex(siteBlock);
+    packed.blockItems.push([siteHash, siteBlock]);
+
+    // Store all static/content blocks on donor (`users-01`) so Gate fetches them via Expansion batch-locate -> donor!
+    const uploaded = publishBlocks(blockDonorNode.profile, packed.blockItems, 1);
+    for (h in uploaded) { donorHashes.push(h); }
+
+    // Also place `site/v1` metablock on `runtimeNode` and bind `/http/sites/<domain>` so `runtimeNode` handles Host-scoped `/api/*` routes!
+    if (runtimeNode.name != blockDonorNode.name) {
+      publishBlocks(runtimeNode.profile, [[siteHash, siteBlock]], 1);
+      runtimeBlockHashes.push(siteHash);
+    }
+    rpc(runtimeNode.profile, [["config", "set", [`/http/sites/${domain}`, siteHash]]]);
+  }
+
+  // 4. Announce all block locations in Expansion core VM (BlockDirectory)
+  if (donorHashes.length > 0) {
+    announceBlocksToExpansion(expNode.profile, blockDonorNode.name, donorHashes);
+  }
+  if (runtimeBlockHashes.length > 0) {
+    announceBlocksToExpansion(expNode.profile, runtimeNode.name, runtimeBlockHashes);
+  }
+
+  // 5. Read current `domains/v1` block (authoritative root pointer lives in `evolution-01`), merge domain, publish new block!
+  var domainsDoc: any = {
+    schema: "domains/v1",
+    version: 1,
+    default_domain: domain,
+    domains: {},
+    aliases: {},
+  };
+  const prevRoot = configGetString(evoNode.profile, "/evolution/domains_root") or configGetString(expNode.profile, "/expansion/domains_root");
+  if (isHex64(prevRoot)) {
+    try {
+      const prevBytes = fetchBlockRaw(evoNode.profile, prevRoot);
+      const parsed = decodeJsonBlock(prevBytes);
+      if (parsed and parsed.schema == "domains/v1" and parsed.domains) {
+        domainsDoc = parsed;
+      }
+    } catch {}
+  }
+
+  if (not domainsDoc.default_domain) {
+    domainsDoc.default_domain = domain;
+  }
+  domainsDoc.version = Number(domainsDoc.version orelse 0) + 1;
+  domainsDoc.domains[domain] = {
+    app: manifest.name,
+    version: manifest.version orelse "0.1.0",
+    description: manifest.description orelse "",
+    scope,
+    service: if (deployedServices.length > 0) deployedServices[0].name else null,
+    site_hash: siteHash,
+    upstream: {
+      group: runtimeNode.group,
+      node: runtimeNode.name,
+    },
+    block_count: donorHashes.length,
+    deployed_at: Date.now(),
+  };
+
+  const domainsBlock = padBuddy(new TextEncoder().encode(JSON.stringify(domainsDoc)));
+  const domainsHash = sha256Hex(domainsBlock);
+  // Publish `domains/v1` block to Evolution (authoritative) + passive donor (`users-01`), announce in Expansion
+  publishBlocks(evoNode.profile, [[domainsHash, domainsBlock]], 1);
+  publishBlocks(blockDonorNode.profile, [[domainsHash, domainsBlock]], 1);
+  announceBlocksToExpansion(expNode.profile, blockDonorNode.name, [domainsHash]);
+  announceBlocksToExpansion(expNode.profile, evoNode.name, [domainsHash]);
+
+  // Atomically update authoritative root in Evolution + snapshot pointer in Expansion (Gate is NEVER pushed directly!)
+  rpc(evoNode.profile, [["config", "set", ["/evolution/domains_root", domainsHash]]]);
+  rpc(expNode.profile, [["config", "set", ["/expansion/domains_root", domainsHash]]]);
+
+  const edgePort = (stand.state.gateEdge and stand.state.gateEdge.port) orelse 14600;
+  return {
+    ok: true,
+    stand: standName,
+    app: manifest.name,
+    scope,
+    domain,
+    runtime_node: runtimeNode.name,
+    runtime_group: runtimeNode.group,
+    block_donor_node: blockDonorNode.name,
+    services: deployedServices,
+    site_hash: siteHash,
+    blocks_published: donorHashes.length,
+    domains_root: domainsHash,
+    domains_version: domainsDoc.version,
+    gate_url: `http://${domain}:${edgePort}/`,
+  };
+}
+
+async fn cmdListStand(standName: string) Promise<any> {
+  const stand = loadDevStand(standName);
+  const evoNode = requireGroupNode(stand, "evolution");
+  const expNode = requireGroupNode(stand, "expansion");
+  const rootHash = configGetString(expNode.profile, "/expansion/domains_root") or configGetString(evoNode.profile, "/evolution/domains_root");
+  if (not isHex64(rootHash)) {
+    return { ok: true, stand: standName, domains_root: null, domains: {} };
+  }
+  const bytes = fetchBlockRaw(evoNode.profile, rootHash);
+  const doc = decodeJsonBlock(bytes);
+  return {
+    ok: true,
+    stand: standName,
+    domains_root: rootHash,
+    version: doc.version,
+    default_domain: doc.default_domain,
+    domains: doc.domains orelse {},
+  };
+}
+
+async fn cmdVerifyStand(standName: string, domainArg: string, appArg: string) Promise<any> {
+  const stand = loadDevStand(standName);
+  const edgePort = (stand.state.gateEdge and stand.state.gateEdge.port) orelse 14600;
+  const domain = (domainArg or (if (appArg) `${appArg}.localhost` else "docs.localhost")).toLowerCase();
+
+  // 1. Cold/warm static fetch through Gate using Host header (tests domains/v1 block + Expansion locateBatch + donor fetch)
+  const r1 = await fetch(`http://127.0.0.1:${edgePort}/`, { headers: { Host: domain } });
+  const html1 = await r1.text();
+  const r2 = await fetch(`http://127.0.0.1:${edgePort}/`, { headers: { Host: domain } });
+  await r2.text();
+  const r3 = await fetch(`http://127.0.0.1:${edgePort}/`, { headers: { Host: domain } });
+  await r3.text();
+  const r4 = await fetch(`http://127.0.0.1:${edgePort}/`, { headers: { Host: domain } });
+  await r4.text();
+
+  // 2. Dynamic /api/cluster through Gate -> routed to services-* (global) or users-* (local)
+  const apiRes = await fetch(`http://127.0.0.1:${edgePort}/api/cluster`, { headers: { Host: domain } });
+  var apiBody: any = null;
+  try { apiBody = await apiRes.json(); } catch {}
+
+  const healthRes = await fetch(`http://127.0.0.1:${edgePort}/health`);
+  const health: any = await healthRes.json();
+
+  return {
+    ok: r1.ok and r4.ok and apiRes.ok,
+    stand: standName,
+    domain,
+    scope: r1.headers.get("x-gate-scope"),
+    html_bytes: html1.length,
+    encoding: r1.headers.get("content-encoding"),
+    cache_progression: [
+      r1.headers.get("x-gate-cache"),
+      r2.headers.get("x-gate-cache"),
+      r3.headers.get("x-gate-cache"),
+      r4.headers.get("x-gate-cache"),
+    ],
+    donor: r1.headers.get("x-gate-donor"),
+    api_cluster: {
+      status: apiRes.status,
+      upstream_group: apiRes.headers.get("x-gate-upstream-group"),
+      upstream_node: apiRes.headers.get("x-gate-upstream-node"),
+      body: apiBody,
+    },
+    gate_health: health,
+  };
+}
+
+// ---------- Legacy `organic infra` helpers ----------
+
+fn loadLegacyState(configPath: string) any {
+  const topo = JSON.parse(readFileSync(resolve(ROOT, configPath), "utf8"));
+  const sp = resolve(ROOT, topo.stateDir, "state.json");
+  if (not existsSync(sp)) {
+    throw new Error("Local infrastructure is not running. Run 'organic dev up' or 'organic infra up' first.");
+  }
+  return JSON.parse(readFileSync(sp, "utf8"));
+}
+
+async fn cmdDeployLegacy(configPath: string, demoArg: string, clusterId: f64) Promise<any> {
+  const st = loadLegacyState(configPath);
   const clustersRes = await fetch(`${st.expansion.url}/clusters`);
   const clustersData: any = await clustersRes.json();
   var cluster: any = null;
   for (c in clustersData.clusters orelse []) {
-    if (Number(c.id) == clusterId) {
-      cluster = c;
-    }
+    if (Number(c.id) == clusterId) { cluster = c; }
   }
   if (not cluster) {
     throw new Error(`Cluster ${clusterId} is not registered in Expansion`);
@@ -94,12 +488,7 @@ async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<
   const announcedHashes: string[] = [];
   const deployedServices: any[] = [];
 
-  // 1. Compile and deploy declared services
   for (svc in manifest.services orelse []) {
-    const runtime = svc.runtime orelse "zrun";
-    if (runtime != "zrun") {
-      throw new Error(`Unsupported service runtime '${runtime}' in ${manifest.name}`);
-    }
     const srcPath = resolve(appDir, svc.source);
     const bc = compileZrunService(srcPath);
     const block = padBuddy(bc);
@@ -113,68 +502,30 @@ async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<
         throw new Error(`Service ${svc.name}.${svc.migrate} failed: ${JSON.stringify(mres[0])}`);
       }
     }
-    deployedServices.push({ name: svc.name, runtime, hash: h, length: bc.length });
+    deployedServices.push({ name: svc.name, runtime: "zrun", hash: h, length: bc.length });
   }
 
-  // 2. Upload static_spa + build declarative /http/site block
   var siteHash = "";
-  const files: any = {};
   if (manifest.static_spa) {
     const distDir = resolve(appDir, manifest.static_spa.dir);
-    if (not existsSync(distDir)) {
-      throw new Error(`static_spa dir not found: ${distDir}`);
-    }
-    const indexFile = manifest.static_spa.index orelse "index.html";
-    const webEncoding = manifest.static_spa.encoding orelse "br";
-    const allFiles = walkFiles(distDir);
-    for (absFile in allFiles) {
-      const rel = relative(distDir, absFile).split("\\").join("/");
-      const raw = new Uint8Array(readFileSync(absFile));
-      if (raw.length == 0) {
-        continue;
-      }
-      const prep = prepareWebBlob(raw, isCompressibleWebAsset(absFile), webEncoding);
-      const hashes = publishBlocks(cluster, prep.items, 1);
-      for (h in hashes) {
-        announcedHashes.push(h);
-      }
-      const entry = Object.assign({ mime: mimeFor(absFile) }, prep.meta);
-      files[`/${rel}`] = entry;
-      if (rel == indexFile) {
-        files["/"] = entry;
-      }
-    }
-
-    const routes = manifest.routes orelse manifest.static_spa.routes orelse [
-      { method: "GET", path: "/api/cluster", kind: "cluster_info" },
-    ];
-    const siteRoot = {
-      schema: "site/v1",
-      app: manifest.name,
-      files,
-      routes,
-    };
+    const packed = packStaticSpa(distDir, manifest.static_spa.index orelse "index.html", manifest.static_spa.encoding orelse "br");
+    const routes = manifest.routes orelse manifest.static_spa.routes orelse [{ method: "GET", path: "/api/cluster", kind: "cluster_info" }];
+    const siteRoot = { schema: "site/v1", app: manifest.name, files: packed.files, routes };
     const siteBlock = padBuddy(new TextEncoder().encode(JSON.stringify(siteRoot)));
     siteHash = sha256Hex(siteBlock);
-    publishBlocks(cluster, [[siteHash, siteBlock]], 1);
-    announcedHashes.push(siteHash);
+    packed.blockItems.push([siteHash, siteBlock]);
+    const uploaded = publishBlocks(cluster, packed.blockItems, 1);
+    for (h in uploaded) { announcedHashes.push(h); }
     rpc(cluster, [["config", "set", ["/http/site", siteHash]]]);
   }
 
-  // 3. Announce all blocks to Expansion global directory
   const annRes = await fetch(`${st.expansion.url}/blocks/announce`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      cluster_id: cluster.id,
-      hashes: announcedHashes,
-    }),
+    body: JSON.stringify({ cluster_id: cluster.id, hashes: announcedHashes }),
   });
-  if (not annRes.ok) {
-    throw new Error(`Expansion announce failed: ${await annRes.text()}`);
-  }
+  if (not annRes.ok) { throw new Error(`Expansion announce failed: ${await annRes.text()}`); }
 
-  // 4. Register application in Expansion global catalog
   const regRes = await fetch(`${st.expansion.url}/apps/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -188,73 +539,16 @@ async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<
       block_count: announcedHashes.length,
     }),
   });
-  if (not regRes.ok) {
-    throw new Error(`Expansion app register failed: ${await regRes.text()}`);
-  }
+  if (not regRes.ok) { throw new Error(`Expansion app register failed: ${await regRes.text()}`); }
 
   return {
     ok: true,
     app: manifest.name,
     cluster_id: cluster.id,
-    cluster_name: cluster.name,
     services: deployedServices,
     site_hash: siteHash,
     blocks_announced: announcedHashes.length,
     gate_url: `${st.gate.url}/apps/${manifest.name}/`,
-    direct_url: `http://${cluster.address}:${cluster.port}/`,
-  };
-}
-
-async fn cmdList(configPath: string) Promise<any> {
-  const st = loadState(configPath);
-  const res = await fetch(`${st.expansion.url}/apps`);
-  return await res.json();
-}
-
-async fn cmdVerify(configPath: string, appName: string) Promise<any> {
-  const st = loadState(configPath);
-  const infoRes = await fetch(`${st.expansion.url}/apps/${appName}`);
-  if (not infoRes.ok) {
-    throw new Error(`App '${appName}' not found in Expansion`);
-  }
-  const info: any = await infoRes.json();
-  const app = info.app;
-
-  // 1. Fetch SPA root through Membrane Gate -> Expansion -> Detonation cluster
-  const spaRes = await fetch(`${st.gate.url}/apps/${appName}/`);
-  const spaHtml = await spaRes.text();
-  const routedCluster = spaRes.headers.get("X-Gate-Cluster");
-
-  // 2. Fetch site root block via global SHA-256 routing (Gate -> Expansion -> WT/QUIC Detonation)
-  var blockCheck: any = null;
-  if (app.site_hash) {
-    const b1 = await fetch(`${st.gate.url}/blocks/${app.site_hash}`);
-    const b1Bytes = (await b1.arrayBuffer()).byteLength;
-    const b2 = await fetch(`${st.gate.url}/blocks/${app.site_hash}`);
-    const b2Bytes = (await b2.arrayBuffer()).byteLength;
-    blockCheck = {
-      site_hash: app.site_hash,
-      first: { status: b1.status, bytes: b1Bytes, cache: b1.headers.get("X-Gate-Cache"), source_cluster: b1.headers.get("X-Source-Cluster") },
-      second: { status: b2.status, bytes: b2Bytes, cache: b2.headers.get("X-Gate-Cache") },
-    };
-  }
-
-  // 3. Check /api/cluster route via Gate
-  const apiRes = await fetch(`${st.gate.url}/apps/${appName}/api/cluster`);
-  var apiBody: any = null;
-  try {
-    apiBody = await apiRes.json();
-  } catch {}
-
-  return {
-    ok: spaRes.ok and (not blockCheck or (blockCheck.first.status == 200 and blockCheck.second.status == 200)),
-    app: appName,
-    cluster_id: app.cluster_id,
-    routed_cluster: routedCluster,
-    spa_status: spaRes.status,
-    spa_bytes: spaHtml.length,
-    api_cluster: { status: apiRes.status, body: apiBody },
-    global_block_routing: blockCheck,
   };
 }
 
@@ -262,42 +556,48 @@ async fn main() Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0] orelse "list";
   var configPath = DEFAULT_CONFIG;
+  var stand = "";
   var demo = "";
+  var domain = "";
+  var target = "";
   var app = "";
   var cluster = 1;
 
   var i = 1;
   while (i < args.length) {
-    if (args[i] == "--config") {
-      configPath = args[i + 1];
-      i += 2;
-    } else if (args[i] == "--demo") {
-      demo = args[i + 1];
-      i += 2;
-    } else if (args[i] == "--app") {
-      app = args[i + 1];
-      i += 2;
-    } else if (args[i] == "--cluster") {
-      cluster = Number(args[i + 1]);
-      i += 2;
-    } else {
-      i += 1;
-    }
+    if (args[i] == "--config") { configPath = args[i + 1]; i += 2; }
+    else if (args[i] == "--stand") { stand = args[i + 1]; i += 2; }
+    else if (args[i] == "--demo") { demo = args[i + 1]; i += 2; }
+    else if (args[i] == "--domain") { domain = args[i + 1]; i += 2; }
+    else if (args[i] == "--target") { target = args[i + 1]; i += 2; }
+    else if (args[i] == "--app") { app = args[i + 1]; i += 2; }
+    else if (args[i] == "--cluster") { cluster = Number(args[i + 1]); i += 2; }
+    else { i += 1; }
   }
 
   var out: any = null;
   if (cmd == "deploy") {
-    if (not demo) {
-      throw new Error("Missing --demo <path-to-demo-or-manifest>");
-    }
-    out = await cmdDeploy(configPath, demo, cluster);
+    if (not demo) { throw new Error("Missing --demo <path-to-demo-or-manifest>"); }
+    out = if (stand) await cmdDeployStand(stand, demo, domain, target) else await cmdDeployLegacy(configPath, demo, cluster);
   } else if (cmd == "list") {
-    out = await cmdList(configPath);
-  } else if (cmd == "verify") {
-    if (not app) {
-      throw new Error("Missing --app <name>");
+    if (stand) {
+      out = await cmdListStand(stand);
+    } else {
+      const st = loadLegacyState(configPath);
+      const res = await fetch(`${st.expansion.url}/apps`);
+      out = await res.json();
     }
-    out = await cmdVerify(configPath, app);
+  } else if (cmd == "verify") {
+    if (stand) {
+      out = await cmdVerifyStand(stand, domain, app);
+    } else {
+      if (not app) { throw new Error("Missing --app <name>"); }
+      const st = loadLegacyState(configPath);
+      const infoRes = await fetch(`${st.expansion.url}/apps/${app}`);
+      if (not infoRes.ok) { throw new Error(`App '${app}' not found in Expansion`); }
+      const spaRes = await fetch(`${st.gate.url}/apps/${app}/`);
+      out = { ok: spaRes.ok, app, spa_status: spaRes.status };
+    }
   } else {
     throw new Error(`Unknown app_deploy command: ${cmd}`);
   }

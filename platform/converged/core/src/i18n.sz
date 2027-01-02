@@ -295,6 +295,7 @@ pub fn createI18n(config: any = {}) any {
         registerNamespace: registerNamespace,
         setMessageSource: setMessageSource,
         loadMessages: loadMessages,
+        t: translate,
         translate: translate,
         translateFrom: translateFrom,
         translator: translator,

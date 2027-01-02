@@ -2,7 +2,7 @@
   "name": "solenopsys-local",
   "resources": {
     "memoryMiB": 4096,
-    "cpuBudget": 4,
+    "cpuBudget": 6,
     "storageMiB": 8192
   },
   "storage": {
@@ -14,9 +14,16 @@
     "maxTotalMiB": 512
   },
   "network": {
-    "subnet": "10.100.0.0/24",
+    "subnet": "10.100.0.0/16",
     "hostAddress": "10.100.0.1",
-    "externalAccess": false
+    "externalAccess": false,
+    "segments": {
+      "evolution": "10.100.1.0/24",
+      "expansion": "10.100.2.0/24",
+      "services": "10.100.3.0/24",
+      "users": "10.100.4.0/24",
+      "gates": "10.100.5.0/24"
+    }
   },
   "defaults": {
     "image": "platform/detonation/out/detonation-kernel",
@@ -24,24 +31,34 @@
     "memoryMiB": 384,
     "diskMiB": 512,
     "bare": true,
-    "basePort": 15430
+    "basePort": 15430,
+    "region": 1
   },
   "groups": {
-    "gates": {
-      "count": 1,
-      "connectTo": ["evolution", "expansion"]
-    },
     "evolution": {
       "count": 1,
-      "diskMiB": 512
+      "diskMiB": 512,
+      "region": 1,
+      "connectTo": []
     },
     "expansion": {
       "count": 1,
-      "diskMiB": 512
+      "diskMiB": 512,
+      "region": 1,
+      "connectTo": ["evolution"]
+    },
+    "services": {
+      "count": 1,
+      "memoryMiB": 384,
+      "diskMiB": 512,
+      "region": 1,
+      "connectTo": ["expansion"]
     },
     "users": {
       "count": 1,
       "memoryMiB": 384,
+      "diskMiB": 512,
+      "region": 1,
       "connectTo": ["gates"],
       "workloads": [
         {
@@ -49,6 +66,12 @@
           "countPerNode": 5
         }
       ]
+    },
+    "gates": {
+      "count": 1,
+      "region": 1,
+      "edgePort": 14600,
+      "connectTo": ["expansion", "services", "users"]
     }
   }
 }

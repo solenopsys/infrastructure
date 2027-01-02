@@ -3,7 +3,14 @@ import { fs, sys } from "../kernel.sz";
 
 const MIB = 1048576;
 const SUPERVISOR_MIB = 16;
-const GROUPS = ["gates", "evolution", "expansion", "users"];
+const GROUPS = ["evolution", "expansion", "services", "users", "gates"];
+const GROUP_SEGMENTS: any = {
+  evolution: 1,
+  expansion: 2,
+  services: 3,
+  users: 4,
+  gates: 5,
+};
 
 fn pad2(n: f64) string {
   const s = String(n);
@@ -37,18 +44,23 @@ fn parseSubnet(subnet: string) any {
   if (parts.length != 2) { throw new Error("InvalidSubnet"); }
   const octets = parts[0].split(".");
   if (octets.length != 4) { throw new Error("InvalidSubnet"); }
-  return { prefix: octets[0] + "." + octets[1] + "." + octets[2] };
+  return {
+    prefix2: octets[0] + "." + octets[1],
+    prefix: octets[0] + "." + octets[1] + "." + octets[2],
+  };
 }
 
-fn nextSlot(nodes: any[], basePort: f64) any {
+fn nextSlot(nodes: any[], basePort: f64, segOctet: f64) any {
   var host = 10;
   var port = basePort;
+  for (n in nodes) {
+    if (n.port >= port) { port = n.port + 1; }
+  }
   while (host < 250) {
     var used = false;
     for (n in nodes) {
       const octets = n.ip.split(".");
-      if (Number(octets[3]) == host) { used = true; }
-      if (n.port >= port) { port = n.port + 1; }
+      if (Number(octets[2]) == segOctet and Number(octets[3]) == host) { used = true; }
     }
     if (not used) { return { host, port }; }
     host += 1;
@@ -139,7 +151,7 @@ pub fn reconcile(root: string, configPath: any, cfg: any) any {
   if (resources.cpuBudget <= 0) { throw new Error("InvalidCpuBudget"); }
   const logging = Object.assign({ maxTotalMiB: 512 }, cfg.logging orelse {});
   const network = Object.assign({ subnet: "10.100.0.0/24", hostAddress: "10.100.0.1", externalAccess: false }, cfg.network orelse {});
-  const defaults = Object.assign({ image: "platform/detonation/out/detonation-kernel", vcpu: 1, memoryMiB: 512, diskMiB: 1024, bare: true, basePort: 15430 }, cfg.defaults orelse {});
+  const defaults = Object.assign({ image: "platform/detonation/out/detonation-kernel", vcpu: 1, memoryMiB: 512, diskMiB: 1024, bare: true, basePort: 15430, region: 1 }, cfg.defaults orelse {});
   const sub = parseSubnet(network.subnet);
   const storageDir = fs.resolve([root, storage.directory]);
   const statePath = fs.resolve([storageDir, "state.json"]);
@@ -163,6 +175,9 @@ pub fn reconcile(root: string, configPath: any, cfg: any) any {
     const vcpu = gc.vcpu orelse defaults.vcpu;
     const ram = gc.memoryMiB orelse defaults.memoryMiB;
     const disk = gc.diskMiB orelse defaults.diskMiB;
+    const region = gc.region orelse defaults.region;
+    const segOctet = GROUP_SEGMENTS[grp] orelse 0;
+    const netSeg = (network.segments and network.segments[grp]) orelse (sub.prefix2 + "." + String(segOctet) + ".0/24");
     if (vcpu < 1 or ram < 64 or disk < 64) { throw new Error("InvalidNodeResources"); }
 
     for (idx in 1..(gc.count + 1)) {
@@ -176,19 +191,27 @@ pub fn reconcile(root: string, configPath: any, cfg: any) any {
         existing.active = true;
         existing.vcpu = vcpu;
         existing.memoryMiB = ram;
+        existing.region = region;
+        existing.networkSegment = netSeg;
+        existing.edgePort = if (grp == "gates") (gc.edgePort orelse 14600) else null;
         existing.config = gc.config orelse null;
         existing.connectTo = gc.connectTo orelse [];
         existing.workloads = gc.workloads orelse [];
       } else {
-        const slot = nextSlot(nodes, defaults.basePort);
+        const slot = nextSlot(nodes, defaults.basePort, segOctet);
+        const macId = segOctet * 16 + idx;
         nodes.push({
           id: sys.uuid(),
           name: nodeName,
           group: grp,
+          role: grp,
+          region,
+          networkSegment: netSeg,
+          edgePort: if (grp == "gates") (gc.edgePort orelse 14600) else null,
           index: idx,
           active: true,
-          ip: sub.prefix + "." + String(slot.host),
-          mac: "52:54:00:44:54:" + hex2(slot.host),
+          ip: sub.prefix2 + "." + String(segOctet) + "." + String(slot.host),
+          mac: "52:54:00:44:54:" + hex2(macId),
           port: slot.port,
           vcpu,
           memoryMiB: ram,
@@ -225,6 +248,7 @@ pub fn reconcile(root: string, configPath: any, cfg: any) any {
       resources,
       logging,
       network,
+      gateEdge: if (prev and prev.gateEdge) prev.gateEdge else null,
       budget: {
         activeNodes: activeCount,
         totalNodes: nodes.length,

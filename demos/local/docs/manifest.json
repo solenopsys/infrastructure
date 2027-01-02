@@ -1,0 +1,17 @@
+{
+  "name": "docs",
+  "version": "1.0.0",
+  "scope": "local",
+  "domain": "docs.localhost",
+  "description": "Solenopsys multi-locale block documentation (RU/EN roots + Converged WASM SPA)",
+  "services": [],
+  "static_spa": {
+    "dir": "dist",
+    "index": "index.html",
+    "storage": "buddyblocks",
+    "encoding": "br"
+  },
+  "routes": [
+    { "method": "GET", "path": "/api/cluster", "kind": "cluster_info" }
+  ]
+}

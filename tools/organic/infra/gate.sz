@@ -1,11 +1,33 @@
-// Local Membrane Gate: global block cache + Expansion-routed proxy to Detonation clusters.
-import { fetchBlockRaw, rpc, sha256Hex } from "./nrpc.sz";
+// Membrane Gate Edge:
+// - Stateless edge router: stores NOTHING authoritatively.
+// - 2-tier frequency block cache:
+//     * L1 RAM (super-hot blocks, freq >= RAM_THRESHOLD)
+//     * L2 SSD (hot blocks, freq >= SSD_THRESHOLD, stored on gates-* VM BuddyBlocks disk via NRPC)
+//     * Cold blocks stream directly from donors without polluting SSD/RAM.
+// - Cache miss -> batch locate against Expansion core VM (`locate(hash)` batched over QUIC) with Gate's `region`
+//   -> returns live ranked donors (e.g. passive `users-*` nodes) -> Gate fetches blocks directly & verifies SHA-256.
+// - Domain routing (`Host` header) driven purely by content-addressed `domains/v1` block whose root SHA-256 lives in Expansion/Evolution:
+//     * Static assets & `/blocks/<sha256>` -> unified L1 RAM / L2 SSD / Expansion batch-locate -> donors (with Content-Encoding passthrough).
+//     * Dynamic `/api/*` -> `scope: "global"` proxies to `services-*` tier; `scope: "local"` proxies to owner `users-*` tier.
+//     * Also keeps backward compatibility with legacy `--expansion <http-url>` mode.
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fetchBlockRaw, hexToBytes, rpc, sha256Hex } from "./nrpc.sz";
+
+const ROOT = resolve(import.meta.dir, "../../..");
+const SSD_THRESHOLD = 2;
+const RAM_THRESHOLD = 3;
+const MAX_RAM_BLOCKS = 256;
+const DOMAINS_ROOT_TTL_MS = 1500;
 
 fn parseArgs() any {
   const args = process.argv.slice(2);
   var host = "127.0.0.1";
   var port = 14600;
-  var expansionUrl = "http://127.0.0.1:14500";
+  var expansionUrl = "";
+  var stand = "";
+  var rootDir = ROOT;
+  var region = 1;
   var i = 0;
   while (i < args.length) {
     if (args[i] == "--host") {
@@ -17,72 +39,548 @@ fn parseArgs() any {
     } else if (args[i] == "--expansion") {
       expansionUrl = args[i + 1];
       i += 2;
+    } else if (args[i] == "--stand") {
+      stand = args[i + 1];
+      i += 2;
+    } else if (args[i] == "--root") {
+      rootDir = resolve(args[i + 1]);
+      i += 2;
+    } else if (args[i] == "--region") {
+      region = Number(args[i + 1]);
+      i += 2;
     } else {
       i += 1;
     }
   }
-  return { host, port, expansionUrl };
+  return { host, port, expansionUrl, stand, rootDir, region };
 }
 
 const cfg = parseArgs();
 
-const blockCache = new Map();
-const MAX_CACHE_BLOCKS = 256;
-var cacheHits = 0;
-var cacheMisses = 0;
-var expansionLookups = 0;
-var appRequests = 0;
-var rpcRequests = 0;
+// 2-tier frequency cache state (stateless & evictable)
+const ramCache = new Map();
+const ssdIndex = new Set();
+const freqMap = new Map();
 
-fn jsonRes(body: any, status: f64) Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+const stats: any = {
+  ram_hits: 0,
+  ssd_hits: 0,
+  misses: 0,
+  ssd_promotions: 0,
+  ram_promotions: 0,
+  cold_bypasses: 0,
+  expansion_batch_locates: 0,
+  donor_fetches: 0,
+  domain_requests: 0,
+  static_block_responses: 0,
+  proxy_services_requests: 0,
+  proxy_users_requests: 0,
+};
+
+fn jsonRes(body: any, status: f64, extraHeaders: any = null) Response {
+  const headers: any = { "Content-Type": "application/json; charset=utf-8" };
+  if (extraHeaders) {
+    for (k in Object.keys(extraHeaders)) {
+      headers[k] = extraHeaders[k];
+    }
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+fn normalizeHost(raw: string) string {
+  const trimmed = String(raw or "").trim().toLowerCase();
+  if (not trimmed) { return ""; }
+  const colon = trimmed.indexOf(":");
+  const noPort = if (colon >= 0) trimmed.slice(0, colon) else trimmed;
+  return if (noPort.endsWith(".")) noPort.slice(0, noPort.length - 1) else noPort;
+}
+
+fn bumpFreq(hash: string) f64 {
+  const next = (freqMap.get(hash) orelse 0) + 1;
+  if (freqMap.size >= 8192 and not freqMap.has(hash)) {
+    for (entry in freqMap.entries()) {
+      const halved = Math.floor(entry[1] / 2);
+      if (halved <= 0) { freqMap.delete(entry[0]); } else { freqMap.set(entry[0], halved); }
+    }
+  }
+  freqMap.set(hash, next);
+  return next;
+}
+
+fn ramPut(hash: string, bytes: Uint8Array) void {
+  if (ramCache.has(hash)) {
+    ramCache.delete(hash);
+  } else if (ramCache.size >= MAX_RAM_BLOCKS) {
+    const oldest = ramCache.keys().next().value;
+    if (oldest) {
+      ramCache.delete(oldest);
+    }
+  }
+  ramCache.set(hash, bytes);
+}
+
+fn ramGet(hash: string) any {
+  if (not ramCache.has(hash)) { return null; }
+  const val = ramCache.get(hash);
+  ramCache.delete(hash);
+  ramCache.set(hash, val);
+  return val;
+}
+
+// ---------- Stand (o dev) topology loader ----------
+
+var cachedStand: any = null;
+var cachedStandMtime = 0;
+
+fn loadStandContext() any {
+  if (not cfg.stand) { return null; }
+  const statePath = resolve(cfg.rootDir, ".organic", cfg.stand, "state.json");
+  if (not existsSync(statePath)) { return null; }
+  const raw = readFileSync(statePath, "utf8");
+  const st = JSON.parse(raw);
+  const byName: any = {};
+  const byGroup: any = {};
+  for (n in st.nodes orelse []) {
+    if (not n.active) { continue; }
+    const profPath = join(n.nodeDir, "management.json");
+    var prof: any = null;
+    if (existsSync(profPath)) {
+      try { prof = JSON.parse(readFileSync(profPath, "utf8")); } catch {}
+    }
+    const enriched = Object.assign({}, n, { profile: prof });
+    byName[n.name] = enriched;
+    if (not byGroup[n.group]) { byGroup[n.group] = []; }
+    byGroup[n.group].push(enriched);
+  }
+  cachedStand = { state: st, byName, byGroup };
+  return cachedStand;
+}
+
+fn standContext() any {
+  if (cachedStand) { return cachedStand; }
+  return loadStandContext();
+}
+
+fn gateSsdProfile() any {
+  const ctx = standContext();
+  if (not ctx or not ctx.byGroup.gates or ctx.byGroup.gates.length == 0) { return null; }
+  return ctx.byGroup.gates[0].profile;
+}
+
+fn expansionProfile() any {
+  const ctx = standContext();
+  if (not ctx or not ctx.byGroup.expansion or ctx.byGroup.expansion.length == 0) { return null; }
+  return ctx.byGroup.expansion[0].profile;
+}
+
+// L2 SSD cache operations backed by `gates-*` VM's local BuddyBlocks disk (purely evictable cache)
+fn ssdGet(hash: string) any {
+  if (not ssdIndex.has(hash)) { return null; }
+  const prof = gateSsdProfile();
+  if (not prof) { return null; }
+  try {
+    const bytes = fetchBlockRaw(prof, hash);
+    return bytes;
+  } catch {
+    ssdIndex.delete(hash);
+    return null;
+  }
+}
+
+fn ssdPut(hash: string, bytes: Uint8Array) bool {
+  if (ssdIndex.has(hash)) { return true; }
+  const prof = gateSsdProfile();
+  if (not prof) { return false; }
+  try {
+    const payload = new Uint8Array(1 + bytes.length);
+    payload[0] = 1;
+    payload.set(bytes, 1);
+    const res = rpc(prof, [["mosaic", "put_raw", payload]]);
+    if (res[0] and res[0].hash == hash) {
+      ssdIndex.add(hash);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+fn observeFetchedBlock(hash: string, bytes: Uint8Array, forceHot: bool = false) string {
+  const freq = freqMap.get(hash) orelse 1;
+  if (forceHot or freq >= RAM_THRESHOLD) {
+    ramPut(hash, bytes);
+    ssdPut(hash, bytes);
+    stats.ram_promotions += 1;
+    return "RAM";
+  }
+  if (freq >= SSD_THRESHOLD) {
+    if (ssdPut(hash, bytes)) {
+      stats.ssd_promotions += 1;
+      return "SSD";
+    }
+  }
+  stats.cold_bypasses += 1;
+  return "COLD";
+}
+
+// ---------- Expansion batch locate (hashes[] + gate_region -> ranked donor nodes) ----------
+
+var cachedClusterMap: any = null;
+var cachedClusterAt = 0;
+
+fn getClusterMap() any {
+  const now = Date.now();
+  if (cachedClusterMap and now - cachedClusterAt < 3000) {
+    return cachedClusterMap;
+  }
+  const ctx = loadStandContext();
+  const map: any = {};
+  if (ctx) {
+    for (n in Object.values(ctx.byName)) {
+      if (n.profile) {
+        map[n.name] = {
+          id: n.name,
+          name: n.name,
+          group: n.group,
+          region: Number(n.region orelse 1),
+          reputation: 900,
+          profile: n.profile,
+        };
+      }
+    }
+  }
+  const expProf = expansionProfile();
+  if (expProf) {
+    try {
+      const res = rpc(expProf, [["expansion", "listClusters", [64, 0]]]);
+      const rows = if (Array.isArray(res[0])) res[0] else ((res[0] and (res[0].rows orelse res[0].items)) orelse []);
+      for (r in rows) {
+        const cid = String(r.id orelse r[0] orelse "");
+        const cname = String(r.name orelse r[1] orelse cid);
+        const cgroup = String(r.group orelse r[2] orelse "");
+        const cregion = Number(r.region orelse r[3] orelse 1);
+        const crep = Number(r.reputation orelse r[6] orelse 800);
+        if (map[cname]) {
+          map[cname].region = cregion;
+          map[cname].reputation = crep;
+          map[cid] = map[cname];
+        } else if (map[cid]) {
+          map[cid].region = cregion;
+          map[cid].reputation = crep;
+        }
+      }
+    } catch {}
+  }
+  cachedClusterMap = map;
+  cachedClusterAt = now;
+  return map;
+}
+
+fn rankDonors(clusterIds: string[], clusterMap: any) any[] {
+  const donors: any[] = [];
+  const seen = new Set();
+  for (cid in clusterIds) {
+    const c = clusterMap[cid];
+    if (not c or not c.profile or seen.has(c.name)) { continue; }
+    seen.add(c.name);
+    donors.push({
+      id: c.id,
+      name: c.name,
+      group: c.group,
+      region: c.region,
+      reputation: c.reputation,
+      same_region: c.region == cfg.region,
+      profile: c.profile,
+    });
+  }
+  donors.sort(fn(a: any, b: any) {
+    if (a.same_region != b.same_region) { return if (a.same_region) -1 else 1; }
+    return b.reputation - a.reputation;
   });
+  return donors;
 }
 
-fn cachePut(hash: string, bytes: Uint8Array) void {
-  if (blockCache.size >= MAX_CACHE_BLOCKS) {
-    const firstKey = blockCache.keys().next().value;
-    if (firstKey) {
-      blockCache.delete(firstKey);
+// Batch-locate a list of missing hashes via Expansion VM (up to 32 hashes per QUIC batch RTT).
+async fn locateBatch(hashes: string[]) Promise<any> {
+  stats.expansion_batch_locates += 1;
+  const result: any = {};
+  if (hashes.length == 0) { return result; }
+
+  // Legacy HTTP Expansion fallback mode
+  if (not cfg.stand and cfg.expansionUrl) {
+    for (h in hashes) {
+      const res = await fetch(`${cfg.expansionUrl}/blocks/locate/${h}`);
+      if (res.ok) {
+        const data: any = await res.json();
+        result[h] = (data.sources orelse []).map(fn(s: any) => ({
+          id: String(s.id),
+          name: s.name orelse `cluster-${s.id}`,
+          group: "cluster",
+          region: Number(s.region orelse 1),
+          reputation: 800,
+          same_region: Number(s.region orelse 1) == cfg.region,
+          profile: s,
+        }));
+      } else {
+        result[h] = [];
+      }
+    }
+    return result;
+  }
+
+  const expProf = expansionProfile();
+  const clusterMap = getClusterMap();
+  if (not expProf) { return result; }
+
+  var idx = 0;
+  while (idx < hashes.length) {
+    const chunk = hashes.slice(idx, idx + 32);
+    const calls = chunk.map(fn(h: string) => ["expansion", "locate", [h, 16]]);
+    try {
+      const replies = rpc(expProf, calls);
+      var k = 0;
+      while (k < chunk.length) {
+        const h = chunk[k];
+        const rows = if (Array.isArray(replies[k])) replies[k] else ((replies[k] and (replies[k].rows orelse replies[k].items)) orelse []);
+        const cids: string[] = [];
+        for (r in rows) {
+          const cid = String(r.cluster_id orelse r[2] orelse "");
+          if (cid) { cids.push(cid); }
+        }
+        result[h] = rankDonors(cids, clusterMap);
+        k += 1;
+      }
+    } catch {
+      for (h in chunk) { result[h] = []; }
+    }
+    idx += 32;
+  }
+  return result;
+}
+
+// Unified block getter: checks L1 RAM -> L2 SSD -> Expansion batch-locate -> direct donor fetch.
+async fn fetchBlocksBatch(hashes: string[], forceHot: bool = false) Promise<any> {
+  const resolved: any = {};
+  const tiers: any = {};
+  const donorsUsed: any = {};
+  const missing: string[] = [];
+
+  for (rawH in hashes) {
+    const h = rawH.toLowerCase();
+    if (resolved[h]) { continue; }
+    const freq = bumpFreq(h);
+
+    const ramHit = ramGet(h);
+    if (ramHit) {
+      stats.ram_hits += 1;
+      resolved[h] = ramHit;
+      tiers[h] = "RAM";
+      continue;
+    }
+
+    const ssdHit = ssdGet(h);
+    if (ssdHit) {
+      stats.ssd_hits += 1;
+      if (forceHot or freq >= RAM_THRESHOLD) {
+        ramPut(h, ssdHit);
+        stats.ram_promotions += 1;
+      }
+      resolved[h] = ssdHit;
+      tiers[h] = "SSD";
+      continue;
+    }
+
+    stats.misses += 1;
+    if (not missing.includes(h)) {
+      missing.push(h);
     }
   }
-  blockCache.set(hash, bytes);
-}
 
-async fn locateSources(hash: string) Promise<any> {
-  expansionLookups += 1;
-  const res = await fetch(`${cfg.expansionUrl}/blocks/locate/${hash}`);
-  if (not res.ok) {
-    return null;
-  }
-  return await res.json();
-}
-
-async fn lookupApp(name: string) Promise<any> {
-  expansionLookups += 1;
-  const res = await fetch(`${cfg.expansionUrl}/apps/${name}`);
-  if (not res.ok) {
-    return null;
-  }
-  return await res.json();
-}
-
-async fn lookupCluster(clusterId: string) Promise<any> {
-  expansionLookups += 1;
-  const res = await fetch(`${cfg.expansionUrl}/clusters`);
-  if (not res.ok) {
-    return null;
-  }
-  const data: any = await res.json();
-  for (c in data.clusters orelse []) {
-    if (String(c.id) == clusterId or c.name == clusterId) {
-      return c;
+  if (missing.length > 0) {
+    const located = await locateBatch(missing);
+    for (h in missing) {
+      const donors = located[h] orelse [];
+      var fetched: any = null;
+      var donorName = "";
+      for (d in donors) {
+        try {
+          const bytes = fetchBlockRaw(d.profile, h);
+          fetched = bytes;
+          donorName = d.name;
+          stats.donor_fetches += 1;
+          break;
+        } catch {}
+      }
+      if (fetched) {
+        observeFetchedBlock(h, fetched, forceHot);
+        resolved[h] = fetched;
+        tiers[h] = "MISS";
+        donorsUsed[h] = donorName;
+      }
     }
+  }
+
+  return { resolved, tiers, donorsUsed };
+}
+
+fn decodeJsonBlock(bytes: Uint8Array) any {
+  var end = bytes.length;
+  while (end > 0 and bytes[end - 1] == 0) {
+    end -= 1;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes.subarray(0, end)));
+}
+
+// ---------- Domain config block (`domains/v1`), root pointer lives in Expansion/Evolution ----------
+
+var cachedDomainsHash = "";
+var cachedDomainsObj: any = null;
+var lastRootCheckAt = 0;
+
+async fn getDomainsConfig(forceRefresh: bool = false) Promise<any> {
+  const now = Date.now();
+  if (not forceRefresh and cachedDomainsObj and now - lastRootCheckAt < DOMAINS_ROOT_TTL_MS) {
+    return { hash: cachedDomainsHash, config: cachedDomainsObj };
+  }
+  lastRootCheckAt = now;
+
+  var rootHash = "";
+  const expProf = expansionProfile();
+  if (expProf) {
+    try {
+      const res = rpc(expProf, [["config", "get", ["/expansion/domains_root"]]]);
+      const val = res[0];
+      if (typeof val == "string" and val.length == 64) {
+        rootHash = val.toLowerCase();
+      } else if (val and typeof val.value == "string" and val.value.length == 64) {
+        rootHash = val.value.toLowerCase();
+      }
+    } catch {}
+  }
+
+  if (not rootHash) {
+    return { hash: "", config: null };
+  }
+  if (rootHash == cachedDomainsHash and cachedDomainsObj) {
+    return { hash: cachedDomainsHash, config: cachedDomainsObj };
+  }
+
+  // Fetch the `domains/v1` block through the exact same block cache / locateBatch pipeline!
+  const batch = await fetchBlocksBatch([rootHash], true);
+  const block = batch.resolved[rootHash];
+  if (not block) {
+    return { hash: rootHash, config: cachedDomainsObj };
+  }
+  const parsed = decodeJsonBlock(block);
+  if (parsed and parsed.schema == "domains/v1") {
+    cachedDomainsHash = rootHash;
+    cachedDomainsObj = parsed;
+  }
+  return { hash: cachedDomainsHash, config: cachedDomainsObj };
+}
+
+fn matchDomain(domainsCfg: any, hostHeader: string) any {
+  if (not domainsCfg or not domainsCfg.domains) { return null; }
+  var domain = normalizeHost(hostHeader);
+  const aliases = domainsCfg.aliases orelse {};
+  if (domain and aliases[domain]) {
+    domain = aliases[domain];
+  }
+  if (domain and domainsCfg.domains[domain]) {
+    return { domain, entry: domainsCfg.domains[domain] };
+  }
+  if (domainsCfg.default_domain and domainsCfg.domains[domainsCfg.default_domain]) {
+    return { domain: domainsCfg.default_domain, entry: domainsCfg.domains[domainsCfg.default_domain] };
   }
   return null;
 }
+
+fn resolveUpstreamNode(entry: any) any {
+  const ctx = standContext();
+  if (not ctx) { return null; }
+  const up = entry.upstream orelse {};
+  if (up.node and ctx.byName[up.node]) {
+    return ctx.byName[up.node];
+  }
+  const targetGroup = up.group orelse (if (entry.scope == "local") "users" else "services");
+  const list = ctx.byGroup[targetGroup] orelse [];
+  return if (list.length > 0) list[0] else null;
+}
+
+async fn serveStaticEntry(fileEntry: any, domain: string, scope: string, isHead: bool) Promise<Response> {
+  const blocks: string[] = fileEntry.blocks orelse [];
+  if (blocks.length == 0) {
+    return jsonRes({ error: "empty_file_blocks" }, 500);
+  }
+  const batch = await fetchBlocksBatch(blocks, false);
+  const chunks: Uint8Array[] = [];
+  var totalRead = 0;
+  const targetLen = Number(fileEntry.encoded_size orelse fileEntry.raw_size orelse 0);
+  var cacheTier = "RAM";
+  var donor = "";
+
+  for (rawH in blocks) {
+    const h = rawH.toLowerCase();
+    const blk: Uint8Array = batch.resolved[h];
+    if (not blk) {
+      return jsonRes({ error: "block_unavailable", hash: h }, 503);
+    }
+    if (batch.tiers[h] == "MISS") { cacheTier = "MISS"; }
+    else if (batch.tiers[h] == "SSD" and cacheTier == "RAM") { cacheTier = "SSD"; }
+    if (batch.donorsUsed[h] and not donor) { donor = batch.donorsUsed[h]; }
+
+    const rem = if (targetLen > 0) Math.max(0, targetLen - totalRead) else blk.length;
+    const take = Math.min(blk.length, rem);
+    chunks.push(blk.subarray(0, take));
+    totalRead += take;
+  }
+
+  const out = new Uint8Array(totalRead);
+  var off = 0;
+  for (c in chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+
+  const headers: any = {
+    "Content-Type": fileEntry.mime orelse "application/octet-stream",
+    "Content-Length": String(out.length),
+    "X-Gate-Domain": domain,
+    "X-Gate-Scope": scope,
+    "X-Gate-Cache": cacheTier,
+  };
+  if (fileEntry.encoding) {
+    headers["Content-Encoding"] = fileEntry.encoding;
+  } else if (fileEntry.codec == "br" or fileEntry.codec == "gzip" or fileEntry.codec == "deflate" or fileEntry.codec == "zstd") {
+    headers["Content-Encoding"] = fileEntry.codec;
+  }
+  if (donor) {
+    headers["X-Gate-Donor"] = donor;
+  }
+  stats.static_block_responses += 1;
+  return new Response(if (isHead) null else out, { status: 200, headers });
+}
+
+// ---------- Legacy `--expansion` HTTP lookup helpers ----------
+
+async fn legacyLookupApp(name: string) Promise<any> {
+  if (not cfg.expansionUrl) { return null; }
+  const res = await fetch(`${cfg.expansionUrl}/apps/${name}`);
+  if (not res.ok) { return null; }
+  return await res.json();
+}
+
+async fn legacyLookupCluster(clusterId: string) Promise<any> {
+  if (not cfg.expansionUrl) { return null; }
+  const res = await fetch(`${cfg.expansionUrl}/clusters`);
+  if (not res.ok) { return null; }
+  const data: any = await res.json();
+  for (c in data.clusters orelse []) {
+    if (String(c.id) == clusterId or c.name == clusterId) { return c; }
+  }
+  return null;
+}
+
+// ---------- HTTP Edge Server ----------
 
 const server = Bun.serve({
   hostname: cfg.host,
@@ -90,83 +588,64 @@ const server = Bun.serve({
   fetch: async fn(req: Request) {
     const url = new URL(req.url);
     const path = url.pathname;
+    const hostHdr = req.headers.get("host") or "";
 
     if (req.method == "GET" and path == "/health") {
+      const dom = await getDomainsConfig(false);
       return jsonRes({
         ok: true,
         role: "gate",
-        expansion: cfg.expansionUrl,
-        cached_blocks: blockCache.size,
-        cache_hits: cacheHits,
-        cache_misses: cacheMisses,
-        expansion_lookups: expansionLookups,
-        app_requests: appRequests,
-        rpc_requests: rpcRequests,
+        mode: if (cfg.stand) "stand" else "legacy",
+        stand: cfg.stand or null,
+        region: cfg.region,
+        domains_root: dom.hash or null,
+        domains: if (dom.config and dom.config.domains) Object.keys(dom.config.domains) else [],
+        cache: {
+          ram_blocks: ramCache.size,
+          ssd_blocks: ssdIndex.size,
+          ssd_threshold: SSD_THRESHOLD,
+          ram_threshold: RAM_THRESHOLD,
+        },
+        stats,
       }, 200);
     }
 
-    // Global content-addressed block fetch via Expansion -> Detonation WT/QUIC
-    if (req.method == "GET" and path.startsWith("/blocks/")) {
+    // Global content-addressed block endpoint: L1 RAM -> L2 SSD -> Expansion batch locate -> donor fetch
+    if ((req.method == "GET" or req.method == "HEAD") and path.startsWith("/blocks/")) {
       const hash = path.slice("/blocks/".length).toLowerCase();
       if (hash.length != 64) {
         return jsonRes({ error: "invalid_hash" }, 400);
       }
-      if (blockCache.has(hash)) {
-        cacheHits += 1;
-        return new Response(blockCache.get(hash), {
-          status: 200,
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Gate-Cache": "HIT",
-            "X-Block-Sha256": hash,
-          },
-        });
-      }
-      cacheMisses += 1;
-      const located = await locateSources(hash);
-      if (not located or not located.sources or located.sources.length == 0) {
+      const batch = await fetchBlocksBatch([hash], false);
+      const bytes = batch.resolved[hash];
+      if (not bytes) {
         return jsonRes({ error: "block_not_found", hash }, 404);
       }
-      var lastErr = "";
-      for (src in located.sources) {
-        try {
-          const bytes = fetchBlockRaw(src, hash);
-          if (sha256Hex(bytes) != hash) {
-            throw new Error("sha256_mismatch");
-          }
-          cachePut(hash, bytes);
-          return new Response(bytes, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/octet-stream",
-              "X-Gate-Cache": "MISS",
-              "X-Source-Cluster": String(src.id),
-              "X-Block-Sha256": hash,
-            },
-          });
-        } catch |err| {
-          lastErr = String(err);
-        }
+      const headers: any = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(bytes.length),
+        "X-Gate-Cache": batch.tiers[hash] orelse "MISS",
+        "X-Block-Sha256": hash,
+      };
+      if (batch.donorsUsed[hash]) {
+        headers["X-Gate-Donor"] = batch.donorsUsed[hash];
       }
-      return jsonRes({ error: "upstream_failed", detail: lastErr }, 502);
+      return new Response(if (req.method == "HEAD") null else bytes, { status: 200, headers });
     }
 
-    // Proxy app HTTP traffic to the Detonation cluster hosting that app (resolved via Expansion)
-    if (path.startsWith("/apps/")) {
-      appRequests += 1;
+    // Legacy `/apps/<name>/` and `/rpc/<target>` routes when running in `--expansion` mode
+    if (not cfg.stand and path.startsWith("/apps/")) {
       const rest = path.slice("/apps/".length);
       const slashIdx = rest.indexOf("/");
       const appName = if (slashIdx == -1) rest else rest.slice(0, slashIdx);
       const subPath = if (slashIdx == -1) "/" else (rest.slice(slashIdx) or "/");
-      const info = await lookupApp(appName);
+      const info = await legacyLookupApp(appName);
       if (not info or not info.cluster) {
         return jsonRes({ error: "app_not_found", app: appName }, 404);
       }
       const targetUrl = `http://${info.cluster.address}:${info.cluster.port}${subPath}${url.search}`;
       const init: any = { method: req.method, headers: req.headers };
-      if (req.method != "GET" and req.method != "HEAD") {
-        init.body = await req.arrayBuffer();
-      }
+      if (req.method != "GET" and req.method != "HEAD") { init.body = await req.arrayBuffer(); }
       const upstream = await fetch(targetUrl, init);
       const headers = new Headers(upstream.headers);
       headers.set("X-Gate-Cluster", String(info.cluster.id));
@@ -174,20 +653,14 @@ const server = Bun.serve({
       return new Response(upstream.body, { status: upstream.status, headers });
     }
 
-    // Proxy NRPC JSON calls to a cluster or app via WT/QUIC
-    if (req.method == "POST" and path.startsWith("/rpc/")) {
-      rpcRequests += 1;
+    if (not cfg.stand and req.method == "POST" and path.startsWith("/rpc/")) {
       const target = path.slice("/rpc/".length);
-      var cluster = await lookupCluster(target);
+      var cluster = await legacyLookupCluster(target);
       if (not cluster) {
-        const appInfo = await lookupApp(target);
-        if (appInfo and appInfo.cluster) {
-          cluster = appInfo.cluster;
-        }
+        const appInfo = await legacyLookupApp(target);
+        if (appInfo and appInfo.cluster) { cluster = appInfo.cluster; }
       }
-      if (not cluster) {
-        return jsonRes({ error: "target_not_found", target }, 404);
-      }
+      if (not cluster) { return jsonRes({ error: "target_not_found", target }, 404); }
       const body: any = await req.json();
       const calls: any[] = body.calls orelse [[body.service, body.method, body.args orelse []]];
       try {
@@ -198,8 +671,71 @@ const server = Bun.serve({
       }
     }
 
-    return jsonRes({ error: "not_found" }, 404);
+    // ---------- Domain-based routing driven by content-addressed `domains/v1` block ----------
+    stats.domain_requests += 1;
+    var domState = await getDomainsConfig(false);
+    var matched = matchDomain(domState.config, hostHdr);
+    if (not matched) {
+      domState = await getDomainsConfig(true);
+      matched = matchDomain(domState.config, hostHdr);
+    }
+    if (not matched) {
+      return jsonRes({ error: "domain_not_found", host: normalizeHost(hostHdr), domains_root: domState.hash or null }, 404);
+    }
+
+    const domain = matched.domain;
+    const entry = matched.entry;
+    const scope = entry.scope orelse "global";
+    const siteHash = String(entry.site_hash orelse "").toLowerCase();
+
+    // 1. Static files declared in `site/v1` block -> served via Gate L1 RAM / L2 SSD / Expansion batch-locate -> donors
+    if ((req.method == "GET" or req.method == "HEAD") and siteHash.length == 64 and not path.startsWith("/api/")) {
+      const siteBatch = await fetchBlocksBatch([siteHash], true);
+      const siteBlock = siteBatch.resolved[siteHash];
+      if (siteBlock) {
+        const site = decodeJsonBlock(siteBlock);
+        const files = (site and site.files) orelse {};
+        const fileEntry = files[path] orelse (if (path == "/index.html") files["/"] else null);
+        if (fileEntry) {
+          return await serveStaticEntry(fileEntry, domain, scope, req.method == "HEAD");
+        }
+        // SPA client-side route fallback (non-file path like /docs/foo) -> serve "/" if declared
+        const lastSeg = path.split("/").pop() or "";
+        if (not lastSeg.includes(".") and files["/"]) {
+          return await serveStaticEntry(files["/"], domain, scope, req.method == "HEAD");
+        }
+      }
+    }
+
+    // 2. Dynamic API / service traffic -> route strictly by `scope`:
+    //    - `scope: "global"` -> isolated `services` tier (NEVER touches `expansion` or `evolution`!)
+    //    - `scope: "local"`  -> owner `users` tier
+    const targetNode = resolveUpstreamNode(entry);
+    if (not targetNode) {
+      return jsonRes({ error: "upstream_unavailable", domain, scope }, 503);
+    }
+    if (targetNode.group == "services") { stats.proxy_services_requests += 1; }
+    else { stats.proxy_users_requests += 1; }
+
+    const upstreamUrl = `http://127.0.0.1:${targetNode.port}${path}${url.search}`;
+    const fwdHeaders = new Headers(req.headers);
+    fwdHeaders.set("Host", domain);
+    const init: any = { method: req.method, headers: fwdHeaders };
+    if (req.method != "GET" and req.method != "HEAD") {
+      init.body = await req.arrayBuffer();
+    }
+    try {
+      const upstream = await fetch(upstreamUrl, init);
+      const resHeaders = new Headers(upstream.headers);
+      resHeaders.set("X-Gate-Domain", domain);
+      resHeaders.set("X-Gate-Scope", scope);
+      resHeaders.set("X-Gate-Upstream-Group", targetNode.group);
+      resHeaders.set("X-Gate-Upstream-Node", targetNode.name);
+      return new Response(upstream.body, { status: upstream.status, headers: resHeaders });
+    } catch |err| {
+      return jsonRes({ error: "upstream_failed", domain, upstream: targetNode.name, detail: String(err) }, 502);
+    }
   },
 });
 
-console.log(`[gate] listening on http://${cfg.host}:${server.port} (expansion=${cfg.expansionUrl})`);
+console.log(`[gate] listening on http://${cfg.host}:${server.port} (stand=${cfg.stand or "legacy"}, region=${cfg.region})`);

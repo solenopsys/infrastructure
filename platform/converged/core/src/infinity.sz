@@ -50,7 +50,7 @@ pub fn createInfinity(definition: any) any {
         const offset = if (append) before.items.length else 0
         state.set({ ...before, loading: true, error: null })
         try {
-            const page = await definition.load({
+            const rawPage = await definition.load({
                 offset: offset,
                 limit: definition.pageSize orelse 30,
                 filters: before.filters,
@@ -59,14 +59,16 @@ pub fn createInfinity(definition: any) any {
             if (current != generation) {
                 return
             }
-            const items = if (append) [...before.items, ...page.items] else page.items
+            const pageItems = if (Array.isArray(rawPage)) rawPage else ((rawPage and rawPage.items) orelse [])
+            const pageTotal = if (Array.isArray(rawPage)) rawPage.length else Number((rawPage and rawPage.total) orelse pageItems.length)
+            const items = if (append) [...before.items, ...pageItems] else pageItems
             state.set({
                 ...state.get(),
                 items: items,
-                total: page.total,
+                total: pageTotal,
                 loading: false,
                 initialized: true,
-                hasMore: page.items.length > 0 and items.length < page.total,
+                hasMore: pageItems.length > 0 and items.length < pageTotal,
             })
         } catch |err| {
             if (current != generation) {

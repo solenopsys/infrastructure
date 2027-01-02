@@ -36,6 +36,16 @@ pub const BlockSource = struct {
     same_region: bool,
 };
 
+pub const BatchLocateItem = struct {
+    hash: t.BlockHash,
+    found: bool = false,
+    sources: std.ArrayList(BlockSource) = .empty,
+
+    pub fn deinit(self: *BatchLocateItem, allocator: std.mem.Allocator) void {
+        self.sources.deinit(allocator);
+    }
+};
+
 /// Global BuddyBlocks directory, ownership, reputation feedback, and cascade replication planner.
 pub const BlockDirectory = struct {
     allocator: std.mem.Allocator,
@@ -317,6 +327,30 @@ pub const BlockDirectory = struct {
         }.lessThan);
     }
 
+    /// Batch locate for a Gate requesting a list of hashes from `requester_region`.
+    /// Missing blocks are returned with `found = false` rather than aborting the batch.
+    pub fn locateBatch(
+        self: *BlockDirectory,
+        hashes: []const t.BlockHash,
+        requester_region: t.RegionId,
+        clusters: *const std.AutoHashMapUnmanaged(t.ClusterId, t.ClusterNode),
+        out_items: *std.ArrayList(BatchLocateItem),
+    ) !void {
+        for (hashes) |hash| {
+            var item = BatchLocateItem{ .hash = hash };
+            errdefer item.deinit(self.allocator);
+            self.locateSources(hash, requester_region, clusters, &item.sources) catch |err| switch (err) {
+                error.BlockNotFound => {
+                    try out_items.append(self.allocator, item);
+                    continue;
+                },
+                else => return err,
+            };
+            item.found = item.sources.items.len > 0;
+            try out_items.append(self.allocator, item);
+        }
+    }
+
     /// Update replica counters and cluster reputation based on client hash verification.
     pub fn recordServeOutcome(
         self: *BlockDirectory,
@@ -447,4 +481,57 @@ fn isPlacementAllowed(rec: *const BlockRecord, node: *const t.ClusterNode) bool 
         .regional_only => node.region == rec.origin_region,
         .private_owner => node.owner == rec.owner,
     };
+}
+
+test "BlockDirectory locateBatch resolves multiple hashes with region priority and tolerates misses" {
+    const allocator = std.testing.allocator;
+    var dir = BlockDirectory.init(allocator);
+    defer dir.deinit();
+
+    var clusters: std.AutoHashMapUnmanaged(t.ClusterId, t.ClusterNode) = .empty;
+    defer clusters.deinit(allocator);
+    try clusters.put(allocator, 10, .{
+        .id = 10,
+        .region = 2,
+        .owner = 1,
+        .endpoint = .{ .ip = .{ 10, 100, 4, 10 }, .port = 4434 },
+        .total = .{},
+        .free = .{},
+        .reputation = 950,
+    });
+    try clusters.put(allocator, 11, .{
+        .id = 11,
+        .region = 1,
+        .owner = 2,
+        .endpoint = .{ .ip = .{ 10, 100, 4, 11 }, .port = 4434 },
+        .total = .{},
+        .free = .{},
+        .reputation = 700,
+    });
+
+    const h1: t.BlockHash = @splat(0x11);
+    const h2: t.BlockHash = @splat(0x22);
+    const h_missing: t.BlockHash = @splat(0x99);
+    try dir.registerBlock(h1, 4096, 1, 2, 10, .public_global, 1);
+    try dir.confirmReplica(h1, 11);
+    try dir.registerBlock(h2, 4096, 1, 2, 10, .public_global, 1);
+
+    var out: std.ArrayList(BatchLocateItem) = .empty;
+    defer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+
+    try dir.locateBatch(&.{ h1, h_missing, h2 }, 1, &clusters, &out);
+    try std.testing.expectEqual(@as(usize, 3), out.items.len);
+    // h1: region-1 donor (11) ranks ahead of higher-reputation region-2 donor (10)
+    try std.testing.expect(out.items[0].found);
+    try std.testing.expectEqual(@as(usize, 2), out.items[0].sources.items.len);
+    try std.testing.expectEqual(@as(t.ClusterId, 11), out.items[0].sources.items[0].cluster_id);
+    // h_missing: gracefully reported as not found without failing batch
+    try std.testing.expect(!out.items[1].found);
+    try std.testing.expectEqual(@as(usize, 0), out.items[1].sources.items.len);
+    // h2: remote donor (10) returned
+    try std.testing.expect(out.items[2].found);
+    try std.testing.expectEqual(@as(t.ClusterId, 10), out.items[2].sources.items[0].cluster_id);
 }

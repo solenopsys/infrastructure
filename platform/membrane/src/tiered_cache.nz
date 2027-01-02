@@ -1,0 +1,221 @@
+//! Frequency-tiered stateless edge block cache for Membrane Gate:
+//!   - Cold blocks (`freq < ssd_threshold`): streamed directly from donors without polluting caches.
+//!   - Hot blocks (`freq >= ssd_threshold`): cached in L2 SSD (local BuddyBlocks cache volume).
+//!   - Super-hot blocks (`freq >= ram_threshold`): promoted to L1 RAM (`behemoth.MemoryCache`).
+//!
+//! Gate never holds authoritative state: every cached block is SHA-256 verified and evictable.
+const std = @import("std");
+const behemoth = @import("behemoth");
+const types = @import("types.nz");
+
+pub const Tier = enum {
+    cold,
+    ssd,
+    ram,
+};
+
+pub const CacheHit = struct {
+    tier: Tier,
+    bytes: []const u8,
+    promoted_to_ram: bool = false,
+};
+
+pub const SsdBackend = struct {
+    ctx: *anyopaque,
+    get: *const fn (ctx: *anyopaque, hash: types.BlockHash, out: []u8) ?[]const u8,
+    put: *const fn (ctx: *anyopaque, hash: types.BlockHash, bytes: []const u8) anyerror!void,
+};
+
+pub const TieredConfig = struct {
+    ssd_threshold: u32 = 2,
+    ram_threshold: u32 = 4,
+    ram_ttl_ms: u64 = 60_000,
+    max_freq_entries: usize = 4096,
+};
+
+pub const TieredStats = struct {
+    ram_hits: u64 = 0,
+    ssd_hits: u64 = 0,
+    misses: u64 = 0,
+    ssd_promotions: u64 = 0,
+    ram_promotions: u64 = 0,
+    cold_bypasses: u64 = 0,
+};
+
+pub const TieredBlockCache = struct {
+    allocator: std.mem.Allocator,
+    ram: behemoth.MemoryCache,
+    ssd: ?SsdBackend = null,
+    config: TieredConfig,
+    freq: std.AutoHashMapUnmanaged(types.BlockHash, u32) = .empty,
+    stats: TieredStats = .{},
+
+    pub fn init(allocator: std.mem.Allocator, ram_max_bytes: usize, ssd: ?SsdBackend, config: TieredConfig) !TieredBlockCache {
+        return .{
+            .allocator = allocator,
+            .ram = try behemoth.MemoryCache.init(allocator, ram_max_bytes),
+            .ssd = ssd,
+            .config = config,
+        };
+    }
+
+    pub fn deinit(self: *TieredBlockCache) void {
+        self.freq.deinit(self.allocator);
+        self.ram.deinit();
+    }
+
+    fn bumpFreq(self: *TieredBlockCache, hash: types.BlockHash) !u32 {
+        if (self.freq.getPtr(hash)) |count| {
+            count.* +|= 1;
+            return count.*;
+        }
+        if (self.freq.count() >= self.config.max_freq_entries) {
+            // Halve all counters and drop cold 1-hit entries (TinyLFU-style aging).
+            var it = self.freq.iterator();
+            while (it.next()) |entry| {
+                entry.value_ptr.* /= 2;
+            }
+        }
+        try self.freq.put(self.allocator, hash, 1);
+        return 1;
+    }
+
+    pub fn frequencyOf(self: *const TieredBlockCache, hash: types.BlockHash) u32 {
+        return self.freq.get(hash) orelse 0;
+    }
+
+    /// Look up a block across L1 RAM -> L2 SSD. Automatically promotes SSD hits to RAM
+    /// once their request frequency reaches `ram_threshold`.
+    pub fn get(self: *TieredBlockCache, hash: types.BlockHash, now_ms: u64, ssd_scratch: []u8) !?CacheHit {
+        const count = try self.bumpFreq(hash);
+
+        if (self.ram.get(hash, now_ms)) |bytes| {
+            self.stats.ram_hits += 1;
+            return .{ .tier = .ram, .bytes = bytes };
+        }
+
+        if (self.ssd) |ssd| {
+            if (ssd.get(ssd.ctx, hash, ssd_scratch)) |bytes| {
+                self.stats.ssd_hits += 1;
+                var promoted = false;
+                if (count >= self.config.ram_threshold) {
+                    self.ram.putVerified(hash, bytes, self.config.ram_ttl_ms, now_ms) catch {};
+                    self.stats.ram_promotions += 1;
+                    promoted = true;
+                }
+                return .{ .tier = .ssd, .bytes = bytes, .promoted_to_ram = promoted };
+            }
+        }
+
+        self.stats.misses += 1;
+        return null;
+    }
+
+    /// Record a verified block fetched from an upstream donor via Citadel `locateBatch`.
+    /// Places the block into L1 RAM / L2 SSD strictly according to its observed frequency.
+    pub fn observeFetched(self: *TieredBlockCache, hash: types.BlockHash, bytes: []const u8, now_ms: u64) !Tier {
+        const actual = behemoth.MemoryCache.computeHash(bytes);
+        if (!std.mem.eql(u8, &actual, &hash)) return error.HashMismatch;
+
+        const count = self.frequencyOf(hash);
+        if (count >= self.config.ram_threshold) {
+            try self.ram.putVerified(hash, bytes, self.config.ram_ttl_ms, now_ms);
+            if (self.ssd) |ssd| {
+                ssd.put(ssd.ctx, hash, bytes) catch {};
+            }
+            self.stats.ram_promotions += 1;
+            return .ram;
+        }
+        if (count >= self.config.ssd_threshold) {
+            if (self.ssd) |ssd| {
+                try ssd.put(ssd.ctx, hash, bytes);
+                self.stats.ssd_promotions += 1;
+                return .ssd;
+            }
+        }
+        self.stats.cold_bypasses += 1;
+        return .cold;
+    }
+};
+
+/// In-memory L2 SSD simulator used in unit tests.
+const FakeSsd = struct {
+    allocator: std.mem.Allocator,
+    map: std.AutoHashMapUnmanaged(types.BlockHash, []u8) = .empty,
+
+    fn init(allocator: std.mem.Allocator) FakeSsd {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *FakeSsd) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |buf| self.allocator.free(buf.*);
+        self.map.deinit(self.allocator);
+    }
+
+    fn backend(self: *FakeSsd) SsdBackend {
+        return .{ .ctx = self, .get = getFn, .put = putFn };
+    }
+
+    fn getFn(raw: *anyopaque, hash: types.BlockHash, out: []u8) ?[]const u8 {
+        const self: *FakeSsd = @ptrCast(@alignCast(raw));
+        const val = self.map.get(hash) orelse return null;
+        if (val.len > out.len) return null;
+        @memcpy(out[0..val.len], val);
+        return out[0..val.len];
+    }
+
+    fn putFn(raw: *anyopaque, hash: types.BlockHash, bytes: []const u8) anyerror!void {
+        const self: *FakeSsd = @ptrCast(@alignCast(raw));
+        if (self.map.contains(hash)) return;
+        const copy = try self.allocator.dupe(u8, bytes);
+        try self.map.put(self.allocator, hash, copy);
+    }
+};
+
+test "TieredBlockCache keeps cold blocks out, caches hot blocks on SSD, and promotes super-hot blocks to RAM" {
+    const allocator = std.testing.allocator;
+    var ssd = FakeSsd.init(allocator);
+    defer ssd.deinit();
+
+    var cache = try TieredBlockCache.init(allocator, 64 * 1024, ssd.backend(), .{
+        .ssd_threshold = 2,
+        .ram_threshold = 4,
+        .ram_ttl_ms = 60_000,
+    });
+    defer cache.deinit();
+
+    var block: [4096]u8 = @splat(0x42);
+    const hash = behemoth.MemoryCache.computeHash(&block);
+    var scratch: [4096]u8 = undefined;
+
+    // 1st access: cold miss -> fetched from donor -> NOT cached in SSD or RAM
+    try std.testing.expect((try cache.get(hash, 1000, &scratch)) == null);
+    try std.testing.expectEqual(Tier.cold, try cache.observeFetched(hash, &block, 1000));
+    try std.testing.expectEqual(@as(u64, 1), cache.stats.cold_bypasses);
+    try std.testing.expectEqual(@as(usize, 0), ssd.map.count());
+
+    // 2nd access: miss, freq=2 -> crosses ssd_threshold -> stored in L2 SSD
+    try std.testing.expect((try cache.get(hash, 1100, &scratch)) == null);
+    try std.testing.expectEqual(Tier.ssd, try cache.observeFetched(hash, &block, 1100));
+    try std.testing.expectEqual(@as(u64, 1), cache.stats.ssd_promotions);
+    try std.testing.expectEqual(@as(usize, 1), ssd.map.count());
+
+    // 3rd access: hit from L2 SSD (freq=3, not yet super-hot)
+    const hit3 = (try cache.get(hash, 1200, &scratch)).?;
+    try std.testing.expectEqual(Tier.ssd, hit3.tier);
+    try std.testing.expect(!hit3.promoted_to_ram);
+    try std.testing.expectEqualSlices(u8, &block, hit3.bytes);
+
+    // 4th access: hit from L2 SSD (freq=4 >= ram_threshold) -> promoted to L1 RAM!
+    const hit4 = (try cache.get(hash, 1300, &scratch)).?;
+    try std.testing.expectEqual(Tier.ssd, hit4.tier);
+    try std.testing.expect(hit4.promoted_to_ram);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats.ram_promotions);
+
+    // 5th access: served directly from L1 RAM (super-hot!)
+    const hit5 = (try cache.get(hash, 1400, &scratch)).?;
+    try std.testing.expectEqual(Tier.ram, hit5.tier);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats.ram_hits);
+    try std.testing.expectEqualSlices(u8, &block, hit5.bytes);
+}

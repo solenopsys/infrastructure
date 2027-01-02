@@ -1,6 +1,8 @@
 {
   "name": "files",
   "version": "0.1.0",
+  "scope": "global",
+  "domain": "files.localhost",
   "description": "Streaming compressed file storage with a Behemoth index",
   "services": [
     {
@@ -14,7 +16,7 @@
     "dir": "web/dist",
     "index": "index.html",
     "storage": "buddyblocks",
-    "compression": "lz4"
+    "encoding": "br"
   },
   "routes": [
     { "method": "GET", "path": "/api/cluster", "kind": "cluster_info" },

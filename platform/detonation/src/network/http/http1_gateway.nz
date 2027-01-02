@@ -236,10 +236,19 @@ pub const Server = struct {
         self.queued_body_len = 0;
         self.pending_close = false;
 
+        var host: []const u8 = "";
+        for (parsed.head.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                host = h.value;
+                break;
+            }
+        }
+
         var sctx: TcpSinkCtx = .{ .server = self, .bus = bus };
         _ = self.engine.start(.http1, .{
             .method = parsed.head.method,
             .target = parsed.head.target,
+            .host = host,
             .body = body,
         }, makeSink(&sctx));
     }

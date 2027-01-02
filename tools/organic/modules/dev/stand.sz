@@ -3,7 +3,7 @@ import { fs, proc, sys } from "../kernel.sz";
 import { loadRegistry, loadStand, missingArtifacts, prepareDisks, reconcile, saveStand, unregisterStand } from "./state.sz";
 
 const MIB = 1048576;
-const START_ORDER = ["expansion", "evolution", "gates", "users"];
+const START_ORDER = ["evolution", "expansion", "services", "users", "gates"];
 
 fn divInt(a: f64, b: f64) f64 { return (a - (a % b)) / b; }
 fn minNum(a: f64, b: f64) f64 { return if (a < b) a else b; }
@@ -96,6 +96,56 @@ fn parseDurationMs(text: any) any {
   return if (mult[unit]) n * mult[unit] else null;
 }
 
+fn startGateEdge(state: any) any {
+  var gateNode: any = null;
+  for (n in state.nodes) {
+    if (n.active and n.group == "gates") { gateNode = n; break; }
+  }
+  if (not gateNode) { return null; }
+  if (state.gateEdge and proc.alive(state.gateEdge.pid)) { return state.gateEdge; }
+  const edgePort = gateNode.edgePort orelse 14600;
+  const edgeLog = fs.resolve([gateNode.logDir, "gate-edge.log"]);
+  const res = proc.run({
+    command: "bun",
+    args: [
+      "--preload",
+      fs.resolve([state.workspaceRoot, "lang/transplit/bun-z-plugin.mjs"]),
+      fs.resolve([state.workspaceRoot, "tools/organic/infra/gate.sz"]),
+      "--stand",
+      state.name,
+      "--root",
+      state.workspaceRoot,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(edgePort),
+      "--region",
+      String(gateNode.region orelse 1),
+    ],
+    cwd: state.workspaceRoot,
+    background: true,
+    log: edgeLog,
+  });
+  if (not res.pid) { throw new Error(res.stderr orelse "GateEdgeSpawnFailed"); }
+  const until = sys.now() + 15000;
+  while (sys.now() < until and proc.alive(res.pid)) {
+    if (sys.httpProbe(edgePort, "/health")) {
+      return {
+        pid: res.pid,
+        host: "127.0.0.1",
+        port: edgePort,
+        url: "http://127.0.0.1:" + String(edgePort),
+        region: gateNode.region orelse 1,
+        gateNode: gateNode.name,
+        log: edgeLog,
+      };
+    }
+    sys.sleep(150);
+  }
+  stopPid(res.pid);
+  throw new Error("GateEdgeHealthTimeout");
+}
+
 pub const ops: any = {
   list: fn(req: any) {
     const root = fs.resolve([req.root orelse "."]);
@@ -137,13 +187,19 @@ pub const ops: any = {
       if (req.waitReady != false) {
         for (n in started) { waitReady(n, (timeoutSec + 15) * 1000); }
       }
+      state.updatedAtMs = sys.now();
+      saveStand(state);
+      if (req.waitReady != false) {
+        state.gateEdge = startGateEdge(state);
+      }
     } catch |err| {
+      if (state.gateEdge and proc.alive(state.gateEdge.pid)) { stopPid(state.gateEdge.pid); state.gateEdge = null; }
       for (n in started) { stopPid(n.pid); n.pid = null; }
       throw err;
     }
     state.updatedAtMs = sys.now();
     saveStand(state);
-    return { ok: true, stand: state.name, storageDir: state.storageDir, cgroup, networkMode: if (state.network.externalAccess) "user-nat" else "isolated-loopback", budget: state.budget, nodes: state.nodes };
+    return { ok: true, stand: state.name, storageDir: state.storageDir, cgroup, networkMode: if (state.network.externalAccess) "user-nat" else "isolated-loopback", gateEdge: state.gateEdge, budget: state.budget, nodes: state.nodes };
   },
 
   topology: fn(req: any) {
@@ -164,7 +220,8 @@ pub const ops: any = {
       const boot = bootStatus(n);
       const disk = fs.stat(n.diskPath);
       nodes.push({
-        id: n.id, name: n.name, group: n.group, active: n.active, ip: n.ip, mac: n.mac, port: n.port,
+        id: n.id, name: n.name, group: n.group, role: n.role orelse n.group, region: n.region orelse 1, networkSegment: n.networkSegment orelse null,
+        active: n.active, ip: n.ip, mac: n.mac, port: n.port,
         pid: if (alive) n.pid else null,
         running: alive, stage: if (not alive) "stopped" else ((boot and boot.stage) orelse "starting"),
         httpReady: alive and sys.httpProbe(n.port, "/hw"),
@@ -172,7 +229,16 @@ pub const ops: any = {
         rssMiB: divInt(rss, 1024), workloads: n.workloads,
       });
     }
-    return { ok: true, stand: state.name, storageDir: state.storageDir, runningNodes: running, activeNodes: state.budget.activeNodes, totalRssMiB: divInt(totalRss, 1024), budget: state.budget, nodes };
+    const edge = if (state.gateEdge) {
+      pid: if (proc.alive(state.gateEdge.pid)) state.gateEdge.pid else null,
+      running: proc.alive(state.gateEdge.pid),
+      httpReady: proc.alive(state.gateEdge.pid) and sys.httpProbe(state.gateEdge.port, "/health"),
+      url: state.gateEdge.url,
+      port: state.gateEdge.port,
+      region: state.gateEdge.region,
+      gateNode: state.gateEdge.gateNode,
+    } else null;
+    return { ok: true, stand: state.name, storageDir: state.storageDir, runningNodes: running, activeNodes: state.budget.activeNodes, totalRssMiB: divInt(totalRss, 1024), gateEdge: edge, budget: state.budget, nodes };
   },
 
   metrics: fn(req: any) {
@@ -273,6 +339,11 @@ pub const ops: any = {
   down: fn(req: any) {
     const state = loadStand(fs.resolve([req.root orelse "."]), req.stand);
     var stopped = 0;
+    if (state.gateEdge and proc.alive(state.gateEdge.pid)) {
+      stopPid(state.gateEdge.pid);
+      stopped += 1;
+      state.gateEdge.pid = null;
+    }
     for (n in state.nodes) {
       if (proc.alive(n.pid)) { stopPid(n.pid); stopped += 1; logEvent(n, "qemu", "info", "node stopped by dev down"); }
       n.pid = null;
