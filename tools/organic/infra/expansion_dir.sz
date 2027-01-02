@@ -1,5 +1,8 @@
-// Expansion Core zRun service: global BlockDirectory & Cluster Registry inside expansion-* VM.
-// Keeps business logic strictly outside Expansion — only stores cluster topology and block replica locations.
+// Expansion Core zRun service inside expansion-* VM:
+// Persistent Behemoth SQL tables for:
+//   1. `clusters`  — cluster/node registry
+//   2. `replicas`  — BlockDirectory (hash -> cluster_id + reverse cluster_id -> hash for eviction)
+//   3. `telemetry` — live per-core CPU %, core count, disk capacity/used bytes, and Expansion-controlled block count
 // Host bindings: __host(input: string) string, print(output: string) void
 
 const input = JSON.parse(__host(""));
@@ -11,7 +14,7 @@ fn send(value: any) void {
 fn query(plan: any, rows: any[], limit: f64, offset: f64, operationId: string) any {
   return {
     entity: "sql",
-    key: "expdir1",
+    key: "expdir2",
     op: if (plan.kind == "select" or plan.kind == "count") "sqlRead" else "sqlWrite",
     value: { plan, rows },
     limit,
@@ -26,7 +29,8 @@ if (input.phase == "result") {
   const method = input.method or "";
   const args = input.args or [];
   const clusterFields = ["id", "name", "group", "region", "address", "port", "reputation"];
-  const replicaFields = ["id", "hash", "cluster_id"];
+  const replicaFields = ["id", "hash", "cluster_id", "size_bytes"];
+  const telemFields = ["cluster_id", "region", "cpu_cores", "cpu_core_pct", "cpu_avg_pct", "disk_total_bytes", "disk_used_bytes", "controlled_blocks", "updated_ms"];
   var plan: any = null;
   var rows: any[] = [];
   var operationId = "";
@@ -45,11 +49,19 @@ if (input.phase == "result") {
         {
           name: "replicas",
           fields: replicaFields,
-          indexes: [{ name: "hash_idx", fields: ["hash", "cluster_id"] }],
+          indexes: [
+            { name: "hash_idx", fields: ["hash", "cluster_id"] },
+            { name: "cluster_idx", fields: ["cluster_id", "hash"] },
+          ],
+        },
+        {
+          name: "telemetry",
+          fields: telemFields,
+          indexes: [{ name: "telem_cluster_idx", fields: ["cluster_id"] }],
         },
       ],
     };
-    operationId = "expdir-schema-v1";
+    operationId = "expdir-schema-v2";
   } else if (method == "registerCluster") {
     const row = args[0];
     if (Array.isArray(row) and row.length == clusterFields.length and String(row[0])) {
@@ -61,13 +73,26 @@ if (input.phase == "result") {
     limit = Number(args[0] or 64);
     offset = Number(args[1] or 0);
     plan = { kind: "select", table: "clusters", order: ["id"] };
+  } else if (method == "reportTelemetry") {
+    const row = args[0];
+    const mode = String(args[1] or "insert");
+    if (Array.isArray(row) and row.length == telemFields.length and String(row[0])) {
+      plan = { kind: if (mode == "update") "update" else "insert", table: "telemetry", fields: telemFields };
+      rows = [row];
+      operationId = "telem:" + String(row[0]) + ":" + String(row[8]);
+    }
+  } else if (method == "listTelemetry") {
+    limit = Number(args[0] or 64);
+    offset = Number(args[1] or 0);
+    plan = { kind: "select", table: "telemetry", order: ["cluster_id"] };
   } else if (method == "announce") {
     const hash = String(args[0] or "").toLowerCase();
     const cid = String(args[1] or "");
+    const sz = String(args[2] or "4096");
     if (hash.length == 64 and cid) {
       const id = hash + ":" + cid;
       plan = { kind: "insert", table: "replicas", fields: replicaFields };
-      rows = [[id, hash, cid]];
+      rows = [[id, hash, cid, sz]];
       operationId = "rep:" + id;
     }
   } else if (method == "locate") {
@@ -77,13 +102,21 @@ if (input.phase == "result") {
       plan = { kind: "select", table: "replicas", filter: "hash", order: ["hash", "cluster_id"] };
       rows = [[hash]];
     }
+  } else if (method == "clusterBlocks") {
+    const cid = String(args[0] or "");
+    if (cid) {
+      limit = Number(args[1] or 100);
+      offset = Number(args[2] or 0);
+      plan = { kind: "select", table: "replicas", filter: "cluster_id", order: ["cluster_id", "hash"] };
+      rows = [[cid]];
+    }
   } else if (method == "withdraw") {
     const hash = String(args[0] or "").toLowerCase();
     const cid = String(args[1] or "");
     if (hash.length == 64 and cid) {
       plan = { kind: "delete", table: "replicas", filter: "id" };
       rows = [[hash + ":" + cid]];
-      operationId = "withdraw:" + hash + ":" + cid;
+      operationId = "withdraw:" + hash + ":" + cid + ":" + String(args[2] or "0");
     }
   }
 

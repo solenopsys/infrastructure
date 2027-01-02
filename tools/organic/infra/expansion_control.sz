@@ -1,0 +1,491 @@
+// Expansion Control Plane Service (paired strictly with `expansion-*` VM):
+// - Owns `expansion-01` Ed25519 authority key (Gate NEVER has access to the signing key!).
+// - Collects live node telemetry (per-core CPU %, core count, total/used disk bytes, Expansion-controlled block count)
+//   and persists it inside `expansion-01` VM's Behemoth SQL `telemetry` table.
+// - Handles `POST /placement/allocate`:
+//     * Reads `clusters`, `telemetry`, and `replicas` from `expansion-01` Behemoth tables;
+//     * Ranks storage nodes (`users-*`) by region affinity, CPU headroom (`(100 - cpu_avg_pct) * cores`), and reputation;
+//     * When a node's disk is 100% saturated (normal steady-state of a real network), selects the coldest
+//       redundant duplicate (`replicas > 1`) on that node as `evict_block` to replace atomically;
+//     * Signs `PlacementTicket` (`solenopsys-put/v2`) with Expansion's Ed25519 authority key.
+// - Handles `POST /placement/confirm`:
+//     * Withdraws `evict_block` (if replaced), announces new block replica, and updates Behemoth `telemetry`.
+import { createPrivateKey, sign as cryptoSign } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { cpus } from "node:os";
+import { join, resolve } from "node:path";
+import { padBuddy, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
+
+const ROOT = resolve(import.meta.dir, "../../..");
+const TRANSPLIT = process.env.ZTRANSPLIT orelse join(ROOT, "lang/Z/.zig-cache/host/transplit-z");
+const EXPANSION_DIR_SRC = join(ROOT, "tools/organic/infra/expansion_dir.sz");
+const ED25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+const PLACEMENT_TTL_MS = 30000;
+
+fn parseArgs() any {
+  const args = process.argv.slice(2);
+  var host = "127.0.0.1";
+  var port = 14500;
+  var stand = "";
+  var rootDir = ROOT;
+  var i = 0;
+  while (i < args.length) {
+    if (args[i] == "--host") { host = args[i + 1]; i += 2; }
+    else if (args[i] == "--port") { port = Number(args[i + 1]); i += 2; }
+    else if (args[i] == "--stand") { stand = args[i + 1]; i += 2; }
+    else if (args[i] == "--root") { rootDir = resolve(args[i + 1]); i += 2; }
+    else { i += 1; }
+  }
+  return { host, port, stand, rootDir };
+}
+
+const cfg = parseArgs();
+
+fn jsonRes(body: any, status: f64) Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+fn loadStand() any {
+  const statePath = resolve(cfg.rootDir, ".organic", cfg.stand, "state.json");
+  if (not existsSync(statePath)) { return null; }
+  const st = JSON.parse(readFileSync(statePath, "utf8"));
+  const byName: any = {};
+  const byGroup: any = {};
+  for (n in st.nodes orelse []) {
+    if (not n.active) { continue; }
+    const profPath = join(n.nodeDir, "management.json");
+    var prof: any = null;
+    if (existsSync(profPath)) {
+      try { prof = JSON.parse(readFileSync(profPath, "utf8")); } catch {}
+    }
+    const enriched = Object.assign({}, n, { profile: prof });
+    byName[n.name] = enriched;
+    if (not byGroup[n.group]) { byGroup[n.group] = []; }
+    byGroup[n.group].push(enriched);
+  }
+  return { state: st, byName, byGroup };
+}
+
+fn getExpansionNode(stand: any) any {
+  if (not stand or not stand.byGroup.expansion or stand.byGroup.expansion.length == 0) { return null; }
+  return stand.byGroup.expansion[0];
+}
+
+fn ed25519PrivFromSeed(seedBytes: Uint8Array) any {
+  const der = new Uint8Array(ED25519_PKCS8_PREFIX.length + 32);
+  der.set(ED25519_PKCS8_PREFIX, 0);
+  der.set(seedBytes.subarray(0, 32), ED25519_PKCS8_PREFIX.length);
+  return createPrivateKey({ key: Buffer.from(der), format: "der", type: "pkcs8" });
+}
+
+fn placementPayloadBytes(hash: string, sizeBytes: f64, targetNode: string, evictBlock: string, issuedMs: f64, expiresMs: f64) Uint8Array {
+  return new TextEncoder().encode(`solenopsys-put/v2|${hash}|${sizeBytes}|${targetNode}|${evictBlock}|${issuedMs}|${expiresMs}`);
+}
+
+fn compileExpDir() Uint8Array {
+  const comp = Bun.spawnSync([TRANSPLIT, "--zbc", EXPANSION_DIR_SRC], { cwd: ROOT });
+  if (comp.exitCode != 0) {
+    throw new Error(`transplit-z failed: ${comp.stderr.toString()}`);
+  }
+  return new Uint8Array(comp.stdout);
+}
+
+var expDirBootstrapped = false;
+
+fn ensureExpDir(stand: any, expNode: any) void {
+  if (expDirBootstrapped) { return; }
+  var hasTelemetry = false;
+  try {
+    const chk = rpc(expNode.profile, [["expansion", "listTelemetry", [4, 0]]]);
+    if (Array.isArray(chk[0])) { hasTelemetry = true; }
+  } catch {}
+
+  if (not hasTelemetry) {
+    const bc = compileExpDir();
+    const block = padBuddy(bc);
+    const h = sha256Hex(block);
+    publishBlocks(expNode.profile, [[h, block]], 1);
+    rpc(expNode.profile, [["config", "set", ["/services/expansion", { hash: h, length: bc.length }]]]);
+    rpc(expNode.profile, [["expansion", "migrate", []]]);
+  }
+
+  // Register active clusters idempotently
+  const calls: any[] = [];
+  for (n in Object.values(stand.byName)) {
+    calls.push([
+      "expansion",
+      "registerCluster",
+      [[n.name, n.name, n.group, String(n.region orelse 1), "127.0.0.1", String(n.port), "900"]],
+    ]);
+  }
+  if (calls.length > 0) {
+    try { rpc(expNode.profile, calls); } catch {}
+  }
+  expDirBootstrapped = true;
+}
+
+// Sample real per-core CPU % from host/VM and actual Expansion-controlled block count from Behemoth
+var prevCpuTimes = cpus().map(fn(c) => Object.assign({}, c.times));
+
+fn sampleCoreCpuPct(vcpuCount: f64) number[] {
+  const cur = cpus();
+  const out: number[] = [];
+  const n = Math.max(1, Math.min(Number(vcpuCount orelse 1), cur.length));
+  var i = 0;
+  while (i < n) {
+    const a = prevCpuTimes[i] orelse cur[i].times;
+    const b = cur[i].times;
+    const dIdle = Math.max(0, b.idle - a.idle);
+    const dTotal = Math.max(1, (b.user - a.user) + (b.nice - a.nice) + (b.sys - a.sys) + (b.irq - a.irq) + dIdle);
+    const pct = Math.min(100, Math.max(0, Math.round(((dTotal - dIdle) / dTotal) * 100)));
+    out.push(pct);
+    i += 1;
+  }
+  prevCpuTimes = cur.map(fn(c) => Object.assign({}, c.times));
+  return out;
+}
+
+fn upsertTelemetryInBehemoth(expProf: any, row: string[], existingIds: any) void {
+  const mode = if (existingIds[row[0]]) "update" else "insert";
+  rpc(expProf, [["expansion", "reportTelemetry", [row, mode]]]);
+  existingIds[row[0]] = true;
+}
+
+fn collectAndPersistTelemetry() any[] {
+  const stand = loadStand();
+  const expNode = getExpansionNode(stand);
+  if (not expNode or not expNode.profile) { return []; }
+  ensureExpDir(stand, expNode);
+
+  var existingRows: any[] = [];
+  try {
+    const res = rpc(expNode.profile, [["expansion", "listTelemetry", [64, 0]]]);
+    if (Array.isArray(res[0])) { existingRows = res[0]; }
+  } catch {}
+  const existingIds: any = {};
+  for (r in existingRows) {
+    if (r and r.cluster_id) { existingIds[r.cluster_id] = true; }
+  }
+
+  const saved: any[] = [];
+  const now = Date.now();
+  for (n in Object.values(stand.byName)) {
+    const corePcts = sampleCoreCpuPct(n.vcpu orelse 1);
+    var sum = 0;
+    for (p in corePcts) { sum += p; }
+    const avgPct = Math.round(sum / Math.max(1, corePcts.length));
+
+    // Count actual blocks & bytes under Expansion's control on this node from Behemoth `replicas`
+    var controlledBlocks = 0;
+    var usedBytes = 0;
+    try {
+      const bres = rpc(expNode.profile, [["expansion", "clusterBlocks", [n.name, 100, 0]]]);
+      const brows = if (Array.isArray(bres[0])) bres[0] else [];
+      controlledBlocks = brows.length;
+      for (br in brows) {
+        usedBytes += Number(br.size_bytes orelse 4096);
+      }
+    } catch {}
+
+    const diskTotalBytes = Number(n.diskMiB orelse 512) * 1024 * 1024;
+    const row = [
+      String(n.name),
+      String(n.region orelse 1),
+      String(n.vcpu orelse 1),
+      JSON.stringify(corePcts),
+      String(avgPct),
+      String(diskTotalBytes),
+      String(usedBytes),
+      String(controlledBlocks),
+      String(now),
+    ];
+    try {
+      upsertTelemetryInBehemoth(expNode.profile, row, existingIds);
+    } catch {}
+    saved.push({
+      cluster_id: n.name,
+      group: n.group,
+      region: Number(n.region orelse 1),
+      cpu_cores: Number(n.vcpu orelse 1),
+      cpu_core_pct: corePcts,
+      cpu_avg_pct: avgPct,
+      disk_total_bytes: diskTotalBytes,
+      disk_used_bytes: usedBytes,
+      controlled_blocks: controlledBlocks,
+      updated_ms: now,
+    });
+  }
+  return saved;
+}
+
+// Pick an evictable redundant duplicate (`replicas > 1`) on `clusterId` when disk is saturated
+fn findEvictableDuplicate(expProf: any, clusterId: string, minSizeBytes: f64) string {
+  try {
+    const bres = rpc(expProf, [["expansion", "clusterBlocks", [clusterId, 100, 0]]]);
+    const brows = if (Array.isArray(bres[0])) bres[0] else [];
+    for (br in brows) {
+      const h = String(br.hash orelse "");
+      const sz = Number(br.size_bytes orelse 4096);
+      if (h.length != 64 or sz < minSizeBytes) { continue; }
+      const lres = rpc(expProf, [["expansion", "locate", [h, 16]]]);
+      const lrows = if (Array.isArray(lres[0])) lres[0] else [];
+      if (lrows.length > 1) {
+        return h;
+      }
+    }
+  } catch {}
+  return "";
+}
+
+var ticketsIssued = 0;
+var evictionsPlanned = 0;
+var telemetrySyncs = 0;
+
+// Periodically refresh Behemoth telemetry table every 10s
+setInterval(fn() {
+  try {
+    collectAndPersistTelemetry();
+    telemetrySyncs += 1;
+  } catch {}
+}, 10000);
+
+const server = Bun.serve({
+  hostname: cfg.host,
+  port: cfg.port,
+  fetch: async fn(req: Request) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    if (req.method == "GET" and path == "/health") {
+      const stand = loadStand();
+      const expNode = getExpansionNode(stand);
+      return jsonRes({
+        ok: true,
+        role: "expansion-control",
+        stand: cfg.stand,
+        authority_pubkey: (expNode and expNode.profile and expNode.profile.authority_pubkey) or null,
+        tickets_issued: ticketsIssued,
+        evictions_planned: evictionsPlanned,
+        telemetry_syncs: telemetrySyncs,
+      }, 200);
+    }
+
+    if (req.method == "GET" and path == "/telemetry") {
+      const stand = loadStand();
+      const expNode = getExpansionNode(stand);
+      if (not expNode or not expNode.profile) {
+        return jsonRes({ error: "expansion_unavailable" }, 503);
+      }
+      ensureExpDir(stand, expNode);
+      var rows: any[] = [];
+      try {
+        const res = rpc(expNode.profile, [["expansion", "listTelemetry", [64, 0]]]);
+        if (Array.isArray(res[0])) { rows = res[0]; }
+      } catch {}
+      if (rows.length == 0) {
+        collectAndPersistTelemetry();
+        const res2 = rpc(expNode.profile, [["expansion", "listTelemetry", [64, 0]]]);
+        if (Array.isArray(res2[0])) { rows = res2[0]; }
+      }
+      return jsonRes({ ok: true, source: "behemoth:expdir2/telemetry", telemetry: rows }, 200);
+    }
+
+    if (req.method == "POST" and path == "/telemetry") {
+      const stand = loadStand();
+      const expNode = getExpansionNode(stand);
+      if (not expNode or not expNode.profile) {
+        return jsonRes({ error: "expansion_unavailable" }, 503);
+      }
+      ensureExpDir(stand, expNode);
+      try {
+        const b: any = await req.json();
+        const corePcts = Array.isArray(b.cpu_core_pct) ? b.cpu_core_pct : [Number(b.cpu_avg_pct orelse 0)];
+        var sum = 0;
+        for (p in corePcts) { sum += Number(p); }
+        const avgPct = Math.round(sum / Math.max(1, corePcts.length));
+        const res = rpc(expNode.profile, [["expansion", "listTelemetry", [64, 0]]]);
+        const existingIds: any = {};
+        for (r in (if (Array.isArray(res[0])) res[0] else [])) {
+          if (r and r.cluster_id) { existingIds[r.cluster_id] = true; }
+        }
+        const row = [
+          String(b.cluster_id),
+          String(b.region orelse 1),
+          String(b.cpu_cores orelse corePcts.length),
+          JSON.stringify(corePcts),
+          String(avgPct),
+          String(b.disk_total_bytes orelse 0),
+          String(b.disk_used_bytes orelse 0),
+          String(b.controlled_blocks orelse 0),
+          String(b.updated_ms orelse Date.now()),
+        ];
+        upsertTelemetryInBehemoth(expNode.profile, row, existingIds);
+        return jsonRes({ ok: true, cluster_id: b.cluster_id, cpu_avg_pct: avgPct }, 200);
+      } catch |err| {
+        return jsonRes({ error: String(err) }, 400);
+      }
+    }
+
+    // Placement allocator + Ed25519 authority signer (reads Behemoth `clusters` + `telemetry` + `replicas`)
+    if (req.method == "POST" and path == "/placement/allocate") {
+      const stand = loadStand();
+      const expNode = getExpansionNode(stand);
+      if (not expNode or not expNode.profile) {
+        return jsonRes({ error: "expansion_unavailable" }, 503);
+      }
+      ensureExpDir(stand, expNode);
+      try {
+        const body: any = await req.json();
+        const hash = String(body.hash or "").toLowerCase();
+        const sizeBytes = Number(body.size_bytes orelse 0);
+        const prefRegion = Number(body.region orelse 1);
+        const replicas = Math.max(1, Number(body.replicas orelse 1));
+        if (hash.length != 64 or sizeBytes <= 0) {
+          return jsonRes({ error: "invalid_placement_request" }, 400);
+        }
+
+        const cRes = rpc(expNode.profile, [["expansion", "listClusters", [64, 0]]]);
+        const clusters = if (Array.isArray(cRes[0])) cRes[0] else [];
+        var tRes = rpc(expNode.profile, [["expansion", "listTelemetry", [64, 0]]]);
+        var telems = if (Array.isArray(tRes[0])) tRes[0] else [];
+        if (telems.length == 0) {
+          collectAndPersistTelemetry();
+          tRes = rpc(expNode.profile, [["expansion", "listTelemetry", [64, 0]]]);
+          telems = if (Array.isArray(tRes[0])) tRes[0] else [];
+        }
+        const telemById: any = {};
+        for (tm in telems) {
+          if (tm and tm.cluster_id) { telemById[tm.cluster_id] = tm; }
+        }
+
+        const candidates: any[] = [];
+        for (cl in clusters) {
+          const cid = String(cl.name orelse cl.id orelse "");
+          const grp = String(cl.group orelse "");
+          if (grp != "users") { continue; }
+          const tm = telemById[cid];
+          const diskTotal = Number((tm and tm.disk_total_bytes) orelse (512 * 1024 * 1024));
+          const diskUsed = Number((tm and tm.disk_used_bytes) orelse 0);
+          const cpuAvg = Number((tm and tm.cpu_avg_pct) orelse 0);
+          const cpuCores = Number((tm and tm.cpu_cores) orelse 1);
+          const region = Number(cl.region orelse 1);
+          const rep = Number(cl.reputation orelse 800);
+
+          var evictBlock = "";
+          if (diskUsed + sizeBytes > diskTotal) {
+            evictBlock = findEvictableDuplicate(expNode.profile, cid, sizeBytes);
+            if (not evictBlock) { continue; }
+          }
+
+          const sameRegion = region == prefRegion;
+          const cpuHeadroom = (100 - cpuAvg) * Math.min(cpuCores, 64);
+          var score = rep + cpuHeadroom * 4;
+          if (sameRegion) { score += 2000; }
+          if (not evictBlock) { score += 100; }
+
+          candidates.push({
+            id: cid,
+            name: cid,
+            group: grp,
+            region,
+            reputation: rep,
+            cpu_cores: cpuCores,
+            cpu_avg_pct: cpuAvg,
+            disk_total_bytes: diskTotal,
+            disk_used_bytes: diskUsed,
+            controlled_blocks: Number((tm and tm.controlled_blocks) orelse 0),
+            evict_block: evictBlock,
+            score,
+          });
+        }
+
+        if (candidates.length == 0) {
+          return jsonRes({ error: "no_eligible_storage_node" }, 503);
+        }
+        candidates.sort(fn(a: any, b: any) { return b.score - a.score; });
+
+        const seed = new Uint8Array(readFileSync(expNode.profile.seed_file));
+        const privKey = ed25519PrivFromSeed(seed);
+        const issuedMs = Date.now();
+        const expiresMs = issuedMs + PLACEMENT_TTL_MS;
+        const picked = candidates.slice(0, replicas);
+
+        const allocations: any[] = [];
+        for (cand in picked) {
+          const payload = placementPayloadBytes(hash, sizeBytes, cand.name, cand.evict_block, issuedMs, expiresMs);
+          const sigBuf = cryptoSign(null, Buffer.from(payload), privKey);
+          if (cand.evict_block) { evictionsPlanned += 1; }
+          ticketsIssued += 1;
+          allocations.push({
+            target: {
+              id: cand.id,
+              name: cand.name,
+              group: cand.group,
+              region: cand.region,
+              cpu_cores: cand.cpu_cores,
+              cpu_avg_pct: cand.cpu_avg_pct,
+              disk_total_bytes: cand.disk_total_bytes,
+              disk_used_bytes: cand.disk_used_bytes,
+              controlled_blocks: cand.controlled_blocks,
+            },
+            ticket: {
+              schema: "expansion/placement-ticket-v2",
+              block_hash: hash,
+              size_bytes: sizeBytes,
+              target_node: cand.name,
+              target_group: cand.group,
+              target_region: cand.region,
+              evict_block: cand.evict_block or null,
+              issued_ms: issuedMs,
+              expires_ms: expiresMs,
+              authority_pubkey: expNode.profile.authority_pubkey,
+              signature: sigBuf.toString("hex"),
+            },
+          });
+        }
+
+        return jsonRes({ ok: true, allocations }, 200);
+      } catch |err| {
+        return jsonRes({ error: String(err) }, 500);
+      }
+    }
+
+    // Confirm uploaded replica & apply eviction + Behemoth telemetry update
+    if (req.method == "POST" and path == "/placement/confirm") {
+      const stand = loadStand();
+      const expNode = getExpansionNode(stand);
+      if (not expNode or not expNode.profile) {
+        return jsonRes({ error: "expansion_unavailable" }, 503);
+      }
+      ensureExpDir(stand, expNode);
+      try {
+        const body: any = await req.json();
+        const hash = String(body.hash or "").toLowerCase();
+        const sizeBytes = Number(body.size_bytes orelse 4096);
+        const targetNode = String(body.target_node or "");
+        const evictBlock = String(body.evict_block or "").toLowerCase();
+        if (hash.length != 64 or not targetNode) {
+          return jsonRes({ error: "invalid_confirm" }, 400);
+        }
+        if (evictBlock.length == 64) {
+          try {
+            rpc(expNode.profile, [["expansion", "withdraw", [evictBlock, targetNode, String(Date.now())]]]);
+          } catch {}
+        }
+        rpc(expNode.profile, [["expansion", "announce", [hash, targetNode, String(sizeBytes)]]]);
+        // Refresh Behemoth telemetry counters for the target node
+        collectAndPersistTelemetry();
+        return jsonRes({ ok: true, hash, target_node: targetNode, evicted: evictBlock or null }, 200);
+      } catch |err| {
+        return jsonRes({ error: String(err) }, 500);
+      }
+    }
+
+    return jsonRes({ error: "not_found" }, 404);
+  },
+});
+
+console.log(`[expansion-control] listening on http://${cfg.host}:${server.port} (stand=${cfg.stand})`);

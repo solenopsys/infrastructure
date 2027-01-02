@@ -122,6 +122,26 @@ pub const AccessLease = struct {
     expires_ms: u64,
 };
 
+/// Signed storage placement ticket issued by Expansion authorizing a Gate/client
+/// to upload one specific BuddyBlock (`block_hash`, `size_bytes`) onto `target_cluster`.
+/// When the target node's allocated disk is 100% saturated (normal steady-state in a real network),
+/// `evict_block` specifies the cold redundant duplicate (`replicas > min_replicas`) to evict
+/// in order to make room for `block_hash`.
+/// Storage nodes reject unauthenticated writes without a valid Expansion Ed25519 signature.
+pub const PlacementTicket = struct {
+    block_hash: BlockHash,
+    size_bytes: u32,
+    target_cluster: ClusterId,
+    target_endpoint: NetEndpoint,
+    target_region: RegionId,
+    /// Optional redundant duplicate block on `target_cluster` to evict atomically when disk is full.
+    evict_block: ?BlockHash = null,
+    issued_ms: u64,
+    expires_ms: u64,
+    authority_pubkey: [32]u8,
+    signature: [64]u8,
+};
+
 /// Resource consumption record batched by Expansion for settlement in Evolution.
 pub const UsageReceipt = struct {
     provider: AccountId,

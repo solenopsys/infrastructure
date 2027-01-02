@@ -248,6 +248,7 @@ pub fn reconcile(root: string, configPath: any, cfg: any) any {
       resources,
       logging,
       network,
+      expansionControl: if (prev and prev.expansionControl) prev.expansionControl else null,
       gateEdge: if (prev and prev.gateEdge) prev.gateEdge else null,
       budget: {
         activeNodes: activeCount,

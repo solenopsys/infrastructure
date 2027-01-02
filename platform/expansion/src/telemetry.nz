@@ -1,0 +1,203 @@
+//! Persistent Behemoth KV table storing live cluster telemetry inside Expansion:
+//!   - per-core CPU utilization (0..100%) and total core count
+//!   - total storage capacity and used bytes under Expansion control
+//!   - total count of BuddyBlocks controlled by Expansion on each node
+//!
+//! Because a real network saturates ~100% of allocated storage with cached/replicated blocks,
+//! Expansion uses this table together with `BlockDirectory` to rank nodes by CPU headroom
+//! and select cold redundant duplicates for eviction when placing new blocks.
+const std = @import("std");
+const db = @import("behemoth");
+const t = @import("types.nz");
+
+pub const max_cores: usize = 64;
+const key_prefix: u8 = 0x10;
+const encoded_size: usize = 2 + 2 + 1 + max_cores + 8 + 8 + 8 + 8; // 99 bytes
+
+pub const NodeTelemetry = struct {
+    cluster_id: t.ClusterId,
+    region: t.RegionId,
+    cpu_cores: u16,
+    /// Per-core utilization in percent (0..100) for indices `0..@min(cpu_cores, max_cores)`.
+    cpu_core_pct: [max_cores]u8 = @splat(0),
+    /// Average CPU load in percent (0..100).
+    cpu_avg_pct: u8 = 0,
+    /// Total storage space (bytes) allocated to Expansion on this node.
+    disk_total_bytes: u64 = 0,
+    /// Used storage space (bytes) currently occupied by Expansion-controlled blocks.
+    disk_used_bytes: u64 = 0,
+    /// Number of BuddyBlocks currently stored on this node under Expansion control.
+    controlled_blocks: u64 = 0,
+    /// Last telemetry report timestamp (ms).
+    updated_ms: u64 = 0,
+
+    pub fn freeBytes(self: *const NodeTelemetry) u64 {
+        return self.disk_total_bytes -| self.disk_used_bytes;
+    }
+
+    pub fn computeAvgCpu(self: *const NodeTelemetry) u8 {
+        const n = @min(@as(usize, self.cpu_cores), max_cores);
+        if (n == 0) return self.cpu_avg_pct;
+        var sum: u32 = 0;
+        for (self.cpu_core_pct[0..n]) |p| sum += @min(p, 100);
+        return @intCast(sum / n);
+    }
+};
+
+pub const TelemetryTable = struct {
+    allocator: std.mem.Allocator,
+    kv: ?db.KV = null,
+    owned_store: ?*db.Store = null,
+    entries: std.AutoHashMapUnmanaged(t.ClusterId, NodeTelemetry) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) TelemetryTable {
+        return .{ .allocator = allocator };
+    }
+
+    /// Open against an external Behemoth store and restore any previously published snapshot.
+    pub fn open(allocator: std.mem.Allocator, store: *db.Store, head_snapshot: ?db.Hash) !TelemetryTable {
+        var self = init(allocator);
+        errdefer self.deinit();
+        if (head_snapshot) |head| {
+            const tree = try db.KV.open(store, head);
+            self.kv = tree;
+            _ = try tree.scan(.{}, &self, restoreEntry);
+        } else {
+            self.kv = try db.KV.create(store, .{});
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *TelemetryTable) void {
+        if (self.owned_store) |store| {
+            store.deinit();
+            self.allocator.destroy(store);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    pub fn snapshot(self: *const TelemetryTable) ?db.Hash {
+        return if (self.kv) |tree| tree.snapshot else null;
+    }
+
+    fn ensureStore(self: *TelemetryTable) !void {
+        if (self.kv != null) return;
+        const store = try self.allocator.create(db.Store);
+        errdefer self.allocator.destroy(store);
+        store.* = db.Store.init(self.allocator);
+        errdefer store.deinit();
+        self.kv = try db.KV.create(store, .{});
+        self.owned_store = store;
+    }
+
+    fn encodeKey(cluster_id: t.ClusterId) [9]u8 {
+        var key: [9]u8 = undefined;
+        key[0] = key_prefix;
+        std.mem.writeInt(u64, key[1..9], cluster_id, .big);
+        return key;
+    }
+
+    fn encodeValue(sample: NodeTelemetry) [encoded_size]u8 {
+        var out: [encoded_size]u8 = @splat(0);
+        std.mem.writeInt(u16, out[0..2], sample.region, .big);
+        std.mem.writeInt(u16, out[2..4], sample.cpu_cores, .big);
+        out[4] = sample.cpu_avg_pct;
+        @memcpy(out[5 .. 5 + max_cores], &sample.cpu_core_pct);
+        const off = 5 + max_cores;
+        std.mem.writeInt(u64, out[off..][0..8], sample.disk_total_bytes, .big);
+        std.mem.writeInt(u64, out[off + 8 ..][0..8], sample.disk_used_bytes, .big);
+        std.mem.writeInt(u64, out[off + 16 ..][0..8], sample.controlled_blocks, .big);
+        std.mem.writeInt(u64, out[off + 24 ..][0..8], sample.updated_ms, .big);
+        return out;
+    }
+
+    fn decodeEntry(key: []const u8, val: []const u8) !NodeTelemetry {
+        if (key.len != 9 or key[0] != key_prefix or val.len != encoded_size) return error.BadFormat;
+        const off = 5 + max_cores;
+        return .{
+            .cluster_id = std.mem.readInt(u64, key[1..9], .big),
+            .region = std.mem.readInt(u16, val[0..2], .big),
+            .cpu_cores = std.mem.readInt(u16, val[2..4], .big),
+            .cpu_avg_pct = val[4],
+            .cpu_core_pct = val[5 .. 5 + max_cores].*,
+            .disk_total_bytes = std.mem.readInt(u64, val[off..][0..8], .big),
+            .disk_used_bytes = std.mem.readInt(u64, val[off + 8 ..][0..8], .big),
+            .controlled_blocks = std.mem.readInt(u64, val[off + 16 ..][0..8], .big),
+            .updated_ms = std.mem.readInt(u64, val[off + 24 ..][0..8], .big),
+        };
+    }
+
+    fn restoreEntry(ctx: ?*anyopaque, _: db.KV.Route, key: []const u8, value: []const u8) db.Error!bool {
+        const self: *TelemetryTable = @ptrCast(@alignCast(ctx.?));
+        const sample = decodeEntry(key, value) catch return error.BadFormat;
+        self.entries.put(self.allocator, sample.cluster_id, sample) catch return error.StorageFailure;
+        return true;
+    }
+
+    /// Persist a node telemetry snapshot into the Behemoth KV table and in-memory index.
+    pub fn record(self: *TelemetryTable, raw: NodeTelemetry) !void {
+        try self.ensureStore();
+        var sample = raw;
+        sample.cpu_avg_pct = @min(sample.computeAvgCpu(), 100);
+        const key = encodeKey(sample.cluster_id);
+        const val = encodeValue(sample);
+        try self.kv.?.put(&key, &val);
+        try self.entries.put(self.allocator, sample.cluster_id, sample);
+    }
+
+    pub fn get(self: *const TelemetryTable, cluster_id: t.ClusterId) ?NodeTelemetry {
+        return self.entries.get(cluster_id);
+    }
+
+    /// Adjust tracked disk usage & block count after an accepted placement or eviction.
+    pub fn adjustBlocks(self: *TelemetryTable, cluster_id: t.ClusterId, delta_blocks: i64, delta_bytes: i64) !void {
+        const cur = self.entries.get(cluster_id) orelse return;
+        var next = cur;
+        if (delta_blocks >= 0) {
+            next.controlled_blocks +|= @intCast(delta_blocks);
+        } else {
+            next.controlled_blocks -|= @intCast(-delta_blocks);
+        }
+        if (delta_bytes >= 0) {
+            next.disk_used_bytes = @min(next.disk_total_bytes, next.disk_used_bytes +| @as(u64, @intCast(delta_bytes)));
+        } else {
+            next.disk_used_bytes -|= @intCast(-delta_bytes);
+        }
+        try self.record(next);
+    }
+};
+
+test "TelemetryTable persists per-core CPU, disk capacity, and controlled block counts in Behemoth KV across reopen" {
+    const allocator = std.testing.allocator;
+    var store = db.Store.init(allocator);
+    defer store.deinit();
+
+    var table = try TelemetryTable.open(allocator, &store, null);
+    var cores: [max_cores]u8 = @splat(0);
+    cores[0] = 20;
+    cores[1] = 40;
+    cores[2] = 60;
+    cores[3] = 80;
+    try table.record(.{
+        .cluster_id = 42,
+        .region = 1,
+        .cpu_cores = 4,
+        .cpu_core_pct = cores,
+        .disk_total_bytes = 512 * 1024 * 1024,
+        .disk_used_bytes = 512 * 1024 * 1024,
+        .controlled_blocks = 1200,
+        .updated_ms = 99_000,
+    });
+    const snap = table.snapshot().?;
+    table.deinit();
+
+    var reopened = try TelemetryTable.open(allocator, &store, snap);
+    defer reopened.deinit();
+    const got = reopened.get(42).?;
+    try std.testing.expectEqual(@as(u16, 4), got.cpu_cores);
+    try std.testing.expectEqual(@as(u8, 50), got.cpu_avg_pct);
+    try std.testing.expectEqual(@as(u8, 80), got.cpu_core_pct[3]);
+    try std.testing.expectEqual(@as(u64, 512 * 1024 * 1024), got.disk_total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), got.freeBytes());
+    try std.testing.expectEqual(@as(u64, 1200), got.controlled_blocks);
+}

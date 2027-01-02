@@ -10,9 +10,10 @@
 //     * Static assets & `/blocks/<sha256>` -> unified L1 RAM / L2 SSD / Expansion batch-locate -> donors (with Content-Encoding passthrough).
 //     * Dynamic `/api/*` -> `scope: "global"` proxies to `services-*` tier; `scope: "local"` proxies to owner `users-*` tier.
 //     * Also keeps backward compatibility with legacy `--expansion <http-url>` mode.
-import { existsSync, readFileSync } from "node:fs";
+import { createPublicKey, verify as cryptoVerify } from "node:crypto";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fetchBlockRaw, hexToBytes, rpc, sha256Hex } from "./nrpc.sz";
+import { fetchBlockRaw, hexToBytes, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const SSD_THRESHOLD = 2;
@@ -70,12 +71,163 @@ const stats: any = {
   ram_promotions: 0,
   cold_bypasses: 0,
   expansion_batch_locates: 0,
+  expansion_placement_tickets: 0,
   donor_fetches: 0,
+  blocks_stored_to_users: 0,
   domain_requests: 0,
   static_block_responses: 0,
   proxy_services_requests: 0,
   proxy_users_requests: 0,
 };
+
+// DER prefix for RFC 8410 Ed25519 32-byte public key (SPKI) — Gate ONLY verifies, NEVER signs!
+const ED25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+
+fn ed25519PubFromHex(pubHex: string) any {
+  const raw = hexToBytes(pubHex);
+  const der = new Uint8Array(ED25519_SPKI_PREFIX.length + 32);
+  der.set(ED25519_SPKI_PREFIX, 0);
+  der.set(raw.subarray(0, 32), ED25519_SPKI_PREFIX.length);
+  return createPublicKey({ key: Buffer.from(der), format: "der", type: "spki" });
+}
+
+fn placementPayloadBytes(hash: string, sizeBytes: f64, targetNode: string, evictBlock: string, issuedMs: f64, expiresMs: f64) Uint8Array {
+  return new TextEncoder().encode(`solenopsys-put/v2|${hash}|${sizeBytes}|${targetNode}|${evictBlock}|${issuedMs}|${expiresMs}`);
+}
+
+fn logGateEvent(level: string, message: string) void {
+  const ctx = standContext();
+  if (not ctx or not ctx.byGroup.gates or ctx.byGroup.gates.length == 0) { return; }
+  const g = ctx.byGroup.gates[0];
+  try {
+    const line = JSON.stringify({
+      hostTime: Date.now(),
+      group: "gates",
+      node: g.name,
+      source: "gate-edge",
+      level,
+      runId: g.runId orelse "",
+      message,
+    });
+    appendFileSync(join(g.logDir, "events.jsonl"), line + "\n");
+  } catch {}
+}
+
+fn isValidBuddySize(len: f64) bool {
+  return len >= 4096 and len <= 1048576 and (len & (len - 1)) == 0;
+}
+
+fn expansionControlUrl() string {
+  const ctx = standContext();
+  if (ctx and ctx.state and ctx.state.expansionControl and ctx.state.expansionControl.url) {
+    return ctx.state.expansionControl.url;
+  }
+  return cfg.expansionUrl or "http://127.0.0.1:14500";
+}
+
+// Cryptographically verify Expansion's Ed25519 PlacementTicket (including optional `evict_block`)
+// using ONLY Expansion's public key (`authority_pubkey`).
+fn verifyPlacementTicket(ticket: any, expectedAuthorityPubkey: string, expectedNode: string, expectedHash: string, expectedSize: f64) void {
+  if (not ticket or ticket.authority_pubkey != expectedAuthorityPubkey) {
+    throw new Error("Untrusted placement authority");
+  }
+  if (ticket.target_node != expectedNode) {
+    throw new Error("Placement ticket target mismatch");
+  }
+  if (ticket.block_hash != expectedHash or Number(ticket.size_bytes) != expectedSize) {
+    throw new Error("Placement ticket block mismatch");
+  }
+  if (Date.now() >= Number(ticket.expires_ms)) {
+    throw new Error("Placement ticket expired");
+  }
+  const evict = String(ticket.evict_block or "");
+  const payload = placementPayloadBytes(ticket.block_hash, Number(ticket.size_bytes), ticket.target_node, evict, Number(ticket.issued_ms), Number(ticket.expires_ms));
+  const pubKey = ed25519PubFromHex(expectedAuthorityPubkey);
+  const sigBytes = hexToBytes(ticket.signature);
+  const valid = cryptoVerify(null, Buffer.from(payload), pubKey, Buffer.from(sigBytes));
+  if (not valid) {
+    throw new Error("Invalid Expansion Ed25519 placement signature");
+  }
+}
+
+// Upload flow (zero shortcuts):
+// 1. Gate asks Expansion Control (`POST /placement/allocate`) for ready storage nodes + Ed25519 PlacementTicket
+//    (computed from Expansion's Behemoth `telemetry` + `replicas` tables, with duplicate eviction when disk is full).
+// 2. Gate verifies the Ed25519 signature using ONLY Expansion's public key (`authority_pubkey`).
+// 3. Gate uploads the BuddyBlock to the assigned `users-*` storage node.
+// 4. Gate confirms the placement (`POST /placement/confirm`) so Expansion withdraws any `evict_block`, records the
+//    replica, and updates Behemoth telemetry.
+async fn storeBlockViaExpansionPlacement(block: Uint8Array) Promise<any> {
+  if (not isValidBuddySize(block.length)) {
+    throw new Error(`Invalid Buddy block size: ${block.length}`);
+  }
+  const expProf = expansionProfile();
+  if (not expProf or not expProf.authority_pubkey) {
+    throw new Error("Expansion authority public key is unavailable");
+  }
+  const hash = sha256Hex(block);
+  const expUrl = expansionControlUrl();
+  const allocRes = await fetch(`${expUrl}/placement/allocate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ hash, size_bytes: block.length, region: cfg.region, replicas: 1 }),
+  });
+  const allocData: any = await allocRes.json();
+  if (not allocRes.ok or not allocData.allocations or allocData.allocations.length == 0) {
+    throw new Error(allocData.error or `Expansion placement failed (${allocRes.status})`);
+  }
+
+  const chosen = allocData.allocations[0];
+  const ticket = chosen.ticket;
+  const targetName = String(chosen.target.name);
+  const ctx = standContext();
+  const targetNode = ctx and ctx.byName[targetName];
+  if (not targetNode or not targetNode.profile) {
+    throw new Error(`Assigned storage node '${targetName}' unreachable`);
+  }
+
+  // Verify Expansion's Ed25519 signature (public key ONLY) before target storage node accepts the write
+  verifyPlacementTicket(ticket, expProf.authority_pubkey, targetName, hash, block.length);
+  stats.expansion_placement_tickets += 1;
+
+  publishBlocks(targetNode.profile, [[hash, block]], 1);
+
+  const confirmRes = await fetch(`${expUrl}/placement/confirm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      hash,
+      size_bytes: block.length,
+      target_node: targetName,
+      evict_block: ticket.evict_block or "",
+    }),
+  });
+  if (not confirmRes.ok) {
+    throw new Error(`Expansion confirm failed: ${await confirmRes.text()}`);
+  }
+
+  stats.blocks_stored_to_users += 1;
+  logGateEvent("info", `PUT block ${hash.slice(0, 12)} (${block.length}B) -> ${targetName} via Expansion Ed25519 ticket sig=${ticket.signature.slice(0, 16)}${if (ticket.evict_block) ` evict=${ticket.evict_block.slice(0, 12)}` else ""}`);
+  return { hash, donor: targetName, group: targetNode.group, bytes: block.length, ticket };
+}
+
+async fn assembleRefsFromBlocks(refs: any[]) Promise<Uint8Array> {
+  const hashes = refs.map(fn(r: any) => String(r.hash).toLowerCase());
+  const batch = await fetchBlocksBatch(hashes, false);
+  var total = 0;
+  for (r in refs) { total += Number(r.bytes orelse 0); }
+  const out = new Uint8Array(total);
+  var off = 0;
+  for (r in refs) {
+    const h = String(r.hash).toLowerCase();
+    const blk: Uint8Array = batch.resolved[h];
+    if (not blk) { throw new Error(`Missing block ${h}`); }
+    const take = Math.min(blk.length, Number(r.bytes orelse blk.length));
+    out.set(blk.subarray(0, take), off);
+    off += take;
+  }
+  return out;
+}
 
 fn jsonRes(body: any, status: f64, extraHeaders: any = null) Response {
   const headers: any = { "Content-Type": "application/json; charset=utf-8" };
@@ -610,9 +762,11 @@ const server = Bun.serve({
       }, 200);
     }
 
-    // Global content-addressed block endpoint: L1 RAM -> L2 SSD -> Expansion batch locate -> donor fetch
-    if ((req.method == "GET" or req.method == "HEAD") and path.startsWith("/blocks/")) {
-      const hash = path.slice("/blocks/".length).toLowerCase();
+    // Global content-addressed block read: `/blocks/<64-hex>` and `/api/blocks/<64-hex>`
+    // Always goes through L1 RAM -> L2 SSD (gates-*) -> Expansion batch-locate -> donor (users-*)
+    if ((req.method == "GET" or req.method == "HEAD") and (path.startsWith("/blocks/") or path.startsWith("/api/blocks/"))) {
+      const prefix = if (path.startsWith("/api/blocks/")) "/api/blocks/" else "/blocks/";
+      const hash = path.slice(prefix.length).toLowerCase();
       if (hash.length != 64) {
         return jsonRes({ error: "invalid_hash" }, 400);
       }
@@ -631,6 +785,48 @@ const server = Bun.serve({
         headers["X-Gate-Donor"] = batch.donorsUsed[hash];
       }
       return new Response(if (req.method == "HEAD") null else bytes, { status: 200, headers });
+    }
+
+    // Global content-addressed block upload: `PUT /api/blocks`
+    // Gate NEVER selects storage nodes itself: requests ready nodes + Ed25519 PlacementTicket from Expansion!
+    if (req.method == "PUT" and (path == "/api/blocks" or path == "/blocks")) {
+      try {
+        const raw = new Uint8Array(await req.arrayBuffer());
+        const saved = await storeBlockViaExpansionPlacement(raw);
+        return jsonRes({ ok: true, hash: saved.hash, donor: saved.donor, group: saved.group, ticket: saved.ticket }, 200, {
+          "X-Gate-Storage-Node": saved.donor,
+          "X-Block-Sha256": saved.hash,
+          "X-Expansion-Authority": saved.ticket.authority_pubkey,
+          "X-Expansion-Signature": saved.ticket.signature,
+        });
+      } catch |err| {
+        logGateEvent("error", `PUT /api/blocks failed: ${String(err)}`);
+        return jsonRes({ error: String(err) }, 400);
+      }
+    }
+
+    // Global content-addressed JSON metadata read: `GET /api/metadata/<64-hex>`
+    if (req.method == "GET" and path.startsWith("/api/metadata/")) {
+      const hash = path.slice("/api/metadata/".length).toLowerCase();
+      if (hash.length != 64) {
+        return jsonRes({ error: "invalid_hash" }, 400);
+      }
+      const batch = await fetchBlocksBatch([hash], false);
+      const bytes = batch.resolved[hash];
+      if (not bytes) {
+        return jsonRes({ error: "metadata_not_found", hash }, 404);
+      }
+      try {
+        const obj = decodeJsonBlock(bytes);
+        const extra: any = {
+          "X-Gate-Cache": batch.tiers[hash] orelse "MISS",
+          "X-Block-Sha256": hash,
+        };
+        if (batch.donorsUsed[hash]) { extra["X-Gate-Donor"] = batch.donorsUsed[hash]; }
+        return jsonRes(obj, 200, extra);
+      } catch |err| {
+        return jsonRes({ error: "invalid_metadata_json", detail: String(err) }, 500);
+      }
     }
 
     // Legacy `/apps/<name>/` and `/rpc/<target>` routes when running in `--expansion` mode
@@ -716,6 +912,171 @@ const server = Bun.serve({
     }
     if (targetNode.group == "services") { stats.proxy_services_requests += 1; }
     else { stats.proxy_users_requests += 1; }
+
+    // Global service index mutations & block-backed media reads:
+    // SQL index lives in `services-*` VM; all file/media BuddyBlocks live in `users-*` network!
+    if (entry.service == "files" and targetNode.profile) {
+      if (req.method == "POST" and path == "/api/entries") {
+        try {
+          const body: any = await req.json();
+          const id = String(body.id or "");
+          const parent = String(body.parent or "root");
+          const name = String(body.name or "");
+          const kind = String(body.kind or "file");
+          const meta = String(body.meta or "").toLowerCase();
+          const created = String(body.created or new Date().toISOString());
+          var sizeStr = "0";
+          var mimeStr = if (kind == "folder") "inode/directory" else "application/octet-stream";
+          if (kind == "file" and meta.length == 64) {
+            const mb = await fetchBlocksBatch([meta], false);
+            if (mb.resolved[meta]) {
+              const mdoc = decodeJsonBlock(mb.resolved[meta]);
+              if (mdoc and mdoc.size != undefined) { sizeStr = String(mdoc.size); }
+              if (mdoc and mdoc.mime) { mimeStr = String(mdoc.mime); }
+            }
+          }
+          const res = rpc(targetNode.profile, [["files", "create", [[id, parent, name, kind, meta, sizeStr, mimeStr, created]]]]);
+          if (res[0] and res[0].error) {
+            return jsonRes({ error: res[0].error }, 400);
+          }
+          return jsonRes({ ok: true, id, parent, name, kind, meta, size: sizeStr, mime: mimeStr, created }, 200, {
+            "X-Gate-Domain": domain,
+            "X-Gate-Scope": scope,
+            "X-Gate-Upstream-Group": targetNode.group,
+            "X-Gate-Upstream-Node": targetNode.name,
+          });
+        } catch |err| {
+          logGateEvent("error", `POST /api/entries failed: ${String(err)}`);
+          return jsonRes({ error: String(err) }, 500);
+        }
+      }
+      if (req.method == "DELETE" and path.startsWith("/api/entries/")) {
+        const id = path.slice("/api/entries/".length);
+        try {
+          rpc(targetNode.profile, [["files", "delete", [id]]]);
+          return jsonRes({ ok: true, id }, 200, {
+            "X-Gate-Domain": domain,
+            "X-Gate-Upstream-Group": targetNode.group,
+            "X-Gate-Upstream-Node": targetNode.name,
+          });
+        } catch |err| {
+          return jsonRes({ error: String(err) }, 500);
+        }
+      }
+    }
+
+    if (entry.service == "tube" and targetNode.profile) {
+      if (req.method == "POST" and path == "/api/items") {
+        try {
+          const body: any = await req.json();
+          const id = String(body.id or "");
+          const title = String(body.title or "");
+          const created = String(body.created or new Date().toISOString());
+          const meta = String(body.meta or "").toLowerCase();
+          var mime = "application/octet-stream";
+          var kind = "image";
+          var sizeStr = "0";
+          var thumbHash = "";
+          if (meta.length == 64) {
+            const mb = await fetchBlocksBatch([meta], false);
+            if (mb.resolved[meta]) {
+              const mdoc = decodeJsonBlock(mb.resolved[meta]);
+              if (mdoc and mdoc.mime) {
+                mime = String(mdoc.mime);
+                kind = if (mime.startsWith("video/")) "video" else "image";
+              }
+              if (mdoc and mdoc.size != undefined) { sizeStr = String(mdoc.size); }
+              if (mdoc and mdoc.thumbnail and mdoc.thumbnail.hash) { thumbHash = String(mdoc.thumbnail.hash).toLowerCase(); }
+            }
+          }
+          const res = rpc(targetNode.profile, [["tube", "create", [[id, title, kind, mime, sizeStr, meta, thumbHash, created]]]]);
+          if (res[0] and res[0].error) {
+            return jsonRes({ error: res[0].error }, 400);
+          }
+          return jsonRes({ ok: true, id, title, kind, mime, size: sizeStr, meta, thumbnail: thumbHash, created }, 200, {
+            "X-Gate-Domain": domain,
+            "X-Gate-Scope": scope,
+            "X-Gate-Upstream-Group": targetNode.group,
+            "X-Gate-Upstream-Node": targetNode.name,
+          });
+        } catch |err| {
+          logGateEvent("error", `POST /api/items failed: ${String(err)}`);
+          return jsonRes({ error: String(err) }, 500);
+        }
+      }
+      if (req.method == "GET" and path.startsWith("/api/thumb/")) {
+        const id = path.slice("/api/thumb/".length);
+        try {
+          const got = rpc(targetNode.profile, [["tube", "get", [id]]]);
+          const row = got[0];
+          if (not row or not row.meta) { return jsonRes({ error: "not_found" }, 404); }
+          const metaHash = String(row.meta).toLowerCase();
+          const mb = await fetchBlocksBatch([metaHash], false);
+          if (not mb.resolved[metaHash]) { return jsonRes({ error: "meta_not_found" }, 404); }
+          const mdoc = decodeJsonBlock(mb.resolved[metaHash]);
+          const tHash = String((mdoc.thumbnail and mdoc.thumbnail.hash) or row.thumbnail or "").toLowerCase();
+          if (tHash.length != 64) { return jsonRes({ error: "thumb_not_found" }, 404); }
+          const tb = await fetchBlocksBatch([tHash], false);
+          const raw: Uint8Array = tb.resolved[tHash];
+          if (not raw) { return jsonRes({ error: "thumb_block_missing" }, 404); }
+          const tBytes = Number((mdoc.thumbnail and mdoc.thumbnail.bytes) or raw.length);
+          const slice = raw.subarray(0, Math.min(raw.length, tBytes));
+          return new Response(slice, {
+            status: 200,
+            headers: {
+              "Content-Type": (mdoc.thumbnail and mdoc.thumbnail.mime) or "image/jpeg",
+              "Content-Length": String(slice.length),
+              "X-Gate-Cache": tb.tiers[tHash] orelse "MISS",
+              "X-Gate-Domain": domain,
+            },
+          });
+        } catch |err| {
+          return jsonRes({ error: String(err) }, 500);
+        }
+      }
+      if (req.method == "GET" and path.startsWith("/api/media/")) {
+        const id = path.slice("/api/media/".length);
+        try {
+          const got = rpc(targetNode.profile, [["tube", "get", [id]]]);
+          const row = got[0];
+          if (not row or not row.meta) { return jsonRes({ error: "not_found" }, 404); }
+          const metaHash = String(row.meta).toLowerCase();
+          const mb = await fetchBlocksBatch([metaHash], false);
+          if (not mb.resolved[metaHash]) { return jsonRes({ error: "meta_not_found" }, 404); }
+          const mdoc = decodeJsonBlock(mb.resolved[metaHash]);
+          const data = await assembleRefsFromBlocks(mdoc.blocks orelse []);
+          const mime = mdoc.mime orelse row.mime orelse "application/octet-stream";
+          const rangeHdr = req.headers.get("range");
+          if (rangeHdr and rangeHdr.startsWith("bytes=")) {
+            const parts = rangeHdr.slice(6).split("-");
+            const start = Number(parts[0] or 0);
+            const end = if (parts[1]) Math.min(data.length - 1, Number(parts[1])) else (data.length - 1);
+            const chunk = data.subarray(start, end + 1);
+            return new Response(chunk, {
+              status: 206,
+              headers: {
+                "Content-Type": mime,
+                "Content-Range": `bytes ${start}-${end}/${data.length}`,
+                "Accept-Ranges": "bytes",
+                "Content-Length": String(chunk.length),
+                "X-Gate-Domain": domain,
+              },
+            });
+          }
+          return new Response(data, {
+            status: 200,
+            headers: {
+              "Content-Type": mime,
+              "Accept-Ranges": "bytes",
+              "Content-Length": String(data.length),
+              "X-Gate-Domain": domain,
+            },
+          });
+        } catch |err| {
+          return jsonRes({ error: String(err) }, 500);
+        }
+      }
+    }
 
     const upstreamUrl = `http://127.0.0.1:${targetNode.port}${path}${url.search}`;
     const fwdHeaders = new Headers(req.headers);

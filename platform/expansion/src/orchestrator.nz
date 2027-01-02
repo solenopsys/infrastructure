@@ -1,13 +1,15 @@
 const std = @import("std");
 const t = @import("types.nz");
 const storage = @import("storage.nz");
+const telemetry = @import("telemetry.nz");
 
-/// Global network orchestrator: cluster discovery, failure detection,
-/// data-locality-aware workload scheduling, and Evolution settlement batching.
+/// Global network orchestrator: cluster discovery, Behemoth telemetry tracking,
+/// failure detection, duplicate-eviction placement, and Evolution settlement batching.
 pub const Orchestrator = struct {
     allocator: std.mem.Allocator,
     clusters: std.AutoHashMapUnmanaged(t.ClusterId, t.ClusterNode) = .empty,
     directory: storage.BlockDirectory,
+    telemetry_table: telemetry.TelemetryTable,
     pending_receipts: std.ArrayList(t.UsageReceipt) = .empty,
     access_leases: std.AutoHashMapUnmanaged([32]u8, t.AccessLease) = .empty,
     revoked_grants: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
@@ -17,15 +19,28 @@ pub const Orchestrator = struct {
         return .{
             .allocator = allocator,
             .directory = storage.BlockDirectory.init(allocator),
+            .telemetry_table = telemetry.TelemetryTable.init(allocator),
         };
     }
 
     pub fn deinit(self: *Orchestrator) void {
         self.clusters.deinit(self.allocator);
         self.directory.deinit();
+        self.telemetry_table.deinit();
         self.pending_receipts.deinit(self.allocator);
         self.access_leases.deinit(self.allocator);
         self.revoked_grants.deinit(self.allocator);
+    }
+
+    /// Persist a live node telemetry snapshot into Behemoth KV and refresh cluster liveness/capacity.
+    pub fn recordTelemetry(self: *Orchestrator, sample: telemetry.NodeTelemetry) !void {
+        try self.telemetry_table.record(sample);
+        if (self.clusters.getPtr(sample.cluster_id)) |node| {
+            node.last_heartbeat_ms = sample.updated_ms;
+            if (node.status == .offline) node.status = .online;
+            const free_bytes = sample.freeBytes();
+            node.free.disk_gib = @intCast(free_bytes / (1024 * 1024 * 1024));
+        }
     }
 
     /// Cache a confirmed Evolution authorization lease (with TTL & escrow budget) locally.
@@ -154,4 +169,259 @@ pub const Orchestrator = struct {
         self.pending_receipts.items.len -= count;
         return batch;
     }
+
+    /// Find the coldest redundant duplicate (`replicas > min_replicas`, size >= `min_size_bytes`)
+    /// currently stored on `cluster_id` so a 100%-utilized node can evict it and store a new block.
+    fn pickEvictableDuplicate(self: *const Orchestrator, cluster_id: t.ClusterId, min_size_bytes: u64) ?t.BlockHash {
+        var best_hash: ?t.BlockHash = null;
+        var best_demand: u64 = std.math.maxInt(u64);
+        var best_excess: usize = 0;
+
+        var bit = self.directory.blocks.valueIterator();
+        while (bit.next()) |rec| {
+            if (!rec.hasReplicaOn(cluster_id)) continue;
+            if (rec.size_bytes < min_size_bytes) continue;
+            // Count currently online replicas to guarantee safety before evicting a duplicate.
+            var online_replicas: usize = 0;
+            for (rec.replicas.items) |r| {
+                if (self.clusters.get(r.cluster_id)) |n| {
+                    if (n.status != .offline) online_replicas += 1;
+                }
+            }
+            if (online_replicas <= rec.min_replicas) continue;
+
+            var total_demand: u64 = 0;
+            var dit = rec.demand_by_region.valueIterator();
+            while (dit.next()) |d| total_demand += d.*;
+            const excess = online_replicas - rec.min_replicas;
+
+            if (best_hash == null or total_demand < best_demand or (total_demand == best_demand and excess > best_excess)) {
+                best_hash = rec.hash;
+                best_demand = total_demand;
+                best_excess = excess;
+            }
+        }
+        return best_hash;
+    }
+
+    /// Select ready storage clusters using Expansion's Behemoth `TelemetryTable` + `BlockDirectory`
+    /// and issue Ed25519-signed `PlacementTicket`s authorizing upload of `(block_hash, size_bytes)`.
+    /// When a node's disk is 100% utilized (the steady state of a real network), Expansion selects
+    /// a cold redundant duplicate on that node (`evict_block`) to replace atomically.
+    /// Gate NEVER selects storage targets on its own.
+    pub fn issuePlacementTickets(
+        self: *const Orchestrator,
+        block_hash: t.BlockHash,
+        size_bytes: u32,
+        preferred_region: t.RegionId,
+        replicas: usize,
+        now_ms: u64,
+        ttl_ms: u64,
+        signer: std.crypto.sign.Ed25519.KeyPair,
+        out_tickets: *std.ArrayList(t.PlacementTicket),
+    ) !void {
+        if (replicas == 0 or size_bytes == 0) return error.InvalidPlacementRequest;
+        const Candidate = struct {
+            node: t.ClusterNode,
+            same_region: bool,
+            cpu_headroom: i64,
+            evict_block: ?t.BlockHash,
+            score: i64,
+        };
+        var candidates: std.ArrayList(Candidate) = .empty;
+        defer candidates.deinit(self.allocator);
+
+        var it = self.clusters.valueIterator();
+        while (it.next()) |node| {
+            if (node.status != .online) continue;
+            if (!node.endpoint.isValid()) continue;
+
+            // Consult live Behemoth telemetry if available; fall back to ClusterNode capacity.
+            const telem = self.telemetry_table.get(node.id);
+            const has_free_space = if (telem) |tm|
+                tm.freeBytes() >= size_bytes
+            else
+                node.free.disk_gib > 0;
+
+            var evict: ?t.BlockHash = null;
+            if (!has_free_space) {
+                evict = self.pickEvictableDuplicate(node.id, size_bytes) orelse continue;
+            }
+
+            const same_region = node.region == preferred_region;
+            const cpu_avg: i64 = if (telem) |tm| @as(i64, tm.cpu_avg_pct) else 0;
+            const cores: i64 = if (telem) |tm| @as(i64, tm.cpu_cores) else 1;
+            const cpu_headroom: i64 = (100 - cpu_avg) * @min(cores, 64);
+
+            // Score favors: same region > low CPU load & more cores > reputation > direct free space over eviction
+            var score: i64 = @as(i64, node.reputation);
+            if (same_region) score += 2000;
+            score += cpu_headroom * 4;
+            if (evict == null) score += 100;
+
+            try candidates.append(self.allocator, .{
+                .node = node.*,
+                .same_region = same_region,
+                .cpu_headroom = cpu_headroom,
+                .evict_block = evict,
+                .score = score,
+            });
+        }
+        if (candidates.items.len == 0) return error.NoEligibleCluster;
+
+        std.mem.sort(Candidate, candidates.items, {}, struct {
+            fn lessThan(_: void, a: Candidate, b: Candidate) bool {
+                return a.score > b.score;
+            }
+        }.lessThan);
+
+        const count = @min(replicas, candidates.items.len);
+        const expires_ms = now_ms + ttl_ms;
+        const pubkey = signer.public_key.toBytes();
+        for (candidates.items[0..count]) |cand| {
+            var payload: [110]u8 = undefined;
+            encodePlacementPayload(&payload, block_hash, size_bytes, cand.node.id, cand.evict_block, now_ms, expires_ms);
+            const sig = try signer.sign(&payload, null);
+            try out_tickets.append(self.allocator, .{
+                .block_hash = block_hash,
+                .size_bytes = size_bytes,
+                .target_cluster = cand.node.id,
+                .target_endpoint = cand.node.endpoint,
+                .target_region = cand.node.region,
+                .evict_block = cand.evict_block,
+                .issued_ms = now_ms,
+                .expires_ms = expires_ms,
+                .authority_pubkey = pubkey,
+                .signature = sig.toBytes(),
+            });
+        }
+    }
 };
+
+pub fn encodePlacementPayload(
+    out: *[110]u8,
+    block_hash: t.BlockHash,
+    size_bytes: u32,
+    target_cluster: t.ClusterId,
+    evict_block: ?t.BlockHash,
+    issued_ms: u64,
+    expires_ms: u64,
+) void {
+    const prefix = "solenopsys-put/v2"; // 17 bytes
+    @memcpy(out[0..17], prefix);
+    @memcpy(out[17..49], &block_hash);
+    std.mem.writeInt(u32, out[49..53], size_bytes, .little);
+    std.mem.writeInt(u64, out[53..61], target_cluster, .little);
+    if (evict_block) |eb| {
+        out[61] = 1;
+        @memcpy(out[62..94], &eb);
+    } else {
+        out[61] = 0;
+        @memset(out[62..94], 0);
+    }
+    std.mem.writeInt(u64, out[94..102], issued_ms, .little);
+    std.mem.writeInt(u64, out[102..110], expires_ms, .little);
+}
+
+/// Verified by a storage node (e.g. `users-*`) before accepting an uploaded BuddyBlock
+/// (and evicting `ticket.evict_block` if specified).
+pub fn verifyPlacementTicket(
+    ticket: t.PlacementTicket,
+    expected_authority_pubkey: [32]u8,
+    expected_cluster: t.ClusterId,
+    expected_hash: t.BlockHash,
+    expected_size: u32,
+    now_ms: u64,
+) !void {
+    if (!std.mem.eql(u8, &ticket.authority_pubkey, &expected_authority_pubkey)) return error.UntrustedAuthority;
+    if (ticket.target_cluster != expected_cluster) return error.WrongTargetCluster;
+    if (!std.mem.eql(u8, &ticket.block_hash, &expected_hash)) return error.HashMismatch;
+    if (ticket.size_bytes != expected_size) return error.SizeMismatch;
+    if (now_ms >= ticket.expires_ms) return error.TicketExpired;
+
+    var payload: [110]u8 = undefined;
+    encodePlacementPayload(&payload, ticket.block_hash, ticket.size_bytes, ticket.target_cluster, ticket.evict_block, ticket.issued_ms, ticket.expires_ms);
+    const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(ticket.authority_pubkey) catch return error.SignatureVerificationFailed;
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(ticket.signature);
+    sig.verify(&payload, pk) catch return error.SignatureVerificationFailed;
+}
+
+test "Expansion schedules placement from Behemoth telemetry and evicts cold duplicates on 100%-full nodes" {
+    const allocator = std.testing.allocator;
+    var orch = Orchestrator.init(allocator);
+    defer orch.deinit();
+
+    const seed: [32]u8 = @splat(0x3C);
+    const signer = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const pubkey = signer.public_key.toBytes();
+
+    // Node 201: Region 1, 80% CPU load, 100% full disk (has evictable duplicate)
+    // Node 202: Region 1, 15% CPU load, 100% full disk (has evictable duplicate) -> should win!
+    // Node 203: Region 1, 5% CPU load, 100% full disk, ONLY unique non-evictable block -> must be skipped!
+    for ([_]t.ClusterNode{
+        .{ .id = 201, .region = 1, .owner = 10, .endpoint = .{ .ip = .{ 10, 100, 4, 20 }, .port = 4434 }, .total = .{ .disk_gib = 1 }, .free = .{}, .reputation = 850 },
+        .{ .id = 202, .region = 1, .owner = 11, .endpoint = .{ .ip = .{ 10, 100, 4, 21 }, .port = 4434 }, .total = .{ .disk_gib = 1 }, .free = .{}, .reputation = 850 },
+        .{ .id = 203, .region = 1, .owner = 12, .endpoint = .{ .ip = .{ 10, 100, 4, 22 }, .port = 4434 }, .total = .{ .disk_gib = 1 }, .free = .{}, .reputation = 950 },
+    }) |n| try orch.registerCluster(n);
+
+    var hot_cores: [telemetry.max_cores]u8 = @splat(0);
+    hot_cores[0] = 85;
+    hot_cores[1] = 75;
+    var cool_cores: [telemetry.max_cores]u8 = @splat(0);
+    cool_cores[0] = 10;
+    cool_cores[1] = 20;
+    var idle_cores: [telemetry.max_cores]u8 = @splat(0);
+    idle_cores[0] = 5;
+    idle_cores[1] = 5;
+
+    try orch.recordTelemetry(.{ .cluster_id = 201, .region = 1, .cpu_cores = 2, .cpu_core_pct = hot_cores, .disk_total_bytes = 100_000, .disk_used_bytes = 100_000, .controlled_blocks = 20, .updated_ms = 10_000 });
+    try orch.recordTelemetry(.{ .cluster_id = 202, .region = 1, .cpu_cores = 2, .cpu_core_pct = cool_cores, .disk_total_bytes = 100_000, .disk_used_bytes = 100_000, .controlled_blocks = 20, .updated_ms = 10_000 });
+    try orch.recordTelemetry(.{ .cluster_id = 203, .region = 1, .cpu_cores = 2, .cpu_core_pct = idle_cores, .disk_total_bytes = 100_000, .disk_used_bytes = 100_000, .controlled_blocks = 1, .updated_ms = 10_000 });
+
+    // Hot duplicate (demand=5) vs cold duplicate (demand=0) replicated across 201 & 202 (min_replicas=1 -> 2 > 1, evictable!)
+    const hot_dup: t.BlockHash = @splat(0x11);
+    const cold_dup: t.BlockHash = @splat(0x22);
+    const unique_blk: t.BlockHash = @splat(0x33);
+    try orch.directory.registerBlock(hot_dup, 4096, 10, 1, 201, .public_global, 1);
+    try orch.directory.confirmReplica(hot_dup, 202);
+    try orch.directory.registerBlock(cold_dup, 4096, 10, 1, 201, .public_global, 1);
+    try orch.directory.confirmReplica(cold_dup, 202);
+    // Unique block on 203 with min_replicas=1 and only 1 replica -> CANNOT be evicted
+    try orch.directory.registerBlock(unique_blk, 4096, 12, 1, 203, .public_global, 1);
+
+    // Record demand on hot_dup so cold_dup is strictly colder
+    var srcs: std.ArrayList(storage.BlockSource) = .empty;
+    defer srcs.deinit(allocator);
+    for (0..5) |_| try orch.directory.locateSources(hot_dup, 1, &orch.clusters, &srcs);
+
+    const new_hash: t.BlockHash = @splat(0xAB);
+    var tickets: std.ArrayList(t.PlacementTicket) = .empty;
+    defer tickets.deinit(allocator);
+
+    try orch.issuePlacementTickets(new_hash, 4096, 1, 2, 10_000, 30_000, signer, &tickets);
+    try std.testing.expectEqual(@as(usize, 2), tickets.items.len);
+    // Cool node 202 (15% CPU) wins ahead of busy node 201 (80% CPU); node 203 is skipped (no evictable duplicates)!
+    try std.testing.expectEqual(@as(t.ClusterId, 202), tickets.items[0].target_cluster);
+    try std.testing.expectEqual(@as(t.ClusterId, 201), tickets.items[1].target_cluster);
+    // Both 100%-full nodes receive signed eviction instruction for `cold_dup` (never `hot_dup`)!
+    try std.testing.expectEqualSlices(u8, &cold_dup, &tickets.items[0].evict_block.?);
+    try std.testing.expectEqualSlices(u8, &cold_dup, &tickets.items[1].evict_block.?);
+
+    // Valid ticket passes verification on target storage node
+    try verifyPlacementTicket(tickets.items[0], pubkey, 202, new_hash, 4096, 15_000);
+
+    // Tampering with `evict_block` invalidates the Ed25519 signature!
+    var tampered_evict = tickets.items[0];
+    tampered_evict.evict_block = hot_dup;
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyPlacementTicket(tampered_evict, pubkey, 202, new_hash, 4096, 15_000));
+
+    // Reject expired, wrong target, wrong hash, forged signature
+    try std.testing.expectError(error.TicketExpired, verifyPlacementTicket(tickets.items[0], pubkey, 202, new_hash, 4096, 45_000));
+    try std.testing.expectError(error.WrongTargetCluster, verifyPlacementTicket(tickets.items[0], pubkey, 201, new_hash, 4096, 15_000));
+    var bad_hash = new_hash;
+    bad_hash[0] ^= 0xFF;
+    try std.testing.expectError(error.HashMismatch, verifyPlacementTicket(tickets.items[0], pubkey, 202, bad_hash, 4096, 15_000));
+    var forged = tickets.items[0];
+    forged.signature[0] ^= 0x01;
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyPlacementTicket(forged, pubkey, 202, new_hash, 4096, 15_000));
+}

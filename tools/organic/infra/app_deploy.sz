@@ -142,12 +142,12 @@ fn configGetString(profile: any, pointer: string) string {
   return "";
 }
 
-// Idempotently deploy `expansion_dir.sz` onto `expansion-01` VM and register all stand nodes.
+// Idempotently deploy `expansion_dir.sz` (`expdir2`: clusters + replicas + telemetry) onto `expansion-01` VM
 fn ensureExpansionDirectory(stand: any, expNode: any) void {
   var ready = false;
   try {
-    const check = rpc(expNode.profile, [["expansion", "listClusters", [4, 0]]]);
-    if (check[0] and not check[0].error) { ready = true; }
+    const check = rpc(expNode.profile, [["expansion", "listTelemetry", [4, 0]]]);
+    if (Array.isArray(check[0])) { ready = true; }
   } catch {}
 
   if (not ready) {
@@ -176,12 +176,20 @@ fn ensureExpansionDirectory(stand: any, expNode: any) void {
   }
 }
 
-fn announceBlocksToExpansion(expProfile: any, donorName: string, hashes: string[]) void {
-  const unique = Array.from(new Set(hashes.map(fn(h: string) => h.toLowerCase())));
+fn announceBlocksToExpansion(expProfile: any, donorName: string, items: any[]) void {
+  const sizeByHash = new Map();
+  for (it in items) {
+    if (Array.isArray(it)) {
+      sizeByHash.set(String(it[0]).toLowerCase(), it[1].length);
+    } else {
+      sizeByHash.set(String(it).toLowerCase(), 4096);
+    }
+  }
+  const entries = Array.from(sizeByHash.entries());
   var i = 0;
-  while (i < unique.length) {
-    const chunk = unique.slice(i, i + 32);
-    const calls = chunk.map(fn(h: string) => ["expansion", "announce", [h, donorName]]);
+  while (i < entries.length) {
+    const chunk = entries.slice(i, i + 32);
+    const calls = chunk.map(fn(e: any) => ["expansion", "announce", [e[0], donorName, String(e[1])]]);
     rpc(expProfile, calls);
     i += 32;
   }

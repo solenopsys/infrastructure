@@ -96,6 +96,53 @@ fn parseDurationMs(text: any) any {
   return if (mult[unit]) n * mult[unit] else null;
 }
 
+fn startExpansionControl(state: any) any {
+  var expNode: any = null;
+  for (n in state.nodes) {
+    if (n.active and n.group == "expansion") { expNode = n; break; }
+  }
+  if (not expNode) { return null; }
+  if (state.expansionControl and proc.alive(state.expansionControl.pid)) { return state.expansionControl; }
+  const ctlPort = 14500;
+  const ctlLog = fs.resolve([expNode.logDir, "expansion-control.log"]);
+  const res = proc.run({
+    command: "bun",
+    args: [
+      "--preload",
+      fs.resolve([state.workspaceRoot, "lang/transplit/bun-z-plugin.mjs"]),
+      fs.resolve([state.workspaceRoot, "tools/organic/infra/expansion_control.sz"]),
+      "--stand",
+      state.name,
+      "--root",
+      state.workspaceRoot,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(ctlPort),
+    ],
+    cwd: state.workspaceRoot,
+    background: true,
+    log: ctlLog,
+  });
+  if (not res.pid) { throw new Error(res.stderr orelse "ExpansionControlSpawnFailed"); }
+  const until = sys.now() + 15000;
+  while (sys.now() < until and proc.alive(res.pid)) {
+    if (sys.httpProbe(ctlPort, "/health")) {
+      return {
+        pid: res.pid,
+        host: "127.0.0.1",
+        port: ctlPort,
+        url: "http://127.0.0.1:" + String(ctlPort),
+        node: expNode.name,
+        log: ctlLog,
+      };
+    }
+    sys.sleep(150);
+  }
+  stopPid(res.pid);
+  throw new Error("ExpansionControlHealthTimeout");
+}
+
 fn startGateEdge(state: any) any {
   var gateNode: any = null;
   for (n in state.nodes) {
@@ -190,16 +237,19 @@ pub const ops: any = {
       state.updatedAtMs = sys.now();
       saveStand(state);
       if (req.waitReady != false) {
+        state.expansionControl = startExpansionControl(state);
+        saveStand(state);
         state.gateEdge = startGateEdge(state);
       }
     } catch |err| {
       if (state.gateEdge and proc.alive(state.gateEdge.pid)) { stopPid(state.gateEdge.pid); state.gateEdge = null; }
+      if (state.expansionControl and proc.alive(state.expansionControl.pid)) { stopPid(state.expansionControl.pid); state.expansionControl = null; }
       for (n in started) { stopPid(n.pid); n.pid = null; }
       throw err;
     }
     state.updatedAtMs = sys.now();
     saveStand(state);
-    return { ok: true, stand: state.name, storageDir: state.storageDir, cgroup, networkMode: if (state.network.externalAccess) "user-nat" else "isolated-loopback", gateEdge: state.gateEdge, budget: state.budget, nodes: state.nodes };
+    return { ok: true, stand: state.name, storageDir: state.storageDir, cgroup, networkMode: if (state.network.externalAccess) "user-nat" else "isolated-loopback", expansionControl: state.expansionControl, gateEdge: state.gateEdge, budget: state.budget, nodes: state.nodes };
   },
 
   topology: fn(req: any) {
@@ -343,6 +393,11 @@ pub const ops: any = {
       stopPid(state.gateEdge.pid);
       stopped += 1;
       state.gateEdge.pid = null;
+    }
+    if (state.expansionControl and proc.alive(state.expansionControl.pid)) {
+      stopPid(state.expansionControl.pid);
+      stopped += 1;
+      state.expansionControl.pid = null;
     }
     for (n in state.nodes) {
       if (proc.alive(n.pid)) { stopPid(n.pid); stopped += 1; logEvent(n, "qemu", "info", "node stopped by dev down"); }
