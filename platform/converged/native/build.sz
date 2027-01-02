@@ -31,6 +31,10 @@ pub fn build(b) {
             zuno: zuno_mod,
         },
     })
+    for (name in ["test-toolbar", "test-toggle", "test-style", "test-dom", "test-events"]) {
+        const script = b.zbc(name, { source: "src/scripts/" ++ name ++ ".sz" })
+        native_mod.addImport(name ++ ".zbc", script.asModule(name ++ ".zbc"))
+    }
 
     const lib_mod = b.createModule({
         name: "converged_ui",
@@ -43,6 +47,10 @@ pub fn build(b) {
             zuno: zuno_mod,
         },
     })
+    for (name in ["window", "run", "stop"]) {
+        const script = b.zbc(name, { source: "src/scripts/" ++ name ++ ".sz" })
+        lib_mod.addImport(name ++ ".zbc", script.asModule(name ++ ".zbc"))
+    }
     const lib = b.sharedLib("converged_ui", { root_module: lib_mod })
     b.step("install", "Build Converged native shared library").dependOn(lib)
 
@@ -56,6 +64,10 @@ pub fn build(b) {
             zuno: zuno_mod,
         },
     })
+    for (name in ["datasheets", "code", "files", "tube", "console"]) {
+        const script = b.zbc(name, { source: "src/scripts/" ++ name ++ ".sz" })
+        preview_mod.addImport(name ++ ".zbc", script.asModule(name ++ ".zbc"))
+    }
     const preview_exe = b.exe("converged-ui-preview", { root_module: preview_mod })
     b.step("preview", "Build host-native Converged UI preview runner (no VM required)").dependOn(preview_exe)
 

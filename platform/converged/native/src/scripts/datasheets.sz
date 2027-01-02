@@ -1,0 +1,32 @@
+import { __render } from "./surface.sz"
+import { h, AppShell, TopBar, Badge, Button, Panel, DataRow } from "./components.sz"
+
+__render(AppShell([
+  TopBar("CONVERGED / DATASHEETS", "Solenopsys Datasheets", "Detonation 3-Node Cluster - BuddyBlocks - Behemoth", [
+    Badge("cluster_badge", "ok", "Node #1 - 3/3 online")
+  ]),
+  h("div", { className: "flex flex-row items-center gap-2 p-2.5 bg-panel border border-line rounded-md" }, [
+    h("input", { id: "search_in", value: "STM32F4", className: "flex-1 bg-canvas text-ink border border-line rounded-sm px-3 py-2 text-xs" }, []),
+    Button("btn_search", "primary", "Search", 1)
+  ]),
+  h("div", { className: "flex flex-row gap-4 w-full" }, [
+    h("div", { className: "flex-1 flex flex-col" }, [
+      Panel("Matched Parts", "3 matches", [
+        DataRow("hdr", ["MPN", "Manufacturer", "Category", "PDF"], false, 0),
+        DataRow("row_stm32", ["STM32F407VG", "STMicroelectronics", "MCU ARM", "2.4 MB"], true, 2),
+        DataRow("row_lm358", ["LM358DR", "Texas Instruments", "Op-Amp", "1.1 MB"], false, 3),
+        DataRow("row_esp32", ["ESP32-S3", "Espressif", "WiFi MCU", "3.8 MB"], false, 4)
+      ])
+    ]),
+    h("div", { className: "w-[360px] flex flex-col" }, [
+      Panel("STM32F407VG", "STMicroelectronics", [
+        Badge("cat_badge", "accent", "MCU ARM Cortex-M4 168MHz"),
+        h("p", { className: "text-xs text-ink" }, ["High-performance ARM Cortex-M4 DSP FPU MCU with 1MB Flash"]),
+        h("div", { className: "p-2.5 bg-surface border border-line rounded-sm flex flex-col gap-1" }, [
+          h("strong", { className: "text-xs text-ink" }, ["Datasheet PDF Block (SHA-256)"]),
+          h("span", { className: "text-xs text-accent" }, ["8f4a9c2e1b7d...buddyblocks-lz4"])
+        ])
+      ])
+    ])
+  ])
+]));

@@ -1,5 +1,5 @@
 // Detonation zRun service for Datasheet Search & BuddyBlocks Catalog.
-// Compiled to ZRUNBC01 bytecode via transplit + zrun-compile; zero OS code.
+// Compiled to ZRUNBC01 bytecode by transplit-z --zbc; zero OS code.
 // Host bindings: __host(payload: string) string, print(payload: string) void
 
 type HostInput {

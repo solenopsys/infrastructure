@@ -1,0 +1,89 @@
+fn __ui(req) {
+  req.op = "plugin.call";
+  return JSON.parse(__host(JSON.stringify(req)));
+}
+fn __wrap(id) {
+  return {
+    id: id,
+    appendChild: fn(child) { __ui({ m: "append", p: id, c: child.id }); return child; },
+    removeChild: fn(child) { __ui({ m: "remove", p: id, c: child.id }); return child; },
+    clearChildren: fn() { __ui({ m: "clear", p: id }); },
+    setAttribute: fn(k, v) { __ui({ m: "attr", n: id, k: k, v: v }); },
+    setText: fn(t) { __ui({ m: "text", n: id, v: t }); },
+    setStyle: fn(s) { __ui({ m: "style", n: id, v: s }); },
+    setClass: fn(c) { __ui({ m: "class", n: id, v: c }); },
+    onClick: fn(hid) { __ui({ m: "onclick", n: id, h: hid }); },
+    initCanvas: fn(w, h) { return __ui({ m: "canvas_init", n: id, w: w, h: h }).cid; },
+    clearRect: fn(col) { __ui({ m: "canvas_clear", n: id, col: col }); },
+    fillRect: fn(x, y, w, h, col) { __ui({ m: "canvas_rect", n: id, x: x, y: y, w: w, h: h, col: col }); },
+    drawLine: fn(x0, y0, x1, y1, col) { __ui({ m: "canvas_line", n: id, x0: x0, y0: y0, x1: x1, y1: y1, col: col }); }
+  };
+}
+pub const document = {
+  body: __wrap(1),
+  createElement: fn(tag) { return __wrap(__ui({ m: "create", tag: tag }).id); },
+  getElementById: fn(idStr) {
+    var r = __ui({ m: "by_id", id: idStr });
+    return if (r.found) __wrap(r.id) else null;
+  }
+};
+var __handlers = [null];
+fn __registerHandler(handler) {
+  __handlers.push(handler);
+  return __handlers.length - 1;
+}
+pub fn __dispatchClick(hid) {
+  var handler = __handlers[hid];
+  if (handler) { return handler(); }
+  return undefined;
+}
+pub fn __h(tag, props, children) {
+  return { tag: tag, props: props, children: children or [] };
+}
+fn __mount(vnode, parent) {
+  if (vnode == null or vnode == undefined or vnode == false or vnode == true) { return null; }
+  if (Array.isArray(vnode)) {
+    for (i in 0..vnode.length) { __mount(vnode[i], parent); }
+    return parent;
+  }
+  if (typeof vnode == "string" or typeof vnode == "number") {
+    parent.setText(String(vnode));
+    return parent;
+  }
+  if (typeof vnode.tag == "function") {
+    return __mount(vnode.tag(vnode.props or {}), parent);
+  }
+  if (vnode.tag == null) {
+    var fch = vnode.children or [];
+    for (j in 0..fch.length) { __mount(fch[j], parent); }
+    return parent;
+  }
+  var el = document.createElement(vnode.tag);
+  var props = vnode.props;
+  if (props) {
+    var keys = Object.keys(props);
+    for (k in 0..keys.length) {
+      var name = keys[k];
+      var val = props[name];
+      if (val == null or val == undefined or val == false or name == "key") { continue; }
+      if (name == "class" or name == "className") { el.setClass(String(val)); }
+      else if (name == "style") {
+        if (typeof val == "object") {
+          var s = "";
+          var sk = Object.keys(val);
+          for (si in 0..sk.length) { s = s + sk[si] + ":" + val[sk[si]] + ";"; }
+          el.setStyle(s);
+        } else { el.setStyle(String(val)); }
+      }
+      else if (name == "onClick") { el.onClick(if (typeof val == "function") __registerHandler(val) else val); }
+      else { el.setAttribute(name, if (val == true) "true" else String(val)); }
+    }
+  }
+  var ch = vnode.children or [];
+  for (m in 0..ch.length) { __mount(ch[m], el); }
+  parent.appendChild(el);
+  return el;
+}
+pub fn __render(vnode, container) {
+  return __mount(vnode, container or document.body);
+}

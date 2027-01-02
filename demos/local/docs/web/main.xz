@@ -1,0 +1,206 @@
+import React from "react";
+import { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  ArrowLeft, ArrowRight, BookOpen, Box, Boxes, Braces, ChevronRight, CodeXml,
+  Cpu, Database, FileText, Globe, House, Layers, List, Menu, Moon, Network,
+  Rocket, Search, Sun, Terminal, X, ShieldCheck, SquareStack, CircleDot
+} from "lucide-react";
+import { loadPage, urlFor } from "./blocks.sz";
+import { MarkdownRenderer, nodeText, CopyButton } from "./renderer.xz";
+
+const icons = { home: House, rocket: Rocket, code: CodeXml, cpu: Cpu, box: Box, net: Network,
+  db: Database, globe: Globe, layers: Layers, terminal: Terminal, braces: Braces, book: BookOpen, file: FileText };
+
+fn NavEntry(props) {
+  const { item, page } = props;
+  const [open, toggle] = useState(page.trail.includes(item.title));
+  const Icon = icons[item.icon];
+  const active = item.id == page.id;
+  const label = <span className="nav-title">{Icon and <Icon size={17}/>}{item.title}</span>;
+  if (not item.children) {
+    return <a className={if (active) "row active" else "row"} href={urlFor(item.id)}>{label}</a>;
+  }
+  return <div>
+    <div className="folder">
+      {if (item.document) <a href={urlFor(item.id)} className={if (active) "row active" else "row"}>{label}</a>
+        else <button className="row" aria-expanded={open} onClick={fn() => toggle(not open)}>{label}<ChevronRight size={15}/></button>}
+      {item.document and <button aria-label="Вложенные страницы" aria-expanded={open} onClick={fn() => toggle(not open)}><ChevronRight size={15}/></button>}
+    </div>
+    {open and <div className="nested">{item.children.map(fn(child) => <NavEntry key={child.id or child.title} item={child} page={page}/>)}</div>}
+  </div>;
+}
+
+fn Sidebar(props) {
+  const { tree, page } = props.data;
+  return <nav aria-label="Документация">
+    {tree.map(fn(section) => <section key={section.title}>
+      {if (section.document) <NavEntry page={page} item={section}/> else <div>
+        <h3>{section.title}</h3>
+        {section.children.map(fn(item) => <NavEntry key={item.id or item.title} item={item} page={page}/>)}
+      </div>}
+    </section>)}
+  </nav>;
+}
+
+fn SearchDialog(props) {
+  const [q, setQ] = useState("");
+  const [cursor, move] = useState(0);
+  const hits = props.pages.filter(fn(p) => (p.trail.join(" ") + " " + p.title + " " + p.id).toLowerCase().includes(q.trim().toLowerCase()));
+  const keys = fn(e) {
+    if (e.key == "Enter" and hits[cursor]) { location.href = urlFor(hits[cursor].id); }
+    if (e.key == "ArrowDown" or e.key == "ArrowUp") {
+      e.preventDefault();
+      move(Math.max(0, Math.min(hits.length - 1, cursor + (if (e.key == "ArrowDown") 1 else -1))));
+    }
+  };
+  useEffect(fn() {
+    document.querySelector(".hits .selected")?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
+  return <div>
+    <div className="query"><Search size={20}/><input placeholder="Поиск по названию и разделу" autoFocus value={q}
+      onKeyDown={keys} onChange={fn(e) { setQ(e.target.value); move(0); }}/></div>
+    <div className="hits">
+      {not hits.length and <p>Страниц с таким названием нет</p>}
+      {hits.map(fn(p, i) => <a key={p.id} className={if (i == cursor) "selected" else ""} href={urlFor(p.id)}>
+        <FileText size={18}/><span><small>{p.trail.join(" / ")}</small>{p.title}</span></a>)}
+    </div>
+  </div>;
+}
+
+fn Inspector(props) {
+  const [index, select] = useState(1);
+  const block = props.blocks[index];
+  const label = fn(i) {
+    if (i == 0) { return "Дерево"; }
+    if (i == 1) { return "Документ"; }
+    return "AST " + (i - 1);
+  };
+  return <div className="inspector">
+    <h2>Блоки страницы</h2>
+    <div className="tabs">{props.blocks.map(fn(b, i) => <button key={i}
+      onClick={fn() => select(i)} className={if (i == index) "selected" else ""}>{label(i)}</button>)}</div>
+    <div className="digest"><ShieldCheck size={18}/><code>{block.hash}</code><CopyButton label="Скопировать SHA-256" value={block.hash}/></div>
+    <div className="sizes">GZIP · {block.length} Б · Buddy · {block.size / 1024} КиБ</div>
+    <pre key={index}>{JSON.stringify(block.value, null, 2)}</pre>
+  </div>;
+}
+
+fn Modal(props) {
+  const ref = useRef(null);
+  useEffect(fn() { ref.current.showModal(); }, []);
+  return <dialog ref={ref} aria-label={props.title} onCancel={props.close}
+    onClick={fn(e) { if (e.target == ref.current) { props.close(); } }}>
+    <div className="dialog-content">
+      <button className="close" aria-label="Закрыть" onClick={props.close}><X size={19}/></button>
+      {props.children}
+    </div>
+  </dialog>;
+}
+
+fn Toc(props) {
+  const { headings, current, data } = props;
+  return <div className="outline">
+    {headings.length > 0 and <section>
+      <h3><List size={16}/>На этой странице</h3>
+      {headings.map(fn(h) => <a key={h[1].id} className={if (current == h[1].id) "chosen" else ""}
+        href={"#" + h[1].id} onClick={props.close}>{nodeText(h)}</a>)}
+    </section>}
+    <button onClick={props.inspect}><Boxes size={16}/>Блоки страницы<ChevronRight size={14}/></button>
+    <a className="source" href={urlFor("format.md")}><Braces size={16}/>Формат данных</a>
+  </div>;
+}
+
+fn Reader(props) {
+  const data = props.data;
+  const { pages, index, page, nodes } = data;
+  const prev = pages[index - 1];
+  const next = pages[index + 1];
+  const headings = nodes.filter(fn(n) => n[0] == "h2");
+  const [current, mark] = useState(headings[0] and headings[0][1].id);
+  const [popup, show] = useState("");
+  const [theme, setTheme] = useState(document.documentElement.dataset.theme);
+  const close = fn() => show("");
+  const inspect = fn() => show("blocks");
+  const toggle = fn() {
+    const target = if (theme == "light") "dark" else "light";
+    document.documentElement.dataset.theme = target;
+    localStorage.setItem("docs-theme", target);
+    setTheme(target);
+  };
+  useEffect(fn() {
+    document.title = page.title + " · " + data.title;
+    const keys = fn(e) {
+      if ((e.ctrlKey or e.metaKey) and e.key.toLowerCase() == "k") {
+        e.preventDefault();
+        show("search");
+      }
+    };
+    const scroll = fn() {
+      var id = headings[0] and headings[0][1].id;
+      for (h in headings) {
+        const el = document.getElementById(h[1].id);
+        if (el and el.getBoundingClientRect().top <= 120) { id = el.id; }
+      }
+      if (headings.length and window.scrollY > 0 and window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2) {
+        id = headings[headings.length - 1][1].id;
+      }
+      mark(id);
+    };
+    window.addEventListener("keydown", keys);
+    window.addEventListener("scroll", scroll);
+    if (location.hash) { document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView(); }
+    return fn() { window.removeEventListener("keydown", keys); window.removeEventListener("scroll", scroll); };
+  }, []);
+  const toc = <Toc data={data} headings={headings} current={current} inspect={inspect} close={close}/>;
+  return <div>
+    <header><div className="bar">
+      <button className="mobile" aria-label="Разделы" onClick={fn() => show("nav")}><Menu size={20}/></button>
+      <a className="brand" href="./">
+        <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <path d="M18 1 34 10 26 14.5 18 10 10 14.5 2 10Z" fill="#0cba8b"/>
+          <path d="M2 13.5 18 22.5 26 18 34 22.5 18 32 2 23Z" fill="#04886d"/>
+          <path d="M34 13.5 18 22.5 10 18 18 13.5 26 18Z" fill="#11c99a"/>
+        </svg>{data.title}<span>Docs</span>
+      </a>
+      <button className="search" onClick={fn() => show("search")} aria-label="Поиск по документации">
+        <Search size={17}/><span>Поиск по документации</span><kbd>Ctrl K</kbd>
+      </button>
+      <div className="tools">
+        <button className="blocks" onClick={inspect}><SquareStack size={17}/><span>Блоки</span></button>
+        <button aria-label="Сменить тему" onClick={toggle}>{if (theme == "light") <Moon size={19}/> else <Sun size={19}/>}</button>
+        <button className="mobile-toc" aria-label="Оглавление" onClick={fn() => show("toc")}><List size={19}/></button>
+      </div>
+    </div></header>
+    <div className="layout">
+      <div className="rail"><Sidebar data={data}/>
+        <div className="foot"><CircleDot size={14}/>Локальная сборка<span>{data.root.documents} стр.</span></div>
+      </div>
+      <main>
+        <div className="crumbs">
+          {page.trail.map(fn(t) => <span key={t}>{t}<ChevronRight size={13}/></span>)}
+          <b>{page.title}</b>
+          <CopyButton label="Скопировать ссылку" value={location.href}/>
+        </div>
+        <h1>{page.title}</h1>
+        <MarkdownRenderer nodes={nodes} path={page.id}/>
+        <footer>
+          {prev and <a href={urlFor(prev.id)}><ArrowLeft size={18}/><div><small>Назад</small>{prev.title}</div></a>}
+          {next and <a className="next" href={urlFor(next.id)}><div><small>Далее</small>{next.title}</div><ArrowRight size={18}/></a>}
+        </footer>
+      </main>
+      <aside>{toc}</aside>
+    </div>
+    {popup and <Modal key={popup} title={popup} close={close}>
+      {popup == "search" and <SearchDialog pages={pages}/>}
+      {popup == "blocks" and <Inspector blocks={data.blocks}/>}
+      {popup == "nav" and <Sidebar data={data}/>}
+      {popup == "toc" and toc}
+    </Modal>}
+  </div>;
+}
+
+const root = createRoot(document.getElementById("root"));
+loadPage().then(fn(data) => root.render(<Reader data={data}/>)).catch(fn(err) {
+  root.render(<main className="error"><h1>Не удалось открыть статью</h1><p>{err.message}</p><a href="./">К началу</a></main>);
+});

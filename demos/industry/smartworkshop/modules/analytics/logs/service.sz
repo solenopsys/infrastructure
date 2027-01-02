@@ -1,4 +1,4 @@
-import { columnEntity, conditions } from "../../../../../services/columns"
+import { columnEntity, conditions } from "../../../../../../services/columns.sz"
 
 fn describe(objectType: string) {
 	if (objectType != "logs.entry") {

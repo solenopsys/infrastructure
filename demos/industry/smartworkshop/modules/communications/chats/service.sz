@@ -1,8 +1,8 @@
-import { indexService } from "../../../../../services/index-service";
+import { indexService } from "../../../../../../services/index-service.sz";
 
 const rooms = ["id", "threadId", "type", "createdBy", "visibility", "createdAt"];
 const members = ["id", "roomId", "userId", "role", "joinedAt"];
-export const service = indexService([
+pub const service = indexService([
 	{ name: "rooms", fields: rooms, indexes: [{ name: "rooms_thread", fields: ["threadId", "id"] }, { name: "rooms_created", fields: ["createdAt", "id"] }] },
 	{ name: "room_users", fields: members, indexes: [{ name: "members_room", fields: ["roomId", "id"] }, { name: "members_user", fields: ["userId", "id"] }], reference: { field: "roomId", parent: "rooms" } },
 ], {

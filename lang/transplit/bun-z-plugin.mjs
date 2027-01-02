@@ -32,6 +32,7 @@ export const zPlugin = {
       const proc = Bun.spawnSync([
         TRANSPLIT,
         mode,
+        "--browser",
         "--exports",
         "--jsx-factory=React.createElement",
         args.path,

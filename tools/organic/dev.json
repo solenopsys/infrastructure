@@ -19,7 +19,7 @@
     "externalAccess": false
   },
   "defaults": {
-    "image": "platform/detonation/zig-out/z/detonation-kernel",
+    "image": "platform/detonation/out/detonation-kernel",
     "vcpu": 1,
     "memoryMiB": 384,
     "diskMiB": 512,

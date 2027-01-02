@@ -1,0 +1,28 @@
+import { __render } from "./surface.sz"
+import { h, AppShell, TopBar, Badge, Panel, StatCard } from "./components.sz"
+
+__render(AppShell([
+  TopBar("CONVERGED / TUBE", "Tube Media Collection", "Videos & photos on BuddyBlocks - Flex Wrap Grid", [
+    StatCard("COLLECTION", "03", "moments saved"),
+    Badge("tube_net", "ok", "CONVERGED")
+  ]),
+  Panel("All uploads", "3 items", [
+    h("div", { className: "flex flex-row flex-wrap gap-4" }, [
+      h("button", { id: "card_1", onClick: 1, className: "flex flex-col w-[260px] bg-surface border border-line rounded-md p-3 gap-2" }, [
+        Badge("b1", "accent", "VIDEO"),
+        h("strong", { className: "text-sm text-ink" }, ["Detonation Cluster Boot"]),
+        h("span", { className: "text-xs text-muted" }, ["2026-12-30 - 48.2 MB"])
+      ]),
+      h("button", { id: "card_2", onClick: 2, className: "flex flex-col w-[260px] bg-surface border border-line rounded-md p-3 gap-2" }, [
+        Badge("b2", "ok", "PHOTO"),
+        h("strong", { className: "text-sm text-ink" }, ["CNC Spindle Calibration"]),
+        h("span", { className: "text-xs text-muted" }, ["2026-12-29 - 4.1 MB"])
+      ]),
+      h("button", { id: "card_3", onClick: 3, className: "flex flex-col w-[260px] bg-surface border border-line rounded-md p-3 gap-2" }, [
+        Badge("b3", "accent", "VIDEO"),
+        h("strong", { className: "text-sm text-ink" }, ["Evolution BFT 13k TPS"]),
+        h("span", { className: "text-xs text-muted" }, ["2026-12-28 - 92.0 MB"])
+      ])
+    ])
+  ])
+]));

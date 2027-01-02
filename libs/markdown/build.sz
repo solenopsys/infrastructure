@@ -1,0 +1,10 @@
+pub const package = {
+    name: "markdown",
+    version: "0.1.0",
+    paths: ["build.sz", "src", "LICENSE.md"],
+}
+
+pub fn build(b) {
+    const markdown = b.module("markdown", { root: "src/lib.nz" })
+    b.step("test", "Run Markdown parser and renderer tests").dependOn(b.test("markdown-tests", { root_module: markdown }))
+}

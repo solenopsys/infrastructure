@@ -1,0 +1,36 @@
+import { document } from "./surface.sz"
+
+var hdr = document.createElement("div");
+hdr.setClass("header");
+hdr.setText("CONVERGED NATIVE UI  ZRUN");
+document.body.appendChild(hdr);
+
+var bar = document.createElement("div");
+bar.setClass("toolbar");
+document.body.appendChild(bar);
+
+var bRun = document.createElement("button");
+bRun.setAttribute("id", "btn_run");
+bRun.setClass("btn-run");
+bRun.setText("RUN");
+bRun.onClick(1);
+bar.appendChild(bRun);
+
+var bStop = document.createElement("button");
+bStop.setAttribute("id", "btn_stop");
+bStop.setClass("btn-stop");
+bStop.setText("STOP");
+bStop.onClick(2);
+bar.appendChild(bStop);
+
+var status = document.createElement("div");
+status.setAttribute("id", "status");
+status.setText("STATE: READY");
+bar.appendChild(status);
+
+var scope = document.createElement("canvas");
+scope.setAttribute("id", "scope");
+document.body.appendChild(scope);
+scope.initCanvas(608, 210);
+scope.clearRect("#020617");
+scope.drawLine(0, 105, 607, 105, "#1e293b");

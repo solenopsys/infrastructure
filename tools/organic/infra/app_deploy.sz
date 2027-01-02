@@ -1,16 +1,11 @@
 // Universal declarative application deployer driven purely by manifest.json + Expansion.
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import { padBuddy, prepareBlob, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const DEFAULT_CONFIG = join(ROOT, "tools/organic/infra/topology.json");
-const BUN_Z_BUILD = join(ROOT, "lang/transplit/bun-z-build.mjs");
-const ZRUN_COMPILE = if (existsSync(join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")))
-  join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")
-else
-  join(ROOT, "lang/zRun/zig-out/bin/zrun-compile");
+const TRANSPLIT = process.env.ZTRANSPLIT orelse join(ROOT, "lang/Z/.zig-cache/host/transplit-z");
 
 fn mimeFor(filePath: string) string {
   const ext = extname(filePath).toLowerCase();
@@ -53,36 +48,18 @@ fn loadState(configPath: string) any {
 }
 
 fn compileZrunService(sourcePath: string) Uint8Array {
-  const tmp = mkdtempSync(join(tmpdir(), "organic-app-svc-"));
-  try {
-    const jsOut = join(tmp, "service.js");
-    const build = Bun.spawnSync(["bun", BUN_Z_BUILD, sourcePath, "--target", "browser", "--outfile", jsOut], {
-      cwd: ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (build.exitCode != 0) {
-      throw new Error(`bun-z-build failed for ${sourcePath}:\n${build.stderr.toString()}`);
-    }
-    const comp = Bun.spawnSync([ZRUN_COMPILE, jsOut], {
-      cwd: ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (comp.exitCode != 0) {
-      throw new Error(`zrun-compile failed for ${sourcePath}:\n${comp.stderr.toString()}`);
-    }
-    const bc = new Uint8Array(comp.stdout);
-    if (bc.length < 8 or new TextDecoder().decode(bc.subarray(0, 8)) != "ZRUNBC01") {
-      throw new Error(`Invalid zRun bytecode header for ${sourcePath}`);
-    }
-    if (bc.length > 4096) {
-      throw new Error(`Service bytecode exceeds 4096 bytes (${bc.length}) for ${sourcePath}`);
-    }
-    return bc;
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+  const comp = Bun.spawnSync([TRANSPLIT, "--zbc", sourcePath], { cwd: ROOT });
+  if (comp.exitCode != 0) {
+    throw new Error(`transplit-z --zbc failed for ${sourcePath}:\n${comp.stderr.toString()}`);
   }
+  const bc = new Uint8Array(comp.stdout);
+  if (bc.length < 8 or new TextDecoder().decode(bc.subarray(0, 8)) != "ZRUNBC01") {
+    throw new Error(`Invalid zRun bytecode header for ${sourcePath}`);
+  }
+  if (bc.length > 4096) {
+    throw new Error(`Service bytecode exceeds 4096 bytes (${bc.length}) for ${sourcePath}`);
+  }
+  return bc;
 }
 
 async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<any> {

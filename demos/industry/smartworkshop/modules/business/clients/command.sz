@@ -1,4 +1,4 @@
-import { organic, invoke, organicBatch } from "../../../../../services/client"
+import { organic, invoke, organicBatch } from "../../../../../../services/client.sz"
 import { createClient } from "../../../zig-out/clients.client.sz"
 
 const input = JSON.parse(JSON.parse(__host("")).cli.param)

@@ -43,8 +43,8 @@ Run `lang/Z/z build platform/detonation test` and
 From the infrastructure root, with a running three-node cluster, set PROFILE to its management.json path. The host uses the existing transplit binary in ../business/integration/native/libs/transplit/zig-out/bin, zrun-compile and Organic. Override the compiler paths with TRANSPLIT and ZRUN_COMPILER. Use --replicas 1 for a single node.
 
 ```sh
-tools/organic/zig-out/z/organic node deploy-service "{\"profile\":\"$PROFILE\",\"name\":\"orders\",\"source\":\"platform/detonation/services/orders.sz\"}"
-tools/organic/zig-out/z/organic node deploy-service "{\"profile\":\"$PROFILE\",\"name\":\"notes\",\"source\":\"platform/detonation/services/notes.sz\"}"
+tools/organic/out/organic node deploy-service "{\"profile\":\"$PROFILE\",\"name\":\"orders\",\"source\":\"platform/detonation/services/orders.sz\"}"
+tools/organic/out/organic node deploy-service "{\"profile\":\"$PROFILE\",\"name\":\"notes\",\"source\":\"platform/detonation/services/notes.sz\"}"
 ```
 
 The deployment tool sends a padded 4096-byte bytecode block via mosaic.put and publishes its hash and byte length via config.set. Repeating the command with changed TypeScript updates subsequent calls. Keep a copy of the previous descriptor to roll back. The block must be present on the serving node.

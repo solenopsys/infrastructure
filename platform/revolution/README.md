@@ -96,7 +96,7 @@ when upgrading an existing checkout.
 ```sh
 (cd platform/detonation && ../../lang/Z/z build . vm)
 bun --preload ./lang/transplit/bun-z-plugin.mjs tools/organic/scripts/build-commands.sz
-organic=tools/organic/zig-out/z/organic
+organic=tools/organic/out/organic
 ```
 
 Start a new local environment with `"$organic" infra up`. An unmanaged VM needs

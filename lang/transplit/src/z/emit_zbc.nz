@@ -1,0 +1,833 @@
+//! Script Z AST -> zRun bytecode. All compiler state belongs to the compilation arena.
+const std = @import("std");
+const z = @import("root.nz");
+const ast = z.ast;
+const zrun = @import("zrun");
+const Op = zrun.opcode.Opcode;
+const Value = zrun.value.Value;
+const bc = zrun.artifact;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const Names = std.StringHashMapUnmanaged(u16);
+const List = std.ArrayList;
+const Expr = *const ast.Expr;
+const Statements = []const ast.Stmt;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn small(n: usize) !u16 {
+    return std.math.cast(u16, n) orelse error.BytecodeLimit;
+}
+
+fn literal(a: Alloc, raw: Str) !Str {
+    const text = raw[1 .. raw.len - 1];
+    if (std.mem.indexOfScalar(u8, text, '\\') == null) return text;
+    if (raw[0] == '"') return std.json.parseFromSliceLeaky(Str, a, raw, .{});
+    var out: List(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '\\') {
+            try out.append(a, text[i]);
+            continue;
+        }
+        i += 1;
+        if (i >= text.len) return error.BadEscape;
+        try out.append(a, switch (text[i]) {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '\\', '\'', '"', '\x60' => text[i],
+            else => return error.BadEscape,
+        });
+    }
+    return out.items;
+}
+
+const Loop = struct {
+    breaks: List(usize) = .empty,
+    continues: List(usize) = .empty,
+};
+
+const Function = struct {
+    a: Alloc,
+    outer: ?*Function = null,
+    names: Names = .empty,
+    next: u16 = 1, // slot zero holds the script result
+    captures: List(u16) = .empty,
+    destinations: List(u16) = .empty,
+    code: List(u8) = .empty,
+    strings: Names = .empty,
+    constants: List(bc.Constant) = .empty,
+    children: List(bc.Unit) = .empty,
+    loop: ?*Loop = null,
+
+    fn unit(f: *Function, name: Str, argc: usize) !bc.Unit {
+        return .{ .name = name, .code = f.code.items, .local_count = f.next, .argument_count = try small(argc), .constants = f.constants.items, .children = f.children.items, .capture_count = try small(f.captures.items.len), .capture_sources = f.captures.items, .capture_local_indices = f.destinations.items };
+    }
+    fn temp(f: *Function) !u16 {
+        if (f.next == 65535) return error.BytecodeLimit;
+        f.next += 1;
+        return f.next - 1;
+    }
+    fn declare(f: *Function, name: Str) !u16 {
+        const slot = try f.temp();
+        try f.names.put(f.a, name, slot);
+        return slot;
+    }
+    fn lookup(f: *Function, name: Str) anyerror!?u16 {
+        if (f.names.get(name)) |i| return i;
+        const outer = f.outer orelse return null;
+        const from = try outer.lookup(name) orelse return null;
+        const to = try f.declare(name);
+        try f.captures.append(f.a, from);
+        try f.destinations.append(f.a, to);
+        return to;
+    }
+    fn op(f: *Function, o: Op) !void {
+        try f.code.append(f.a, @backingInt(o));
+    }
+    fn arg(f: *Function, o: Op, n: usize) !void {
+        try f.op(o);
+        const i = try small(n);
+        try f.code.appendSlice(f.a, &.{ @truncate(i), @truncate(i >> 8) });
+    }
+    fn compact(f: *Function, o: Op, short: Op, i: usize) !void {
+        if (i > 255) return f.arg(o, i);
+        try f.op(short);
+        try f.code.append(f.a, @intCast(i));
+    }
+    fn get(f: *Function, i: u16) !void {
+        try f.compact(.get_loc, .get_loc8, i);
+    }
+    fn put(f: *Function, i: u16) !void {
+        try f.compact(.put_loc, .put_loc8, i);
+    }
+    fn jump(f: *Function, o: Op) !usize {
+        try f.op(o);
+        const pc = f.code.items.len;
+        try f.code.appendNTimes(f.a, 0, 4);
+        return pc;
+    }
+    fn patchTo(f: *Function, pc: usize, dest: usize) void {
+        const offset: i32 = @intCast(@as(i64, @intCast(dest)) - @as(i64, @intCast(pc)));
+        std.mem.writeInt(i32, f.code.items[pc..][0..4], offset, .little);
+    }
+    fn patch(f: *Function, pc: usize) void {
+        f.patchTo(pc, f.code.items.len);
+    }
+    fn constant(f: *Function, c: bc.Constant) !u16 {
+        const i = try small(f.constants.items.len);
+        try f.constants.append(f.a, c);
+        return i;
+    }
+    fn key(f: *Function, s: Str) !u16 {
+        if (f.strings.get(s)) |i| return i;
+        const i = try f.constant(.{ .string = s });
+        try f.strings.put(f.a, s, i);
+        return i;
+    }
+    fn string(f: *Function, s: Str) !void {
+        try f.compact(.push_const, .push_const8, try f.key(s));
+    }
+    fn value(f: *Function, v: Value) !void {
+        try f.compact(.push_const, .push_const8, try f.constant(.{ .value = v.raw() }));
+    }
+    fn builtin(f: *Function, index: usize) !void {
+        try f.value(Value.shortFunction(index));
+    }
+    fn ident(f: *Function, name: Str) !void {
+        if (try f.lookup(name)) |i| return f.get(i);
+        if (eq(name, "globalThis")) return f.op(.push_global_this);
+        if (eq(name, "arguments")) return f.op(.arguments);
+        if (eq(name, "this")) return f.op(.push_this);
+        const table = std.StaticStringMap(usize).initComptime(.{
+            .{ "print", 0 },               .{ "__host", 39 },               .{ "Boolean", 41 },           .{ "String", 42 },             .{ "Number", 44 },
+            .{ "encodeURIComponent", 45 }, .{ "parseInt", 61 },             .{ "Object", 56 },            .{ "Array", 60 },              .{ "__zrunIsByteArray", 68 },
+            .{ "__zrunBufferFrom", 70 },   .{ "__zrunBufferIsBuffer", 71 }, .{ "__zrunBufferAlloc", 73 }, .{ "__zrunBufferConcat", 74 }, .{ "__zrunSetDelete", 80 },
+        });
+        if (table.get(name)) |id| return f.builtin(id);
+        std.debug.print("unknown Script Z identifier '{s}'\n", .{name});
+        return error.UnknownIdentifier;
+    }
+    fn closure(f: *Function, name: Str, params: []const ast.Param, body: ast.MatchBody) anyerror!void {
+        var child = Function{ .a = f.a, .outer = f };
+        for (params, 0..) |p, i| {
+            const slot = try child.declare(p.name);
+            try child.arg(.get_arg, i);
+            if (p.default) |d| {
+                try child.op(.dup);
+                try child.op(.undefined_value);
+                try child.op(.strict_eq);
+                const skip = try child.jump(.if_false);
+                try child.op(.drop);
+                try child.expr(d);
+                child.patch(skip);
+            }
+            try child.put(slot);
+        }
+        switch (body) {
+            .expr => |e| {
+                try child.expr(e);
+                try child.op(.return_value);
+            },
+            .block => |stmts| {
+                try child.block(stmts);
+                try child.op(.return_undef);
+            },
+        }
+        try f.compact(.fclosure, .fclosure8, f.children.items.len + @as(usize, @intFromBool(f.outer != null)));
+        try f.children.append(f.a, try child.unit(name, params.len));
+    }
+
+    fn bind(f: *Function, pat: ast.BindingPattern) !void {
+        switch (pat) {
+            .ident => |name| _ = try f.declare(name),
+            .object => |fields| for (fields) |field| {
+                _ = try f.declare(field.alias orelse field.key);
+            },
+            .array => |names| for (names) |name| {
+                _ = try f.declare(name);
+            },
+        }
+    }
+    fn statements(f: *Function, stmts: Statements) anyerror!void {
+        // Reserve lexical slots before emitting closures, including mutually recursive functions.
+        for (stmts) |s| switch (s.kind) {
+            .var_decl => |v| try f.bind(v.pattern),
+            .fn_decl => |d| _ = try f.declare(d.name),
+            .enum_decl => |d| _ = try f.declare(d.name),
+            else => {},
+        };
+        for (stmts) |s| if (s.kind == .fn_decl) {
+            const d = s.kind.fn_decl;
+            try f.closure(d.name, d.params, .{ .block = d.body });
+            try f.put(f.names.get(d.name).?);
+        };
+        for (stmts) |s| f.stmt(s.kind) catch |err| {
+            std.debug.print("bytecode at {d}:{d} ({s}): {s}\n", .{ s.span.line, s.span.col, @tagName(s.kind), @errorName(err) });
+            return err;
+        };
+    }
+    fn block(f: *Function, stmts: Statements) anyerror!void {
+        const old = f.names;
+        f.names = try old.clone(f.a);
+        defer f.names = old;
+        try f.statements(stmts);
+    }
+    fn stmt(f: *Function, s: ast.Stmt.Kind) anyerror!void {
+        switch (s) {
+            .fn_decl, .import_decl, .type_decl, .union_decl, .error_decl => {},
+            .enum_decl => |d| {
+                try f.arg(.object, d.variants.len);
+                for (d.variants) |v| {
+                    if (v.value) |raw| {
+                        if (raw[0] == '"') try f.string(try literal(f.a, raw)) else try f.number(raw);
+                    } else try f.string(v.name);
+                    try f.arg(.define_field, try f.key(v.name));
+                }
+                try f.put(f.names.get(d.name).?);
+            },
+            .var_decl => |v| {
+                try f.expr(v.init);
+                switch (v.pattern) {
+                    .ident => |name| return f.put(f.names.get(name).?),
+                    .object => |fields| for (fields) |field| {
+                        try f.op(.dup);
+                        try f.arg(.get_field, try f.key(field.key));
+                        try f.put(f.names.get(field.alias orelse field.key).?);
+                    },
+                    .array => |names| for (names, 0..) |name, i| {
+                        try f.op(.dup);
+                        try f.integer(@intCast(i));
+                        try f.op(.get_array_el);
+                        try f.put(f.names.get(name).?);
+                    },
+                }
+                try f.op(.drop);
+            },
+            .expr_stmt => |e| {
+                try f.expr(e);
+                if (f.outer == null) try f.put(0) else try f.op(.drop);
+            },
+            .return_stmt => |ret| if (ret) |e| {
+                try f.expr(e);
+                try f.op(.return_value);
+            } else try f.op(.return_undef),
+            .throw_stmt => |e| {
+                try f.expr(e);
+                try f.op(.throw);
+            },
+            .if_stmt => |v| {
+                try f.expr(v.cond);
+                const skip = try f.jump(.if_false);
+                try f.block(v.then_body);
+                if (v.else_body) |body| {
+                    const end = try f.jump(.goto);
+                    f.patch(skip);
+                    try f.block(body);
+                    f.patch(end);
+                } else f.patch(skip);
+            },
+            .for_range, .for_iter, .while_stmt => try f.emitLoop(s),
+            .break_stmt, .continue_stmt => {
+                const loop = f.loop orelse return error.OutsideLoop;
+                const list = if (s == .break_stmt) &loop.breaks else &loop.continues;
+                try list.append(f.a, try f.jump(.goto));
+            },
+            .try_catch_stmt => |v| {
+                const outer = if (v.finalizer != null) try f.jump(.catch_value) else null;
+                if (v.handler) |handler| {
+                    const fail = try f.jump(.catch_value);
+                    try f.block(v.body);
+                    try f.op(.drop);
+                    const end = try f.jump(.goto);
+                    f.patch(fail);
+                    const old = f.names;
+                    f.names = try old.clone(f.a);
+                    defer f.names = old;
+                    if (v.err_binding) |name| try f.put(try f.declare(name)) else try f.op(.drop);
+                    try f.statements(handler);
+                    f.patch(end);
+                } else try f.block(v.body);
+                if (v.finalizer) |last| {
+                    try f.op(.drop);
+                    try f.block(last);
+                    const done = try f.jump(.goto);
+                    f.patch(outer.?);
+                    try f.block(last);
+                    try f.op(.throw);
+                    f.patch(done);
+                }
+            },
+            .assign_stmt => |v| {
+                const compound = v.op != .assign;
+                const slot = switch (v.lhs.kind) {
+                    .ident => |name| try f.lookup(name) orelse return error.UnknownIdentifier,
+                    .field_access => |x| blk: {
+                        try f.expr(x.obj);
+                        break :blk try f.key(x.field);
+                    },
+                    .index_access => |x| blk: {
+                        try f.expr(x.obj);
+                        try f.expr(x.index);
+                        break :blk 0;
+                    },
+                    else => return error.BadAssignment,
+                };
+                if (compound) switch (v.lhs.kind) {
+                    .ident => try f.get(slot),
+                    .field_access => {
+                        try f.op(.dup);
+                        try f.arg(.get_field, slot);
+                    },
+                    else => {
+                        try f.op(.dup2);
+                        try f.op(.get_array_el);
+                    },
+                };
+                try f.expr(v.rhs);
+                if (compound) try f.op(switch (v.op) {
+                    .add_assign => .add,
+                    .sub_assign => .sub,
+                    .mul_assign => .mul,
+                    .div_assign => .div,
+                    .mod_assign => .mod,
+                    .and_assign => .and_op,
+                    .or_assign => .or_op,
+                    .xor_assign => .xor,
+                    .shl_assign => .shl,
+                    .shr_assign => .sar,
+                    .assign => unreachable,
+                });
+                switch (v.lhs.kind) {
+                    .ident => try f.put(slot),
+                    .field_access => {
+                        try f.arg(.put_field, slot);
+                        try f.op(.drop);
+                    },
+                    else => try f.op(.put_array_el),
+                }
+            },
+        }
+    }
+    fn emitLoop(f: *Function, s: ast.Stmt.Kind) anyerror!void {
+        const old = f.names;
+        f.names = try old.clone(f.a);
+        defer f.names = old;
+        var loop: Loop = .{};
+        const prev = f.loop;
+        f.loop = &loop;
+        defer f.loop = prev;
+        var index: u16 = undefined;
+        var list: u16 = undefined;
+        switch (s) {
+            .for_range => |v| {
+                try f.expr(v.start);
+                index = try f.declare(v.iter_name);
+                try f.put(index);
+            },
+            .for_iter => |v| {
+                try f.expr(v.iterable);
+                list = try f.temp();
+                try f.put(list);
+                index = if (v.index_name) |name| try f.declare(name) else try f.temp();
+                try f.op(.push_0);
+                try f.put(index);
+            },
+            else => {},
+        }
+        const top = f.code.items.len;
+        switch (s) {
+            .for_range => |v| {
+                try f.get(index);
+                try f.expr(v.end);
+                try f.op(.lt);
+            },
+            .for_iter => {
+                try f.get(index);
+                try f.get(list);
+                try f.op(.get_length);
+                try f.op(.lt);
+            },
+            .while_stmt => |v| try f.expr(v.cond),
+            else => unreachable,
+        }
+        const done = try f.jump(.if_false);
+        if (s == .for_iter) {
+            try f.get(list);
+            try f.get(index);
+            try f.op(.get_array_el);
+            try f.put(try f.declare(s.for_iter.item_name));
+        }
+        try f.block(switch (s) {
+            .for_range => |v| v.body,
+            .for_iter => |v| v.body,
+            .while_stmt => |v| v.body,
+            else => unreachable,
+        });
+        for (loop.continues.items) |pc| f.patch(pc);
+        if (s != .while_stmt) {
+            try f.get(index);
+            try f.op(.inc);
+            try f.put(index);
+        }
+        f.patchTo(try f.jump(.goto), top);
+        f.patch(done);
+        for (loop.breaks.items) |pc| f.patch(pc);
+    }
+
+    fn integer(f: *Function, n: i32) !void {
+        if (n >= 0 and n <= 7) return f.op(@fromBackingInt(@intCast(@backingInt(Op.push_0) + @as(u8, @intCast(n)))));
+        if (std.math.cast(i8, n)) |i| {
+            try f.op(.push_i8);
+            return f.code.append(f.a, @bitCast(i));
+        }
+        try f.value(Value.fromInt(n) orelse Value.fromFloat64(@floatFromInt(n)));
+    }
+    fn number(f: *Function, raw: Str) !void {
+        if (std.fmt.parseInt(i32, raw, 0)) |n| return f.integer(n) else |_| {}
+        try f.value(Value.fromFloat64(try std.fmt.parseFloat(f64, raw)));
+    }
+    fn readField(f: *Function, name: Str) !void {
+        if (eq(name, "length")) return f.op(.get_length);
+        try f.arg(.get_field, try f.key(name));
+    }
+    fn native(f: *Function, obj: Expr, field_name: Str) !bool {
+        if (obj.kind != .ident or try f.lookup(obj.kind.ident) != null) return false;
+        const index = zrun.builtins.builtinFunction(obj.kind.ident, field_name) orelse return false;
+        try f.builtin(index);
+        return true;
+    }
+    fn call(f: *Function, callee: Expr, args: []const ast.ArrayElem) anyerror!void {
+        var method = false;
+        switch (callee.kind) {
+            .field_access => |v| if (!try f.native(v.obj, v.field)) {
+                try f.expr(v.obj);
+                try f.arg(.get_field2, try f.key(v.field));
+                method = true;
+            },
+            .index_access => |v| {
+                try f.expr(v.obj);
+                try f.expr(v.index);
+                try f.op(.get_array_el2);
+                method = true;
+            },
+            else => try f.expr(callee),
+        }
+        for (args) |a| if (a == .spread) {
+            try f.array(args);
+            return f.op(if (method) .call_method_spread else .call_spread);
+        };
+        for (args) |a| try f.expr(a.expr);
+        try f.arg(if (method) .call_method else .call, args.len);
+    }
+    fn array(f: *Function, items: []const ast.ArrayElem) anyerror!void {
+        try f.arg(.array_from, 0);
+        for (items) |a| switch (a) {
+            .expr => |v| {
+                try f.expr(v);
+                try f.op(.array_append);
+            },
+            .spread => |v| {
+                try f.expr(v);
+                try f.op(.array_spread);
+            },
+        };
+    }
+    fn pattern(f: *Function, subject: u16, p: ast.MatchPattern) !void {
+        try f.get(subject);
+        switch (p) {
+            .null_lit, .opt_binding => {
+                try f.op(.null_value);
+                return f.op(if (p == .null_lit) .eq else .neq);
+            },
+            .int_lit => |raw| try f.number(raw),
+            .string_lit => |raw| try f.string(try literal(f.a, raw)),
+            .bool_lit => |b| try f.op(if (b) .push_true else .push_false),
+            .variant => |v| {
+                try f.string(v.name);
+                try f.op(.strict_eq);
+                try f.op(.dup);
+                const yes = try f.jump(.if_true);
+                try f.get(subject);
+                const no = try f.jump(.if_false);
+                try f.op(.drop);
+                try f.get(subject);
+                try f.readField("kind");
+                try f.string(v.name);
+                try f.op(.strict_eq);
+                f.patch(yes);
+                f.patch(no);
+                return;
+            },
+            else => unreachable,
+        }
+        try f.op(.strict_eq);
+    }
+    fn armBody(f: *Function, body: ast.MatchBody) anyerror!void {
+        switch (body) {
+            .expr => |x| try f.expr(x),
+            .block => |stmts| {
+                try f.block(stmts);
+                try f.op(.undefined_value);
+            },
+        }
+    }
+    fn match(f: *Function, source: Expr, arms: []const ast.MatchArm) anyerror!void {
+        const slot = try f.temp();
+        try f.expr(source);
+        try f.put(slot);
+        var done: List(usize) = .empty;
+        for (arms) |arm| {
+            const old = f.names;
+            f.names = try old.clone(f.a);
+            defer f.names = old;
+            var skip: ?usize = null;
+            if (arm.pattern != .ident and arm.pattern != .wildcard_else) {
+                try f.pattern(slot, arm.pattern);
+                skip = try f.jump(.if_false);
+            }
+            const binding: ?Str = switch (arm.pattern) {
+                .variant => |v| v.binding,
+                .ident, .opt_binding => |name| name,
+                else => null,
+            };
+            if (binding) |name| try f.names.put(f.a, name, slot);
+            try f.armBody(arm.body);
+            try done.append(f.a, try f.jump(.goto));
+            if (skip) |pc| f.patch(pc);
+        }
+        try f.op(.undefined_value);
+        for (done.items) |pc| f.patch(pc);
+    }
+    fn errorUnion(f: *Function, source: Expr, handler: ?ast.MatchBody, binding: ?Str) anyerror!void {
+        try f.expr(source);
+        try f.op(.dup);
+        const empty = try f.jump(.if_false);
+        try f.op(.dup);
+        try f.readField("__zerr");
+        const ok = try f.jump(.if_false);
+        if (handler) |body| {
+            const old = f.names;
+            f.names = try old.clone(f.a);
+            defer f.names = old;
+            if (binding) |name| {
+                try f.readField("__zerr");
+                try f.put(try f.declare(name));
+            } else try f.op(.drop);
+            try f.armBody(body);
+        } else try f.op(.return_value);
+        f.patch(empty);
+        f.patch(ok);
+    }
+    fn expr(f: *Function, e: Expr) anyerror!void {
+        switch (e.kind) {
+            .ident => |name| try f.ident(name),
+            .int_lit, .float_lit => |n| try f.number(n),
+            .string_lit => |s| try f.string(try literal(f.a, s)),
+            .enum_lit => |s| try f.string(s),
+            .null_lit => try f.op(.null_value),
+            .undef_lit => try f.op(.undefined_value),
+            .bool_lit => |b| try f.op(if (b) .push_true else .push_false),
+            .template_lit => |parts| {
+                try f.string("");
+                for (parts) |p| {
+                    switch (p) {
+                        .text => |s| try f.string(try literal(f.a, try std.fmt.allocPrint(f.a, "'{s}'", .{s}))),
+                        .expr => |v| try f.expr(v),
+                    }
+                    try f.op(.add);
+                }
+            },
+            .array_lit => |items| try f.array(items),
+            .object_lit => |fields| {
+                try f.arg(.object, fields.len);
+                for (fields) |item| switch (item) {
+                    .pair => |pair| {
+                        try f.expr(pair.value);
+                        try f.arg(.define_field, try f.key(if (pair.is_string_key) try literal(f.a, pair.key) else pair.key));
+                    },
+                    .shorthand => |k| {
+                        try f.ident(k);
+                        try f.arg(.define_field, try f.key(k));
+                    },
+                    .spread => |v| {
+                        try f.expr(v);
+                        try f.op(.object_spread);
+                    },
+                };
+            },
+            .struct_lit => |v| {
+                try f.arg(.object, v.fields.len + 1);
+                if (v.type_expr.kind == .field_access) {
+                    try f.string(v.type_expr.kind.field_access.field);
+                    try f.arg(.define_field, try f.key("kind"));
+                }
+                for (v.fields) |item| {
+                    try f.expr(item.value);
+                    try f.arg(.define_field, try f.key(item.name));
+                }
+            },
+            .unary => |u| {
+                if (u.op == .delete_op) {
+                    switch (u.operand.kind) {
+                        .field_access => |v| {
+                            try f.expr(v.obj);
+                            try f.string(v.field);
+                        },
+                        .index_access => |v| {
+                            try f.expr(v.obj);
+                            try f.expr(v.index);
+                        },
+                        else => return error.InvalidDelete,
+                    }
+                    return f.op(.delete_property);
+                }
+                if (u.op == .typeof_op and u.operand.kind == .ident and try f.lookup(u.operand.kind.ident) == null)
+                    return f.string("undefined");
+                try f.expr(u.operand);
+                try f.op(switch (u.op) {
+                    .not => .lnot,
+                    .neg => .neg,
+                    .bit_not => .not,
+                    .typeof_op => .typeof_value,
+                    else => unreachable,
+                });
+            },
+            .binary => |v| {
+                try f.expr(v.lhs);
+                if (v.op == .and_op or v.op == .or_op) {
+                    try f.op(.dup);
+                    const done = try f.jump(if (v.op == .and_op) .if_false else .if_true);
+                    try f.op(.drop);
+                    try f.expr(v.rhs);
+                    f.patch(done);
+                    return;
+                }
+                try f.expr(v.rhs);
+                try f.op(switch (v.op) {
+                    .eq => .strict_eq,
+                    .ne => .strict_neq,
+                    .lt => .lt,
+                    .gt => .gt,
+                    .le => .lte,
+                    .ge => .gte,
+                    .add, .concat => .add,
+                    .sub => .sub,
+                    .mul => .mul,
+                    .div => .div,
+                    .mod => .mod,
+                    .bit_and => .and_op,
+                    .bit_or => .or_op,
+                    .bit_xor => .xor,
+                    .shl => .shl,
+                    .shr => .sar,
+                    else => unreachable,
+                });
+            },
+            .orelse_expr => |v| {
+                try f.expr(v.lhs);
+                try f.op(.dup);
+                try f.op(.null_value);
+                try f.op(.eq);
+                const done = try f.jump(.if_false);
+                try f.op(.drop);
+                try f.expr(v.rhs);
+                f.patch(done);
+            },
+            .if_expr => |v| {
+                try f.expr(v.cond);
+                const skip = try f.jump(.if_false);
+                try f.expr(v.then_expr);
+                const done = try f.jump(.goto);
+                f.patch(skip);
+                try f.expr(v.else_expr);
+                f.patch(done);
+            },
+            .field_access => |v| if (!try f.native(v.obj, v.field)) {
+                try f.expr(v.obj);
+                try f.readField(v.field);
+            },
+            .opt_field_access => |v| {
+                try f.expr(v.obj);
+                try f.op(.dup);
+                try f.op(.null_value);
+                try f.op(.eq);
+                const access = try f.jump(.if_false);
+                try f.op(.drop);
+                try f.op(.undefined_value);
+                const done = try f.jump(.goto);
+                f.patch(access);
+                try f.readField(v.field);
+                f.patch(done);
+            },
+            .index_access => |v| {
+                try f.expr(v.obj);
+                try f.expr(v.index);
+                try f.op(.get_array_el);
+            },
+            .fn_expr => |v| try f.closure("", v.params, v.body),
+            .call => |v| try f.call(v.callee, v.args),
+            .new_expr => |v| {
+                if (v.callee.kind != .ident or v.args.len > 1 or (v.args.len == 1 and v.args[0] != .expr)) return error.UnsupportedConstructor;
+                const name = v.callee.kind.ident;
+                if (eq(name, "RegExp")) {
+                    if (v.args.len == 0) return error.UnsupportedConstructor;
+                    try f.expr(v.args[0].expr);
+                    try f.op(.regexp_new);
+                    try f.code.append(f.a, 0);
+                } else if (eq(name, "Error")) {
+                    try f.arg(.object, 1);
+                    if (v.args.len > 0) try f.expr(v.args[0].expr) else try f.string("");
+                    try f.arg(.define_field, try f.key("message"));
+                } else if (eq(name, "Uint8Array") or eq(name, "Array")) {
+                    if (v.args.len > 0) try f.expr(v.args[0].expr) else try f.op(.push_0);
+                    try f.op(if (eq(name, "Array")) .array_new else .byte_array_new);
+                } else if (eq(name, "Map") or eq(name, "Set") or eq(name, "WeakMap")) {
+                    if (v.args.len > 0) try f.expr(v.args[0].expr);
+                    try f.op(.collection_new);
+                    const kind: u8 = if (eq(name, "Set")) 1 else if (eq(name, "WeakMap")) 2 else 0;
+                    try f.code.append(f.a, kind | (if (v.args.len > 0) @as(u8, 128) else 0));
+                } else return error.UnsupportedConstructor;
+            },
+            .match_expr => |v| try f.match(v.subject, v.arms),
+            .try_expr => |v| try f.errorUnion(v, null, null),
+            .catch_expr => |v| try f.errorUnion(v.lhs, v.rhs, v.err_binding),
+            .await_expr => |v| {
+                try f.expr(v);
+                try f.op(.await);
+            },
+            .error_val => |name| {
+                try f.arg(.object, 1);
+                try f.string(name);
+                try f.arg(.define_field, try f.key("__zerr"));
+            },
+            else => {
+                std.debug.print("unsupported bytecode expression {s} at {d}:{d}\n", .{ @tagName(e.kind), e.span.line, e.span.col });
+                return error.UnsupportedExpression;
+            },
+        }
+    }
+};
+
+// Each module has independent lexical names. Imports bind directly to the
+// exporting module's slots in the root frame, without a runtime module loader.
+const Linker = struct {
+    io: std.Io,
+    root: Function,
+    modules: std.StringHashMapUnmanaged(?Names) = .empty,
+
+    fn load(l: *Linker, path: Str, source: Str) anyerror!Names {
+        const f = &l.root;
+        const a = f.a;
+        if (l.modules.get(path)) |entry| return entry orelse error.CyclicImport;
+        try l.modules.put(a, path, null);
+        const old = f.names;
+        defer f.names = old;
+        f.names = .empty;
+        var parser = z.parser.Parser.init(a, source, .sz);
+        const program = parser.parseProgram() catch |err| {
+            std.debug.print("{s}:{d}:{d}: {s}\n", .{ path, parser.diag.line, parser.diag.col, parser.diag.message });
+            return err;
+        };
+        var checker = z.check.Checker.init(a);
+        checker.check(program) catch |err| {
+            std.debug.print("{s}:{d}:{d}: {s}\n", .{ path, checker.diag.line, checker.diag.col, checker.diag.message });
+            return err;
+        };
+        for (program.items) |s| if (s.kind == .import_decl) {
+            const d = s.kind.import_decl;
+            const spec = try literal(a, d.source);
+            const target = if (std.fs.path.extension(spec).len == 0)
+                try std.mem.concat(a, u8, &.{ spec, ".sz" })
+            else
+                spec;
+            if (!std.mem.endsWith(u8, target, ".sz")) return error.ExpectedScriptZImport;
+            const file = try std.fs.path.resolve(a, &.{ std.fs.path.dirname(path) orelse ".", target });
+            const names = try l.load(file, try std.Io.Dir.cwd().readFileAlloc(l.io, file, a, .limited(16 << 20)));
+            switch (d.kind) {
+                .named => |specs| for (specs) |item| {
+                    const slot = names.get(item.name) orelse {
+                        std.debug.print("{s} does not export {s}\n", .{ file, item.name });
+                        return error.MissingExport;
+                    };
+                    if (slot == 0) continue; // type-only import
+                    try f.names.put(a, item.alias orelse item.name, slot);
+                },
+                .side_effect => {},
+                .default => return error.ExpectedNamedImport,
+            }
+        };
+        try f.statements(program.items);
+        var exports: Names = .empty;
+        for (program.items) |s| {
+            const name = switch (s.kind) {
+                .type_decl => |v| {
+                    if (v.is_pub) try exports.put(a, v.name, 0);
+                    continue;
+                },
+                .fn_decl => |v| if (v.is_pub) v.name else continue,
+                .var_decl => |v| if (v.is_pub and v.pattern == .ident) v.pattern.ident else continue,
+                .enum_decl => |v| if (v.is_pub) v.name else continue,
+                else => continue,
+            };
+            try exports.put(a, name, f.names.get(name).?);
+        }
+        try l.modules.put(a, path, exports);
+        return exports;
+    }
+};
+
+pub fn compile(a: Alloc, io: std.Io, path: Str, source: Str) !Str {
+    return compileWithMetadata(a, io, path, source, null);
+}
+
+pub fn compileWithMetadata(a: Alloc, io: std.Io, path: Str, source: Str, metadata: ?Str) !Str {
+    var linker = Linker{ .io = io, .root = .{ .a = a } };
+    _ = try linker.load(try std.fs.path.resolve(a, &.{path}), source);
+    const f = &linker.root;
+    try f.get(0);
+    try f.op(.return_value);
+    return bc.encodeWithMetadata(a, try f.unit("", 0), metadata);
+}

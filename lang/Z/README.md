@@ -15,14 +15,14 @@ lang/Z/z build platform/detonation kernel
 
 Subsequent runs of `lang/Z/z bootstrap` rebuild the compiler after source
 changes. Without `Z_BOOTSTRAP`, bootstrap looks for the current compiler in
-`.zig-cache/host/zc`, then `zig-out/seed/zc` under Z, then `zc` on PATH.
+`.zig-cache/host/zc`, then `out/seed/zc` under Z, then `zc` on PATH.
 It builds `main.nz` with the native backend and linker and tests the new
 compiler before replacing the previous one. No C compiler, LLVM, LLD or
 system libc is needed to build Z. The default library is [lib](lib).
 Set `Z_LIB_DIR` to override it with a compatible Z library tree.
 
 The driver translates `build.sz` to JavaScript for zRun and writes artifacts
-to `zig-out/z/`. Project builds use sibling sources in `lang/zRun` and
+to `out/`. Project builds use sibling sources in `lang/zRun` and
 `lang/transplit`. Set `ZRUN`, `ZRUN_COMPILE` and `ZTRANSPLIT` to supply
 those executables separately. A host project that explicitly sets
 `libc: true` still needs the system libraries it requests. Set `ZIG_LIBC`
@@ -91,7 +91,7 @@ This target uses GNU
 
 ```sh
 lang/Z/z build platform/revolution routine
-out=platform/revolution/zig-out/z
+out=platform/revolution/out
 lang/Z/z verify-routine "$out/blocks" "$(cat "$out/roots/hw")"
 ```
 
@@ -152,7 +152,7 @@ Run the built guest directly with the following commands.
 
 ```sh
 lang/Z/z vm-build
-lang/Z/zig-out/vm/host lang/Z/zig-out/vm/guest.elf lang/Z/examples/price.nz 6 7
+lang/Z/out/vm/host lang/Z/out/vm/guest.elf lang/Z/examples/price.nz 6 7
 ```
 
 ## Runtime coverage

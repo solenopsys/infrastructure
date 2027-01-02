@@ -14,7 +14,7 @@ cd platform/revolution && ../../lang/Z/z build . test
 cd ../evolution
 ../../lang/Z/z build . test
 ../../lang/Z/z build . bench -Doptimize=ReleaseFast
-./zig-out/z/evolution-bench
+./out/evolution-bench
 ```
 
 Compilation of both `.cz` contracts (`04_quote.cz`: 5,520 B `MCB1`, `12_contract_z.cz`: 5,760 B `MCB1`) completed in **247–292 ms**.

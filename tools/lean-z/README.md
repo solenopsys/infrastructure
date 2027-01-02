@@ -8,7 +8,7 @@
 
 ```sh
 bun --preload ./lang/transplit/bun-z-plugin.mjs ./tools/organic/scripts/build-commands.sz
-tools/organic/zig-out/z/organic lean-z project
+tools/organic/out/organic lean-z project
 ```
 
 По умолчанию загружается [examples/two](examples/two). Файл `Numbers.lean` определяет удвоение. Файл `Main.lean` импортирует Numbers, определяет `nextEven`, доказывает `nextEven 20 = 42` через `rfl` и вызывает `#eval nextEven 20`.
@@ -16,8 +16,8 @@ tools/organic/zig-out/z/organic lean-z project
 На хосте Z собирает универсальную для этого фрагмента Routine из `runtime/project.nz` и `lang/Z/guest.nz`. Для компоновки укажите путь к ld.lld через `LD_LLD`, если его нет в PATH или в `/usr/lib/llvm21/bin`. CODE помещает исходники в отдельный Buddy и сверяет копию. Команда не вызывает Lean. Для повторного запуска можно передать готовый `compiler.mcb` из каталога первого запуска и другой каталог исходников.
 
 ```sh
-tools/organic/zig-out/z/organic lean-z project '{"source":"tools/lean-z/examples/two","compiler":"tools/lean-z/zig-out/projects/run-XXXXXX/compiler.mcb"}'
-tools/organic/zig-out/z/organic lean-z project-test
+tools/organic/out/organic lean-z project '{"source":"tools/lean-z/examples/two","compiler":"tools/lean-z/zig-out/projects/run-XXXXXX/compiler.mcb"}'
+tools/organic/out/organic lean-z project-test
 ```
 
 В локальной VM с Detonation и Revolution Routine читает блоки по хешу коммита, разрешает импорты от Main, разбирает определения, подставляет аргументы и генерирует функции Z. Для проверки `rfl` гостевой компилятор Z собирает разность сторон по модулю 2⁶⁴. Routine вызывает полученный код x86-64 и требует нулевого результата. Затем она отдельно компилирует и исполняет выражение `#eval`. Оба результата сверяются с вычислением по дереву выражения. В `guest.log` сохраняются текст Z, байты инструкций, аргументы и результаты. В `project.json` записаны пути, хеш и итог.
@@ -28,15 +28,15 @@ tools/organic/zig-out/z/organic lean-z project-test
 
 Запускать из корня репозитория на Linux x86-64 с KVM, QEMU, Bun, собранными Z и Organic с плагином execute. Для сборки и экспорта нужен elan с Lean 4.37.1. В тесте также используются cc и CaDiCaL из поставки Lean. Команды работают с готовыми артефактами платформы, которые использует Organic infra.
 
-- `platform/detonation/zig-out/z/detonation-kernel`
-- `platform/revolution/zig-out/z/disk-owner.mcb`
-- `platform/revolution/zig-out/z/virtio-net.mcb`
+- `platform/detonation/out/detonation-kernel`
+- `platform/revolution/out/disk-owner.mcb`
+- `platform/revolution/out/virtio-net.mcb`
 
 Установка секции и полный интеграционный тест
 
 ```sh
 bun --preload ./lang/transplit/bun-z-plugin.mjs ./tools/organic/scripts/build-commands.sz
-organic=tools/organic/zig-out/z/organic
+organic=tools/organic/out/organic
 "$organic" lean-z test
 ```
 
@@ -81,10 +81,10 @@ organic=tools/organic/zig-out/z/organic
 
 ## Исходники Lean в Buddy
 
-Для выгрузки нужны собранные `tools/code/zig-out/z/code`, `platform/buddy/zig-out/z/libbuddy_c.so` и `ptah` в PATH. Запуск из корня репозитория после установки команд Organic
+Для выгрузки нужны собранные `tools/code/out/code`, `platform/buddy/out/libbuddy_c.so` и `ptah` в PATH. Запуск из корня репозитория после установки команд Organic
 
 ```sh
-tools/organic/zig-out/z/organic lean-z snapshot
+tools/organic/out/organic lean-z snapshot
 ```
 
 Команда создаёт отдельный файл Buddy на 256 МиБ и временный сокет Ptah. CODE рекурсивно добавляет копию `$(lean --print-prefix)/src/lean`, создаёт коммит, проверяет его и восстанавливает в пустой каталог. Скрипт сверяет пути и содержимое всех файлов. CODE пропускает пустые каталоги. После остановки временного Ptah скрипт загружает файл Buddy и хеш коммита в локальную VM QEMU/KVM с Detonation и Revolution. Ядро и общий Ptah остаются без изменений при использовании этой команды.
@@ -96,7 +96,7 @@ tools/organic/zig-out/z/organic lean-z snapshot
 ```sh
 D=tools/lean-z/zig-out/snapshots/lean-XXXXXX
 args=$(bun -e 'const {file,hash}=require(process.cwd()+"/"+process.argv[1]+"/report.json").tree; console.log(JSON.stringify({file,hash}))' "$D")
-tools/organic/zig-out/z/organic lean-z sources "$args"
+tools/organic/out/organic lean-z sources "$args"
 ```
 
 Для существующего сервера Ptah команда `snapshot` с параметрами `store` (путь к сокету) и `hash` только восстанавливает и анализирует дерево с каталогом `lean`. В этом режиме нет файла образа для загрузки в VM.

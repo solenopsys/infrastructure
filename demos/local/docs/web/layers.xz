@@ -1,0 +1,63 @@
+import React from "react";
+
+// The diagram is an AST component. Labels and their order are stored in the block.
+fn Tile(props) {
+  const { x, y, shade } = props;
+  return <g transform={`translate(${x} ${y})`}>
+    <path d="M-35 0v12L0 31l35-19V0" fill="#088a71"/>
+    <path d="M-35 0v12L0 31V19" fill="#13b291"/>
+    <path d="M0-19 35 0 0 19-35 0Z" fill={shade} stroke="#92f3d4" strokeWidth="1"/>
+  </g>;
+}
+
+fn Plate(props) {
+  const { top, left, right } = props;
+  return <g strokeLinejoin="round">
+    <path d="M-119 0v13L0 76l119-63V0" fill={right}/>
+    <path d="M-119 0v13L0 76V63" fill={left}/>
+    <path d="M-119 0 0-63 119 0 0 63Z" fill={top} stroke={left}/>
+  </g>;
+}
+
+pub fn Layers(props) {
+  const { data } = props;
+  const colors = ["#74ecc8","#4ce1b3","#37d7aa","#69e7c1","#30d5a5","#20c99d","#52e0b4","#39d9a5","#12c697"];
+  return <figure className="layers">
+    <svg viewBox="0 0 660 310" aria-label={data.title} role="img">
+      <defs>
+        <radialGradient id="shadow"><stop stopColor="#17413b" stopOpacity=".25"/><stop offset="1" stopColor="#17413b" stopOpacity="0"/></radialGradient>
+        <linearGradient id="board"><stop stopColor="#446071"/><stop offset="1" stopColor="#273944"/></linearGradient>
+        <linearGradient id="surface"><stop stopColor="#ffffff"/><stop offset="1" stopColor="#def4ed"/></linearGradient>
+      </defs>
+      <g transform="translate(195 80)">
+        <ellipse cx="0" cy="155" rx="155" ry="70" fill="url(#shadow)"/>
+        <g transform="translate(0 132)">
+          <Plate top="url(#board)" left="#293e4b" right="#182d39"/>
+          <g transform="matrix(1 .53 -1 .53 0 -63)" fill="none" stroke="#82b6b7" strokeWidth="1">
+            <rect x="8" y="8" width="103" height="103" rx="5"/>
+            <path d="M12 84h20l13 13h62M10 79h24l12 12h25l8-8h30M26 107V94l-8-8M82 8v22l18 18v21h9M77 9v25l17 17v15M12 56h22"/>
+            <g fill="#9aefce"><circle cx="71" cy="97" r="2"/><circle cx="26" cy="107" r="2"/><circle cx="94" cy="66" r="2"/></g>
+          </g>
+          <path d="M-105 13l23 12m4 2 6 3m4 2 6 3M76 29l29-15" stroke="#78f2c4" strokeWidth="2.5" strokeDasharray="3 3"/>
+        </g>
+        <path d="M-106 7V133M106 7V133M0 50V188" stroke="#65ae9e" strokeDasharray="3 4"/>
+        <g transform="translate(0 66)">
+          <Plate top="url(#surface)" left="#b1d9d2" right="#85bab1"/>
+          <g transform="matrix(1 .53 -1 .53 0 -63)" fill="none" stroke="#6cb6a6" strokeWidth="1">
+            <rect x="7" y="7" width="105" height="105" rx="6"/>
+            <path d="M7 85h37l16 16h52M18 90h21l17 17h25M106 8v40l-9 9v30l14 13M10 67h20m62-56v25"/>
+            <g fill="#12bd95"><circle cx="44" cy="85" r="2"/><circle cx="18" cy="90" r="2"/><circle cx="97" cy="87" r="2"/></g>
+          </g>
+        </g>
+        {colors.map(fn(shade, i) => <Tile key={i} shade={shade} x={(i % 3 - Math.floor(i / 3)) * 39} y={(i % 3 + Math.floor(i / 3) - 2) * 21}/>)}
+      </g>
+      {data.labels.map(fn(pair, i) => <g key={i} transform={`translate(0 ${83 + i * 66})`}>
+        <path d="M327 0h58" stroke="#8fada9" strokeDasharray="3 3"/>
+        <circle cx="327" cy="0" r="3.2" fill="#09af87"/>
+        <text x="400" y="-1" fontWeight="630" fontSize="16" fill="currentColor">{pair[0]}</text>
+        <text x="400" y="20" fontSize="13" fill="var(--muted)">{pair[1]}</text>
+      </g>)}
+    </svg>
+    <figcaption>{data.labels.map(fn(pair) => <div key={pair[0]}><b>{pair[0]}</b>{pair[1]}</div>)}</figcaption>
+  </figure>;
+}

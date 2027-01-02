@@ -1,0 +1,18 @@
+import { join } from "node:path";
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: Number(process.env.PORT or "4173"),
+  fetch: async fn(req) {
+    const url = new URL(req.url);
+    const path = if (url.pathname == "/") "/index.html" else url.pathname;
+    const block = new RegExp("^/blocks/[0-9a-f]{64}$").test(path);
+    if (not block and not new RegExp("^/[a-zA-Z0-9_-]+[.](html|js|css|woff2|json)$").test(path)) {
+      return new Response("Not found", { status: 404 });
+    }
+    const file = Bun.file(join(import.meta.dir, "../dist", path));
+    if (not await file.exists()) { return new Response("Not found", { status: 404 }); }
+    const cache = if (block) "public,max-age=31536000,immutable" else "no-cache";
+    return new Response(file, { headers: { "Cache-Control": cache } });
+  },
+});
+console.log("Solenopsys Docs  http://127.0.0.1:" + server.port);

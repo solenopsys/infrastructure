@@ -14,7 +14,7 @@ pub fn generateClient(modules: string, out: string, name: string, extension: str
     if (meta.serviceName != name) {
         throw new Error("Service name mismatch")
     }
-    const client = relative(out, resolve(import_dir, "client"))
+    const client = relative(out, resolve(import.meta.dir, "client.sz"))
     const methods = meta.methods.map(fn(m) {
         const params = m.parameters.map(fn(_, i) => "p" ++ String(i)).join(", ")
         return `${m.name}: fn(${params}) => invoke(send, ${JSON.stringify(name)}, ${JSON.stringify(m.name)}, [${params}], auth, operationId)`

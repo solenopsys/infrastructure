@@ -81,6 +81,8 @@ pub const Context = struct {
         self.registry = .{ .allocator = self.allocator };
         const builtins = [_]Conn.Connector{
             Kernel.connector(&self.rendered),
+            @import("adapters/markdown.nz").connector(),
+            @import("adapters/blocks.nz").connector(),
             bootConnector(),
             executeConnector(),
             cliUiConnector(self),
@@ -160,15 +162,13 @@ pub fn call(raw_context: ?*anyopaque, allocator: std.mem.Allocator, request_json
 
 // --- Built-in Connector Adapters ---
 
-var unit_state: u8 = 0;
-
 fn bootConnector() Conn.Connector {
     const Impl = struct {
         fn callFn(_: *anyopaque, ctx: Conn.CallContext, method: Str, payload: Value) anyerror!Str {
             return Boot.call(ctx.allocator, ctx.io, method, payload);
         }
     };
-    return .{ .name = "boot", .ptr = &unit_state, .call = Impl.callFn };
+    return .{ .name = "boot", .call = Impl.callFn };
 }
 
 fn executeConnector() Conn.Connector {
@@ -179,7 +179,7 @@ fn executeConnector() Conn.Connector {
             }
         }.f },
     };
-    return Conn.table("execute", &methods, &unit_state);
+    return Conn.stateless("execute", &methods);
 }
 
 fn cliUiConnector(ctx_ptr: *Context) Conn.Connector {
@@ -197,7 +197,7 @@ fn cliUiConnector(ctx_ptr: *Context) Conn.Connector {
 
 fn wtConnector() Conn.Connector {
     const methods = [_]Conn.MethodEntry{.{ .name = "parseLocator", .handler = wtParseLocator }};
-    return Conn.table("wt", &methods, &unit_state);
+    return Conn.stateless("wt", &methods);
 }
 
 fn buddyConnector(ctx_ptr: *Context) Conn.Connector {
@@ -220,7 +220,7 @@ fn bytecodeConnector() Conn.Connector {
         .{ .name = "compile", .handler = bytecodeCompile },
         .{ .name = "service", .handler = bytecodeService },
     };
-    return Conn.table("bytecode", &methods, &unit_state);
+    return Conn.stateless("bytecode", &methods);
 }
 
 fn lz4Connector() Conn.Connector {
@@ -229,7 +229,7 @@ fn lz4Connector() Conn.Connector {
         .{ .name = "decompress", .handler = lz4Decompress },
         .{ .name = "compressBatch", .handler = lz4CompressBatch },
     };
-    return Conn.table("lz4", &methods, &unit_state);
+    return Conn.stateless("lz4", &methods);
 }
 
 // --- Shared Library C ABI ---
@@ -354,16 +354,23 @@ fn lz4CompressBatch(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
 
 // --- Bytecode Connector Implementation ---
 
-fn compileProgramBytes(allocator: std.mem.Allocator, payload: Value) ![]const u8 {
+fn compileProgramBytes(ctx: Conn.CallContext, payload: Value) !Str {
     const source = stringField(payload, "source") orelse return error.MissingBytecodeSource;
-    var program = try zrun.compiler.compile(allocator, source);
-    defer program.deinit(allocator);
-    const unit = try zrun.artifact.unitFromProgram(allocator, program);
-    return zrun.artifact.encode(allocator, unit);
+    if (!std.mem.endsWith(u8, source, ".sz")) return error.ExpectedScriptZ;
+    const compiler = stringField(payload, "transplit") orelse ctx.environ.get("ZTRANSPLIT") orelse "lang/Z/.zig-cache/host/transplit-z";
+    const root = stringField(payload, "root") orelse ".";
+    const result = try std.process.run(ctx.allocator, ctx.io, .{
+        .argv = &.{ compiler, "--zbc", source },
+        .cwd = .{ .path = root },
+    });
+    if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
+    if (result.term != .exited or result.term.exited != 0) return error.ServiceCompilationFailed;
+    _ = try zrun.artifact.load(ctx.allocator, result.stdout);
+    return result.stdout;
 }
 
 fn bytecodeCompile(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
-    const bytes = try compileProgramBytes(ctx.allocator, payload);
+    const bytes = try compileProgramBytes(ctx, payload);
     const encoder = std.base64.standard.Encoder;
     const encoded = try ctx.allocator.alloc(u8, encoder.calcSize(bytes.len));
     _ = encoder.encode(encoded, bytes);
@@ -371,7 +378,7 @@ fn bytecodeCompile(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
 }
 
 fn bytecodeService(_: *anyopaque, ctx: Conn.CallContext, payload: Value) !Str {
-    const bytes = try compileProgramBytes(ctx.allocator, payload);
+    const bytes = try compileProgramBytes(ctx, payload);
     if (bytes.len > 4096 or !std.mem.startsWith(u8, bytes, "ZRUNBC01")) return error.InvalidServiceBytecode;
     var block: [4096]u8 = @splat(0);
     @memcpy(block[0..bytes.len], bytes);

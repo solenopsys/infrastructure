@@ -22,5 +22,5 @@ Designed strictly for the **Converged UI Profile** (React-like dynamic UI, Flexb
 
 # Render all 5 demo interfaces directly on the host without VM (outputs .ppm frames + hit-test checks)
 ../../../lang/Z/z build . preview
-./zig-out/z/converged-ui-preview /tmp/converged-ui-preview
+./out/converged-ui-preview /tmp/converged-ui-preview
 ```

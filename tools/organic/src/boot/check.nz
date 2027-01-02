@@ -163,7 +163,7 @@ test "RVOS2 signed bundle import and tamper rejection" {
     try same(v1, try idx.select());
 }
 
-const organic = "tools/organic/zig-out/z/organic";
+const organic = "tools/organic/out/organic";
 fn start(s: Store) !std.process.Child {
     var env = try std.process.Environ.createMap(std.testing.environ, s.a);
     try env.put("DETONATION_BARE", "1");

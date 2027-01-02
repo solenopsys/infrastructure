@@ -52,335 +52,14 @@ const BuildGraph = struct {
     steps: []const StepSpec = &.{},
 };
 
-const build_sdk_prelude =
-    \\function __joinPath(base, rel) {
-    \\  if (!rel) return base;
-    \\  if (rel.startsWith("/")) return rel;
-    \\  if (!base || base === ".") return rel;
-    \\  return base + "/" + rel;
-    \\}
-    \\var __state = {
-    \\  modules: [],
-    \\  moduleById: {},
-    \\  exports: {},
-    \\  artifacts: [],
-    \\  artifactById: {},
-    \\  exportedArtifacts: {},
-    \\  steps: {},
-    \\  stepList: [],
-    \\  nextMod: 0,
-    \\  nextArt: 0
-    \\};
-    \\function __importDepModules(dep) {
-    \\  if (!dep) return;
-    \\  if (dep.modules) {
-    \\    for (var i = 0; i < dep.modules.length; i = i + 1) {
-    \\      var m = dep.modules[i];
-    \\      if (!__state.moduleById[m.id]) {
-    \\        __state.moduleById[m.id] = m;
-    \\        __state.modules.push(m);
-    \\      }
-    \\    }
-    \\  }
-    \\  if (dep.artifacts) {
-    \\    for (var j = 0; j < dep.artifacts.length; j = j + 1) {
-    \\      var a = dep.artifacts[j];
-    \\      if (!__state.artifactById[a.id]) {
-    \\        __state.artifactById[a.id] = a;
-    \\        __state.artifacts.push(a);
-    \\      }
-    \\    }
-    \\  }
-    \\}
-    \\function __resolveImports(importsObj) {
-    \\  var list = [];
-    \\  if (!importsObj) return list;
-    \\  var keys = Object.keys(importsObj);
-    \\  for (var i = 0; i < keys.length; i = i + 1) {
-    \\    var k = keys[i];
-    \\    var v = importsObj[k];
-    \\    if (!v) continue;
-    \\    var modId = typeof v === "string" ? v : v.id;
-    \\    list.push({ name: k, module: modId });
-    \\  }
-    \\  return list;
-    \\}
-    \\function __resolveDeps(depsArr) {
-    \\  var list = [];
-    \\  if (!depsArr) return list;
-    \\  for (var i = 0; i < depsArr.length; i = i + 1) {
-    \\    var d = depsArr[i];
-    \\    if (!d) continue;
-    \\    list.push(typeof d === "string" ? d : (d.artifactId || d.id));
-    \\  }
-    \\  return list;
-    \\}
-    \\function __makeModuleHandle(mod) {
-    \\  return {
-    \\    id: mod.id,
-    \\    name: mod.name,
-    \\    addImport: function(impName, targetMod) {
-    \\      var mid = typeof targetMod === "string" ? targetMod : targetMod.id;
-    \\      for (var i = 0; i < mod.imports.length; i = i + 1) {
-    \\        if (mod.imports[i].name === impName) {
-    \\          mod.imports[i].module = mid;
-    \\          return;
-    \\        }
-    \\      }
-    \\      mod.imports.push({ name: impName, module: mid });
-    \\    }
-    \\  };
-    \\}
-    \\function __makeArtifactHandle(art) {
-    \\  return {
-    \\    id: art.id,
-    \\    name: art.name,
-    \\    kind: art.kind,
-    \\    artifactId: art.id,
-    \\    path: art.output_path || "",
-    \\    setCwd: function(p) { art.cwd = __joinPath(__dir, p); },
-    \\    asModule: function(modName) {
-    \\      var id = __pkgPrefix + "__m" + __state.nextMod;
-    \\      __state.nextMod = __state.nextMod + 1;
-    \\      var m = {
-    \\        id: id,
-    \\        name: modName || art.name,
-    \\        root: art.output_path || "",
-    \\        libc: false,
-    \\        target: null,
-    \\        optimize: null,
-    \\        imports: [],
-    \\        generated_source: null,
-    \\        artifact_dep: art.id
-    \\      };
-    \\      __state.moduleById[id] = m;
-    \\      __state.modules.push(m);
-    \\      return __makeModuleHandle(m);
-    \\    }
-    \\  };
-    \\}
-    \\function __registerModule(name, cfg, isExport) {
-    \\  var id = __pkgPrefix + "__m" + __state.nextMod;
-    \\  __state.nextMod = __state.nextMod + 1;
-    \\  var rootPath = cfg.generated_source ? "" : __joinPath(__dir, cfg.root || cfg.source || "");
-    \\  var mod = {
-    \\    id: id,
-    \\    name: name,
-    \\    root: rootPath,
-    \\    libc: Boolean(cfg.libc),
-    \\    target: cfg.target || __opts.target || null,
-    \\    optimize: cfg.optimize || __opts.optimize || null,
-    \\    imports: __resolveImports(cfg.imports),
-    \\    generated_source: cfg.generated_source || null,
-    \\    artifact_dep: cfg.artifact_dep || null
-    \\  };
-    \\  __state.moduleById[id] = mod;
-    \\  __state.modules.push(mod);
-    \\  if (isExport && name) __state.exports[name] = id;
-    \\  return __makeModuleHandle(mod);
-    \\}
-    \\function __ensureModule(name, cfg) {
-    \\  if (cfg && cfg.root_module) {
-    \\    return typeof cfg.root_module === "string" ? cfg.root_module : cfg.root_module.id;
-    \\  }
-    \\  return __registerModule(name, cfg || {}, false).id;
-    \\}
-    \\function __defaultOutputPath(kind, name) {
-    \\  if (kind === "staticLib") return __outDir + "/lib" + name + ".a";
-    \\  if (kind === "sharedLib") return __outDir + "/lib" + name + ".so";
-    \\  if (kind === "wasm") return __outDir + "/" + name + ".wasm";
-    \\  if (kind === "mcb") return __outDir + "/" + name + ".mcb";
-    \\  if (kind === "zbc") return __outDir + "/" + name + ".zbc";
-    \\  if (kind === "routine") return __outDir + "/roots/" + name;
-    \\  if (kind === "cmd") return "";
-    \\  return __outDir + "/" + name;
-    \\}
-    \\function __resolvePaths(arr) {
-    \\  var out = [];
-    \\  if (!arr) return out;
-    \\  for (var i = 0; i < arr.length; i = i + 1) {
-    \\    out.push(__joinPath(__dir, arr[i]));
-    \\  }
-    \\  return out;
-    \\}
-    \\function __addArtifact(kind, name, cfg, runByDefault) {
-    \\  var id = __pkgPrefix + "__a" + __state.nextArt;
-    \\  __state.nextArt = __state.nextArt + 1;
-    \\  var noMod = (kind === "routine" || kind === "zbc" || kind === "cmd");
-    \\  var srcPath = (kind === "routine" || kind === "zbc") ? __joinPath(__dir, (cfg && (cfg.root || cfg.source)) || "") : "";
-    \\  var outPath = (cfg && cfg.output) ? __joinPath(__outDir, cfg.output) : __defaultOutputPath(kind, name);
-    \\  var art = {
-    \\    id: id,
-    \\    kind: kind,
-    \\    name: name,
-    \\    module: noMod ? "" : __ensureModule(name, cfg),
-    \\    source: srcPath,
-    \\    output_path: outPath,
-    \\    run: Boolean(runByDefault || (cfg && cfg.run)),
-    \\    stream: Boolean(cfg && cfg.stream),
-    \\    cwd: (cfg && cfg.cwd) ? __joinPath(__dir, cfg.cwd) : null,
-    \\    entry_disabled: Boolean(cfg && cfg.entry_disabled),
-    \\    asm_files: __resolvePaths(cfg && cfg.asm_files),
-    \\    linker_script: (cfg && cfg.linker_script) ? __joinPath(__dir, cfg.linker_script) : null,
-    \\    argv: (cfg && cfg.argv) ? cfg.argv : [],
-    \\    deps: __resolveDeps(cfg && cfg.deps)
-    \\  };
-    \\  __state.artifactById[id] = art;
-    \\  __state.artifacts.push(art);
-    \\  return __makeArtifactHandle(art);
-    \\}
-    \\function __formatOptionLines(obj) {
-    \\  var lines = [];
-    \\  var keys = Object.keys(obj || {});
-    \\  for (var i = 0; i < keys.length; i = i + 1) {
-    \\    var k = keys[i];
-    \\    var v = obj[k];
-    \\    if (typeof v === "boolean") {
-    \\      lines.push("pub const " + k + ": bool = " + (v ? "true" : "false") + ";");
-    \\    } else if (typeof v === "number") {
-    \\      lines.push("pub const " + k + " = " + v + ";");
-    \\    } else if (typeof v === "string") {
-    \\      lines.push("pub const " + k + ": []const u8 = " + JSON.stringify(v) + ";");
-    \\    } else if (v && typeof v === "object" && v.raw) {
-    \\      lines.push("pub const " + k + " = " + v.raw + ";");
-    \\    } else if (v && typeof v === "object" && v.type && v.value !== undefined) {
-    \\      lines.push("pub const " + k + ": " + v.type + " = " + v.value + ";");
-    \\    }
-    \\  }
-    \\  return lines.join("\n") + "\n";
-    \\}
-    \\var __b = {
-    \\  dir: __dir,
-    \\  outDir: __outDir,
-    \\  path: function(rel) { return __joinPath(__dir, rel); },
-    \\  zigLibPath: function(rel) { return __joinPath(__zigLibDir, rel); },
-    \\  target: function() { return __opts.target || null; },
-    \\  optimize: function() { return __opts.optimize || null; },
-    \\  option: function(name, _desc) {
-    \\    var v = __opts[name];
-    \\    return v === undefined ? null : v;
-    \\  },
-    \\  boolOption: function(name, _desc, defVal) {
-    \\    var v = __opts[name];
-    \\    if (v === undefined || v === null) return Boolean(defVal);
-    \\    return v === "true" || v === "1" || v === true;
-    \\  },
-    \\  dependency: function(name) {
-    \\    var dep = __deps[name];
-    \\    if (!dep) throw new Error("Unknown dependency: " + name);
-    \\    __importDepModules(dep);
-    \\    return {
-    \\      dir: dep.dir,
-    \\      path: function(rel) { return __joinPath(dep.dir, rel); },
-    \\      module: function(modName) {
-    \\        var mid = dep.exports && dep.exports[modName];
-    \\        if (!mid) throw new Error("Dependency '" + name + "' does not export module '" + modName + "'");
-    \\        return __makeModuleHandle(__state.moduleById[mid]);
-    \\      },
-    \\      artifact: function(artName) {
-    \\        var aid = dep.exportedArtifacts && dep.exportedArtifacts[artName];
-    \\        if (!aid) throw new Error("Dependency '" + name + "' does not export artifact '" + artName + "'");
-    \\        return __makeArtifactHandle(__state.artifactById[aid]);
-    \\      }
-    \\    };
-    \\  },
-    \\  module: function(name, cfg) { return __registerModule(name, cfg, true); },
-    \\  exportModule: function(name, mod) {
-    \\    var mid = typeof mod === "string" ? mod : mod.id;
-    \\    __state.exports[name] = mid;
-    \\    return mod;
-    \\  },
-    \\  exportArtifact: function(name, art) {
-    \\    var aid = typeof art === "string" ? art : (art.artifactId || art.id);
-    \\    __state.exportedArtifacts[name] = aid;
-    \\    return art;
-    \\  },
-    \\  options: function(name, values) {
-    \\    return __registerModule(name, { generated_source: __formatOptionLines(values) }, false);
-    \\  },
-    \\  createModule: function(cfg) { return __registerModule(cfg.name || "anon", cfg, false); },
-    \\  staticLib: function(name, cfg) { return __addArtifact("staticLib", name, cfg, false); },
-    \\  sharedLib: function(name, cfg) { return __addArtifact("sharedLib", name, cfg, false); },
-    \\  exe: function(name, cfg) { return __addArtifact("exe", name, cfg, false); },
-    \\  test: function(name, cfg) { return __addArtifact("test", name, cfg, true); },
-    \\  wasm: function(name, cfg) {
-    \\    var c = Object.assign({ target: "wasm32-freestanding", optimize: "ReleaseSmall", entry_disabled: true }, cfg || {});
-    \\    return __addArtifact("wasm", name, c, false);
-    \\  },
-    \\  routine: function(name, cfg) {
-    \\    var c = typeof cfg === "string" ? { source: cfg } : cfg;
-    \\    return __addArtifact("routine", name, c, false);
-    \\  },
-    \\  kernel: function(name, cfg) { return __addArtifact("kernel", name, cfg, false); },
-    \\  mcb: function(name, cfg) { return __addArtifact("mcb", name, cfg, false); },
-    \\  zbc: function(name, cfg) {
-    \\    var c = typeof cfg === "string" ? { source: cfg } : cfg;
-    \\    return __addArtifact("zbc", name, c, false);
-    \\  },
-    \\  cmd: function(name, cfg) { return __addArtifact("cmd", name, cfg, true); },
-    \\  emitLean: function(name, cfg) {
-    \\    var src = __joinPath(__dir, cfg.source);
-    \\    var out = __joinPath(__dir, cfg.output);
-    \\    var zCli = __joinPath(__dir, cfg.z_cli || "../../lang/Z/z");
-    \\    var argv = [zCli, "emit-lean", src, out, cfg.namespace || "Generated"];
-    \\    if (cfg.target) {
-    \\      argv.push(cfg.target);
-    \\      if (cfg.mcpu) argv.push(cfg.mcpu);
-    \\    }
-    \\    return __addArtifact("cmd", name, { argv: argv, stream: true, deps: cfg.deps }, true);
-    \\  },
-    \\  verify: function(name, cfg) {
-    \\    var src = __joinPath(__dir, cfg.source);
-    \\    var out = __joinPath(__dir, cfg.output);
-    \\    var verDir = __joinPath(__dir, cfg.verification_dir || "../../verification");
-    \\    var zCli = __joinPath(__dir, cfg.z_cli || "../../lang/Z/z");
-    \\    var argv = [zCli, "verify", src, out, cfg.namespace || "Generated", cfg.proof, verDir];
-    \\    var thms = cfg.theorems || [];
-    \\    for (var i = 0; i < thms.length; i = i + 1) argv.push(thms[i]);
-    \\    return __addArtifact("cmd", name, { argv: argv, stream: true, deps: cfg.deps }, true);
-    \\  },
-    \\  runArtifact: function(handle) {
-    \\    var a = __state.artifactById[handle.id];
-    \\    if (a) a.run = true;
-    \\    return handle;
-    \\  },
-    \\  step: function(name, desc) {
-    \\    var st = __state.steps[name];
-    \\    if (!st) {
-    \\      st = { name: name, desc: desc || "", artifacts: [] };
-    \\      __state.steps[name] = st;
-    \\      __state.stepList.push(st);
-    \\    }
-    \\    return {
-    \\      name: name,
-    \\      dependOn: function(item) {
-    \\        if (!item) return;
-    \\        if (item.artifactId) st.artifacts.push(item.artifactId);
-    \\        else if (item.id) st.artifacts.push(item.id);
-    \\      }
-    \\    };
-    \\  }
-    \\};
-    \\function __finish(pkg) {
-    \\  return {
-    \\    package: pkg || null,
-    \\    modules: __state.modules,
-    \\    exports: __state.exports,
-    \\    artifacts: __state.artifacts,
-    \\    exportedArtifacts: __state.exportedArtifacts,
-    \\    steps: __state.stepList
-    \\  };
-    \\}
-    \\
-;
-
 const Driver = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     compiler: Str,
     runtime: Str,
     transplit: Str,
-    zrun_compile: Str,
+    scratch: Str,
+    project_count: usize = 0,
     host_tools: Str,
     zig_lib_dir: Str,
     opts_json: Str,
@@ -389,6 +68,10 @@ const Driver = struct {
 
     fn fmt(self: *Driver, comptime format: Str, args: anytype) !Str {
         return std.fmt.allocPrint(self.gpa, format, args);
+    }
+
+    fn outputDir(self: *Driver, dir: Str) !Str {
+        return self.fmt("{s}/out", .{dir});
     }
 
     fn run(self: *Driver, argv: []const Str, work_dir: ?Str) !Str {
@@ -463,72 +146,56 @@ const Driver = struct {
             return self.synthesizePlainZigDep(dir);
         }
 
-        // Step 1: Transpile build.sz -> JS via transplit-z
-        const script_js = try self.run(&.{ self.transplit, "--sz", build_sz }, null);
+        // Compile once. Both passes execute the same artifact with different host data.
+        const n = self.project_count;
+        self.project_count += 1;
+        const program = try self.fmt("{s}/{d}.zbc", .{ self.scratch, n });
+        const context = try self.fmt("{s}/{d}.json", .{ self.scratch, n });
+        const sdk = try self.fmt("{s}/../../build_sdk.sz", .{self.host_tools});
+        const postlude = try self.fmt("{s}/../../build_entry.sz", .{self.host_tools});
+        const bytes = try self.run(&.{ self.transplit, "--zbc", "--prelude", sdk, "--postlude", postlude, build_sz }, null);
+        try cwd.writeFile(self.io, .{ .sub_path = program, .data = bytes });
+        try cwd.writeFile(self.io, .{ .sub_path = context, .data = "{\"metadata\":true}" });
+        const execute = &[_]Str{ self.runtime, program, "--host-json", context };
+        const pkg_json = try self.run(execute, null);
 
-        // Step 2: Pass 1 - extract `package` metadata (to discover dependencies)
-        const cache_dir = try self.fmt("{s}/zig-out/z", .{dir});
-        try cwd.createDirPath(self.io, cache_dir);
-
-        const meta_js = try self.fmt("{s}\nprint(JSON.stringify(typeof package !== 'undefined' ? package : null));\n", .{script_js});
-        const meta_path = try self.fmt("{s}/.build_meta.js", .{cache_dir});
-        try cwd.writeFile(self.io, .{ .sub_path = meta_path, .data = meta_js });
-        const pkg_json = try self.run(&.{ self.runtime, meta_path }, null);
-
-        // Step 3: Recursively evaluate dependencies listed in `package.dependencies`
-        var deps_buf: std.ArrayList(u8) = .empty;
-        try deps_buf.append(self.gpa, '{');
-        var dep_count: usize = 0;
-
-        if (std.json.parseFromSliceLeaky(std.json.Value, self.gpa, pkg_json, .{})) |pkg_val| {
-            if (pkg_val == .object) {
-                if (pkg_val.object.get("dependencies")) |deps_val| {
-                    if (deps_val == .object) {
-                        var it = deps_val.object.iterator();
-                        while (it.next()) |entry| {
-                            const dep_name = entry.key_ptr.*;
-                            const dep_obj = entry.value_ptr.*;
-                            if (dep_obj != .object) continue;
-                            const path_val = dep_obj.object.get("path") orelse continue;
-                            if (path_val != .string) continue;
-                            const dep_dir = try self.resolveDir(dir, path_val.string);
-                            const dep_graph_json = self.evaluateProject(dep_dir) catch |err| {
-                                if (dep_obj.object.get("lazy")) |lz| {
-                                    if (lz == .bool and lz.bool) continue;
-                                }
-                                return err;
-                            };
-                            if (dep_count > 0) try deps_buf.append(self.gpa, ',');
-                            dep_count += 1;
-                            const q_name = try std.json.Stringify.valueAlloc(self.gpa, dep_name, .{});
-                            const q_dir = try std.json.Stringify.valueAlloc(self.gpa, dep_dir, .{});
-                            try deps_buf.appendSlice(self.gpa, q_name);
-                            try deps_buf.appendSlice(self.gpa, ": Object.assign({ dir: ");
-                            try deps_buf.appendSlice(self.gpa, q_dir);
-                            try deps_buf.appendSlice(self.gpa, " }, ");
-                            try deps_buf.appendSlice(self.gpa, std.mem.trim(u8, dep_graph_json, " \t\r\n"));
-                            try deps_buf.append(self.gpa, ')');
+        // Resolve dependencies before executing build(b).
+        var deps = std.json.Value{ .object = .empty };
+        const pkg = try std.json.parseFromSliceLeaky(std.json.Value, self.gpa, pkg_json, .{});
+        if (pkg == .object) {
+            if (pkg.object.get("dependencies")) |dependencies| {
+                if (dependencies != .object) return error.InvalidDependencies;
+                var it = dependencies.object.iterator();
+                while (it.next()) |entry| {
+                    const dep = entry.value_ptr.*;
+                    if (dep != .object) continue;
+                    const path = dep.object.get("path") orelse continue;
+                    if (path != .string) continue;
+                    const dep_dir = try self.resolveDir(dir, path.string);
+                    const json = self.evaluateProject(dep_dir) catch |err| {
+                        if (dep.object.get("lazy")) |lz| {
+                            if (lz == .bool and lz.bool) continue;
                         }
-                    }
+                        return err;
+                    };
+                    var graph = try std.json.parseFromSliceLeaky(std.json.Value, self.gpa, json, .{});
+                    if (graph != .object) return error.InvalidBuildGraph;
+                    try graph.object.put(self.gpa, "dir", .{ .string = dep_dir });
+                    try deps.object.put(self.gpa, entry.key_ptr.*, graph);
                 }
             }
-        } else |_| {}
-        try deps_buf.append(self.gpa, '}');
-
-        // Step 4: Pass 2 - execute `build(b)` with full Build SDK prelude and resolved `__deps`
-        const prefix = try self.makePrefix(dir);
-        const q_dir = try std.json.Stringify.valueAlloc(self.gpa, dir, .{});
-        const q_out = try std.json.Stringify.valueAlloc(self.gpa, cache_dir, .{});
-        const q_prefix = try std.json.Stringify.valueAlloc(self.gpa, prefix, .{});
-        const q_zig_lib = try std.json.Stringify.valueAlloc(self.gpa, self.zig_lib_dir, .{});
-
-        const full_js = try self.fmt(
-            "var __dir = {s};\nvar __outDir = {s};\nvar __pkgPrefix = {s};\nvar __zigLibDir = {s};\nvar __opts = {s};\nvar __deps = {s};\n{s}\n{s}\nif (typeof build === 'function') build(__b);\nprint(JSON.stringify(__finish(typeof package !== 'undefined' ? package : null)));\n",
-            .{ q_dir, q_out, q_prefix, q_zig_lib, self.opts_json, deps_buf.items, build_sdk_prelude, script_js },
-        );
-        const build_js_path = try self.fmt("{s}/build.js", .{cache_dir});
-        try cwd.writeFile(self.io, .{ .sub_path = build_js_path, .data = full_js });
-        const graph_json = try self.run(&.{ self.runtime, build_js_path }, null);
+        }
+        const options = try std.json.parseFromSliceLeaky(std.json.Value, self.gpa, self.opts_json, .{});
+        const data = try std.json.Stringify.valueAlloc(self.gpa, .{
+            .dir = dir,
+            .out = try self.outputDir(dir),
+            .prefix = try self.makePrefix(dir),
+            .lib = self.zig_lib_dir,
+            .options = options,
+            .deps = deps,
+        }, .{});
+        try cwd.writeFile(self.io, .{ .sub_path = context, .data = data });
+        const graph_json = try self.run(execute, null);
         try self.eval_cache.put(dir, graph_json);
         return graph_json;
     }
@@ -743,12 +410,7 @@ const Driver = struct {
             const artifact_path = art.output_path orelse try self.fmt("{s}/{s}.zbc", .{ out_dir, art.name });
             try self.ensureParentDir(artifact_path);
             std.debug.print("Z zbc {s} -> {s}\n", .{ art.name, artifact_path });
-            const js = try self.run(&.{ self.transplit, "--sz", art.source }, null);
-            const tmp_dir = try self.fmt("{s}/.zbc", .{out_dir});
-            try cwd.createDirPath(self.io, tmp_dir);
-            const tmp_js = try self.fmt("{s}/{s}.js", .{ tmp_dir, art.id });
-            try cwd.writeFile(self.io, .{ .sub_path = tmp_js, .data = js });
-            const bytecode = try self.run(&.{ self.zrun_compile, tmp_js }, null);
+            const bytecode = try self.run(&.{ self.transplit, "--zbc", art.source }, null);
             try cwd.writeFile(self.io, .{ .sub_path = artifact_path, .data = bytecode });
             return;
         }
@@ -967,14 +629,20 @@ pub fn main(init: std.process.Init) !void {
     try opts_buf.append(gpa, '}');
 
     const zig_lib_dir = init.environ_map.get("ZIG_LIB_DIR") orelse "";
-    const zrun_compile = init.environ_map.get("ZRUN_COMPILE") orelse "";
+    var nonce: [16]u8 = undefined;
+    init.io.random(&nonce);
+    const scratch = try std.fmt.allocPrint(gpa, "{s}/z-build-{s}", .{
+        init.environ_map.get("TMPDIR") orelse "/tmp", std.fmt.bytesToHex(nonce, .lower),
+    });
+    try cwd.createDir(init.io, scratch, .fromMode(0o700));
+    defer cwd.deleteTree(init.io, scratch) catch {};
     var driver = Driver{
         .io = init.io,
         .gpa = gpa,
         .compiler = compiler,
         .runtime = runtime,
         .transplit = transplit,
-        .zrun_compile = zrun_compile,
+        .scratch = scratch,
         .host_tools = host_tools,
         .zig_lib_dir = zig_lib_dir,
         .opts_json = opts_buf.items,
@@ -993,7 +661,7 @@ pub fn main(init: std.process.Init) !void {
         .ignore_unknown_fields = true,
     });
 
-    const out_dir = try driver.fmt("{s}/zig-out/z", .{dir});
+    const out_dir = try driver.outputDir(dir);
     try cwd.createDirPath(init.io, out_dir);
 
     var art_map = std.StringHashMap(ArtifactSpec).init(gpa);

@@ -1,6 +1,6 @@
 // Preserve the original physical projection when constructing an upgrade fixture.
 import { service as v1 } from "../modules/analytics/streams.sz"
-import { Definition } from "../../../services/nrpc"
+import { Definition } from "../../../../services/nrpc.sz"
 
 const fields = {
 	ts: "int",

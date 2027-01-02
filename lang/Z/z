@@ -12,7 +12,7 @@ if [ ! -x "$compiler" ] || [ "$here/host/linux/bootstrap.nz" -nt "$compiler" ] |
     [ ! -f "$host/library-path" ] || [ "$(cat "$host/library-path")" != "$Z_LIB_DIR" ]; then
     seed=${Z_BOOTSTRAP:-"$compiler"}
     if [ -z "${Z_BOOTSTRAP:-}" ] && [ ! -x "$seed" ]; then
-        seed="$here/zig-out/seed/zc"
+        seed="$here/out/seed/zc"
         if [ ! -x "$seed" ]; then seed=zc; fi
     fi
     seed=$(command -v "$seed") || { echo 'Set Z_BOOTSTRAP to a compatible zc compiler' >&2; exit 1; }
@@ -96,7 +96,7 @@ case ${1:-} in
         "$here/host/linux/build.sh"
         if [ "$action" = vm-build ]; then exit 0; fi
         if [ "$action" = emit ]; then set -- --emit "$@"; fi
-        exec "$here/zig-out/vm/host" "$here/zig-out/vm/guest.elf" "$@"
+        exec "$here/out/vm/host" "$here/out/vm/guest.elf" "$@"
         ;;
 esac
 # Build host tools (zrun, transplit-z, driver) once per compiler or source change.
@@ -106,33 +106,25 @@ build_host_tool() {
     shift 2
     if [ ! -x "$output" ] || [ "$compiler" -nt "$output" ] ||
         [ -n "$(find "$@" -type f \( -name '*.nz' -o -name '*.az' -o -name '*.zig' \) -newer "$output" -print -quit)" ]; then
-        "$compiler" build-exe "$source" -fno-llvm -fno-lld -femit-bin="$output.tmp.$$"
+        if [ "$source" = "$here/../transplit/src/z/cli.nz" ]; then
+            set -- --dep zrun "-Mroot=$source" "-Mzrun=$src/root.nz"
+        else
+            set -- "$source"
+        fi
+        "$compiler" build-exe "$@" -fno-llvm -fno-lld -femit-bin="$output.tmp.$$"
         mv "$output.tmp.$$" "$output"
     fi
 }
+src="$here/../zRun/src"
 runtime=${ZRUN:-"$host/zrun"}
-zrun_compile=${ZRUN_COMPILE:-"$host/zrun-compile"}
-if [ -z "${ZRUN:-}" ] || [ -z "${ZRUN_COMPILE:-}" ]; then
-    src="$here/../zRun/src"
-    if [ ! -f "$src/main.nz" ]; then
-        src="$here/../../libs/zRun/src"
-    fi
-    if [ ! -f "$src/main.nz" ]; then
-        echo "Set ZRUN to the zRun executable to run build.sz outside the repository." >&2
-        exit 1
-    fi
-    if [ -z "${ZRUN:-}" ]; then
-        build_host_tool "$runtime" "$src/main.nz" "$src"
-    fi
-    if [ -z "${ZRUN_COMPILE:-}" ] && [ -f "$src/compile_main.nz" ]; then
-        build_host_tool "$zrun_compile" "$src/compile_main.nz" "$src"
-    fi
+if [ -z "${ZRUN:-}" ]; then
+    build_host_tool "$runtime" "$src/main.nz" "$src"
 fi
-export ZRUN_COMPILE="$zrun_compile"
 transplit=${ZTRANSPLIT:-"$host/transplit-z"}
 if [ -z "${ZTRANSPLIT:-}" ]; then
     tsrc="$here/../transplit/src/z"
-    build_host_tool "$transplit" "$tsrc/cli.nz" "$tsrc"
+    build_host_tool "$transplit" "$tsrc/cli.nz" "$tsrc" "$src"
 fi
+export ZTRANSPLIT="$transplit"
 build_host_tool "$host/driver" "$here/driver.nz" "$here/driver.nz" "$here/host/linux/image.nz"
 exec "$host/driver" "$compiler" "$runtime" "$transplit" "$here/host/linux" "$@"

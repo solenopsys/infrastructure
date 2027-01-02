@@ -113,15 +113,15 @@ pub fn saveStand(state: any) void {
 }
 
 pub fn missingArtifacts(root: string, customImage: any) string[] {
-  const kernel = if (customImage and not endsWith(customImage, ".img")) customImage else "platform/detonation/zig-out/z/detonation-kernel";
+  const kernel = if (customImage and not endsWith(customImage, ".img")) customImage else "platform/detonation/out/detonation-kernel";
   const required = [
     kernel,
-    "platform/revolution/zig-out/z/disk-owner.mcb",
-    "platform/revolution/zig-out/z/virtio-blk.mcb",
-    "platform/revolution/zig-out/z/virtio-net.mcb",
-    "platform/revolution/zig-out/z/hw.mcb",
-    "tools/organic/zig-out/z/detonation-kvm",
-    "tools/organic/zig-out/z/eth-bridge",
+    "platform/revolution/out/disk-owner.mcb",
+    "platform/revolution/out/virtio-blk.mcb",
+    "platform/revolution/out/virtio-net.mcb",
+    "platform/revolution/out/hw.mcb",
+    "tools/organic/out/detonation-kvm",
+    "tools/organic/out/eth-bridge",
     "rutines/wt/src/tls/test_certs.nz",
   ];
   const missing: string[] = [];
@@ -139,7 +139,7 @@ pub fn reconcile(root: string, configPath: any, cfg: any) any {
   if (resources.cpuBudget <= 0) { throw new Error("InvalidCpuBudget"); }
   const logging = Object.assign({ maxTotalMiB: 512 }, cfg.logging orelse {});
   const network = Object.assign({ subnet: "10.100.0.0/24", hostAddress: "10.100.0.1", externalAccess: false }, cfg.network orelse {});
-  const defaults = Object.assign({ image: "platform/detonation/zig-out/z/detonation-kernel", vcpu: 1, memoryMiB: 512, diskMiB: 1024, bare: true, basePort: 15430 }, cfg.defaults orelse {});
+  const defaults = Object.assign({ image: "platform/detonation/out/detonation-kernel", vcpu: 1, memoryMiB: 512, diskMiB: 1024, bare: true, basePort: 15430 }, cfg.defaults orelse {});
   const sub = parseSubnet(network.subnet);
   const storageDir = fs.resolve([root, storage.directory]);
   const statePath = fs.resolve([storageDir, "state.json"]);

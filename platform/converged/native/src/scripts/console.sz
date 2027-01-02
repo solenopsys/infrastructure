@@ -1,0 +1,20 @@
+import { __render } from "./surface.sz"
+import { h, AppShell, TopBar, Badge, Button, Panel } from "./components.sz"
+
+__render(AppShell([
+  TopBar("CONVERGED / CONSOLE", "Solenopsys Converged Console", "Cluster auth, Ptah state & BuddyBlocks inspector", [
+    Badge("auth_badge", "ok", "Authorized")
+  ]),
+  Panel("Cluster Access Token", "Ed25519 / Token", [
+    h("div", { className: "flex flex-row items-center gap-2" }, [
+      h("input", { id: "tok_in", value: "tok_detonation_prod", className: "flex-1 bg-canvas text-ink border border-line rounded-sm px-3 py-2 text-xs" }, []),
+      Button("btn_verify", "primary", "Verify Token", 1)
+    ])
+  ]),
+  Panel("BuddyBlocks SHA-256 Inspector", "Mosaic 3-Node Cluster", [
+    h("div", { className: "p-3 bg-canvas border border-line rounded-sm flex flex-col gap-1" }, [
+      h("span", { className: "text-xs text-ok" }, ["verified_sha256: true  bytes: 4096"]),
+      h("span", { className: "text-xs text-muted" }, ["source_cluster: detonation-eu-1  cache: HIT"])
+    ])
+  ])
+]));

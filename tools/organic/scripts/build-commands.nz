@@ -1,0 +1,59 @@
+// Native build step. Only the installed artifacts are loaded by Organic.
+const std = @import("std");
+const Str = []const u8;
+const cwd = std.Io.Dir.cwd();
+const sections = [_]Str{ "app", "code", "content", "dev", "infra", "lean-z", "node", "ptah", "revolution-image" };
+
+fn digest(a: std.mem.Allocator, data: Str) !Str {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &hash, .{});
+    return a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+}
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const compiler = init.environ_map.get("ZTRANSPLIT") orelse return error.MissingTransplit;
+    const out = init.environ_map.get("ORGANIC_BUILD_DIR") orelse try std.process.executableDirPathAlloc(io, a);
+    const folder = try std.fs.path.join(a, &.{ out, "artifacts/bl" });
+    try cwd.createDirPath(io, folder);
+    const plugins = try std.fs.path.join(a, &.{ out, "plugins" });
+    try cwd.createDirPath(io, plugins);
+    for ([_]Str{ "../code/out/libcode.so", "plugins/rvs1/out/librvs1.so" }, [_]Str{ "code.so", "rvs1.so" }) |src, name| {
+        cwd.copyFile(src, cwd, try std.fs.path.join(a, &.{ plugins, name }), io, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+    }
+    const path = try std.fs.path.join(a, &.{ out, "organic.json" });
+    const previous = cwd.readFileAlloc(io, path, a, .limited(4 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "{\"version\":1,\"encoding\":\"identity\",\"artifacts\":{}}",
+        else => return err,
+    };
+    var index = try std.json.parseFromSliceLeaky(std.json.Value, a, previous, .{});
+    const artifacts = index.object.getPtr("artifacts") orelse return error.InvalidCommandIndex;
+    for (sections) |name| {
+        const src = try std.fmt.allocPrint(a, "commands/{s}.sz", .{name});
+        const result = try std.process.run(a, io, .{ .argv = &.{ compiler, "--zbc", "--postlude", "scripts/command-entry.sz", src } });
+        if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
+        if (result.term != .exited or result.term.exited != 0 or !std.mem.startsWith(u8, result.stdout, "ZRUNBC01")) return error.CommandCompilationFailed;
+        const file = try std.fmt.allocPrint(a, "{s}/{s}.zbc", .{ folder, name });
+        try cwd.writeFile(io, .{ .sub_path = file, .data = result.stdout });
+        const key = try std.fmt.allocPrint(a, "bl/{s}", .{name});
+        try artifacts.object.put(a, key, .{ .string = try digest(a, result.stdout) });
+        std.debug.print("Z {s} -> {s} ({d} bytes)\n", .{ src, file, result.stdout.len });
+    }
+    const keys = try a.dupe(Str, artifacts.object.keys());
+    std.mem.sort(Str, keys, {}, struct {
+        fn less(_: void, x: Str, y: Str) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    var sorted = std.json.Value{ .object = .empty };
+    for (keys) |key| try sorted.object.put(a, key, artifacts.object.get(key).?);
+    artifacts.* = sorted;
+    const revision = try digest(a, try std.json.Stringify.valueAlloc(a, sorted, .{}));
+    try index.object.put(a, "revision", .{ .string = revision });
+    const json = try std.json.Stringify.valueAlloc(a, index, .{ .whitespace = .indent_2 });
+    try cwd.writeFile(io, .{ .sub_path = path, .data = json });
+}

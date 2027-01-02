@@ -1,0 +1,11 @@
+import { document } from "./surface.sz"
+
+var el = document.createElement("button");
+el.setAttribute("id", "b1");
+el.setText("GO");
+el.onClick(7);
+document.body.appendChild(el);
+var c = document.createElement("canvas");
+c.initCanvas(16, 16);
+c.fillRect(0, 0, 4, 4, "#ff0000");
+document.body.appendChild(c);

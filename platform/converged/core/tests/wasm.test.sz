@@ -5,7 +5,7 @@ import { createMessageDecoder } from "../src/messages.sz"
 import { connectWebTransport } from "../src/webtransport.sz"
 
 beforeAll(async fn() {
-    const buf = await Bun.file(new URL("../wasm/zig-out/z/converged-core.wasm", import.meta.url)).arrayBuffer()
+    const buf = await Bun.file(new URL("../wasm/out/converged-core.wasm", import.meta.url)).arrayBuffer()
     return initCore(buf)
 })
 

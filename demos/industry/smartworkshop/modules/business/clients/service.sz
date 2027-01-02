@@ -1,4 +1,4 @@
-import { tableQuery, analyze } from "../../../../../services/table"
+import { tableQuery, analyze } from "../../../../../../services/table.sz"
 import { plans } from "./stores/model.sz"
 
 fn text(v: any) {

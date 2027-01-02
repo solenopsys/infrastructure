@@ -96,7 +96,7 @@ test "KVM emitter on x86-64, AArch64 and RISC-V" {
     _ = try run(a, &.{ "./z", "vm-build" }, null);
     for (targets) |t| for (cases) |c| {
         try tmp.dir.writeFile(io, .{ .sub_path = "case.nz", .data = try std.fmt.allocPrint(a, "fn f(x: u64, y: u64) u64 {{ {s} }}\n", .{c[0]}) });
-        const code = try run(a, &.{ "zig-out/vm/host", "zig-out/vm/guest.elf", "--emit", t.name, src }, null);
+        const code = try run(a, &.{ "out/vm/host", "out/vm/guest.elf", "--emit", t.name, src }, null);
         try std.testing.expectEqual(c[3], try execute(t, 65536, 65536, code, code.len, 0, c[1], c[2], null));
     };
 }
@@ -115,7 +115,7 @@ test "ZRT1 relocation at two bases and multi-block integrity" {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = "../../platform/revolution/zig-out/z";
+    const out = "../../platform/revolution/out";
     _ = try run(a, &.{ "./z", "build", "../../platform/revolution", "routine" }, null);
     for ([_]u64{ 0x10000, 0x800000 }) |base| {
         try routine(a, out, "hw", base, "Hello from native hw!\r\n");
@@ -144,9 +144,9 @@ test "ZRT1 relocation at two bases and multi-block integrity" {
     });
     const cmd = &[_]Str{ "./z", "build", dir, "routine" };
     _ = try run(a, cmd, null);
-    const dest = try std.fs.path.join(a, &.{ dir, "zig-out/z" });
+    const dest = try std.fs.path.join(a, &.{ dir, "out" });
     try routine(a, dest, "big", 65536, "\x11\xee");
-    const root = std.mem.trim(u8, try tmp.dir.readFileAlloc(io, "zig-out/z/roots/big", a, .limited(128)), "\n");
+    const root = std.mem.trim(u8, try tmp.dir.readFileAlloc(io, "out/roots/big", a, .limited(128)), "\n");
     const blocks = try std.fs.path.join(a, &.{ dest, "blocks" });
     const meta = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ blocks, root }), a, .limited(4097));
     try std.testing.expectEqual(2, std.mem.readInt(u32, meta[28..32], .little));

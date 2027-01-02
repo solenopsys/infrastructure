@@ -161,6 +161,7 @@ fn dispatchCommand(section: string, commands: any[], command: string, param: any
   try {
     input = parseJsonObject(argument);
   } catch |err| {
+    if (entry.strict) { throw err; }
     printCommandHelp(section, entry, errorMessage(err));
     return;
   }
@@ -171,6 +172,7 @@ fn dispatchCommand(section: string, commands: any[], command: string, param: any
     const model = if (entry.formatResult) entry.formatResult(result) else { view: "json", value: result };
     display(model);
   } catch |err| {
+    if (entry.strict) { throw err; }
     display({ view: "text", text: `error: ${errorMessage(err)}` });
   }
 }

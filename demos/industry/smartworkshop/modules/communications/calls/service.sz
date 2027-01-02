@@ -1,8 +1,8 @@
-import { indexService } from "../../../../../services/index-service";
+import { indexService } from "../../../../../../services/index-service.sz";
 
 const calls = ["id", "startedAt", "phone", "threadId", "recordId", "audioId"];
 const fragments = ["id", "callId", "audioId", "source", "timestampNs", "blockId"];
-export const service = indexService([
+pub const service = indexService([
 	{ name: "calls", fields: calls, indexes: [{ name: "calls_started", fields: ["startedAt", "id"] }, { name: "calls_phone", fields: ["phone", "id"] }] },
 	{ name: "fragments", fields: fragments, indexes: [{ name: "fragments_call", fields: ["callId", "id"] }], reference: { field: "callId", parent: "calls" } },
 ], {

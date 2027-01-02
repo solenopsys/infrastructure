@@ -1,0 +1,49 @@
+//! The launcher pins only public keys in each guest's handoff. A different
+//! signing key per destination keeps a valid plan for A from applying on B.
+const std = @import("std");
+const Ed = std.crypto.sign.Ed25519;
+pub const Roster = [7][32]u8;
+
+pub fn signingKey(seed: *const [32]u8, recipient: u8) !Ed.KeyPair {
+    if (std.mem.allEqual(u8, seed, 0)) return error.MissingNodeSeed;
+    var material = std.crypto.kdf.hkdf.HkdfSha256.extract("detonation/ptah/rvs1/v1" ++ [1]u8{recipient}, seed);
+    defer std.crypto.secureZero(u8, &material);
+    return Ed.KeyPair.generateDeterministic(material);
+}
+
+pub const Keys = struct {
+    outgoing: [7]Ed.KeyPair,
+    incoming: Roster,
+
+    pub fn init(seed: *const [32]u8, roster: *const Roster, local: u8, count: u8) !Keys {
+        if (count > 7 or local >= count) return error.InvalidClusterMembership;
+        var keys: Keys = .{ .incoming = roster.*, .outgoing = undefined };
+        for (0..count) |i| {
+            const public = roster[i];
+            if (std.mem.allEqual(u8, &public, 0)) return error.MissingPtahKey;
+            for (roster[0..i]) |previous| {
+                if (std.mem.eql(u8, &public, &previous)) return error.DuplicatePtahKey;
+            }
+            keys.outgoing[i] = try signingKey(seed, @intCast(i));
+        }
+        if (!std.mem.eql(u8, &roster[local], &keys.outgoing[local].public_key.toBytes())) return error.PtahKeyMismatch;
+        return keys;
+    }
+};
+
+test "Ptah requires a provisioned roster and binds the signer and destination" {
+    const seeds = [3][32]u8{ @splat(1), @splat(2), @splat(3) };
+    var roster: Roster = @splat(@splat(0));
+    for (seeds, 0..) |seed, i| roster[i] = (try signingKey(&seed, 1)).public_key.toBytes();
+    const keys = try Keys.init(&seeds[1], &roster, 1, 3);
+    const msg = "plan";
+    const signature = try (try signingKey(&seeds[0], 1)).sign(msg, null);
+    try signature.verify(msg, try Ed.PublicKey.fromBytes(keys.incoming[0]));
+    try std.testing.expectError(error.SignatureVerificationFailed, signature.verify(msg, try Ed.PublicKey.fromBytes(keys.incoming[2])));
+    try std.testing.expectError(error.SignatureVerificationFailed, signature.verify(msg, (try signingKey(&seeds[0], 2)).public_key));
+    try std.testing.expectError(error.PtahKeyMismatch, Keys.init(&seeds[2], &roster, 1, 3));
+    roster[2] = roster[1];
+    try std.testing.expectError(error.DuplicatePtahKey, Keys.init(&seeds[1], &roster, 1, 3));
+    roster[2] = @splat(0);
+    try std.testing.expectError(error.MissingPtahKey, Keys.init(&seeds[1], &roster, 1, 3));
+}

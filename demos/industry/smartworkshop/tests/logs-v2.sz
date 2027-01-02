@@ -1,5 +1,5 @@
 // Reproduce the pre-native ORM layout, including the sealed-row boundary.
-import { Definition } from "../../../services/nrpc"
+import { Definition } from "../../../../services/nrpc.sz"
 import { service as v1 } from "./logs-v1.sz"
 
 pub const service: Definition = {

@@ -1,0 +1,49 @@
+//! Content-addressed JSON blocks for a static directory or a Buddy file.
+const std = @import("std");
+const buddy = @import("buddy");
+const Conn = @import("../connector.nz");
+const Str = []const u8;
+const flate = std.compress.flate;
+
+pub fn connector() Conn.Connector {
+    return Conn.stateless("blocks", &.{.{ .name = "putJson", .handler = putJson }});
+}
+
+fn putJson(_: *anyopaque, ctx: Conn.CallContext, payload: std.json.Value) !Str {
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = try std.json.parseFromValueLeaky(struct { dir: Str, store: ?Str = null, value: std.json.Value }, a, payload, .{});
+    const raw = try std.json.Stringify.valueAlloc(a, req.value, .{});
+    if (raw.len > 16 << 20) return error.JsonTooLarge;
+    var output = try std.Io.Writer.Allocating.initCapacity(a, 4096);
+    const window = try a.alloc(u8, flate.max_window_len);
+    var gzip = try flate.Compress.init(&output.writer, window, .gzip, .default);
+    try gzip.writer.writeAll(raw);
+    try gzip.finish();
+    const compressed = output.written();
+    const used = compressed.len + 4;
+    if (used > buddy.format.macro_size) return error.BlockTooLarge;
+    const size = @max(buddy.format.page_size, std.math.ceilPowerOfTwoAssert(usize, used));
+    const block = try a.alloc(u8, size);
+    std.mem.writeInt(u32, block[0..4], @intCast(compressed.len), .little);
+    @memcpy(block[4..used], compressed);
+    @memset(block[used..], 0);
+    const digest = buddy.format.hash(block);
+    if (req.store) |file| {
+        var store = try buddy.Store.openFile(a, try a.dupeSentinel(u8, file, 0), 4);
+        defer store.deinit();
+        const address = try store.put(block);
+        if (!std.mem.eql(u8, &digest, &address)) return error.IntegrityError;
+        try store.flush();
+    }
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const path = try std.fs.path.join(a, &.{ req.dir, &hex });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(ctx.io, req.dir);
+    var file = try cwd.createFileAtomic(ctx.io, path, .{ .replace = true });
+    defer file.deinit(ctx.io);
+    try file.file.writeStreamingAll(ctx.io, block);
+    try file.replace(ctx.io);
+    return std.json.Stringify.valueAlloc(ctx.allocator, .{ .hash = hex[0..], .bytes = size, .compressed = compressed.len, .raw = raw.len }, .{});
+}

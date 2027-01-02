@@ -207,7 +207,7 @@ fn addPathRecursive(ctx: *Context, allocator: std.mem.Allocator, store: *block_s
 }
 
 fn skipRecursiveEntry(name: []const u8) bool {
-    const skipped = [_][]const u8{ ".repo", ".git", ".zig-cache", "zig-out", "node_modules" };
+    const skipped = [_][]const u8{ ".repo", ".git", ".zig-cache", "out", "zig-out", "node_modules" };
     for (skipped) |entry| if (std.mem.eql(u8, name, entry)) return true;
     return false;
 }

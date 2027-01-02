@@ -1,4 +1,4 @@
-import { organic } from "../../../../../services/client"
+import { organic } from "../../../../../../services/client.sz"
 import { createClient } from "../../../zig-out/logs.client.sz"
 
 const input = JSON.parse(JSON.parse(__host("")).cli.param)

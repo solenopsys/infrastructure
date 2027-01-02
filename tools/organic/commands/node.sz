@@ -310,17 +310,9 @@ fn osCommand(name: string, description: string, usage: string) any {
 fn serviceBlock(input: any, out: any) any {
   const source = requiredString(input, "source");
   const root = optionalString(input, "root") orelse ".";
-  const legacy = source.length >= 3 and source.slice(source.length - 3) == ".ts";
-  var args = [source];
-  if (legacy) {
-    const fullPath = plugin("host").command("resolve", [root, source]);
-    const text = plugin("host").command("read", { path: fullPath });
-    args = [text, "ts"];
-  }
-  const compiler = optionalString(input, "transplit") orelse (if (legacy) "lang/transplit/zig-out/bin/transplit" else "lang/Z/.zig-cache/host/transplit-z");
-  const js = runCommand({ command: compiler, args, cwd:root });
-  if (js.exitCode != 0) { throw new Error(js.stderr); }
-  return plugin("bytecode").command("service", {source:js.stdout, out});
+  const transplit = optionalString(input, "transplit");
+  return plugin("bytecode").command("service", { source, root, transplit, out });
+
 }
 
 const compileService = {

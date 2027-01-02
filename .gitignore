@@ -1,6 +1,7 @@
-# Zig build artifacts and downloaded packages
+# Build artifacts and downloaded packages
 .zig-cache/
 zig-cache/
+out/
 zig-out/
 zig-pkg/
 

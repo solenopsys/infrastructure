@@ -1,0 +1,14 @@
+import { document, __h, __render, __dispatchClick } from "./surface.sz"
+
+fn Counter(props) {
+  const onInc = fn() {
+    const lbl = document.getElementById("count");
+    if (lbl) { lbl.setText("clicked:" + props.initial); }
+  };
+  return __h("div", { class: "card", style: "display: flex" }, [
+    __h("span", { id: "count" }, [String(props.initial)]),
+    __h("button", { id: "inc", onClick: onInc }, ["+1"])
+  ]);
+}
+__render(__h(Counter, { initial: 5 }, []));
+__dispatchClick(1);

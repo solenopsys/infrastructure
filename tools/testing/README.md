@@ -43,12 +43,12 @@
 
 # Собрать CLI-утилиту и запустить сквозную демонстрацию
 ./lang/Z/z build tools/testing cli
-./tools/testing/zig-out/z/testing demo
+./tools/testing/out/testing demo
 
 # Отдельные команды CLI
-./tools/testing/zig-out/z/testing buddy-e2e
-./tools/testing/zig-out/z/testing modelcheck deadlock --buggy --workers=4
-./tools/testing/zig-out/z/testing modelcheck owner --workers=4
-./tools/testing/zig-out/z/testing modelcheck vsr --buggy --workers=4
-./tools/testing/zig-out/z/testing mode after-edit
+./tools/testing/out/testing buddy-e2e
+./tools/testing/out/testing modelcheck deadlock --buggy --workers=4
+./tools/testing/out/testing modelcheck owner --workers=4
+./tools/testing/out/testing modelcheck vsr --buggy --workers=4
+./tools/testing/out/testing mode after-edit
 ```

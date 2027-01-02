@@ -3,18 +3,13 @@
 // and PDFs with LZ4 into BuddyBlocks, and publishes everything over WT/NRPC.
 import { dlopen, FFIType, ptr, CString } from "bun:ffi";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "fs";
-import { tmpdir } from "os";
+import { existsSync, mkdirSync, readFileSync } from "fs";
 import { basename, join, resolve } from "path";
 
-const ROOT = resolve(import.meta.dir, "../../..");
-const DEMO_DIR = join(ROOT, "demos/datasheets");
+const ROOT = resolve(import.meta.dir, "../../../..");
+const DEMO_DIR = join(ROOT, "demos/engineering/datasheets");
 const RD_DIR = join(ROOT, "rd/datasheets-tools");
-const ZRUN_COMPILE = if (existsSync(join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")))
-  join(ROOT, "lang/Z/.zig-cache/host/zrun-compile")
-else
-  join(ROOT, "lang/zRun/zig-out/z/zrun-compile");
-const BUN_Z_BUILD = join(ROOT, "lang/transplit/bun-z-build.mjs");
+const TRANSPLIT = process.env.ZTRANSPLIT orelse join(ROOT, "lang/Z/.zig-cache/host/transplit-z");
 const GATEWAY_SO = join(ROOT, "rutines/quic-transport/zig-out/lib/libdetonation_gateway.so");
 
 const LIMIT = 1 << 20;
@@ -231,31 +226,20 @@ fn prepareBlob(raw: Uint8Array) any {
 }
 
 fn deployService(profile: Profile, replicas: f64) void {
-  const td = mkdtempSync(join(tmpdir(), "datasheets-svc-"));
-  try {
-    const szSrc = join(DEMO_DIR, "service/datasheets.sz");
-    const jsOut = join(td, "datasheets.js");
-    const build = Bun.spawnSync(["bun", BUN_Z_BUILD, szSrc, "--target", "browser", "--outfile", jsOut]);
-    if (build.exitCode != 0) {
-      throw new Error(`bun build failed: ${build.stderr.toString()}`);
-    }
-
-    const comp = Bun.spawnSync([ZRUN_COMPILE, jsOut]);
-    if (comp.exitCode != 0) {
-      throw new Error(`zrun-compile failed: ${comp.stderr.toString()}`);
-    }
-    const code = new Uint8Array(comp.stdout);
-    if (code.length > 4096) {
-      throw new Error(`zRun bytecode too large: ${code.length}`);
-    }
-    const block = padBuddy(code);
-    const digest = sha256Hex(block);
-    publishBlocks(profile, [[digest, block]], replicas);
-    rpc(profile, [["config", "set", ["/services/datasheets", { hash: digest, length: code.length }]]]);
-    console.log(`[import] Deployed zRun service 'datasheets' (${code.length} B, hash=${digest.slice(0, 12)}...)`);
-  } finally {
-    rmSync(td, { recursive: true, force: true });
+  const szSrc = join(DEMO_DIR, "service/datasheets.sz");
+  const comp = Bun.spawnSync([TRANSPLIT, "--zbc", szSrc]);
+  if (comp.exitCode != 0) {
+    throw new Error(`transplit-z --zbc failed: ${comp.stderr.toString()}`);
   }
+  const code = new Uint8Array(comp.stdout);
+  if (code.length > 4096) {
+    throw new Error(`zRun bytecode too large: ${code.length}`);
+  }
+  const block = padBuddy(code);
+  const digest = sha256Hex(block);
+  publishBlocks(profile, [[digest, block]], replicas);
+  rpc(profile, [["config", "set", ["/services/datasheets", { hash: digest, length: code.length }]]]);
+  console.log(`[import] Deployed zRun service 'datasheets' (${code.length} B, hash=${digest.slice(0, 12)}...)`);
 }
 
 fn uploadSpa(profile: Profile, replicas: f64) void {

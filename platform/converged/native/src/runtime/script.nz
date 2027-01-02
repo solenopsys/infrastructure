@@ -4,115 +4,17 @@ const dom = @import("../render/dom.nz");
 const css = @import("../render/css.nz");
 const paint = @import("../render/paint.nz");
 
-/// Compact JS prelude injected before Surface scripts running in `zRun`.
-/// Exposes React-friendly DOM & Canvas 2D helpers backed by the Zig `__host` bridge.
-pub const js_prelude =
-    \\function __ui(req) {
-    \\  req.op = "plugin.call";
-    \\  return JSON.parse(__host(JSON.stringify(req)));
-    \\}
-    \\function __wrap(id) {
-    \\  return {
-    \\    id: id,
-    \\    appendChild: function(child) { __ui({ m: "append", p: id, c: child.id }); return child; },
-    \\    removeChild: function(child) { __ui({ m: "remove", p: id, c: child.id }); return child; },
-    \\    clearChildren: function() { __ui({ m: "clear", p: id }); },
-    \\    setAttribute: function(k, v) { __ui({ m: "attr", n: id, k: k, v: v }); },
-    \\    setText: function(t) { __ui({ m: "text", n: id, v: t }); },
-    \\    setStyle: function(s) { __ui({ m: "style", n: id, v: s }); },
-    \\    setClass: function(c) { __ui({ m: "class", n: id, v: c }); },
-    \\    onClick: function(hid) { __ui({ m: "onclick", n: id, h: hid }); },
-    \\    initCanvas: function(w, h) { return __ui({ m: "canvas_init", n: id, w: w, h: h }).cid; },
-    \\    clearRect: function(col) { __ui({ m: "canvas_clear", n: id, col: col }); },
-    \\    fillRect: function(x, y, w, h, col) { __ui({ m: "canvas_rect", n: id, x: x, y: y, w: w, h: h, col: col }); },
-    \\    drawLine: function(x0, y0, x1, y1, col) { __ui({ m: "canvas_line", n: id, x0: x0, y0: y0, x1: x1, y1: y1, col: col }); }
-    \\  };
-    \\}
-    \\var document = {
-    \\  body: __wrap(1),
-    \\  createElement: function(tag) { return __wrap(__ui({ m: "create", tag: tag }).id); },
-    \\  getElementById: function(idStr) {
-    \\    var r = __ui({ m: "by_id", id: idStr });
-    \\    return r.found ? __wrap(r.id) : null;
-    \\  }
-    \\};
-    \\var __handlers = [null];
-    \\function __registerHandler(fn) {
-    \\  __handlers.push(fn);
-    \\  return __handlers.length - 1;
-    \\}
-    \\function __dispatchClick(hid) {
-    \\  var fn = __handlers[hid];
-    \\  if (fn) return fn();
-    \\  return undefined;
-    \\}
-    \\function __h(tag, props, children) {
-    \\  return { tag: tag, props: props, children: children || [] };
-    \\}
-    \\function __mount(vnode, parent) {
-    \\  if (vnode === null || vnode === undefined || vnode === false || vnode === true) return null;
-    \\  if (Array.isArray(vnode)) {
-    \\    for (var i = 0; i < vnode.length; i = i + 1) __mount(vnode[i], parent);
-    \\    return parent;
-    \\  }
-    \\  if (typeof vnode === "string" || typeof vnode === "number") {
-    \\    parent.setText(String(vnode));
-    \\    return parent;
-    \\  }
-    \\  if (typeof vnode.tag === "function") {
-    \\    return __mount(vnode.tag(vnode.props || {}), parent);
-    \\  }
-    \\  if (vnode.tag === null) {
-    \\    var fch = vnode.children || [];
-    \\    for (var j = 0; j < fch.length; j = j + 1) __mount(fch[j], parent);
-    \\    return parent;
-    \\  }
-    \\  var el = document.createElement(vnode.tag);
-    \\  var props = vnode.props;
-    \\  if (props) {
-    \\    var keys = Object.keys(props);
-    \\    for (var k = 0; k < keys.length; k = k + 1) {
-    \\      var name = keys[k];
-    \\      var val = props[name];
-    \\      if (val === null || val === undefined || val === false || name === "key") continue;
-    \\      if (name === "class" || name === "className") el.setClass(String(val));
-    \\      else if (name === "style") {
-    \\        if (typeof val === "object") {
-    \\          var s = "";
-    \\          var sk = Object.keys(val);
-    \\          for (var si = 0; si < sk.length; si = si + 1) s = s + sk[si] + ":" + val[sk[si]] + ";";
-    \\          el.setStyle(s);
-    \\        } else el.setStyle(String(val));
-    \\      }
-    \\      else if (name === "onClick") el.onClick(typeof val === "function" ? __registerHandler(val) : val);
-    \\      else el.setAttribute(name, val === true ? "true" : String(val));
-    \\    }
-    \\  }
-    \\  var ch = vnode.children || [];
-    \\  for (var m = 0; m < ch.length; m = m + 1) __mount(ch[m], el);
-    \\  parent.appendChild(el);
-    \\  return el;
-    \\}
-    \\function __render(vnode, container) {
-    \\  return __mount(vnode, container || document.body);
-    \\}
-    \\
-;
-
 pub const ScriptHost = struct {
     allocator: std.mem.Allocator,
     tree: *dom.DomTree,
     canvases: *std.ArrayList(paint.Surface),
 
-    pub fn runScript(self: *ScriptHost, js_source: []const u8) !void {
+    pub fn runScript(self: *ScriptHost, bytes: []const u8) !void {
         var vm_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer vm_arena.deinit();
         const arena_alloc = vm_arena.allocator();
 
-        const full_src = try std.mem.concat(arena_alloc, u8, &.{ js_prelude, js_source, "\nundefined;\n" });
-
-        var program = try zrun.compiler.compile(arena_alloc, full_src);
-        defer program.deinit(arena_alloc);
+        const program = try zrun.artifact.load(arena_alloc, bytes);
 
         var out_buf: [4096]u8 = undefined;
         var err_buf: [4096]u8 = undefined;
@@ -121,10 +23,11 @@ pub const ScriptHost = struct {
 
         const had_error = try zrun.execution.executeWithOptions(
             arena_alloc,
-            program.bytecode(),
+            program,
             &out_w,
             &err_w,
             .{
+                .discard_result = true,
                 .plugin_context = self,
                 .plugin_call = dispatchPluginCall,
             },
@@ -255,17 +158,7 @@ test "script: zRun host bridge mutates DOM and Canvas 2D surface" {
         .canvases = &canvases,
     };
 
-    try host.runScript(
-        \\var el = document.createElement("button");
-        \\el.setAttribute("id", "b1");
-        \\el.setText("GO");
-        \\el.onClick(7);
-        \\document.body.appendChild(el);
-        \\var c = document.createElement("canvas");
-        \\c.initCanvas(16, 16);
-        \\c.fillRect(0, 0, 4, 4, "#ff0000");
-        \\document.body.appendChild(c);
-    );
+    try host.runScript(@embedFile("test-dom.zbc"));
 
     const b1 = tree.getElementById("b1").?;
     try std.testing.expectEqualStrings("GO", tree.nodeConst(b1).text);
@@ -287,20 +180,7 @@ test "script: xz VNode __h/__render mounts components and dispatches onClick" {
         .canvases = &canvases,
     };
 
-    try host.runScript(
-        \\function Counter(props) {
-        \\  const onInc = function() {
-        \\    const lbl = document.getElementById("count");
-        \\    if (lbl) lbl.setText("clicked:" + props.initial);
-        \\  };
-        \\  return __h("div", { class: "card", style: "display: flex" }, [
-        \\    __h("span", { id: "count" }, [String(props.initial)]),
-        \\    __h("button", { id: "inc", onClick: onInc }, ["+1"])
-        \\  ]);
-        \\}
-        \\__render(__h(Counter, { initial: 5 }, []));
-        \\__dispatchClick(1);
-    );
+    try host.runScript(@embedFile("test-events.zbc"));
 
     const lbl = tree.getElementById("count").?;
     try std.testing.expectEqualStrings("clicked:5", tree.nodeConst(lbl).text);

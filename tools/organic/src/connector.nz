@@ -13,12 +13,19 @@ pub const CallContext = struct {
 pub const MethodFn = *const fn (*anyopaque, CallContext, Value) anyerror!Str;
 pub const MethodEntry = struct { name: Str, handler: MethodFn };
 
+var unit_state: u8 = 0;
+
 pub const Connector = struct {
     name: Str,
-    ptr: *anyopaque,
+    ptr: *anyopaque = &unit_state,
     call: *const fn (*anyopaque, CallContext, Str, Value) anyerror!Str,
     deinit: ?*const fn (*anyopaque) void = null,
 };
+
+/// Built-in adapters that need only the per-call context.
+pub fn stateless(comptime name: Str, comptime methods: []const MethodEntry) Connector {
+    return table(name, methods, &unit_state);
+}
 
 pub fn table(comptime name: Str, comptime methods: []const MethodEntry, ptr: *anyopaque) Connector {
     const Router = struct {

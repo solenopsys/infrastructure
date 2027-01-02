@@ -9,7 +9,7 @@ import { capabilities } from "./compiler/emit.sz";
 fn json(path: string) any { return JSON.parse(readFileSync(path, "utf8")); }
 
 fn code(dir: string, args: string[]) void {
-  const res = Bun.spawnSync([root + "/tools/code/zig-out/z/code", ...args], { cwd: dir });
+  const res = Bun.spawnSync([root + "/tools/code/out/code", ...args], { cwd: dir });
   if (res.exitCode != 0) { throw new Error("CODE " + args[0] + ": " + res.stderr.toString()); }
 }
 
@@ -21,7 +21,7 @@ fn init(dir: string, store: string) void {
 }
 
 fn createBuddy(file: string) void {
-  const lib = dlopen(root + "/platform/buddy/zig-out/z/libbuddy_c.so", {
+  const lib = dlopen(root + "/platform/buddy/out/libbuddy_c.so", {
     buddy_store_open: { args: ["ptr", "u64", "ptr"], returns: "int" },
     buddy_store_close: { args: ["ptr"], returns: "void" },
   });

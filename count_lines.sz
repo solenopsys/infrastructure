@@ -4,7 +4,7 @@ import { basename, extname, join, resolve } from "node:path";
 
 const SOURCE_SUFFIXES = new Set([".nz", ".sz", ".az", ".cz"]);
 const IGNORED_DIRS = new Set([
-  ".git", ".hg", ".svn", ".zig-cache", "zig-cache", "zig-out",
+  ".git", ".hg", ".svn", ".zig-cache", "zig-cache", "out", "zig-out",
   "zig-pkg", "node_modules", "__pycache__", "target", "build", "dist", "rd",
 ]);
 const MAX_DEPTH = 3;

@@ -137,14 +137,14 @@ pub fn runInfra(op: string, input: any) any {
   const EXPANSION_SCRIPT = resolve(ROOT, "tools/organic/infra/expansion.sz");
   const GATE_SCRIPT = resolve(ROOT, "tools/organic/infra/gate.sz");
 
-  const DET_KERNEL = resolve(ROOT, "platform/detonation/zig-out/z/detonation-kernel");
-  const DET_KVM = resolve(ROOT, "tools/organic/zig-out/z/detonation-kvm");
-  const organic = resolve(ROOT, "tools/organic/zig-out/z/organic");
-  const ETH_BRIDGE = resolve(ROOT, "tools/organic/zig-out/z/eth-bridge");
-  const OWNER_MCB = resolve(ROOT, "platform/revolution/zig-out/z/disk-owner.mcb");
-  const BLK_MCB = resolve(ROOT, "platform/revolution/zig-out/z/virtio-blk.mcb");
-  const NET_MCB = resolve(ROOT, "platform/revolution/zig-out/z/virtio-net.mcb");
-  const HW_MCB = resolve(ROOT, "platform/revolution/zig-out/z/hw.mcb");
+  const DET_KERNEL = resolve(ROOT, "platform/detonation/out/detonation-kernel");
+  const DET_KVM = resolve(ROOT, "tools/organic/out/detonation-kvm");
+  const organic = resolve(ROOT, "tools/organic/out/organic");
+  const ETH_BRIDGE = resolve(ROOT, "tools/organic/out/eth-bridge");
+  const OWNER_MCB = resolve(ROOT, "platform/revolution/out/disk-owner.mcb");
+  const BLK_MCB = resolve(ROOT, "platform/revolution/out/virtio-blk.mcb");
+  const NET_MCB = resolve(ROOT, "platform/revolution/out/virtio-net.mcb");
+  const HW_MCB = resolve(ROOT, "platform/revolution/out/hw.mcb");
   const TLS_FIXTURES = resolve(ROOT, "rutines/wt/src/tls/test_certs.nz");
 
 

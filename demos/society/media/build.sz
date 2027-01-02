@@ -3,8 +3,8 @@ pub const package = {
     version: "0.1.0",
     fingerprint: "0x75295b361a287a09",
     dependencies: {
-        zrun: { path: "../../lang/zRun" },
-        revolution: { path: "../../platform/revolution" },
+        zrun: { path: "../../../lang/zRun" },
+        revolution: { path: "../../../platform/revolution" },
     },
     paths: ["build.sz", "src", "README.md"],
 }
@@ -15,12 +15,14 @@ pub fn build(b) {
     const zrun = b.dependency("zrun")
     const rev = b.dependency("revolution")
 
+    const policy = b.zbc("policy", { source: "src/workers/policy.sz" })
     const root = b.module("media-gateway", {
         root: "src/root.nz",
         target: target,
         optimize: optimize,
         imports: {
             rutineset: rev.module("rutineset"),
+            "policy.zbc": policy.asModule("policy.zbc"),
             zrun: zrun.module("zrun"),
         },
     })

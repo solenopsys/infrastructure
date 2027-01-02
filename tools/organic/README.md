@@ -11,6 +11,27 @@ organic <section> <command> --help
 organic --verbose <section> <command> [JSON arguments]
 ```
 
+## Content import and built-in adapters
+
+Build the CLI and its Script Z commands from the infrastructure root.
+
+```sh
+lang/Z/z build tools/organic commands
+tools/organic/out/organic content ast README.md
+cd demos/local/docs
+mkdir -p out
+../../../tools/organic/out/organic content import collection.json
+```
+
+[content.sz](commands/content.sz) assembles an ordered collection, resolves Markdown and pre-parsed fragments, and publishes a new root after writing all blocks. See the [reader demo](../../demos/local/docs/README.md) for the collection schema and block format.
+
+Built-in native modules implement [Connector](src/connector.nz). Import the library in a native adapter, expose named methods with `Conn.stateless` or `Conn.table` for an adapter with state, and register its connector in [plugins.nz](src/plugins.nz). Calls go through the existing registry and return JSON. The library itself has no dependency on Organic.
+
+- [markdown.ast](src/adapters/markdown.nz) maps `{source}` to the parser's JSON tree.
+- [blocks.putJson](src/adapters/blocks.nz) takes `{dir, store?, value}`, writes a gzip-compressed block and returns its hash and sizes.
+
+Both adapters are linked into Organic. The command runs in zRun without a separate Markdown executable or shared Markdown plugin.
+
 ## Local Dev Stands (`organic dev`)
 
 Organic manages local multi-node Solenopsys stands (`gates`, `evolution`, `expansion`, `users`) directly on Linux KVM without Python or Bun at runtime:

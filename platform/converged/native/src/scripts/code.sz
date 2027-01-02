@@ -1,0 +1,32 @@
+import { __render } from "./surface.sz"
+import { h, AppShell, TopBar, Badge, Button, Panel } from "./components.sz"
+
+__render(AppShell([
+  TopBar("CONVERGED / CODE", "Repository browser", "Content-addressed trees & commits - Zuno + Tree-sitter", [
+    Badge("repo_badge", "accent", "repo: infrastructure")
+  ]),
+  h("nav", { className: "flex flex-row items-center gap-2 px-3 py-2 bg-panel border border-line rounded-md" }, [
+    h("span", { className: "text-xs text-muted" }, ["/"]),
+    h("span", { className: "text-xs text-muted" }, ["platform"]),
+    h("span", { className: "text-xs text-ink" }, ["converged"])
+  ]),
+  h("div", { className: "flex flex-row gap-4 w-full" }, [
+    h("div", { className: "w-[280px] flex flex-col" }, [
+      Panel("Files", "3 entries", [
+        Button("entry_dir", "secondary", "> ui/", 1),
+        Button("entry_main", "primary", ". main.nz", 2),
+        Button("entry_build", "secondary", ". build.sz", 3)
+      ])
+    ]),
+    h("div", { className: "flex-1 flex flex-col" }, [
+      Panel("main.nz", "tree-sitter - Z", [
+        h("div", { className: "bg-canvas p-3 rounded-sm flex flex-col gap-1" }, [
+          h("span", { className: "text-xs text-muted" }, ["1  const std = @import(\"std\");"]),
+          h("span", { className: "text-xs text-accent" }, ["2  export fn css_register(ptr, len) u32 {"]),
+          h("span", { className: "text-xs text-ink" }, ["3      return emitClassCss(raw);"]),
+          h("span", { className: "text-xs text-accent" }, ["4  }"])
+        ])
+      ])
+    ])
+  ])
+]));

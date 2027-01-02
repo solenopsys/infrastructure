@@ -1,0 +1,17 @@
+import { document } from "./surface.sz"
+
+var r = document.getElementById("btn_run");
+r.setStyle("background-color: #16a34a; border-color: #4ade80;");
+var s = document.getElementById("btn_stop");
+s.setStyle("background-color: #475569; border-color: #64748b;");
+var st = document.getElementById("status");
+st.setText("STATE: RUNNING  1000HZ");
+var c = document.getElementById("scope");
+c.clearRect("#020617");
+c.drawLine(0, 105, 607, 105, "#1e293b");
+c.drawLine(10, 105, 90, 30, "#22c55e");
+c.drawLine(90, 30, 190, 180, "#22c55e");
+c.drawLine(190, 180, 290, 30, "#22c55e");
+c.drawLine(290, 30, 390, 180, "#22c55e");
+c.drawLine(390, 180, 490, 30, "#22c55e");
+c.drawLine(490, 30, 595, 105, "#22c55e");

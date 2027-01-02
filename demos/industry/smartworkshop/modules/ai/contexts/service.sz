@@ -1,5 +1,5 @@
-import { repository } from "../../../../../services/repository"
-import { ordered } from "../../../../../services/orm"
+import { repository } from "../../../../../../services/repository.sz"
+import { ordered } from "../../../../../../services/orm.sz"
 
 const DEFAULT_LANGUAGE = "en"
 const NAME_SHAPE = new RegExp("^[A-Za-z0-9_.-]{1,128}$")

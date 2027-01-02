@@ -1,0 +1,9 @@
+{
+  "nodes": [
+    ["layers", {"title":"Уровни платформы","labels":[
+      ["Приложения", "Converged · Evolution"],
+      ["Сервисы и данные", "Detonation · Behemoth"],
+      ["Инфраструктура", "Revolution OS · Buddy"]
+    ]}]
+  ]
+}

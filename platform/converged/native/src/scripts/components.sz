@@ -1,0 +1,62 @@
+import { __h } from "./surface.sz"
+
+pub fn h(tag, props, ch) { return __h(tag, props or {}, ch or []); }
+pub fn AppShell(children) {
+  return h("div", { className: "min-h-screen bg-canvas text-ink flex flex-col gap-4 p-4 w-full" }, children);
+}
+pub fn TopBar(eyebrow, title, subtitle, actions) {
+  return h("header", { className: "flex flex-row items-center justify-between gap-3 pb-3 border-b border-line" }, [
+    h("div", { className: "flex flex-col gap-1" }, [
+      h("span", { className: "text-xs text-muted" }, [eyebrow]),
+      h("h1", { className: "text-xl text-ink" }, [title]),
+      h("p", { className: "text-xs text-muted" }, [subtitle])
+    ]),
+    h("div", { className: "flex flex-row items-center gap-2" }, actions or [])
+  ]);
+}
+pub fn Badge(id, tone, text) {
+  var cls = if (tone == "ok") "bg-surface text-ok border border-line" else
+            if (tone == "accent") "bg-accent text-accent-fg" else
+            if (tone == "danger") "bg-surface text-danger border border-danger" else
+            "bg-surface text-muted border border-line";
+  return h("span", { id: id, className: "inline-flex items-center px-2.5 py-1 rounded-full text-xs " + cls }, [text]);
+}
+pub fn Button(id, variant, label, hid) {
+  var cls = if (variant == "primary") "bg-accent text-accent-fg" else
+            if (variant == "danger") "bg-danger text-white" else
+            "bg-surface text-ink border border-line";
+  return h("button", { id: id, onClick: hid or 0, className: "inline-flex items-center px-3 py-2 rounded-md text-xs " + cls }, [label]);
+}
+pub fn Panel(title, subtitle, body) {
+  return h("section", { className: "bg-panel border border-line rounded-md flex flex-col" }, [
+    h("div", { className: "flex flex-row items-center justify-between px-3 py-2 bg-surface border-b border-line" }, [
+      h("strong", { className: "text-sm text-ink" }, [title]),
+      h("span", { className: "text-xs text-muted" }, [subtitle or ""])
+    ]),
+    h("div", { className: "p-3 flex flex-col gap-2" }, body)
+  ]);
+}
+pub fn DataRow(id, cells, selected, hid) {
+  var cols = [];
+  for (i in 0..cells.length) {
+    cols.push(h("div", { className: "flex-1 px-3 py-2 text-xs text-ink" }, [cells[i]]));
+  }
+  return h("div", {
+    id: id,
+    onClick: hid or 0,
+    "data-selected": if (selected) "true" else "false",
+    className: "flex flex-row items-center border-b border-line selected:bg-accent"
+  }, cols);
+}
+pub fn ProgressBar(pct) {
+  return h("div", { className: "w-full h-2 bg-canvas border border-line rounded-full flex flex-row" }, [
+    h("div", { className: "h-full bg-accent", style: "width: " + pct + "%;" }, [])
+  ]);
+}
+pub fn StatCard(label, val, hint) {
+  return h("div", { className: "flex flex-col gap-1 px-3 py-2 bg-panel border border-line rounded-md w-[160px]" }, [
+    h("span", { className: "text-xs text-muted" }, [label]),
+    h("strong", { className: "text-xl text-ink" }, [val]),
+    h("span", { className: "text-xs text-muted" }, [hint])
+  ]);
+}

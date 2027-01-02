@@ -1,0 +1,33 @@
+//! The Markdown library has no dependency on Organic or its command protocol.
+const std = @import("std");
+const md = @import("markdown");
+const Conn = @import("../connector.nz");
+
+pub fn connector() Conn.Connector {
+    return Conn.stateless("markdown", &.{.{ .name = "ast", .handler = ast }});
+}
+
+const Output = struct {
+    allocator: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    failed: bool = false,
+
+    fn emit(data: [*c]const u8, len: c_uint, ptr: ?*anyopaque) void {
+        const self: *Output = @ptrCast(@alignCast(ptr.?));
+        if (self.failed) return;
+        self.bytes.appendSlice(self.allocator, data[0..len]) catch {
+            self.failed = true;
+        };
+    }
+};
+
+fn ast(_: *anyopaque, ctx: Conn.CallContext, payload: std.json.Value) ![]const u8 {
+    const req = try std.json.parseFromValueLeaky(struct { source: []const u8 }, ctx.allocator, payload, .{});
+    var output = Output{ .allocator = ctx.allocator };
+    errdefer output.bytes.deinit(ctx.allocator);
+    const skip_bom = 2;
+    const rc = md.astWithAllocator(ctx.allocator, req.source.ptr, @intCast(req.source.len), Output.emit, &output, skip_bom);
+    if (output.failed) return error.OutOfMemory;
+    if (rc != 0) return error.InvalidMarkdown;
+    return output.bytes.toOwnedSlice(ctx.allocator);
+}

@@ -1,0 +1,13 @@
+import { document } from "./surface.sz"
+
+var b = document.getElementById("toggle_btn");
+b.setText("STOP");
+b.setStyle("background-color: #dc2626;");
+var s = document.getElementById("status");
+s.setText("ACTIVE 1000HZ");
+var c = document.getElementById("scope");
+c.clearRect("#0b1120");
+c.drawLine(10, 110, 120, 30, "#22c55e");
+c.drawLine(120, 30, 240, 190, "#22c55e");
+c.drawLine(240, 190, 360, 40, "#22c55e");
+c.drawLine(360, 40, 445, 110, "#22c55e");

@@ -1,0 +1,7 @@
+const __package = if (typeof package == "undefined") null else package
+if (__ctx.metadata) {
+    print(JSON.stringify(__package))
+} else {
+    if (typeof build == "function") { build(__b) }
+    print(JSON.stringify(__finish(__package)))
+}

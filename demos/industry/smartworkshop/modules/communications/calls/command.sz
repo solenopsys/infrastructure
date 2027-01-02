@@ -1,4 +1,4 @@
-import { organic, invoke } from "../../../../../services/client"
+import { organic, invoke } from "../../../../../../services/client.sz"
 
 const input = JSON.parse(JSON.parse(__host("")).cli.param)
 print(

@@ -1,0 +1,95 @@
+// Publish leaf blocks first. The root pointer changes only after a complete import.
+import { createCommandProcessor, plugin, requiredString } from "../base.sz";
+import { fs } from "../modules/kernel.sz";
+
+fn parseFile(path: string) any {
+  if (typeof path != "string" or not path) { throw "Expected a Markdown file path"; }
+  if (path.slice(path.length - 5) == ".json") { return fs.readJson(path); }
+  return plugin("markdown").command("ast", { source: fs.read(path) });
+}
+
+fn publish(input: any) any {
+  const out = requiredString(input, "out");
+  const title = requiredString(input, "title");
+  const base = input.base or ".";
+  const ids = {};
+  var documents = 0;
+  const seen = {};
+  var blocks = 0;
+  const save = fn(value: any) {
+    const ref = plugin("blocks").command("putJson", { dir: out + "/blocks", store: input.store or null, value });
+    if (typeof ref.hash != "string" or ref.hash.length != 64) { throw "Invalid block address"; }
+    if (not seen[ref.hash]) {
+      seen[ref.hash] = true;
+      blocks += 1;
+    }
+    return ref.hash;
+  };
+  fn assemble(entries: any[]) any {
+    if (not Array.isArray(entries)) { throw "Expected an ordered list of sections"; }
+    const result = [];
+    for (entry in entries) {
+      if (entry.optional and not fs.exists(base + "/" + entry.optional)) { continue; }
+      const item: any = { title: entry.title or "", icon: entry.icon or "" };
+      if (entry.parts) {
+        const id = requiredString(entry, "id");
+        if (ids["/" + id] or not Array.isArray(entry.parts) or not entry.parts.length) {
+          throw "Duplicate id or empty document: " + id;
+        }
+        ids["/" + id] = true;
+        documents += 1;
+        const parts = [];
+        for (file in entry.parts) {
+          const ast = parseFile(base + "/" + file);
+          if (not Array.isArray(ast.nodes)) { throw "Expected AST nodes in " + file; }
+          if (not item.title and ast.frontmatter) { item.title = ast.frontmatter.title; }
+          // Only explicitly listed diagrams can be embedded by a Markdown fence.
+          if (input.diagrams) {
+            for (node in ast.nodes) {
+              if (node[0] == "pre" and node[1].language == "flowchart") {
+                const key = node[2][2].trim();
+                const path = input.diagrams[key];
+                if (typeof path == "string") {
+                  node[0] = "flowchart";
+                  node[1] = fs.readJson(base + "/" + path);
+                }
+              }
+            }
+          }
+          parts.push(save({ schema: "docs/ast-v1", nodes: ast.nodes }));
+        }
+        item.id = id;
+        item.document = save({ schema: "docs/document-v1", parts });
+      }
+      if (entry.children) { item.children = assemble(entry.children); }
+      if (not item.title or (not item.document and not item.children)) { throw "Invalid entry in content tree"; }
+      result.push(item);
+    }
+    return result;
+  }
+  const tree = assemble(input.tree);
+  if (not documents) { throw "No documents"; }
+  const root = save({ schema: "docs/tree-v1", title, tree });
+  const result = { root, documents, blocks };
+  fs.writeJson(out + "/root.json", result);
+  return result;
+}
+
+pub fn createSection() any {
+  return createCommandProcessor("content", [
+    {
+      name: "import",
+      description: "Import an ordered JSON tree of Markdown and AST files as compressed blocks.",
+      usage: "organic content import <collection.json>",
+      execute: publish,
+      strict: true,
+    },
+    {
+      name: "ast",
+      description: "Parse Markdown with the built-in Native Z adapter.",
+      usage: "organic content ast <file.md>",
+      execute: fn(input: any) { return parseFile(input._args or input.path); },
+      strict: true,
+    },
+  ]);
+}

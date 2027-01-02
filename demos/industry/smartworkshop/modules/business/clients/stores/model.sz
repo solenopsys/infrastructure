@@ -1,5 +1,5 @@
 // Object definitions for the Behemoth table operations.
-export const plans = {
+pub const plans = {
   "createClient": {
     "kind": "insert",
     "table": "clients",

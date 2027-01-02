@@ -10,6 +10,9 @@ pub fn main(init: std.process.Init) !void {
     var inline_code: ?[]const u8 = null;
     var profile: z.Profile = .sz;
     var jsx_factory: []const u8 = "__h";
+    var bytecode = true;
+    var prelude: ?[]const u8 = null;
+    var postlude: ?[]const u8 = null;
     var emit_exports = false;
 
     while (args.next()) |arg| {
@@ -19,6 +22,14 @@ pub fn main(init: std.process.Init) !void {
             profile = .xz;
         } else if (std.mem.eql(u8, arg, "--cz")) {
             profile = .cz;
+        } else if (std.mem.eql(u8, arg, "--browser")) {
+            bytecode = false;
+        } else if (std.mem.eql(u8, arg, "--zbc")) {
+            bytecode = true;
+        } else if (std.mem.eql(u8, arg, "--prelude")) {
+            prelude = args.next() orelse return error.MissingPrelude;
+        } else if (std.mem.eql(u8, arg, "--postlude")) {
+            postlude = args.next() orelse return error.MissingPostlude;
         } else if (std.mem.eql(u8, arg, "--exports")) {
             emit_exports = true;
         } else if (std.mem.startsWith(u8, arg, "--jsx-factory=")) {
@@ -46,6 +57,17 @@ pub fn main(init: std.process.Init) !void {
     else
         return error.MissingInput;
 
+    if (bytecode) {
+        if (profile != .sz or emit_exports) return error.ExpectedScriptZ;
+        if (file_path) |p| if (!std.mem.endsWith(u8, p, ".sz")) return error.ExpectedScriptZ;
+        const cwd = std.Io.Dir.cwd();
+        const before = if (prelude) |p| try cwd.readFileAlloc(init.io, p, gpa, .limited(16 << 20)) else "";
+        const after = if (postlude) |p| try cwd.readFileAlloc(init.io, p, gpa, .limited(16 << 20)) else "";
+        const input = try std.mem.concat(gpa, u8, &.{ before, "\n", source, "\n", after });
+        const bytes = try @import("emit_zbc.nz").compile(gpa, init.io, file_path orelse "input.sz", input);
+        return std.Io.File.stdout().writeStreamingAll(init.io, bytes);
+    }
+    if (prelude != null or postlude != null) return error.ExpectedBytecodeMode;
     const output = try z.transpile(gpa, source, profile, .{
         .jsx_factory = jsx_factory,
         .emit_exports = emit_exports,

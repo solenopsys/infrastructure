@@ -15,11 +15,11 @@ pub const Files = struct {
     network: ?Str = null,
     owner: ?Str = null,
     pub const defaults: Files = .{
-        .kernel = "platform/detonation/zig-out/z/detonation-kernel",
-        .disk = "platform/revolution/zig-out/z/virtio-blk.mcb",
-        .network = "platform/revolution/zig-out/z/virtio-net.mcb",
-        .owner = "platform/revolution/zig-out/z/disk-owner.mcb",
-        .hw = "platform/revolution/zig-out/z/hw.mcb",
+        .kernel = "platform/detonation/out/detonation-kernel",
+        .disk = "platform/revolution/out/virtio-blk.mcb",
+        .network = "platform/revolution/out/virtio-net.mcb",
+        .owner = "platform/revolution/out/disk-owner.mcb",
+        .hw = "platform/revolution/out/hw.mcb",
     };
 };
 pub const Store = @This();

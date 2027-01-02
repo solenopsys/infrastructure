@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { decode, flatten, linkTo } from "../web/blocks.sz";
+
+const seen = new Set();
+async fn read(dir, hash, kind) {
+  const data = new Uint8Array(await Bun.file(dir + "/blocks/" + hash).arrayBuffer());
+  const block = await decode(hash, data);
+  assert.equal(block.value.schema, "docs/" + kind + "-v1");
+  seen.add(hash);
+  return block.value;
+}
+
+fn links(node, page, pages) {
+  if (not Array.isArray(node)) { return; }
+  if (node[0] == "a") {
+    const href = linkTo(node[1].href, page.id);
+    if (href and href.startsWith("?")) {
+      const id = new URL(href, "https://local/").searchParams.get("page");
+      assert.ok(pages.some(fn(p) => p.id == id), "Missing destination: " + id);
+    }
+  }
+  for (child in node.slice(2)) { links(child, page, pages); }
+}
+
+const index = await Bun.file("dist/root.json").json();
+const tree = await read("dist", index.root, "tree");
+const pages = flatten(tree.tree);
+assert.equal(pages.length, index.documents);
+for (page in pages) {
+  const doc = await read("dist", page.document, "document");
+  assert.ok(doc.parts.length);
+  for (part in doc.parts) {
+    const ast = await read("dist", part, "ast");
+    for (node in ast.nodes) { links(node, page, pages); }
+  }
+}
+assert.equal(seen.size, index.blocks);
+assert.equal(linkTo("javascript:alert(1)", "test.md"), null);
+const corrupted = new Uint8Array(await Bun.file("dist/blocks/" + index.root).arrayBuffer());
+corrupted[11] ^= 1;
+await assert.rejects(decode(index.root, corrupted));
+console.log("Verified", pages.length, "documents and", seen.size, "blocks");
+
+const dir = mkdtempSync(join(tmpdir(), "organic-docs-"));
+try {
+  const cfg = { out: dir, title: "Test", tree: [
+    { id: "first", title: "First", parts: ["content/overview.md", "content/layers.json"] },
+    { id: "second", title: "Second", parts: ["content/overview.md"] },
+  ] };
+  const run = fn() => Bun.spawnSync(["../../../tools/organic/out/organic", "content", "import", JSON.stringify(cfg)]);
+  const result = run();
+  assert.equal(result.exitCode, 0, result.stderr.toString());
+  const pointer = Bun.file(dir + "/root.json");
+  const snapshot = await pointer.json();
+  const catalog = await read(dir, snapshot.root, "tree");
+  const first = await read(dir, catalog.tree[0].document, "document");
+  const second = await read(dir, catalog.tree[1].document, "document");
+  assert.deepEqual(second.parts, [first.parts[0]]);
+  assert.equal(first.parts.length, 2);
+  assert.equal((await read(dir, first.parts[1], "ast")).nodes[0][0], "layers");
+  assert.equal(run().exitCode, 0);
+  assert.equal((await pointer.json()).root, snapshot.root);
+  cfg.tree[1].id = "first";
+  assert.notEqual(run().exitCode, 0);
+  assert.equal((await pointer.json()).root, snapshot.root);
+  console.log("Verified fragment reuse, stable addresses and failed import isolation");
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

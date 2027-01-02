@@ -1,0 +1,2 @@
+const __request = JSON.parse(__host(""))
+createSection().processCommand(__request.cli.command, __request.cli.param)

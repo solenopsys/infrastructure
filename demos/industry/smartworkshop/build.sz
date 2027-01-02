@@ -1,10 +1,9 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync } from "node:fs"
-import { generateClient } from "../../services/generator.sz"
-import { zPlugin } from "../../lang/transplit/bun-z-plugin.mjs"
+import { generateClient } from "../../../services/generator.sz"
 import { execFileSync } from "node:child_process"
 import { resolve } from "node:path"
 
-const dir = __dirname
+const dir = import.meta.dir
 const output = resolve(dir, "zig-out")
 const active: string[] = JSON.parse(
 	readFileSync(resolve(dir, "active.json"), "utf8"),
@@ -56,7 +55,7 @@ if (process.argv[2] == "validate" or process.argv[2] == "plan") {
 }
 
 mkdirSync(output, { recursive: true })
-const compiler = resolve(dir, "../../lang/Z/.zig-cache/host/zrun-compile")
+const compiler = resolve(dir, "../../../lang/Z/.zig-cache/host/transplit-z")
 const names = process.argv.slice(2).filter(fn(x) => x != "--test-migrations")
 const artifacts: any = {}
 const targets = if (names.length > 0) names else active
@@ -67,7 +66,7 @@ for (name in targets) {
 	const convergedModules = if (process.env.CONVERGED_MODULES)
 		process.env.CONVERGED_MODULES
 	else
-		resolve(dir, "../../../business/converged/modules")
+		resolve(dir, "../../../../business/converged/modules")
 	generateClient(convergedModules, output, name, "sz")
 	await compile(name, modulePath(name) + "/service")
 	await command(name)
@@ -84,22 +83,10 @@ async fn compile(name: string, module: string) {
 	writeFileSync(
 		source,
 		`import { service } from "../${module}.sz"
-import { dispatch } from "../../../services/nrpc"
+import { dispatch } from "../../../../services/nrpc.sz"
 print(JSON.stringify(dispatch(JSON.parse(__host("")), service)))`,
 	)
-	const bundle = await Bun.build({
-		entrypoints: [source],
-		target: "browser",
-		plugins: [zPlugin],
-		format: "esm",
-	})
-	if (not bundle.success) {
-		throw bundle.logs
-	}
-	const js = await bundle.outputs[0].text()
-	const file = output + "/" + name + ".js"
-	writeFileSync(file, js)
-	const code = execFileSync(compiler, [file])
+	const code = execFileSync(compiler, ["--zbc", source])
 	console.log(name, code.length)
 	if (code.length > 131072) {
 		throw Error("service exceeds VM size")
@@ -108,21 +95,11 @@ print(JSON.stringify(dispatch(JSON.parse(__host("")), service)))`,
 }
 
 async fn command(name: string) {
-	const bundle = await Bun.build({
-		entrypoints: [resolve(dir, modulePath(name) + "/command.sz")],
-		target: "browser",
-		plugins: [zPlugin],
-		format: "esm",
-	})
-	if (not bundle.success) {
-		throw bundle.logs
-	}
-	const script = resolve(output, name + ".command.js")
-	writeFileSync(script, await bundle.outputs[0].text())
+	const script = resolve(dir, modulePath(name) + "/command.sz")
 	mkdirSync(resolve(output, "artifacts/demo"), { recursive: true })
 	writeFileSync(
 		resolve(output, "artifacts/demo/" + name + ".zbc"),
-		execFileSync(compiler, [script]),
+		execFileSync(compiler, ["--zbc", script]),
 	)
 }
 

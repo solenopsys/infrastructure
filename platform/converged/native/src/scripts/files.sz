@@ -1,0 +1,23 @@
+import { __render } from "./surface.sz"
+import { h, AppShell, TopBar, Button, Panel, DataRow, ProgressBar } from "./components.sz"
+
+__render(AppShell([
+  TopBar("CONVERGED / FILES", "Files", "Distributed BuddyBlocks storage", [
+    Button("btn_folder", "secondary", "New folder", 1),
+    Button("btn_upload", "primary", "Upload files", 2)
+  ]),
+  Panel("My files", "2 items", [
+    DataRow("fhdr", ["Name", "Type", "Size"], false, 0),
+    DataRow("f1", ["> schematics", "Folder", "-"], false, 3),
+    DataRow("f2", [". firmware-v4.bin", "application/octet-stream", "14.2 MB"], true, 4)
+  ]),
+  Panel("Transfers", "1 active", [
+    h("div", { className: "flex flex-col gap-2 p-2.5 bg-canvas border border-line rounded-sm" }, [
+      h("div", { className: "flex flex-row justify-between" }, [
+        h("strong", { className: "text-xs text-ink" }, ["firmware-v4.bin"]),
+        h("span", { className: "text-xs text-ok" }, ["72% - 10.2 / 14.2 MB"])
+      ]),
+      ProgressBar(72)
+    ])
+  ])
+]));

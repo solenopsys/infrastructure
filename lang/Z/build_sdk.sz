@@ -1,0 +1,327 @@
+// The driver provides paths, options and dependency graphs as data.
+const __ctx = JSON.parse(__host(""))
+const __dir = __ctx.dir
+const __outDir = __ctx.out
+const __pkgPrefix = __ctx.prefix
+const __zigLibDir = __ctx.lib
+const __opts = __ctx.options
+const __deps = __ctx.deps
+
+fn __joinPath(base, rel) {
+  if (not rel) { return base; }
+  if (rel.startsWith("/")) { return rel; }
+  if (not base or base == ".") { return rel; }
+  return base + "/" + rel;
+}
+var __state = {
+  modules: [],
+  moduleById: {},
+  exports: {},
+  artifacts: [],
+  artifactById: {},
+  exportedArtifacts: {},
+  steps: {},
+  stepList: [],
+  nextMod: 0,
+  nextArt: 0
+};
+fn __importDepModules(dep) {
+  if (not dep) { return; }
+  if (dep.modules) {
+    for (i in 0..dep.modules.length) {
+      var m = dep.modules[i];
+      if (not __state.moduleById[m.id]) {
+        __state.moduleById[m.id] = m;
+        __state.modules.push(m);
+      }
+    }
+  }
+  if (dep.artifacts) {
+    for (j in 0..dep.artifacts.length) {
+      var a = dep.artifacts[j];
+      if (not __state.artifactById[a.id]) {
+        __state.artifactById[a.id] = a;
+        __state.artifacts.push(a);
+      }
+    }
+  }
+}
+fn __resolveImports(importsObj) {
+  var list = [];
+  if (not importsObj) { return list; }
+  var keys = Object.keys(importsObj);
+  for (i in 0..keys.length) {
+    var k = keys[i];
+    var v = importsObj[k];
+    if (not v) { continue; }
+    var modId = if (typeof v == "string") v else v.id;
+    list.push({ name: k, module: modId });
+  }
+  return list;
+}
+fn __resolveDeps(depsArr) {
+  var list = [];
+  if (not depsArr) { return list; }
+  for (i in 0..depsArr.length) {
+    var d = depsArr[i];
+    if (not d) { continue; }
+    list.push(if (typeof d == "string") d else (d.artifactId or d.id));
+  }
+  return list;
+}
+fn __makeModuleHandle(mod) {
+  return {
+    id: mod.id,
+    name: mod.name,
+    addImport: fn(impName, targetMod) {
+      var mid = if (typeof targetMod == "string") targetMod else targetMod.id;
+      for (i in 0..mod.imports.length) {
+        if (mod.imports[i].name == impName) {
+          mod.imports[i].module = mid;
+          return;
+        }
+      }
+      mod.imports.push({ name: impName, module: mid });
+    }
+  };
+}
+fn __makeArtifactHandle(art) {
+  return {
+    id: art.id,
+    name: art.name,
+    kind: art.kind,
+    artifactId: art.id,
+    path: art.output_path or "",
+    setCwd: fn(p) { art.cwd = __joinPath(__dir, p); },
+    asModule: fn(modName) {
+      var id = __pkgPrefix + "__m" + __state.nextMod;
+      __state.nextMod = __state.nextMod + 1;
+      var m = {
+        id: id,
+        name: modName or art.name,
+        root: art.output_path or "",
+        libc: false,
+        target: null,
+        optimize: null,
+        imports: [],
+        generated_source: null,
+        artifact_dep: art.id
+      };
+      __state.moduleById[id] = m;
+      __state.modules.push(m);
+      return __makeModuleHandle(m);
+    }
+  };
+}
+fn __registerModule(name, cfg, isExport) {
+  var id = __pkgPrefix + "__m" + __state.nextMod;
+  __state.nextMod = __state.nextMod + 1;
+  var rootPath = if (cfg.generated_source) "" else __joinPath(__dir, cfg.root or cfg.source or "");
+  var mod = {
+    id: id,
+    name: name,
+    root: rootPath,
+    libc: Boolean(cfg.libc),
+    target: cfg.target or __opts.target or null,
+    optimize: cfg.optimize or __opts.optimize or null,
+    imports: __resolveImports(cfg.imports),
+    generated_source: cfg.generated_source or null,
+    artifact_dep: cfg.artifact_dep or null
+  };
+  __state.moduleById[id] = mod;
+  __state.modules.push(mod);
+  if (isExport and name) { __state.exports[name] = id; }
+  return __makeModuleHandle(mod);
+}
+fn __ensureModule(name, cfg) {
+  if (cfg and cfg.root_module) {
+    return if (typeof cfg.root_module == "string") cfg.root_module else cfg.root_module.id;
+  }
+  return __registerModule(name, cfg or {}, false).id;
+}
+fn __defaultOutputPath(kind, name) {
+  if (kind == "staticLib") { return __outDir + "/lib" + name + ".a"; }
+  if (kind == "sharedLib") { return __outDir + "/lib" + name + ".so"; }
+  if (kind == "wasm") { return __outDir + "/" + name + ".wasm"; }
+  if (kind == "mcb") { return __outDir + "/" + name + ".mcb"; }
+  if (kind == "zbc") { return __outDir + "/" + name + ".zbc"; }
+  if (kind == "routine") { return __outDir + "/roots/" + name; }
+  if (kind == "cmd") { return ""; }
+  return __outDir + "/" + name;
+}
+fn __resolvePaths(arr) {
+  var out = [];
+  if (not arr) { return out; }
+  for (i in 0..arr.length) {
+    out.push(__joinPath(__dir, arr[i]));
+  }
+  return out;
+}
+fn __addArtifact(kind, name, cfg, runByDefault) {
+  var id = __pkgPrefix + "__a" + __state.nextArt;
+  __state.nextArt = __state.nextArt + 1;
+  var noMod = (kind == "routine" or kind == "zbc" or kind == "cmd");
+  var srcPath = if ((kind == "routine" or kind == "zbc")) __joinPath(__dir, (cfg and (cfg.root or cfg.source)) or "") else "";
+  var outPath = if ((cfg and cfg.output)) __joinPath(__outDir, cfg.output) else __defaultOutputPath(kind, name);
+  var art = {
+    id: id,
+    kind: kind,
+    name: name,
+    module: if (noMod) "" else __ensureModule(name, cfg),
+    source: srcPath,
+    output_path: outPath,
+    run: Boolean(runByDefault or (cfg and cfg.run)),
+    stream: Boolean(cfg and cfg.stream),
+    cwd: if ((cfg and cfg.cwd)) __joinPath(__dir, cfg.cwd) else null,
+    entry_disabled: Boolean(cfg and cfg.entry_disabled),
+    asm_files: __resolvePaths(cfg and cfg.asm_files),
+    linker_script: if ((cfg and cfg.linker_script)) __joinPath(__dir, cfg.linker_script) else null,
+    argv: if ((cfg and cfg.argv)) cfg.argv else [],
+    deps: __resolveDeps(cfg and cfg.deps)
+  };
+  __state.artifactById[id] = art;
+  __state.artifacts.push(art);
+  return __makeArtifactHandle(art);
+}
+fn __formatOptionLines(obj) {
+  var lines = [];
+  var keys = Object.keys(obj or {});
+  for (i in 0..keys.length) {
+    var k = keys[i];
+    var v = obj[k];
+    if (typeof v == "boolean") {
+      lines.push("pub const " + k + ": bool = " + (if (v) "true" else "false") + ";");
+    } else if (typeof v == "number") {
+      lines.push("pub const " + k + " = " + v + ";");
+    } else if (typeof v == "string") {
+      lines.push("pub const " + k + ": []const u8 = " + JSON.stringify(v) + ";");
+    } else if (v and typeof v == "object" and v.raw) {
+      lines.push("pub const " + k + " = " + v.raw + ";");
+    } else if (v and typeof v == "object" and v.type and v.value != undefined) {
+      lines.push("pub const " + k + ": " + v.type + " = " + v.value + ";");
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+var __b = {
+  dir: __dir,
+  outDir: __outDir,
+  path: fn(rel) { return __joinPath(__dir, rel); },
+  zigLibPath: fn(rel) { return __joinPath(__zigLibDir, rel); },
+  target: fn() { return __opts.target or null; },
+  optimize: fn() { return __opts.optimize or null; },
+  option: fn(name, _desc) {
+    var v = __opts[name];
+    return if (v == undefined) null else v;
+  },
+  boolOption: fn(name, _desc, defVal) {
+    var v = __opts[name];
+    if (v == undefined or v == null) { return Boolean(defVal); }
+    return v == "true" or v == "1" or v == true;
+  },
+  dependency: fn(name) {
+    var dep = __deps[name];
+    if (not dep) { throw ("Unknown dependency: " + name); }
+    __importDepModules(dep);
+    return {
+      dir: dep.dir,
+      path: fn(rel) { return __joinPath(dep.dir, rel); },
+      module: fn(modName) {
+        var mid = dep.exports and dep.exports[modName];
+        if (not mid) { throw ("Dependency '" + name + "' does not export module '" + modName + "'"); }
+        return __makeModuleHandle(__state.moduleById[mid]);
+      },
+      artifact: fn(artName) {
+        var aid = dep.exportedArtifacts and dep.exportedArtifacts[artName];
+        if (not aid) { throw ("Dependency '" + name + "' does not export artifact '" + artName + "'"); }
+        return __makeArtifactHandle(__state.artifactById[aid]);
+      }
+    };
+  },
+  module: fn(name, cfg) { return __registerModule(name, cfg, true); },
+  exportModule: fn(name, mod) {
+    var mid = if (typeof mod == "string") mod else mod.id;
+    __state.exports[name] = mid;
+    return mod;
+  },
+  exportArtifact: fn(name, art) {
+    var aid = if (typeof art == "string") art else (art.artifactId or art.id);
+    __state.exportedArtifacts[name] = aid;
+    return art;
+  },
+  options: fn(name, values) {
+    return __registerModule(name, { generated_source: __formatOptionLines(values) }, false);
+  },
+  createModule: fn(cfg) { return __registerModule(cfg.name or "anon", cfg, false); },
+  staticLib: fn(name, cfg) { return __addArtifact("staticLib", name, cfg, false); },
+  sharedLib: fn(name, cfg) { return __addArtifact("sharedLib", name, cfg, false); },
+  exe: fn(name, cfg) { return __addArtifact("exe", name, cfg, false); },
+  test: fn(name, cfg) { return __addArtifact("test", name, cfg, true); },
+  wasm: fn(name, cfg) {
+    var c = Object.assign({ target: "wasm32-freestanding", optimize: "ReleaseSmall", entry_disabled: true }, cfg or {});
+    return __addArtifact("wasm", name, c, false);
+  },
+  routine: fn(name, cfg) {
+    var c = if (typeof cfg == "string") { source: cfg } else cfg;
+    return __addArtifact("routine", name, c, false);
+  },
+  kernel: fn(name, cfg) { return __addArtifact("kernel", name, cfg, false); },
+  mcb: fn(name, cfg) { return __addArtifact("mcb", name, cfg, false); },
+  zbc: fn(name, cfg) {
+    var c = if (typeof cfg == "string") { source: cfg } else cfg;
+    return __addArtifact("zbc", name, c, false);
+  },
+  cmd: fn(name, cfg) { return __addArtifact("cmd", name, cfg, true); },
+  emitLean: fn(name, cfg) {
+    var src = __joinPath(__dir, cfg.source);
+    var out = __joinPath(__dir, cfg.output);
+    var zCli = __joinPath(__dir, cfg.z_cli or "../../lang/Z/z");
+    var argv = [zCli, "emit-lean", src, out, cfg.namespace or "Generated"];
+    if (cfg.target) {
+      argv.push(cfg.target);
+      if (cfg.mcpu) { argv.push(cfg.mcpu); }
+    }
+    return __addArtifact("cmd", name, { argv: argv, stream: true, deps: cfg.deps }, true);
+  },
+  verify: fn(name, cfg) {
+    var src = __joinPath(__dir, cfg.source);
+    var out = __joinPath(__dir, cfg.output);
+    var verDir = __joinPath(__dir, cfg.verification_dir or "../../verification");
+    var zCli = __joinPath(__dir, cfg.z_cli or "../../lang/Z/z");
+    var argv = [zCli, "verify", src, out, cfg.namespace or "Generated", cfg.proof, verDir];
+    var thms = cfg.theorems or [];
+    for (i in 0..thms.length) { argv.push(thms[i]); }
+    return __addArtifact("cmd", name, { argv: argv, stream: true, deps: cfg.deps }, true);
+  },
+  runArtifact: fn(handle) {
+    var a = __state.artifactById[handle.id];
+    if (a) { a.run = true; }
+    return handle;
+  },
+  step: fn(name, desc) {
+    var st = __state.steps[name];
+    if (not st) {
+      st = { name: name, desc: desc or "", artifacts: [] };
+      __state.steps[name] = st;
+      __state.stepList.push(st);
+    }
+    return {
+      name: name,
+      dependOn: fn(item) {
+        if (not item) { return; }
+        if (item.artifactId) { st.artifacts.push(item.artifactId); }
+        else if (item.id) { st.artifacts.push(item.id); }
+      }
+    };
+  }
+};
+fn __finish(pkg) {
+  return {
+    package: pkg or null,
+    modules: __state.modules,
+    exports: __state.exports,
+    artifacts: __state.artifacts,
+    exportedArtifacts: __state.exportedArtifacts,
+    steps: __state.stepList
+  };
+}

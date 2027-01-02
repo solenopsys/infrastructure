@@ -5,6 +5,7 @@ pub const package = {
     dependencies: {
         zrun: { path: "../../lang/zRun" },
         buddy: { path: "../../platform/buddy" },
+        markdown: { path: "../../libs/markdown" },
         plugin_abi: { path: "../../libs/plugin-abi" },
         organic_ui: { path: "../organic-ui" },
     },
@@ -28,6 +29,7 @@ pub fn build(b) {
         imports: {
             zrun: zrun.module("zrun"),
             buddy: buddy.module("buddy"),
+            markdown: b.dependency("markdown").module("markdown"),
             plugin_abi: plugin_abi.module("plugin-abi"),
             "cli-ui": organic_ui.module("cli-ui"),
         },
@@ -54,14 +56,11 @@ pub fn build(b) {
     kvm_step.dependOn(eth_bridge)
     kvm_step.dependOn(kvm_launcher)
 
+    const installer = b.exe("build-commands", { root: "scripts/build-commands.nz" })
     const install_cmds = b.cmd("install-commands", {
-        argv: [
-            "bun",
-            "--preload",
-            b.path("../../lang/transplit/bun-z-plugin.mjs"),
-            b.path("scripts/build-commands.sz"),
-        ],
-        deps: [organic],
+        argv: [installer.path],
+        cwd: ".",
+        deps: [organic, installer],
         stream: true,
     })
 

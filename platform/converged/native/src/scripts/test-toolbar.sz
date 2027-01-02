@@ -1,0 +1,24 @@
+import { document } from "./surface.sz"
+
+var bar = document.createElement("div");
+bar.setClass("toolbar");
+document.body.appendChild(bar);
+
+var btn = document.createElement("button");
+btn.setAttribute("id", "toggle_btn");
+btn.setClass("btn");
+btn.setText("RUN");
+btn.onClick(1);
+bar.appendChild(btn);
+
+var status = document.createElement("div");
+status.setAttribute("id", "status");
+status.setText("IDLE 0HZ");
+bar.appendChild(status);
+
+var scope = document.createElement("canvas");
+scope.setAttribute("id", "scope");
+document.body.appendChild(scope);
+scope.initCanvas(456, 220);
+scope.clearRect("#0b1120");
+scope.drawLine(0, 110, 455, 110, "#1e293b");

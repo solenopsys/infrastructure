@@ -102,13 +102,13 @@ pub const UiEngine = struct {
         return combined;
     }
 
-    pub fn runJs(self: *UiEngine, js_source: []const u8) !void {
+    pub fn runBytecode(self: *UiEngine, bytes: []const u8) !void {
         var host = script.ScriptHost{
             .allocator = self.allocator,
             .tree = &self.tree,
             .canvases = &self.canvases,
         };
-        try host.runScript(js_source);
+        try host.runScript(bytes);
     }
 
     /// Recompute dirty style/layout/DisplayList and rasterize into `self.framebuffer`.
@@ -214,30 +214,7 @@ test "Dynamic React-like UI built in zRun + click hit-test + Canvas 2D waveform 
     );
 
     // 1. Mount dynamic Converged instrument panel purely from JS running in zRun!
-    try engine.runJs(
-        \\var bar = document.createElement("div");
-        \\bar.setClass("toolbar");
-        \\document.body.appendChild(bar);
-        \\
-        \\var btn = document.createElement("button");
-        \\btn.setAttribute("id", "toggle_btn");
-        \\btn.setClass("btn");
-        \\btn.setText("RUN");
-        \\btn.onClick(1);
-        \\bar.appendChild(btn);
-        \\
-        \\var status = document.createElement("div");
-        \\status.setAttribute("id", "status");
-        \\status.setText("IDLE 0HZ");
-        \\bar.appendChild(status);
-        \\
-        \\var scope = document.createElement("canvas");
-        \\scope.setAttribute("id", "scope");
-        \\document.body.appendChild(scope);
-        \\scope.initCanvas(456, 220);
-        \\scope.clearRect("#0b1120");
-        \\scope.drawLine(0, 110, 455, 110, "#1e293b");
-    );
+    try engine.runBytecode(@embedFile("test-toolbar.zbc"));
 
     try engine.renderFrame();
     const digest_before = engine.framebuffer.frameDigest();
@@ -254,19 +231,7 @@ test "Dynamic React-like UI built in zRun + click hit-test + Canvas 2D waveform 
     try std.testing.expectEqual(@as(u32, 1), click.handler_id);
 
     // 3. Dispatch click handler in zRun -> updates button, status text, and draws waveform on Canvas 2D!
-    try engine.runJs(
-        \\var b = document.getElementById("toggle_btn");
-        \\b.setText("STOP");
-        \\b.setStyle("background-color: #dc2626;");
-        \\var s = document.getElementById("status");
-        \\s.setText("ACTIVE 1000HZ");
-        \\var c = document.getElementById("scope");
-        \\c.clearRect("#0b1120");
-        \\c.drawLine(10, 110, 120, 30, "#22c55e");
-        \\c.drawLine(120, 30, 240, 190, "#22c55e");
-        \\c.drawLine(240, 190, 360, 40, "#22c55e");
-        \\c.drawLine(360, 40, 445, 110, "#22c55e");
-    );
+    try engine.runBytecode(@embedFile("test-toggle.zbc"));
 
     try engine.renderFrame();
     const digest_after = engine.framebuffer.frameDigest();
@@ -287,30 +252,7 @@ test "Converged UI Profile: Zuno UnoCSS auto-compilation, Flex layout, and inter
     var engine = try UiEngine.init(gpa, 960, 540);
     defer engine.deinit();
 
-    try engine.runJs(
-        \\__render(__h("div", { className: "bg-canvas text-ink flex flex-col gap-4 p-4 w-full" }, [
-        \\  __h("header", { id: "hdr", className: "flex flex-row items-center justify-between pb-3 border-b border-line" }, [
-        \\    __h("h1", { className: "text-xl text-ink" }, ["Datasheets Native"]),
-        \\    __h("span", { id: "badge", className: "px-2.5 py-1 rounded-full bg-surface text-ok text-xs" }, ["3/3 online"])
-        \\  ]),
-        \\  __h("div", { className: "flex flex-row gap-4 w-full" }, [
-        \\    __h("section", { id: "list", className: "flex-1 bg-panel border border-line rounded-md p-3 flex flex-col gap-2" }, [
-        \\      __h("div", { id: "r1", onClick: 10, "data-selected": "true", className: "flex flex-row p-2 rounded-sm selected:bg-accent" }, [
-        \\        __h("span", { className: "flex-1 text-xs text-accent-fg" }, ["STM32F407VG"]),
-        \\        __h("span", { className: "flex-1 text-xs text-accent-fg" }, ["STMicroelectronics"])
-        \\      ]),
-        \\      __h("div", { id: "r2", onClick: 11, className: "flex flex-row p-2 rounded-sm bg-surface" }, [
-        \\        __h("span", { className: "flex-1 text-xs text-ink" }, ["LM358DR"]),
-        \\        __h("span", { className: "flex-1 text-xs text-muted" }, ["Texas Instruments"])
-        \\      ])
-        \\    ]),
-        \\    __h("section", { id: "detail", className: "w-[320px] bg-panel border border-line rounded-md p-3 flex flex-col gap-2" }, [
-        \\      __h("strong", { className: "text-sm text-ink" }, ["STM32F407VG"]),
-        \\      __h("button", { id: "open_btn", onClick: 42, className: "px-3 py-2 rounded-md bg-accent text-accent-fg text-xs" }, ["Inspect Block"])
-        \\    ])
-        \\  ])
-        \\]));
-    );
+    try engine.runBytecode(@embedFile("test-style.zbc"));
 
     const css_out = try engine.compileZunoStyles("");
     defer gpa.free(css_out);

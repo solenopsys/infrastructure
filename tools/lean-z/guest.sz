@@ -42,7 +42,7 @@ pub async fn boot(out: string, input: any, construct: bool, workers: number, fil
   handoff.writeUInt32LE(if (file) 2 else if (construct) 4 else Math.max(1, workers) + 2, 8);
   const args = ["qemu-system-x86_64", "-accel", "kvm", "-cpu", "host",
     "-m", if (file) "512M" else "256M", "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none",
-    "-kernel", root + "/platform/detonation/zig-out/z/detonation-kernel"];
+    "-kernel", root + "/platform/detonation/out/detonation-kernel"];
   const load = fn(file: string, address: number) {
     args.push("-device", "loader,file=" + file + ",addr=" + address + ",force-raw=on");
   };
@@ -57,7 +57,7 @@ pub async fn boot(out: string, input: any, construct: bool, workers: number, fil
     handoff.writeUInt16LE(endpoint, pos + 20);
     load(file, addr);
   };
-  image(16, rev + "/zig-out/z/disk-owner.mcb", 0x04100000, 0, 0);
+  image(16, rev + "/out/disk-owner.mcb", 0x04100000, 0, 0);
   if (file) {
     if (compiler) { image(40, compiler, 0x05000000, 20, 5); }
     else { image(40, out + "/sources.mcb", 0x04200000, 20, 5); }
@@ -74,7 +74,7 @@ pub async fn boot(out: string, input: any, construct: bool, workers: number, fil
     handoff.writeUInt16LE(21 + i, pos + 16);
     i += 1;
   }
-  image(448, rev + "/zig-out/z/virtio-net.mcb", 0x04400000, 0, 0);
+  image(448, rev + "/out/virtio-net.mcb", 0x04400000, 0, 0);
   writeFileSync(out + "/handoff.bin", handoff);
   writeFileSync(out + "/input.bin", input);
   load(out + "/handoff.bin", 0x04000000);
