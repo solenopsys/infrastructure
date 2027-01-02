@@ -205,7 +205,7 @@ fn sinkSendHeaders(raw: *anyopaque, head: app.ResponseHead) bool {
     const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{head.status_code}) catch "500";
     var len_buf: [24]u8 = undefined;
     const len_str = std.fmt.bufPrint(&len_buf, "{d}", .{head.content_length}) catch "0";
-    var headers: [5]Header = undefined;
+    var headers: [6]Header = undefined;
     var count: usize = 0;
     headers[count] = .{ .name = ":status", .value = status_str };
     count += 1;
@@ -215,6 +215,10 @@ fn sinkSendHeaders(raw: *anyopaque, head: app.ResponseHead) bool {
     count += 1;
     headers[count] = .{ .name = "server", .value = "detonation-wt" };
     count += 1;
+    if (head.content_encoding) |enc| {
+        headers[count] = .{ .name = "content-encoding", .value = enc };
+        count += 1;
+    }
     if (head.content_disposition) |disp| {
         headers[count] = .{ .name = "content-disposition", .value = disp };
         count += 1;

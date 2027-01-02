@@ -39,6 +39,29 @@ import {
 import { createMessageDecoder as _createMessageDecoder } from "./messages.sz"
 import { connectWebTransport as _connectWebTransport } from "./webtransport.sz"
 import { createWtSignalBridge as _createWtSignalBridge } from "./wt_effector.sz"
+import {
+    MIN_BLOCK_SIZE as _MIN_BLOCK_SIZE,
+    MAX_BLOCK_SIZE as _MAX_BLOCK_SIZE,
+    isValidBlockHash as _isValidBlockHash,
+    isValidBuddySize as _isValidBuddySize,
+    sha256Hex as _sha256Hex,
+    verifyBuddyBlock as _verifyBuddyBlock,
+    decompressBytes as _decompressBytes,
+    decodeFramedGzipBlock as _decodeFramedGzipBlock,
+    assembleBlobFromBlocks as _assembleBlobFromBlocks,
+    createBlockClient as _createBlockClient,
+} from "./blocks.sz"
+import {
+    SW_MSG_SET_ROOT as _SW_MSG_SET_ROOT,
+    SW_MSG_STATUS as _SW_MSG_STATUS,
+    createBlockServiceWorker as _createBlockServiceWorker,
+    registerBlockServiceWorker as _registerBlockServiceWorker,
+} from "./sw.sz"
+import {
+    parseLocation as _parseLocation,
+    isSpaClickEvent as _isSpaClickEvent,
+    createRouter as _createRouter,
+} from "./router.sz"
 
 pub const batch = _batch
 pub const combine = _combine
@@ -80,6 +103,23 @@ pub const ingestWtFrame = _ingestWtFrame
 pub const createMessageDecoder = _createMessageDecoder
 pub const connectWebTransport = _connectWebTransport
 pub const createWtSignalBridge = _createWtSignalBridge
+pub const MIN_BLOCK_SIZE = _MIN_BLOCK_SIZE
+pub const MAX_BLOCK_SIZE = _MAX_BLOCK_SIZE
+pub const isValidBlockHash = _isValidBlockHash
+pub const isValidBuddySize = _isValidBuddySize
+pub const sha256Hex = _sha256Hex
+pub const verifyBuddyBlock = _verifyBuddyBlock
+pub const decompressBytes = _decompressBytes
+pub const decodeFramedGzipBlock = _decodeFramedGzipBlock
+pub const assembleBlobFromBlocks = _assembleBlobFromBlocks
+pub const createBlockClient = _createBlockClient
+pub const SW_MSG_SET_ROOT = _SW_MSG_SET_ROOT
+pub const SW_MSG_STATUS = _SW_MSG_STATUS
+pub const createBlockServiceWorker = _createBlockServiceWorker
+pub const registerBlockServiceWorker = _registerBlockServiceWorker
+pub const parseLocation = _parseLocation
+pub const isSpaClickEvent = _isSpaClickEvent
+pub const createRouter = _createRouter
 
 pub const core = {
     batch: _batch,
@@ -122,4 +162,21 @@ pub const core = {
     createMessageDecoder: _createMessageDecoder,
     connectWebTransport: _connectWebTransport,
     createWtSignalBridge: _createWtSignalBridge,
+    MIN_BLOCK_SIZE: _MIN_BLOCK_SIZE,
+    MAX_BLOCK_SIZE: _MAX_BLOCK_SIZE,
+    isValidBlockHash: _isValidBlockHash,
+    isValidBuddySize: _isValidBuddySize,
+    sha256Hex: _sha256Hex,
+    verifyBuddyBlock: _verifyBuddyBlock,
+    decompressBytes: _decompressBytes,
+    decodeFramedGzipBlock: _decodeFramedGzipBlock,
+    assembleBlobFromBlocks: _assembleBlobFromBlocks,
+    createBlockClient: _createBlockClient,
+    SW_MSG_SET_ROOT: _SW_MSG_SET_ROOT,
+    SW_MSG_STATUS: _SW_MSG_STATUS,
+    createBlockServiceWorker: _createBlockServiceWorker,
+    registerBlockServiceWorker: _registerBlockServiceWorker,
+    parseLocation: _parseLocation,
+    isSpaClickEvent: _isSpaClickEvent,
+    createRouter: _createRouter,
 }

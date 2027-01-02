@@ -1,8 +1,36 @@
-comptime {
-    _ = @import("compiler_rt");
+const std = @import("std");
+
+// Minimal WASM compiler intrinsics (replaces importing all ~600 KB of compiler_rt).
+export fn __bswapsi2(x: u32) callconv(.c) u32 {
+    return ((x & 0x000000ff) << 24) |
+        ((x & 0x0000ff00) << 8) |
+        ((x & 0x00ff0000) >> 8) |
+        ((x & 0xff000000) >> 24);
+}
+export fn __bswapdi2(x: u64) callconv(.c) u64 {
+    return ((x & 0x00000000000000ff) << 56) |
+        ((x & 0x000000000000ff00) << 40) |
+        ((x & 0x0000000000ff0000) << 24) |
+        ((x & 0x00000000ff000000) << 8) |
+        ((x & 0x000000ff00000000) >> 8) |
+        ((x & 0x0000ff0000000000) >> 24) |
+        ((x & 0x00ff000000000000) >> 40) |
+        ((x & 0xff00000000000000) >> 56);
 }
 
-const std = @import("std");
+const StrHashCtx = struct {
+    pub fn hash(_: StrHashCtx, s: []const u8) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (s) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        return h;
+    }
+    pub fn eql(_: StrHashCtx, x: []const u8, y: []const u8) bool {
+        return std.mem.eql(u8, x, y);
+    }
+};
 const parser = @import("zuno/parser.nz");
 const classes = @import("zuno/class_registry.nz");
 const variants = @import("zuno/variant_registry.nz");
@@ -41,7 +69,7 @@ var edges: std.ArrayList(Edge) = .empty;
 var pending_notifs: std.ArrayList(PendingNotif) = .empty;
 var topic_subs: std.ArrayList(TopicSub) = .empty;
 var output: std.ArrayList(u8) = .empty;
-var registered_css: std.StringHashMapUnmanaged(void) = .empty;
+var registered_css: std.HashMapUnmanaged([]const u8, void, StrHashCtx, 80) = .empty;
 
 var propagation_depth: usize = 0;
 var batch_depth: usize = 0;
@@ -365,11 +393,304 @@ export fn frame_size(ptr: [*]const u8, len: usize) i32 {
     return @intCast(size);
 }
 
+fn appendJsonStr(out: *std.ArrayList(u8), alloc_inst: std.mem.Allocator, s: []const u8) !void {
+    try out.append(alloc_inst, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(alloc_inst, "\\\""),
+            '\\' => try out.appendSlice(alloc_inst, "\\\\"),
+            '\n' => try out.appendSlice(alloc_inst, "\\n"),
+            '\r' => try out.appendSlice(alloc_inst, "\\r"),
+            '\t' => try out.appendSlice(alloc_inst, "\\t"),
+            0x08 => try out.appendSlice(alloc_inst, "\\b"),
+            0x0c => try out.appendSlice(alloc_inst, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    const hex = "0123456789abcdef";
+                    try out.appendSlice(alloc_inst, &.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] });
+                } else {
+                    try out.append(alloc_inst, c);
+                }
+            },
+        }
+    }
+    try out.append(alloc_inst, '"');
+}
+
+fn appendUint(out: *std.ArrayList(u8), alloc_inst: std.mem.Allocator, val: u64) !void {
+    var buf: [24]u8 = undefined;
+    var n = val;
+    var idx: usize = buf.len;
+    if (n == 0) {
+        try out.append(alloc_inst, '0');
+        return;
+    }
+    while (n > 0) {
+        idx -= 1;
+        buf[idx] = @intCast('0' + (n % 10));
+        n /= 10;
+    }
+    try out.appendSlice(alloc_inst, buf[idx..]);
+}
+
+fn kindName(k: envelope.Kind) []const u8 {
+    return switch (k) {
+        .request => "request",
+        .response => "response",
+        .@"error" => "error",
+        .event => "event",
+        .stream_chunk => "stream_chunk",
+        .system => "system",
+    };
+}
+
+fn parseKind(s: []const u8) ?envelope.Kind {
+    if (std.mem.eql(u8, s, "request")) return .request;
+    if (std.mem.eql(u8, s, "response")) return .response;
+    if (std.mem.eql(u8, s, "error")) return .@"error";
+    if (std.mem.eql(u8, s, "event")) return .event;
+    if (std.mem.eql(u8, s, "stream_chunk")) return .stream_chunk;
+    if (std.mem.eql(u8, s, "system")) return .system;
+    return null;
+}
+
+fn codecName(c: envelope.PayloadCodec) []const u8 {
+    return switch (c) {
+        .json => "json",
+        .capnp => "capnp",
+        .raw => "raw",
+    };
+}
+
+fn parseCodec(s: []const u8) ?envelope.PayloadCodec {
+    if (std.mem.eql(u8, s, "json")) return .json;
+    if (std.mem.eql(u8, s, "capnp")) return .capnp;
+    if (std.mem.eql(u8, s, "raw")) return .raw;
+    return null;
+}
+
+fn appendEnvelopeJson(out: *std.ArrayList(u8), alloc_inst: std.mem.Allocator, env: envelope.Envelope) !void {
+    try out.appendSlice(alloc_inst, "{\"version\":");
+    try appendUint(out, alloc_inst, env.version);
+    try out.appendSlice(alloc_inst, ",\"kind\":");
+    try appendJsonStr(out, alloc_inst, kindName(env.kind));
+    try out.appendSlice(alloc_inst, ",\"request_id\":");
+    try appendJsonStr(out, alloc_inst, env.request_id);
+    try out.appendSlice(alloc_inst, ",\"to\":{\"target\":");
+    try appendJsonStr(out, alloc_inst, env.to.target);
+    try out.appendSlice(alloc_inst, ",\"service\":");
+    try appendJsonStr(out, alloc_inst, env.to.service);
+    try out.appendSlice(alloc_inst, "},\"from\":{\"target\":");
+    try appendJsonStr(out, alloc_inst, env.from.target);
+    try out.appendSlice(alloc_inst, ",\"service\":");
+    try appendJsonStr(out, alloc_inst, env.from.service);
+    try out.appendSlice(alloc_inst, "},\"method\":");
+    try appendJsonStr(out, alloc_inst, env.method);
+    try out.appendSlice(alloc_inst, ",\"scope\":");
+    try appendJsonStr(out, alloc_inst, env.scope);
+    try out.appendSlice(alloc_inst, ",\"user\":");
+    try appendJsonStr(out, alloc_inst, env.user);
+    try out.appendSlice(alloc_inst, ",\"auth\":");
+    try appendJsonStr(out, alloc_inst, env.auth);
+    try out.appendSlice(alloc_inst, ",\"codec\":");
+    try appendJsonStr(out, alloc_inst, codecName(env.codec));
+    try out.appendSlice(alloc_inst, ",\"seq\":");
+    try appendUint(out, alloc_inst, env.seq);
+    try out.appendSlice(alloc_inst, ",\"fin\":");
+    try out.appendSlice(alloc_inst, if (env.fin) "true" else "false");
+    try out.appendSlice(alloc_inst, ",\"deadline_ms\":");
+    try appendUint(out, alloc_inst, env.deadline_ms);
+    try out.appendSlice(alloc_inst, ",\"error_code\":");
+    try appendJsonStr(out, alloc_inst, env.error_code);
+    try out.append(alloc_inst, '}');
+}
+
+const MiniJson = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn skipWs(self: *MiniJson) void {
+        while (self.pos < self.src.len) : (self.pos += 1) {
+            switch (self.src[self.pos]) {
+                ' ', '\t', '\r', '\n' => {},
+                else => break,
+            }
+        }
+    }
+
+    fn consume(self: *MiniJson, ch: u8) bool {
+        self.skipWs();
+        if (self.pos < self.src.len and self.src[self.pos] == ch) {
+            self.pos += 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn parseString(self: *MiniJson, alloc_inst: std.mem.Allocator) ![]const u8 {
+        self.skipWs();
+        if (self.pos >= self.src.len or self.src[self.pos] != '"') return error.InvalidJson;
+        self.pos += 1;
+        var buf: std.ArrayList(u8) = .empty;
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            self.pos += 1;
+            if (c == '"') return buf.toOwnedSlice(alloc_inst);
+            if (c == '\\') {
+                if (self.pos >= self.src.len) return error.InvalidJson;
+                const esc = self.src[self.pos];
+                self.pos += 1;
+                switch (esc) {
+                    '"', '\\', '/' => try buf.append(alloc_inst, esc),
+                    'b' => try buf.append(alloc_inst, 0x08),
+                    'f' => try buf.append(alloc_inst, 0x0c),
+                    'n' => try buf.append(alloc_inst, '\n'),
+                    'r' => try buf.append(alloc_inst, '\r'),
+                    't' => try buf.append(alloc_inst, '\t'),
+                    'u' => {
+                        if (self.pos + 4 > self.src.len) return error.InvalidJson;
+                        var code: u21 = 0;
+                        for (self.src[self.pos .. self.pos + 4]) |hc| {
+                            const d: u21 = if (hc >= '0' and hc <= '9')
+                                hc - '0'
+                            else if (hc >= 'a' and hc <= 'f')
+                                hc - 'a' + 10
+                            else if (hc >= 'A' and hc <= 'F')
+                                hc - 'A' + 10
+                            else
+                                return error.InvalidJson;
+                            code = (code << 4) | d;
+                        }
+                        self.pos += 4;
+                        var ubuf: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(code, &ubuf) catch return error.InvalidJson;
+                        try buf.appendSlice(alloc_inst, ubuf[0..n]);
+                    },
+                    else => return error.InvalidJson,
+                }
+            } else {
+                try buf.append(alloc_inst, c);
+            }
+        }
+        return error.InvalidJson;
+    }
+
+    fn parseUint(self: *MiniJson) !u64 {
+        self.skipWs();
+        const start = self.pos;
+        var val: u64 = 0;
+        while (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+            const d: u64 = self.src[self.pos] - '0';
+            if (val > (std.math.maxInt(u64) - d) / 10) return error.InvalidJson;
+            val = val * 10 + d;
+            self.pos += 1;
+        }
+        if (self.pos == start) return error.InvalidJson;
+        return val;
+    }
+
+    fn parseBool(self: *MiniJson) !bool {
+        self.skipWs();
+        if (std.mem.startsWith(u8, self.src[self.pos..], "true")) {
+            self.pos += 4;
+            return true;
+        }
+        if (std.mem.startsWith(u8, self.src[self.pos..], "false")) {
+            self.pos += 5;
+            return false;
+        }
+        return error.InvalidJson;
+    }
+
+    fn parseNull(self: *MiniJson) bool {
+        self.skipWs();
+        if (std.mem.startsWith(u8, self.src[self.pos..], "null")) {
+            self.pos += 4;
+            return true;
+        }
+        return false;
+    }
+
+    fn parseAddress(self: *MiniJson, alloc_inst: std.mem.Allocator) !envelope.Address {
+        if (self.parseNull()) return .{};
+        if (!self.consume('{')) return error.InvalidJson;
+        var addr: envelope.Address = .{};
+        if (self.consume('}')) return addr;
+        while (true) {
+            const key = try self.parseString(alloc_inst);
+            if (!self.consume(':')) return error.InvalidJson;
+            if (std.mem.eql(u8, key, "target")) {
+                addr.target = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else if (std.mem.eql(u8, key, "service")) {
+                addr.service = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else {
+                return error.InvalidJson;
+            }
+            if (self.consume('}')) break;
+            if (!self.consume(',')) return error.InvalidJson;
+        }
+        return addr;
+    }
+
+    fn parseEnvelope(self: *MiniJson, alloc_inst: std.mem.Allocator) !envelope.Envelope {
+        if (!self.consume('{')) return error.InvalidJson;
+        var env: envelope.Envelope = .{ .kind = .request };
+        var has_kind = false;
+        if (self.consume('}')) return error.InvalidJson;
+        while (true) {
+            const key = try self.parseString(alloc_inst);
+            if (!self.consume(':')) return error.InvalidJson;
+            if (std.mem.eql(u8, key, "version")) {
+                if (!self.parseNull()) env.version = @intCast(try self.parseUint());
+            } else if (std.mem.eql(u8, key, "kind")) {
+                const s = try self.parseString(alloc_inst);
+                env.kind = parseKind(s) orelse return error.InvalidJson;
+                has_kind = true;
+            } else if (std.mem.eql(u8, key, "request_id")) {
+                env.request_id = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else if (std.mem.eql(u8, key, "to")) {
+                env.to = try self.parseAddress(alloc_inst);
+            } else if (std.mem.eql(u8, key, "from")) {
+                env.from = try self.parseAddress(alloc_inst);
+            } else if (std.mem.eql(u8, key, "method")) {
+                env.method = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else if (std.mem.eql(u8, key, "scope")) {
+                env.scope = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else if (std.mem.eql(u8, key, "user")) {
+                env.user = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else if (std.mem.eql(u8, key, "auth")) {
+                env.auth = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else if (std.mem.eql(u8, key, "codec")) {
+                if (!self.parseNull()) {
+                    const s = try self.parseString(alloc_inst);
+                    env.codec = parseCodec(s) orelse return error.InvalidJson;
+                }
+            } else if (std.mem.eql(u8, key, "seq")) {
+                if (!self.parseNull()) env.seq = @intCast(try self.parseUint());
+            } else if (std.mem.eql(u8, key, "fin")) {
+                if (!self.parseNull()) env.fin = try self.parseBool();
+            } else if (std.mem.eql(u8, key, "deadline_ms")) {
+                if (!self.parseNull()) env.deadline_ms = @intCast(try self.parseUint());
+            } else if (std.mem.eql(u8, key, "error_code")) {
+                env.error_code = if (self.parseNull()) "" else try self.parseString(alloc_inst);
+            } else {
+                return error.InvalidJson;
+            }
+            if (self.consume('}')) break;
+            if (!self.consume(',')) return error.InvalidJson;
+        }
+        self.skipWs();
+        if (!has_kind or self.pos != self.src.len) return error.InvalidJson;
+        return env;
+    }
+};
+
 export fn envelope_encode(ptr: [*]const u8, len: usize) u32 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const g = arena.allocator();
-    const env = std.json.parseFromSliceLeaky(envelope.Envelope, g, ptr[0..len], .{}) catch return 0;
+    var p = MiniJson{ .src = ptr[0..len] };
+    const env = p.parseEnvelope(g) catch return 0;
     const bytes = envelope.encodeAlloc(g, &env) catch return 0;
     output.clearRetainingCapacity();
     output.appendSlice(a, bytes) catch return 0;
@@ -378,10 +699,8 @@ export fn envelope_encode(ptr: [*]const u8, len: usize) u32 {
 
 export fn envelope_decode(ptr: [*]const u8, len: usize) u32 {
     const env = envelope.decode(ptr[0..len]) catch return 0;
-    const text = std.json.Stringify.valueAlloc(a, env, .{}) catch return 0;
-    defer a.free(text);
     output.clearRetainingCapacity();
-    output.appendSlice(a, text) catch return 0;
+    appendEnvelopeJson(&output, a, env) catch return 0;
     return 1;
 }
 
@@ -438,36 +757,32 @@ export fn wt_ingest_frame(ptr: [*]const u8, len: usize) u32 {
             }
         }
         if (has_wildcard) {
-            const env_json = std.json.Stringify.valueAlloc(g, env, .{}) catch return 0;
-            const wrapped = std.fmt.allocPrint(g, "{{\"envelope\":{s},\"payload\":{s}}}", .{ env_json, json_payload }) catch return 0;
+            var env_buf: std.ArrayList(u8) = .empty;
+            appendEnvelopeJson(&env_buf, g, env) catch return 0;
+            const wrapped = std.fmt.allocPrint(g, "{{\"envelope\":{s},\"payload\":{s}}}", .{ env_buf.items, json_payload }) catch return 0;
             const wres = signal_emit("*".ptr, 1, wrapped.ptr, wrapped.len);
             if (wres == 0) return 0;
             delivered += wres - 1;
         }
     }
 
-    const Summary = struct {
-        kind: envelope.Kind,
-        method: []const u8,
-        request_id: []const u8,
-        scope: []const u8,
-        seq: u32,
-        fin: bool,
-        error_code: []const u8,
-        delivered: u32,
-    };
-    const summary_json = std.json.Stringify.valueAlloc(g, Summary{
-        .kind = env.kind,
-        .method = env.method,
-        .request_id = env.request_id,
-        .scope = env.scope,
-        .seq = env.seq,
-        .fin = env.fin,
-        .error_code = env.error_code,
-        .delivered = delivered,
-    }, .{}) catch return 0;
-
     output.clearRetainingCapacity();
-    output.appendSlice(a, summary_json) catch return 0;
+    output.appendSlice(a, "{\"kind\":") catch return 0;
+    appendJsonStr(&output, a, kindName(env.kind)) catch return 0;
+    output.appendSlice(a, ",\"method\":") catch return 0;
+    appendJsonStr(&output, a, env.method) catch return 0;
+    output.appendSlice(a, ",\"request_id\":") catch return 0;
+    appendJsonStr(&output, a, env.request_id) catch return 0;
+    output.appendSlice(a, ",\"scope\":") catch return 0;
+    appendJsonStr(&output, a, env.scope) catch return 0;
+    output.appendSlice(a, ",\"seq\":") catch return 0;
+    appendUint(&output, a, env.seq) catch return 0;
+    output.appendSlice(a, ",\"fin\":") catch return 0;
+    output.appendSlice(a, if (env.fin) "true" else "false") catch return 0;
+    output.appendSlice(a, ",\"error_code\":") catch return 0;
+    appendJsonStr(&output, a, env.error_code) catch return 0;
+    output.appendSlice(a, ",\"delivered\":") catch return 0;
+    appendUint(&output, a, delivered) catch return 0;
+    output.append(a, '}') catch return 0;
     return 1;
 }

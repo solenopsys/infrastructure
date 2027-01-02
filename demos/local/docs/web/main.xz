@@ -1,143 +1,320 @@
 import React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowLeft, ArrowRight, BookOpen, Box, Boxes, Braces, ChevronRight, CodeXml,
   Cpu, Database, FileText, Globe, House, Layers, List, Menu, Moon, Network,
   Rocket, Search, Sun, Terminal, X, ShieldCheck, SquareStack, CircleDot
 } from "lucide-react";
-import { loadPage, urlFor } from "./blocks.sz";
+import {
+  createUI,
+  cx,
+  initCore,
+  injectTheme,
+  isSpaClickEvent,
+  registeredCSSCount,
+} from "../../../../platform/converged/ui/src/index.sz";
+import { pageRefFromUrl, parseInternalHref, urlFor } from "./blocks.sz";
+import { createDocsModel } from "./model.sz";
 import { MarkdownRenderer, nodeText, CopyButton } from "./renderer.xz";
+import { DOCS_THEME_CSS } from "./theme.sz";
+
+const { useUnit } = createUI(React);
 
 const icons = { home: House, rocket: Rocket, code: CodeXml, cpu: Cpu, box: Box, net: Network,
   db: Database, globe: Globe, layers: Layers, terminal: Terminal, braces: Braces, book: BookOpen, file: FileText };
 
+fn SpaLink(props) {
+  const { href, onNavigate, className, children, title, onClick } = props;
+  const handleClick = fn(e) {
+    if (onClick) { onClick(e); }
+    if (not isSpaClickEvent(e)) { return; }
+    const target = parseInternalHref(href);
+    if (target and onNavigate) {
+      e.preventDefault();
+      onNavigate(target.id, target.hash);
+    }
+  };
+  return <a href={href} title={title} className={className} onClick={handleClick}>{children}</a>;
+}
+
 fn NavEntry(props) {
-  const { item, page } = props;
-  const [open, toggle] = useState(page.trail.includes(item.title));
+  const { item, page, onNavigate, nested } = props;
+  const inTrail = page.trail.includes(item.title);
+  const [open, toggle] = useState(inTrail);
+  useEffect(fn() {
+    if (inTrail) { toggle(true); }
+  }, [inTrail]);
+
   const Icon = icons[item.icon];
   const active = item.id == page.id;
-  const label = <span className="nav-title">{Icon and <Icon size={17}/>}{item.title}</span>;
+  const rowCls = cx(
+    "w-full flex items-center justify-between gap-1.5 rounded-md my-0.5 text-left leading-snug cursor-pointer transition",
+    if (nested) "text-[13px] px-2 py-1.5" else "text-sm px-3 py-2.5",
+    if (active) "bg-wash text-accent font-semibold" else "text-body font-medium hover:bg-surface hover:text-ink",
+  );
+  const iconCls = cx(if (active) "text-accent" else "text-muted");
+  const label = <span className={cx("flex items-center gap-2.5 min-w-0")}>
+    {Icon and <Icon size={17} className={iconCls}/>}
+    <span className={cx("truncate")}>{item.title}</span>
+  </span>;
+
   if (not item.children) {
-    return <a className={if (active) "row active" else "row"} href={urlFor(item.id)}>{label}</a>;
+    return <SpaLink className={rowCls} href={urlFor(item.id)} onNavigate={onNavigate}>{label}</SpaLink>;
   }
+  const chevron = <ChevronRight size={15} className={cx("transition text-muted", if (open) "rotate-90" else "rotate-0")}/>;
   return <div>
-    <div className="folder">
-      {if (item.document) <a href={urlFor(item.id)} className={if (active) "row active" else "row"}>{label}</a>
-        else <button className="row" aria-expanded={open} onClick={fn() => toggle(not open)}>{label}<ChevronRight size={15}/></button>}
-      {item.document and <button aria-label="Вложенные страницы" aria-expanded={open} onClick={fn() => toggle(not open)}><ChevronRight size={15}/></button>}
+    <div className={cx("flex items-center")}>
+      {if (item.document)
+        <SpaLink href={urlFor(item.id)} onNavigate={onNavigate} className={rowCls}>{label}</SpaLink>
+      else
+        <button type="button" className={rowCls} aria-expanded={open} onClick={fn() => toggle(not open)}>{label}{chevron}</button>
+      }
+      {item.document and <button
+        type="button"
+        aria-label="Вложенные страницы"
+        aria-expanded={open}
+        className={cx("inline-flex items-center justify-center p-1.5 rounded-sm cursor-pointer text-muted hover:text-accent hover:bg-surface transition")}
+        onClick={fn() => toggle(not open)}
+      >{chevron}</button>}
     </div>
-    {open and <div className="nested">{item.children.map(fn(child) => <NavEntry key={child.id or child.title} item={child} page={page}/>)}</div>}
+    {open and <div className={cx("mt-0.5 mb-2 ml-5 border-l border-line pl-2.5")}>
+      {item.children.map(fn(child) => <NavEntry key={child.id or child.title} item={child} page={page} onNavigate={onNavigate} nested={true}/>)}
+    </div>}
   </div>;
 }
 
 fn Sidebar(props) {
-  const { tree, page } = props.data;
-  return <nav aria-label="Документация">
+  const { tree, page, onNavigate } = props;
+  return <nav aria-label="Документация" className={cx("px-4 py-8 flex flex-col gap-7")}>
     {tree.map(fn(section) => <section key={section.title}>
-      {if (section.document) <NavEntry page={page} item={section}/> else <div>
-        <h3>{section.title}</h3>
-        {section.children.map(fn(item) => <NavEntry key={item.id or item.title} item={item} page={page}/>)}
-      </div>}
+      {if (section.document)
+        <NavEntry page={page} item={section} onNavigate={onNavigate} nested={false}/>
+      else
+        <div>
+          <h3 className={cx("text-[11px] uppercase tracking-wider text-muted font-semibold mx-3 mb-2.5")}>{section.title}</h3>
+          {section.children.map(fn(item) => <NavEntry key={item.id or item.title} item={item} page={page} onNavigate={onNavigate} nested={false}/>)}
+        </div>
+      }
     </section>)}
   </nav>;
 }
 
 fn SearchDialog(props) {
+  const { pages, onNavigate } = props;
   const [q, setQ] = useState("");
   const [cursor, move] = useState(0);
-  const hits = props.pages.filter(fn(p) => (p.trail.join(" ") + " " + p.title + " " + p.id).toLowerCase().includes(q.trim().toLowerCase()));
+  const hits = pages.filter(fn(p) => (p.trail.join(" ") + " " + p.title + " " + p.id).toLowerCase().includes(q.trim().toLowerCase()));
   const keys = fn(e) {
-    if (e.key == "Enter" and hits[cursor]) { location.href = urlFor(hits[cursor].id); }
+    if (e.key == "Enter" and hits[cursor]) {
+      e.preventDefault();
+      onNavigate(hits[cursor].id, "");
+    }
     if (e.key == "ArrowDown" or e.key == "ArrowUp") {
       e.preventDefault();
       move(Math.max(0, Math.min(hits.length - 1, cursor + (if (e.key == "ArrowDown") 1 else -1))));
     }
   };
   useEffect(fn() {
-    document.querySelector(".hits .selected")?.scrollIntoView({ block: "nearest" });
+    document.querySelector("[data-search-hit='selected']")?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
   return <div>
-    <div className="query"><Search size={20}/><input placeholder="Поиск по названию и разделу" autoFocus value={q}
-      onKeyDown={keys} onChange={fn(e) { setQ(e.target.value); move(0); }}/></div>
-    <div className="hits">
-      {not hits.length and <p>Страниц с таким названием нет</p>}
-      {hits.map(fn(p, i) => <a key={p.id} className={if (i == cursor) "selected" else ""} href={urlFor(p.id)}>
-        <FileText size={18}/><span><small>{p.trail.join(" / ")}</small>{p.title}</span></a>)}
+    <div className={cx("flex items-center gap-3 pl-5 pr-14 py-5 border-b border-line")}>
+      <Search size={20} className={cx("text-muted")}/>
+      <input
+        placeholder="Поиск по названию и разделу"
+        autoFocus
+        value={q}
+        onKeyDown={keys}
+        onChange={fn(e) { setQ(e.target.value); move(0); }}
+        className={cx("w-full outline-none text-ink")}
+      />
+    </div>
+    <div className={cx("docs-scroll max-h-[55vh] p-2.5 overflow-auto flex flex-col gap-0.5")}>
+      {not hits.length and <p className={cx("text-sm text-muted px-4 py-3 m-0")}>Страниц с таким названием нет</p>}
+      {hits.map(fn(p, i) => <SpaLink
+        key={p.id}
+        href={urlFor(p.id)}
+        onNavigate={onNavigate}
+        className={cx(
+          "flex items-center gap-3.5 text-sm px-4 py-3 rounded-md leading-snug transition",
+          if (i == cursor) "bg-wash text-accent font-semibold" else "text-ink hover:bg-surface",
+        )}
+      >
+        <span data-search-hit={if (i == cursor) "selected" else ""} className={cx("flex items-center gap-3.5 min-w-0")}>
+          <FileText size={18} className={cx(if (i == cursor) "text-accent" else "text-muted")}/>
+          <span className={cx("min-w-0")}>
+            <small className={cx("block text-muted text-xs mb-0.5 font-normal")}>{p.trail.join(" / ")}</small>
+            {p.title}
+          </span>
+        </span>
+      </SpaLink>)}
     </div>
   </div>;
 }
 
 fn Inspector(props) {
+  const { blocks, liveStatus } = props;
   const [index, select] = useState(1);
-  const block = props.blocks[index];
+  const safeIndex = Math.min(index, blocks.length - 1);
+  const block = blocks[safeIndex];
   const label = fn(i) {
     if (i == 0) { return "Дерево"; }
     if (i == 1) { return "Документ"; }
     return "AST " + (i - 1);
   };
-  return <div className="inspector">
-    <h2>Блоки страницы</h2>
-    <div className="tabs">{props.blocks.map(fn(b, i) => <button key={i}
-      onClick={fn() => select(i)} className={if (i == index) "selected" else ""}>{label(i)}</button>)}</div>
-    <div className="digest"><ShieldCheck size={18}/><code>{block.hash}</code><CopyButton label="Скопировать SHA-256" value={block.hash}/></div>
-    <div className="sizes">GZIP · {block.length} Б · Buddy · {block.size / 1024} КиБ</div>
-    <pre key={index}>{JSON.stringify(block.value, null, 2)}</pre>
+  const cssRules = registeredCSSCount();
+  return <div className={cx("p-5 md:p-6")}>
+    <h2 className={cx("text-xl font-bold text-ink m-0")}>Блоки страницы</h2>
+    <div className={cx("flex items-center gap-1 overflow-auto mt-5 mb-3.5")}>
+      {blocks.map(fn(b, i) => <button
+        key={i}
+        type="button"
+        onClick={fn() => select(i)}
+        className={cx(
+          "whitespace-nowrap px-2.5 py-1.5 rounded-md text-[13px] cursor-pointer transition",
+          if (i == safeIndex) "bg-wash text-accent font-semibold" else "text-body hover:bg-surface",
+        )}
+      >{label(i)}</button>)}
+    </div>
+    <div className={cx("flex items-center gap-2.5 text-xs text-accent break-anywhere")}>
+      <ShieldCheck size={18}/>
+      <code className={cx("font-mono")}>{block.hash}</code>
+      <CopyButton label="Скопировать SHA-256" value={block.hash}/>
+    </div>
+    <div className={cx("text-muted text-xs my-3")}>
+      GZIP · {block.length} Б · Buddy · {block.size / 1024} КиБ · Converged WASM Zuno · {cssRules} правил · WT · {liveStatus}
+    </div>
+    <pre key={safeIndex} className={cx("m-0 bg-panel border border-line rounded-md max-h-[42dvh] overflow-auto font-mono text-xs leading-relaxed p-4")}>
+      {JSON.stringify(block.value, null, 2)}
+    </pre>
   </div>;
 }
 
 fn Modal(props) {
-  const ref = useRef(null);
-  useEffect(fn() { ref.current.showModal(); }, []);
-  return <dialog ref={ref} aria-label={props.title} onCancel={props.close}
-    onClick={fn(e) { if (e.target == ref.current) { props.close(); } }}>
-    <div className="dialog-content">
-      <button className="close" aria-label="Закрыть" onClick={props.close}><X size={19}/></button>
-      {props.children}
+  const { title, close, children } = props;
+  useEffect(fn() {
+    const onKey = fn(e) {
+      if (e.key == "Escape") { close(); }
+    };
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKey);
+    return fn() {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  return <div
+    role="dialog"
+    aria-modal="true"
+    aria-label={title}
+    className={cx("fixed inset-0 z-50 bg-backdrop backdrop-blur-sm flex items-start justify-center pt-[6vh] md:pt-[12vh] px-4")}
+    onClick={fn(e) { if (e.target == e.currentTarget) { close(); } }}
+  >
+    <div className={cx("relative w-[min(92vw,640px)] max-h-[84dvh] md:max-h-[78dvh] overflow-auto rounded-xl bg-canvas text-ink border border-line shadow-lg")}>
+      <button
+        type="button"
+        className={cx("absolute right-4 top-4 text-muted p-1.5 rounded-sm cursor-pointer hover:text-accent hover:bg-surface transition z-10")}
+        aria-label="Закрыть"
+        onClick={close}
+      ><X size={19}/></button>
+      {children}
     </div>
-  </dialog>;
+  </div>;
 }
 
 fn Toc(props) {
-  const { headings, current, data } = props;
-  return <div className="outline">
-    {headings.length > 0 and <section>
-      <h3><List size={16}/>На этой странице</h3>
-      {headings.map(fn(h) => <a key={h[1].id} className={if (current == h[1].id) "chosen" else ""}
-        href={"#" + h[1].id} onClick={props.close}>{nodeText(h)}</a>)}
+  const { headings, current, inspect, close, onNavigate } = props;
+  return <div className={cx("text-muted text-[13px]")}>
+    {headings.length > 0 and <section className={cx("mb-4 pb-5 border-b border-line")}>
+      <h3 className={cx("flex items-center gap-2 text-ink text-sm font-semibold mt-0 mb-3.5")}>
+        <List size={16}/>На этой странице
+      </h3>
+      <div className={cx("flex flex-col")}>
+        {headings.map(fn(h) {
+          const active = current == h[1].id;
+          return <a
+            key={h[1].id}
+            href={"#" + h[1].id}
+            onClick={close}
+            className={cx(
+              "flex items-center px-3.5 py-1.5 leading-snug border-l transition",
+              if (active) "border-l-2 border-accent text-accent font-medium" else "border-line text-muted hover:text-accent",
+            )}
+          >{nodeText(h)}</a>;
+        })}
+      </div>
     </section>}
-    <button onClick={props.inspect}><Boxes size={16}/>Блоки страницы<ChevronRight size={14}/></button>
-    <a className="source" href={urlFor("format.md")}><Braces size={16}/>Формат данных</a>
+    <button
+      type="button"
+      onClick={inspect}
+      className={cx("flex items-center gap-2 text-[13px] my-3.5 cursor-pointer text-muted hover:text-accent transition")}
+    >
+      <Boxes size={16}/>Блоки страницы<ChevronRight size={14} className={cx("ml-1")}/>
+    </button>
+    <SpaLink
+      href={urlFor("format.md")}
+      onNavigate={onNavigate}
+      className={cx("flex items-center gap-2 text-[13px] my-3.5 text-muted hover:text-accent transition")}
+    >
+      <Braces size={16}/>Формат данных
+    </SpaLink>
   </div>;
 }
 
 fn Reader(props) {
-  const data = props.data;
-  const { pages, index, page, nodes } = data;
-  const prev = pages[index - 1];
-  const next = pages[index + 1];
-  const headings = nodes.filter(fn(n) => n[0] == "h2");
-  const [current, mark] = useState(headings[0] and headings[0][1].id);
-  const [popup, show] = useState("");
-  const [theme, setTheme] = useState(document.documentElement.dataset.theme);
-  const close = fn() => show("");
-  const inspect = fn() => show("blocks");
-  const toggle = fn() {
-    const target = if (theme == "light") "dark" else "light";
-    document.documentElement.dataset.theme = target;
-    localStorage.setItem("docs-theme", target);
-    setTheme(target);
-  };
+  const { model } = props;
+  const catalog = useUnit(model.$catalog);
+  const doc = useUnit(model.$doc);
+  const targetHash = useUnit(model.$targetHash);
+  const errMsg = useUnit(model.$error);
+  const theme = useUnit(model.$theme);
+  const popup = useUnit(model.$popup);
+  const current = useUnit(model.$activeHeading);
+  const loading = useUnit(model.$loading);
+  const liveStatus = useUnit(model.$liveStatus);
+
+  const close = fn() => model.popupChanged.emit("");
+  const inspect = fn() => model.popupChanged.emit("blocks");
+  const onNavigate = fn(id, hash = "") => model.navigate(id, hash);
+
   useEffect(fn() {
-    document.title = page.title + " · " + data.title;
-    const keys = fn(e) {
+    const onKey = fn(e) {
       if ((e.ctrlKey or e.metaKey) and e.key.toLowerCase() == "k") {
         e.preventDefault();
-        show("search");
+        model.popupChanged.emit("search");
       }
     };
-    const scroll = fn() {
-      var id = headings[0] and headings[0][1].id;
+    const onPopstate = fn() {
+      const ref = pageRefFromUrl(location.href);
+      model.handlePopstate(ref.id, ref.hash);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("popstate", onPopstate);
+    return fn() {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("popstate", onPopstate);
+    };
+  }, [model]);
+
+  useEffect(fn() {
+    if (not doc or not catalog) { return; }
+    document.title = doc.page.title + " · " + catalog.title;
+    if (targetHash) {
+      const targetEl = document.getElementById(targetHash);
+      if (targetEl) { targetEl.scrollIntoView(); }
+    } else {
+      window.scrollTo(0, 0);
+    }
+  }, [doc, catalog, targetHash]);
+
+  useEffect(fn() {
+    if (not doc) { return; }
+    const headings = doc.nodes.filter(fn(n) => Array.isArray(n) and n[0] == "h2");
+    const onScroll = fn() {
+      var id = (headings[0] and headings[0][1].id) or "";
       for (h in headings) {
         const el = document.getElementById(h[1].id);
         if (el and el.getBoundingClientRect().top <= 120) { id = el.id; }
@@ -145,62 +322,186 @@ fn Reader(props) {
       if (headings.length and window.scrollY > 0 and window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2) {
         id = headings[headings.length - 1][1].id;
       }
-      mark(id);
+      model.headingMarked.emit(id);
     };
-    window.addEventListener("keydown", keys);
-    window.addEventListener("scroll", scroll);
-    if (location.hash) { document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView(); }
-    return fn() { window.removeEventListener("keydown", keys); window.removeEventListener("scroll", scroll); };
-  }, []);
-  const toc = <Toc data={data} headings={headings} current={current} inspect={inspect} close={close}/>;
-  return <div>
-    <header><div className="bar">
-      <button className="mobile" aria-label="Разделы" onClick={fn() => show("nav")}><Menu size={20}/></button>
-      <a className="brand" href="./">
-        <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-          <path d="M18 1 34 10 26 14.5 18 10 10 14.5 2 10Z" fill="#0cba8b"/>
-          <path d="M2 13.5 18 22.5 26 18 34 22.5 18 32 2 23Z" fill="#04886d"/>
-          <path d="M34 13.5 18 22.5 10 18 18 13.5 26 18Z" fill="#11c99a"/>
-        </svg>{data.title}<span>Docs</span>
-      </a>
-      <button className="search" onClick={fn() => show("search")} aria-label="Поиск по документации">
-        <Search size={17}/><span>Поиск по документации</span><kbd>Ctrl K</kbd>
-      </button>
-      <div className="tools">
-        <button className="blocks" onClick={inspect}><SquareStack size={17}/><span>Блоки</span></button>
-        <button aria-label="Сменить тему" onClick={toggle}>{if (theme == "light") <Moon size={19}/> else <Sun size={19}/>}</button>
-        <button className="mobile-toc" aria-label="Оглавление" onClick={fn() => show("toc")}><List size={19}/></button>
+    window.addEventListener("scroll", onScroll);
+    return fn() { window.removeEventListener("scroll", onScroll); };
+  }, [doc, model]);
+
+  if (errMsg and not doc) {
+    return <main className={cx("max-w-[934px] mx-auto px-6 py-12")}>
+      <h1 className={cx("text-3xl font-bold text-ink mb-4")}>Не удалось открыть статью</h1>
+      <p className={cx("text-body mb-4")}>{errMsg}</p>
+      <SpaLink href="./" onNavigate={onNavigate} className={cx("text-accent underline underline-offset-4")}>К началу</SpaLink>
+    </main>;
+  }
+
+  if (not catalog or not doc) {
+    return <div className={cx("min-h-screen flex items-center justify-center bg-canvas text-muted text-sm")}>
+      Загрузка блоков…
+    </div>;
+  }
+
+  const { pages, tree, title, root } = catalog;
+  const { page, index, nodes, blocks } = doc;
+  const prev = pages[index - 1];
+  const next = pages[index + 1];
+  const headings = nodes.filter(fn(n) => Array.isArray(n) and n[0] == "h2");
+  const toc = <Toc headings={headings} current={current} inspect={inspect} close={close} onNavigate={onNavigate}/>;
+
+  return <div className={cx("min-h-screen bg-canvas text-ink font-sans")}>
+    <header className={cx("sticky top-0 z-40 bg-canvas border-b border-line")}>
+      <div className={cx("flex items-center max-w-[1520px] mx-auto h-[58px] md:h-[67px] px-4 md:px-0 gap-3 md:gap-0")}>
+        <button
+          type="button"
+          className={cx("inline-flex md:hidden items-center justify-center cursor-pointer text-ink hover:text-accent")}
+          aria-label="Разделы"
+          onClick={fn() => model.popupChanged.emit("nav")}
+        ><Menu size={20}/></button>
+
+        <div className={cx("flex items-center md:w-[242px] xl:w-[268px] shrink-0 md:pl-5 xl:pl-7")}>
+          <SpaLink
+            href="./"
+            onNavigate={onNavigate}
+            className={cx("flex items-center w-max gap-2 font-bold text-[17px] md:text-[20px] tracking-tight text-ink hover:text-accent transition")}
+          >
+            <svg width="32" height="32" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+              <path d="M18 1 34 10 26 14.5 18 10 10 14.5 2 10Z" fill="#0cba8b"/>
+              <path d="M2 13.5 18 22.5 26 18 34 22.5 18 32 2 23Z" fill="#04886d"/>
+              <path d="M34 13.5 18 22.5 10 18 18 13.5 26 18Z" fill="#11c99a"/>
+            </svg>
+            {title}
+            <span className={cx("hidden md:inline-block text-[13px] font-medium text-muted pl-3 py-0.5 border-l border-line ml-1")}>Docs</span>
+          </SpaLink>
+        </div>
+
+        <div className={cx("flex-1 flex items-center justify-end md:justify-center px-2")}>
+          <button
+            type="button"
+            onClick={fn() => model.popupChanged.emit("search")}
+            aria-label="Поиск по документации"
+            className={cx("flex items-center gap-2.5 cursor-pointer text-body md:text-muted md:w-[min(438px,92%)] md:bg-panel md:border md:border-line md:rounded-md md:px-3 md:py-2 text-[13px] hover:border-accent hover:text-accent transition")}
+          >
+            <Search size={17}/>
+            <span className={cx("hidden md:inline")}>Поиск по документации</span>
+            <kbd className={cx("hidden md:inline-block ml-auto font-sans text-xs border border-line bg-canvas rounded-sm px-1.5 py-0.5")}>Ctrl K</kbd>
+          </button>
+        </div>
+
+        <div className={cx("flex items-center justify-end gap-4 xl:gap-5 md:w-[202px] xl:w-[220px] shrink-0 md:pr-5 xl:pr-8 text-body text-sm font-medium")}>
+          <button
+            type="button"
+            onClick={inspect}
+            className={cx("inline-flex items-center gap-2 cursor-pointer md:pr-4 xl:pr-5 md:border-r md:border-line hover:text-accent transition")}
+          >
+            <SquareStack size={18}/>
+            <span className={cx("hidden xl:inline")}>Блоки</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Сменить тему"
+            onClick={fn() => model.themeToggled.emit(null)}
+            className={cx("inline-flex items-center justify-center cursor-pointer hover:text-accent transition")}
+          >{if (theme == "light") <Moon size={19}/> else <Sun size={19}/>}</button>
+          <button
+            type="button"
+            className={cx("inline-flex lg:hidden items-center justify-center cursor-pointer hover:text-accent transition")}
+            aria-label="Оглавление"
+            onClick={fn() => model.popupChanged.emit("toc")}
+          ><List size={19}/></button>
+        </div>
       </div>
-    </div></header>
-    <div className="layout">
-      <div className="rail"><Sidebar data={data}/>
-        <div className="foot"><CircleDot size={14}/>Локальная сборка<span>{data.root.documents} стр.</span></div>
+    </header>
+
+    <div className={cx("flex items-start max-w-[1520px] mx-auto")}>
+      <div className={cx("docs-scroll hidden md:flex flex-col sticky top-[68px] h-[calc(100dvh_-_68px)] overflow-auto w-[242px] xl:w-[268px] shrink-0 border-r border-line bg-panel")}>
+        <Sidebar tree={tree} page={page} onNavigate={onNavigate}/>
+        <div className={cx("mt-auto mx-4 xl:mx-5 flex items-center gap-2 pt-4 pb-6 px-1 border-t border-line text-muted text-xs")}>
+          <CircleDot size={14} className={cx(if (liveStatus == "connected") "text-ok" else "text-accent")}/>
+          <span>{if (liveStatus == "connected") "Live WT" else "Локальная сборка"}</span>
+          <span className={cx("ml-auto")}>{root.documents} стр.</span>
+        </div>
       </div>
-      <main>
-        <div className="crumbs">
-          {page.trail.map(fn(t) => <span key={t}>{t}<ChevronRight size={13}/></span>)}
-          <b>{page.title}</b>
+
+      <main className={cx("flex-1 min-w-0 max-w-[934px] w-full mx-auto pt-7 pb-14 px-5 md:pt-10 md:pb-20 md:px-10 xl:px-16 transition", if (loading) "opacity-60" else "opacity-100")}>
+        <div className={cx("flex items-center text-muted text-xs md:text-[13px] gap-2 min-h-[25px]")}>
+          {page.trail.map(fn(t, idx) => <span key={t} className={cx("flex items-center gap-2 whitespace-nowrap", if (idx > 0) "hidden md:flex" else "")}>
+            {t}<ChevronRight size={13}/>
+          </span>)}
+          <b className={cx("font-medium text-accent truncate")}>{page.title}</b>
           <CopyButton label="Скопировать ссылку" value={location.href}/>
         </div>
-        <h1>{page.title}</h1>
-        <MarkdownRenderer nodes={nodes} path={page.id}/>
-        <footer>
-          {prev and <a href={urlFor(prev.id)}><ArrowLeft size={18}/><div><small>Назад</small>{prev.title}</div></a>}
-          {next and <a className="next" href={urlFor(next.id)}><div><small>Далее</small>{next.title}</div><ArrowRight size={18}/></a>}
+        <h1 className={cx("mt-4 md:mt-5 mb-4 text-[clamp(32px,3.2vw,46px)] font-bold leading-tight tracking-tight text-ink break-anywhere")}>
+          {page.title}
+        </h1>
+        {errMsg and <p role="alert" className={cx("my-3 px-3 py-2 rounded-md bg-panel border border-danger text-danger text-xs")}>{errMsg}</p>}
+        <MarkdownRenderer nodes={nodes} path={page.id} onNavigate={onNavigate}/>
+        <footer className={cx("border-t border-line pt-5 mt-12 flex items-center gap-4")}>
+          {prev and <SpaLink
+            href={urlFor(prev.id)}
+            onNavigate={onNavigate}
+            className={cx("flex items-center gap-3 text-sm font-medium max-w-[48%] break-anywhere text-ink hover:text-accent transition")}
+          >
+            <ArrowLeft size={18}/>
+            <div>
+              <small className={cx("block text-muted text-xs mb-1 font-normal")}>Назад</small>
+              {prev.title}
+            </div>
+          </SpaLink>}
+          {next and <SpaLink
+            href={urlFor(next.id)}
+            onNavigate={onNavigate}
+            className={cx("ml-auto flex items-center gap-3 text-sm font-medium max-w-[48%] break-anywhere text-right text-ink hover:text-accent transition")}
+          >
+            <div>
+              <small className={cx("block text-muted text-xs mb-1 font-normal")}>Далее</small>
+              {next.title}
+            </div>
+            <ArrowRight size={18}/>
+          </SpaLink>}
         </footer>
       </main>
-      <aside>{toc}</aside>
+
+      <aside className={cx("docs-scroll hidden lg:block sticky top-[68px] h-[calc(100dvh_-_68px)] overflow-auto w-[202px] xl:w-[220px] shrink-0 pt-12 pr-4 pb-6")}>
+        {toc}
+      </aside>
     </div>
+
     {popup and <Modal key={popup} title={popup} close={close}>
-      {popup == "search" and <SearchDialog pages={pages}/>}
-      {popup == "blocks" and <Inspector blocks={data.blocks}/>}
-      {popup == "nav" and <Sidebar data={data}/>}
-      {popup == "toc" and toc}
+      {popup == "search" and <SearchDialog pages={pages} onNavigate={onNavigate}/>}
+      {popup == "blocks" and <Inspector blocks={blocks} liveStatus={liveStatus}/>}
+      {popup == "nav" and <div className={cx("p-2")}><Sidebar tree={tree} page={page} onNavigate={onNavigate}/></div>}
+      {popup == "toc" and <div className={cx("p-6")}>{toc}</div>}
     </Modal>}
   </div>;
 }
 
-const root = createRoot(document.getElementById("root"));
-loadPage().then(fn(data) => root.render(<Reader data={data}/>)).catch(fn(err) {
-  root.render(<main className="error"><h1>Не удалось открыть статью</h1><p>{err.message}</p><a href="./">К началу</a></main>);
+async fn boot() {
+  await initCore(fetch("./converged-core.wasm"));
+  injectTheme(document, DOCS_THEME_CSS);
+
+  const url = new URL(location.href);
+  const initialRef = pageRefFromUrl(location.href);
+  const wtUrl = url.searchParams.get("wt") or "";
+  const model = createDocsModel({
+    initialPageId: initialRef.id,
+    initialHash: initialRef.hash,
+    wtUrl: wtUrl,
+  });
+
+  // Expose model on window for debugging / live signal testing in DevTools
+  globalThis.__docsModel = model;
+  model.start(initialRef.id, initialRef.hash);
+
+  const root = createRoot(document.getElementById("root"));
+  root.render(<Reader model={model}/>);
+}
+
+boot().catch(fn(err) {
+  const root = createRoot(document.getElementById("root"));
+  root.render(<main style={{ padding: "40px", fontFamily: "system-ui, sans-serif" }}>
+    <h1>Не удалось запустить Converged Docs</h1>
+    <p>{err.message}</p>
+    <a href="./">К началу</a>
+  </main>);
 });

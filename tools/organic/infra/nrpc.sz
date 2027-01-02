@@ -2,6 +2,7 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const GATEWAY_SO = join(ROOT, "rutines/quic-transport/zig-out/lib/libdetonation_gateway.so");
@@ -92,6 +93,64 @@ pub fn prepareBlob(raw: Uint8Array) any {
       raw_size: raw.length,
       sha256: sha256Hex(raw),
       compressed_size: compressedSize,
+      blocks: hashes,
+    },
+  };
+}
+
+/// Pack a public browser asset into pure Buddy blocks (zero per-block headers).
+/// When `compress` is true, encodes the whole asset once as `br` (or `gzip`) so the HTTP
+/// routine streams raw block bytes directly with `Content-Encoding` and zero decompression.
+pub fn prepareWebBlob(raw: Uint8Array, compress: bool = true, encoding: string = "br") any {
+  if (raw.length == 0) {
+    throw new Error("Empty web blob");
+  }
+  var payload = raw;
+  var activeEncoding = "";
+  if (compress) {
+    const brParams: any = {};
+    brParams[zlibConstants.BROTLI_PARAM_QUALITY] = 6;
+    const encoded = if (encoding == "gzip")
+      new Uint8Array(gzipSync(raw, { level: 9 }))
+    else
+      new Uint8Array(brotliCompressSync(raw, { params: brParams }));
+    if (encoded.length < raw.length) {
+      payload = encoded;
+      activeEncoding = if (encoding == "gzip") "gzip" else "br";
+    }
+  }
+
+  const items: any[] = [];
+  const hashes: string[] = [];
+  var off = 0;
+  while (off < payload.length) {
+    const slice = payload.subarray(off, Math.min(off + LIMIT, payload.length));
+    const block = padBuddy(slice);
+    const h = sha256Hex(block);
+    items.push([h, block]);
+    hashes.push(h);
+    off += LIMIT;
+  }
+
+  if (activeEncoding) {
+    return {
+      items,
+      meta: {
+        codec: activeEncoding,
+        encoding: activeEncoding,
+        encoded_size: payload.length,
+        raw_size: raw.length,
+        sha256: sha256Hex(raw),
+        blocks: hashes,
+      },
+    };
+  }
+  return {
+    items,
+    meta: {
+      codec: "raw",
+      raw_size: raw.length,
+      sha256: sha256Hex(raw),
       blocks: hashes,
     },
   };

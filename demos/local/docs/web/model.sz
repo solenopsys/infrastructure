@@ -1,0 +1,305 @@
+import {
+  batch,
+  createEffect,
+  createEvent,
+  createSignalChannel,
+  createStore,
+  createWtSignalBridge,
+  sample,
+} from "../../../../platform/converged/ui/src/index.sz";
+import { loadCatalog, loadDocument, urlFor } from "./blocks.sz";
+
+fn applyDomTheme(theme: string) {
+  if (typeof document != "undefined" and document.documentElement) {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle("dark", theme == "dark");
+  }
+  try {
+    if (typeof localStorage != "undefined") {
+      localStorage.setItem("docs-theme", theme);
+    }
+  } catch {}
+}
+
+fn defaultPushUrl(id: string, hash: string, replace: bool) {
+  if (typeof history == "undefined" or typeof location == "undefined") {
+    return;
+  }
+  const target = (if (id) urlFor(id) else "./") + (if (hash) "#" + encodeURIComponent(hash) else "");
+  if (location.search + location.hash == target) {
+    return;
+  }
+  if (replace) {
+    history.replaceState({ page: id, hash: hash }, "", target);
+  } else {
+    history.pushState({ page: id, hash: hash }, "", target);
+  }
+}
+
+/// WASM Effector SPA state model for Solenopsys Docs.
+/// Ready for real-time backend updates over Detonation WebTransport messaging (`docs.root.updated`).
+pub fn createDocsModel(opts: any = {}) {
+  const loadCatalogFn = opts.loadCatalog orelse loadCatalog;
+  const loadDocumentFn = opts.loadDocument orelse loadDocument;
+  const pushUrl = opts.pushUrl orelse defaultPushUrl;
+  const onThemeChange = opts.onThemeChange orelse applyDomTheme;
+
+  const initialTheme = opts.initialTheme orelse (
+    if (typeof document != "undefined" and document.documentElement)
+      (document.documentElement.dataset.theme or "light")
+    else
+      "light"
+  );
+
+  // Events (WASM graph nodes)
+  const booted = createEvent();
+  const navigateRequested = createEvent();
+  const popstateOccurred = createEvent();
+  const themeToggled = createEvent();
+  const popupChanged = createEvent();
+  const headingMarked = createEvent();
+  const liveStatusChanged = createEvent();
+  const liveStatsChanged = createEvent();
+
+  // WASM Signal Bus channels — receive live server pushes via `wt_ingest_frame` or local emits
+  const rootUpdatedChannel = createSignalChannel("docs.root.updated");
+
+  // Stores (JSON-serializable WASM state nodes)
+  const $catalog = createStore(null);
+  const $doc = createStore(null);
+  const $pageId = createStore(opts.initialPageId orelse "");
+  const $targetHash = createStore(opts.initialHash orelse "");
+  const $error = createStore(null);
+  const $theme = createStore(initialTheme);
+  const $popup = createStore("");
+  const $activeHeading = createStore("");
+  const $liveStatus = createStore("local").on(liveStatusChanged, fn(_, s) => s);
+  const $liveStats = createStore({
+    rxFrames: 0,
+    txFrames: 0,
+    rxDelivered: 0,
+    reconnects: 0,
+  }).on(liveStatsChanged, fn(_, s) => s);
+
+  var docSeq = 0;
+  var wtBridge: any = null;
+  var wtUnsubs: any[] = [];
+
+  // Async WASM Effector effects
+  const loadCatalogFx = createEffect(async fn(rootOverride: any = null) {
+    return await loadCatalogFn(rootOverride);
+  });
+
+  const loadDocumentFx = createEffect(async fn(req: any) {
+    docSeq += 1;
+    const seq = docSeq;
+    const doc = await loadDocumentFn(req.catalog, req.id);
+    return { seq: seq, doc: doc, hash: req.hash or "" };
+  });
+
+  // Reducers
+  $catalog.on(loadCatalogFx.doneData, fn(_, catalog) => catalog);
+
+  $doc.on(loadDocumentFx.doneData, fn(prev, res) {
+    if (res.seq != docSeq) {
+      return prev;
+    }
+    return res.doc;
+  });
+
+  $pageId
+    .on(booted, fn(_, payload) => (payload and payload.id) or "")
+    .on(navigateRequested, fn(_, payload) => (payload and payload.id) or "")
+    .on(popstateOccurred, fn(_, payload) => (payload and payload.id) or "")
+    .on(loadDocumentFx.doneData, fn(prev, res) {
+      if (res.seq != docSeq) {
+        return prev;
+      }
+      return res.doc.page.id;
+    });
+
+  $targetHash
+    .on(booted, fn(_, payload) => (payload and payload.hash) or "")
+    .on(navigateRequested, fn(_, payload) => (payload and payload.hash) or "")
+    .on(popstateOccurred, fn(_, payload) => (payload and payload.hash) or "");
+
+  $activeHeading
+    .on(headingMarked, fn(_, id) => id or "")
+    .on(loadDocumentFx.doneData, fn(prev, res) {
+      if (res.seq != docSeq) {
+        return prev;
+      }
+      const firstH2 = res.doc.nodes.find(fn(n) => Array.isArray(n) and n[0] == "h2");
+      return (firstH2 and firstH2[1] and firstH2[1].id) or "";
+    });
+
+  $error
+    .on(loadCatalogFx.doneData, fn() => null)
+    .on(loadDocumentFx.doneData, fn() => null)
+    .on(loadCatalogFx.failData, fn(_, msg) => msg)
+    .on(loadDocumentFx.failData, fn(_, msg) => msg);
+
+  $popup
+    .on(popupChanged, fn(_, next) => next or "")
+    .on(navigateRequested, fn() => "")
+    .on(popstateOccurred, fn() => "");
+
+  $theme.on(themeToggled, fn(cur) => if (cur == "light") "dark" else "light");
+
+  // Side effects via WASM Effector subscriptions & sample
+  const unsubTheme = $theme.watch(fn(t) => onThemeChange(t));
+
+  // Initial boot -> fetch catalog
+  sample({
+    clock: booted,
+    fn: fn() => null,
+    target: loadCatalogFx,
+  });
+
+  // Live root update from WebTransport / WASM Signal Bus -> reload catalog in-place
+  sample({
+    clock: rootUpdatedChannel.event,
+    fn: fn(payload) => payload,
+    target: loadCatalogFx,
+  });
+
+  // Catalog loaded -> load currently selected (or first) document
+  sample({
+    clock: loadCatalogFx.doneData,
+    source: { id: $pageId, hash: $targetHash },
+    fn: fn(state, catalog) {
+      const targetId = if (state.id and catalog.pages.some(fn(p) => p.id == state.id))
+        state.id
+      else
+        catalog.pages[0].id;
+      return { catalog: catalog, id: targetId, hash: state.hash };
+    },
+    target: loadDocumentFx,
+  });
+
+  // SPA navigation -> update browser History URL & load document without reloading page
+  const unsubNavHistory = navigateRequested.subscribe(fn(payload) {
+    const catalog = $catalog.get();
+    const targetId = (payload and payload.id) or (catalog and catalog.pages[0] and catalog.pages[0].id) or "";
+    pushUrl(targetId, (payload and payload.hash) or "", Boolean(payload and payload.replace));
+  });
+
+  sample({
+    clock: [navigateRequested, popstateOccurred],
+    source: $catalog,
+    filter: fn(catalog) => Boolean(catalog),
+    fn: fn(catalog, payload) => ({
+      catalog: catalog,
+      id: (payload and payload.id) or catalog.pages[0].id,
+      hash: (payload and payload.hash) or "",
+    }),
+    target: loadDocumentFx,
+  });
+
+  const connectLive = fn(url: string, wtOpts: any = undefined) {
+    if (wtBridge) {
+      wtBridge.dispose();
+      wtBridge = null;
+    }
+    for (u in wtUnsubs) {
+      u();
+    }
+    wtUnsubs = [];
+
+    const bridge = createWtSignalBridge({
+      url: url,
+      clientId: "docs",
+      autoReconnect: true,
+      options: wtOpts,
+    });
+    wtBridge = bridge;
+    // Subscribe server-side topic "docs.root.updated" (dispatched directly into WASM signal bus!)
+    bridge.topic("docs.root.updated");
+    wtUnsubs.push(bridge.status.watch(fn(s) => liveStatusChanged.emit(s)));
+    wtUnsubs.push(bridge.stats.watch(fn(s) => liveStatsChanged.emit(s)));
+    bridge.connect().catch(fn() {});
+    return bridge;
+  };
+
+  const navigate = fn(id: string, hash: string = "", replace: bool = false) {
+    navigateRequested.emit({ id: id, hash: hash, replace: replace });
+  };
+
+  const handlePopstate = fn(id: string, hash: string = "") {
+    popstateOccurred.emit({ id: id, hash: hash });
+  };
+
+  const start = fn(id: string = "", hash: string = "") {
+    booted.emit({ id: id, hash: hash });
+    if (opts.wtUrl) {
+      connectLive(opts.wtUrl);
+    }
+  };
+
+  const dispose = fn() {
+    unsubTheme();
+    unsubNavHistory();
+    for (u in wtUnsubs) {
+      u();
+    }
+    wtUnsubs = [];
+    if (wtBridge) {
+      wtBridge.dispose();
+      wtBridge = null;
+    }
+    rootUpdatedChannel.dispose();
+    loadCatalogFx.dispose();
+    loadDocumentFx.dispose();
+    $catalog.dispose();
+    $doc.dispose();
+    $pageId.dispose();
+    $targetHash.dispose();
+    $error.dispose();
+    $theme.dispose();
+    $popup.dispose();
+    $activeHeading.dispose();
+    $liveStatus.dispose();
+    $liveStats.dispose();
+    booted.dispose();
+    navigateRequested.dispose();
+    popstateOccurred.dispose();
+    themeToggled.dispose();
+    popupChanged.dispose();
+    headingMarked.dispose();
+    liveStatusChanged.dispose();
+    liveStatsChanged.dispose();
+  };
+
+  return {
+    // Stores
+    $catalog,
+    $doc,
+    $pageId,
+    $targetHash,
+    $error,
+    $theme,
+    $popup,
+    $activeHeading,
+    $liveStatus,
+    $liveStats,
+    $loading: loadDocumentFx.pending,
+    $booting: loadCatalogFx.pending,
+    // Events & Channels
+    booted,
+    navigateRequested,
+    popstateOccurred,
+    themeToggled,
+    popupChanged,
+    headingMarked,
+    rootUpdatedChannel,
+    // Effects
+    loadCatalogFx,
+    loadDocumentFx,
+    // Actions
+    start,
+    navigate,
+    handlePopstate,
+    connectLive,
+    dispose,
+  };
+}

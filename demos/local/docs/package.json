@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "organic": "../../../lang/Z/z build ../../../tools/organic commands",
+    "wasm": "../../../lang/Z/z build ../../../platform/converged/core/wasm",
     "import": "mkdir -p out && ../../../tools/organic/out/organic content import collection.json",
-    "web": "bun ../../../lang/transplit/bun-z-build.mjs web/main.xz --target browser --outdir dist --minify && cp web/index.html web/style.css node_modules/@fontsource-variable/inter/files/inter-{latin,cyrillic}-wght-normal.woff2 dist/",
+    "web": "bun run wasm && bun ../../../lang/transplit/bun-z-build.mjs web/main.xz --target browser --outdir dist --minify && cp web/index.html ../../../platform/converged/core/wasm/out/converged-core.wasm node_modules/@fontsource-variable/inter/files/inter-{latin,cyrillic}-wght-normal.woff2 dist/",
     "build": "bun run organic && bun run import && bun run web",
     "start": "bun run build && bun run serve",
     "serve": "bun --preload ../../../lang/transplit/bun-z-plugin.mjs tools/serve.sz",

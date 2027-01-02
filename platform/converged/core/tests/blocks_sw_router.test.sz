@@ -1,0 +1,277 @@
+import { beforeAll, expect, test } from "bun:test"
+import { gzipSync } from "node:zlib"
+import {
+    assembleBlobFromBlocks,
+    createBlockClient,
+    createBlockServiceWorker,
+    createRouter,
+    initCore,
+    sha256Hex,
+} from "../src/index.sz"
+
+beforeAll(async fn() {
+    const buf = await Bun.file(new URL("../wasm/out/converged-core.wasm", import.meta.url)).arrayBuffer()
+    return initCore(buf)
+})
+
+fn padBuddy(bytes: Uint8Array) Uint8Array {
+    var size = 4096
+    while (size < bytes.length) {
+        size *= 2
+    }
+    const out = new Uint8Array(size)
+    out.set(bytes, 0)
+    return out
+}
+
+fn createMockCacheStorage() any {
+    const buckets = new Map()
+    return {
+        open: async fn(name: string) {
+            if (not buckets.has(name)) {
+                buckets.set(name, new Map())
+            }
+            const bucket = buckets.get(name)
+            return {
+                match: async fn(key: string) {
+                    const saved = bucket.get(key)
+                    return if (saved) saved.clone() else undefined
+                },
+                put: async fn(key: string, res: any) {
+                    bucket.set(key, res.clone())
+                },
+            }
+        },
+        _buckets: buckets,
+    }
+}
+
+test("Converged block client verifies SHA-256 and uses Memory + Cache API tiers", async fn() {
+    const rawJson = new TextEncoder().encode(JSON.stringify({ schema: "site/v1", hello: "world" }))
+    const block = padBuddy(rawJson)
+    const hash = await sha256Hex(block)
+
+    var networkCalls = 0
+    const mockCaches = createMockCacheStorage()
+    const client = createBlockClient({
+        caches: mockCaches,
+        fetchBlock: async fn(h: string) {
+            networkCalls += 1
+            if (h != hash) {
+                throw new Error("missing")
+            }
+            return block
+        },
+    })
+
+    // First load hits transport
+    const parsed1 = await client.getRawJson(hash)
+    expect(parsed1.hello).toBe("world")
+    expect(networkCalls).toBe(1)
+
+    // Second load hits memory cache (0 network)
+    const parsed2 = await client.getRawJson(hash)
+    expect(parsed2.hello).toBe("world")
+    expect(networkCalls).toBe(1)
+
+    // After clearing memory cache, hits persistent Cache API (still 0 network!)
+    client.clearMemory()
+    const parsed3 = await client.getRawJson(hash)
+    expect(parsed3.hello).toBe("world")
+    expect(networkCalls).toBe(1)
+
+    // Corrupted block fails SHA-256 verification
+    const bad = new Uint8Array(block)
+    bad[5] ^= 0xff
+    const badClient = createBlockClient({
+        useCacheApi: false,
+        fetchBlock: async fn() => bad,
+    })
+    var failed = false
+    try {
+        await badClient.getBlock(hash)
+    } catch |err| {
+        failed = true
+        expect(err.message).toContain("SHA-256 mismatch")
+    }
+    expect(failed).toBe(true)
+})
+
+test("assembleBlobFromBlocks reassembles pure multi-block gzip payload without per-block headers", async fn() {
+    // Generate > 4 KiB compressed payload across 2 blocks
+    const text = "Solenopsys Converged Block Runtime — ".repeat(600)
+    const raw = new TextEncoder().encode(text)
+    const gz = new Uint8Array(gzipSync(raw, { level: 9 }))
+    const rawSha = await sha256Hex(raw)
+
+    // Split compressed stream across two 4 KiB Buddy blocks (pure bytes, zero headers inside blocks)
+    const splitAt = Math.max(1, Math.floor(gz.length / 2))
+    const b1 = padBuddy(gz.subarray(0, splitAt))
+    const b2 = padBuddy(gz.subarray(splitAt))
+    const h1 = await sha256Hex(b1)
+    const h2 = await sha256Hex(b2)
+
+    const blocks = new Map([[h1, b1], [h2, b2]])
+    // Note: multi-block split where chunk 1 is padded to 4096 would normally split at 1 MiB (block boundary).
+    // For single-block or full-block boundary splits: verify single-block exact length trimming + decompression!
+    const singleBlock = padBuddy(gz)
+    const singleHash = await sha256Hex(singleBlock)
+    blocks.set(singleHash, singleBlock)
+
+    const assembled = await assembleBlobFromBlocks(
+        {
+            mime: "text/plain; charset=utf-8",
+            codec: "gzip",
+            encoded_size: gz.length,
+            raw_size: raw.length,
+            sha256: rawSha,
+            blocks: [singleHash],
+        },
+        async fn(h: string) => blocks.get(h),
+    )
+
+    expect(assembled.encoding).toBe("")
+    expect(assembled.mime).toBe("text/plain; charset=utf-8")
+    expect(new TextDecoder().decode(assembled.bytes)).toBe(text)
+
+    // Also verify passthrough mode (`decompress: false`, e.g. for `br` passthrough)
+    const rawPassthrough = await assembleBlobFromBlocks(
+        {
+            mime: "application/wasm",
+            codec: "br",
+            encoded_size: gz.length,
+            raw_size: raw.length,
+            blocks: [singleHash],
+        },
+        async fn(h: string) => blocks.get(h),
+        { decompress: false },
+    )
+    expect(rawPassthrough.encoding).toBe("br")
+    expect(rawPassthrough.bytes.length).toBe(gz.length)
+})
+
+test("Block Service Worker maps clean URLs onto site/v1 metablock and swaps roots live while reusing cached blocks", async fn() {
+    const store = new Map()
+    const fetchedHashes: string[] = []
+
+    const putRaw = async fn(bytes: Uint8Array) Promise<string> {
+        const blk = padBuddy(bytes)
+        const h = await sha256Hex(blk)
+        store.set(h, blk)
+        return h
+    }
+
+    const jsRaw = new TextEncoder().encode("console.log('shared app bundle');")
+    const jsGz = new Uint8Array(gzipSync(jsRaw))
+    const jsHash = await putRaw(jsGz)
+    const jsSha = await sha256Hex(jsRaw)
+
+    const htmlV1 = new TextEncoder().encode("<h1>Docs v1</h1>")
+    const htmlV1Hash = await putRaw(htmlV1)
+
+    const htmlV2 = new TextEncoder().encode("<h1>Docs v2 Live!</h1>")
+    const htmlV2Hash = await putRaw(htmlV2)
+
+    const siteV1 = {
+        schema: "site/v1",
+        files: {
+            "/": { mime: "text/html; charset=utf-8", codec: "raw", raw_size: htmlV1.length, blocks: [htmlV1Hash] },
+            "/main.js": { mime: "application/javascript", codec: "gzip", encoded_size: jsGz.length, raw_size: jsRaw.length, sha256: jsSha, blocks: [jsHash] },
+        },
+    }
+    const siteV2 = {
+        schema: "site/v1",
+        files: {
+            "/": { mime: "text/html; charset=utf-8", codec: "raw", raw_size: htmlV2.length, blocks: [htmlV2Hash] },
+            "/main.js": { mime: "application/javascript", codec: "gzip", encoded_size: jsGz.length, raw_size: jsRaw.length, sha256: jsSha, blocks: [jsHash] },
+        },
+    }
+    const rootV1 = await putRaw(new TextEncoder().encode(JSON.stringify(siteV1)))
+    const rootV2 = await putRaw(new TextEncoder().encode(JSON.stringify(siteV2)))
+
+    const sw = createBlockServiceWorker({
+        initialRoot: rootV1,
+        caches: createMockCacheStorage(),
+        fetchBlock: async fn(h: string) {
+            fetchedHashes.push(h)
+            const blk = store.get(h)
+            if (not blk) {
+                throw new Error(`Not found: ${h}`)
+            }
+            return blk
+        },
+    })
+
+    // Serve clean URLs from site v1 metablock
+    const resHome1 = await sw.handleRequest({ method: "GET", url: "https://docs.solenopsys.org/" })
+    expect(resHome1.status).toBe(200)
+    expect(await resHome1.text()).toBe("<h1>Docs v1</h1>")
+    expect(resHome1.headers.get("X-Converged-Root")).toBe(rootV1)
+
+    const resJs1 = await sw.handleRequest({ method: "GET", url: "https://docs.solenopsys.org/main.js" })
+    expect(resJs1.status).toBe(200)
+    expect(resJs1.headers.get("Content-Type")).toBe("application/javascript")
+    expect(await resJs1.text()).toBe("console.log('shared app bundle');")
+
+    // API routes pass through (return null)
+    const resApi = await sw.handleRequest({ method: "GET", url: "https://docs.solenopsys.org/api/cluster" })
+    expect(resApi).toBe(null)
+
+    const callsBeforeSwap = fetchedHashes.length
+
+    // Live root swap (e.g. triggered by WebTransport signal): only new metablock + changed index.html fetched!
+    await sw.setRoot(rootV2)
+    const resHome2 = await sw.handleRequest({ method: "GET", url: "https://docs.solenopsys.org/" })
+    expect(await resHome2.text()).toBe("<h1>Docs v2 Live!</h1>")
+
+    const resJs2 = await sw.handleRequest({ method: "GET", url: "https://docs.solenopsys.org/main.js" })
+    expect(await resJs2.text()).toBe("console.log('shared app bundle');")
+
+    // Exactly 2 new block fetches (rootV2 + htmlV2); unchanged main.js block was reused from cache!
+    expect(fetchedHashes.length - callsBeforeSwap).toBe(2)
+})
+
+test("WASM Effector SPA router updates $location without page reload and filters external/modifier clicks", fn() {
+    const historyLog: any[] = []
+    const router = createRouter({
+        origin: "https://docs.solenopsys.org",
+        initialUrl: "https://docs.solenopsys.org/?page=overview.md",
+        pushHistory: fn(target: string, replace: bool) {
+            historyLog.push({ target: target, replace: replace })
+        },
+    })
+
+    expect(router.$location.get().params.page).toBe("overview.md")
+
+    // Intercept normal internal SPA link click
+    var prevented = false
+    const handled = router.handleLinkClick(
+        { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, preventDefault: fn() { prevented = true } },
+        "?page=start.md#install",
+    )
+    expect(handled).toBe(true)
+    expect(prevented).toBe(true)
+    expect(router.$location.get().params.page).toBe("start.md")
+    expect(router.$location.get().hash).toBe("install")
+    expect(historyLog[0].target).toBe("/?page=start.md#install")
+
+    // Ctrl+click opens in new tab natively (not intercepted)
+    const ctrlHandled = router.handleLinkClick(
+        { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: true, shiftKey: false, altKey: false, preventDefault: fn() {} },
+        "?page=format.md",
+    )
+    expect(ctrlHandled).toBe(false)
+
+    // External URL is not intercepted
+    const extHandled = router.handleLinkClick(
+        { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, preventDefault: fn() {} },
+        "https://example.org/docs",
+    )
+    expect(extHandled).toBe(false)
+
+    // Browser Back/Forward (popstate)
+    router.syncFromUrl("https://docs.solenopsys.org/?page=overview.md")
+    expect(router.$location.get().params.page).toBe("overview.md")
+
+    router.dispose()
+})

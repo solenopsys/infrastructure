@@ -56,10 +56,12 @@ const static_rules = [_]StaticRule{
     .{ .name = "w-screen", .decl = "width: 100vw;" },
     .{ .name = "w-auto", .decl = "width: auto;" },
     .{ .name = "w-fit", .decl = "width: fit-content;" },
+    .{ .name = "w-max", .decl = "width: max-content;" },
     .{ .name = "h-full", .decl = "height: 100%;" },
     .{ .name = "h-screen", .decl = "height: 100vh;" },
     .{ .name = "h-auto", .decl = "height: auto;" },
     .{ .name = "h-fit", .decl = "height: fit-content;" },
+    .{ .name = "h-max", .decl = "height: max-content;" },
     .{ .name = "min-w-0", .decl = "min-width: 0px;" },
     .{ .name = "min-h-screen", .decl = "min-height: 100vh;" },
     .{ .name = "min-h-full", .decl = "min-height: 100%;" },
@@ -82,13 +84,22 @@ const static_rules = [_]StaticRule{
     .{ .name = "text-lg", .decl = "font-size: 1.25rem; line-height: 1.75rem;" },
     .{ .name = "text-xl", .decl = "font-size: 1.5rem; line-height: 2rem;" },
     .{ .name = "text-2xl", .decl = "font-size: 1.875rem; line-height: 2.25rem;" },
+    .{ .name = "text-3xl", .decl = "font-size: 2.25rem; line-height: 2.5rem;" },
+    .{ .name = "text-4xl", .decl = "font-size: 2.75rem; line-height: 1.15;" },
+    .{ .name = "italic", .decl = "font-style: italic;" },
+    .{ .name = "underline", .decl = "text-decoration: underline;" },
+    .{ .name = "no-underline", .decl = "text-decoration: none;" },
+    .{ .name = "underline-offset-2", .decl = "text-underline-offset: 2px;" },
+    .{ .name = "underline-offset-4", .decl = "text-underline-offset: 4px;" },
     .{ .name = "font-normal", .decl = "font-weight: 400;" },
     .{ .name = "font-medium", .decl = "font-weight: 500;" },
     .{ .name = "font-semibold", .decl = "font-weight: 600;" },
     .{ .name = "font-bold", .decl = "font-weight: 700;" },
     .{ .name = "leading-tight", .decl = "line-height: 1.25;" },
+    .{ .name = "leading-snug", .decl = "line-height: 1.375;" },
     .{ .name = "leading-normal", .decl = "line-height: 1.5;" },
     .{ .name = "leading-relaxed", .decl = "line-height: 1.625;" },
+    .{ .name = "leading-loose", .decl = "line-height: 1.78;" },
     .{ .name = "tracking-tight", .decl = "letter-spacing: -0.025em;" },
     .{ .name = "tracking-wide", .decl = "letter-spacing: 0.025em;" },
     .{ .name = "tracking-wider", .decl = "letter-spacing: 0.05em;" },
@@ -104,14 +115,27 @@ const static_rules = [_]StaticRule{
     .{ .name = "whitespace-pre-wrap", .decl = "white-space: pre-wrap;" },
     .{ .name = "break-all", .decl = "word-break: break-all;" },
     .{ .name = "break-words", .decl = "overflow-wrap: break-word;" },
+    .{ .name = "break-anywhere", .decl = "overflow-wrap: anywhere;" },
+    .{ .name = "list-disc", .decl = "list-style-type: disc;" },
+    .{ .name = "list-decimal", .decl = "list-style-type: decimal;" },
+    .{ .name = "list-none", .decl = "list-style-type: none;" },
+    .{ .name = "align-top", .decl = "vertical-align: top;" },
     // Borders & Radii
     .{ .name = "border", .decl = "border-width: 1px; border-style: solid;" },
     .{ .name = "border-0", .decl = "border-width: 0px;" },
+    .{ .name = "border-none", .decl = "border: 0;" },
     .{ .name = "border-2", .decl = "border-width: 2px; border-style: solid;" },
     .{ .name = "border-t", .decl = "border-top-width: 1px; border-top-style: solid;" },
     .{ .name = "border-r", .decl = "border-right-width: 1px; border-right-style: solid;" },
     .{ .name = "border-b", .decl = "border-bottom-width: 1px; border-bottom-style: solid;" },
     .{ .name = "border-l", .decl = "border-left-width: 1px; border-left-style: solid;" },
+    .{ .name = "border-t-0", .decl = "border-top-width: 0px;" },
+    .{ .name = "border-r-0", .decl = "border-right-width: 0px;" },
+    .{ .name = "border-b-0", .decl = "border-bottom-width: 0px;" },
+    .{ .name = "border-l-0", .decl = "border-left-width: 0px;" },
+    .{ .name = "border-l-2", .decl = "border-left-width: 2px; border-left-style: solid;" },
+    .{ .name = "border-l-3", .decl = "border-left-width: 3px; border-left-style: solid;" },
+    .{ .name = "border-l-4", .decl = "border-left-width: 4px; border-left-style: solid;" },
     .{ .name = "border-collapse", .decl = "border-collapse: collapse;" },
     .{ .name = "rounded-none", .decl = "border-radius: 0px;" },
     .{ .name = "rounded-sm", .decl = "border-radius: var(--cv-radius-sm, 4px);" },
@@ -133,7 +157,11 @@ const static_rules = [_]StaticRule{
     .{ .name = "select-none", .decl = "user-select: none;" },
     .{ .name = "select-text", .decl = "user-select: text;" },
     .{ .name = "pointer-events-none", .decl = "pointer-events: none;" },
-    .{ .name = "transition", .decl = "transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;" },
+    .{ .name = "transition", .decl = "transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 120ms ease;" },
+    .{ .name = "rotate-0", .decl = "transform: rotate(0deg);" },
+    .{ .name = "rotate-90", .decl = "transform: rotate(90deg);" },
+    .{ .name = "rotate-180", .decl = "transform: rotate(180deg);" },
+    .{ .name = "backdrop-blur-sm", .decl = "backdrop-filter: blur(4px);" },
     .{ .name = "outline-none", .decl = "outline: 2px solid transparent; outline-offset: 2px;" },
     .{ .name = "ring-1", .decl = "box-shadow: 0 0 0 1px var(--cv-accent, #38bdf8);" },
     .{ .name = "ring-2", .decl = "box-shadow: 0 0 0 2px var(--cv-accent, #38bdf8);" },
@@ -160,16 +188,19 @@ const color_tokens = [_]ColorEntry{
     .{ .token = "border", .value = "var(--cv-border, #2b3240)" },
     .{ .token = "ink", .value = "var(--cv-text, #e6edf3)" },
     .{ .token = "fg", .value = "var(--cv-text, #e6edf3)" },
+    .{ .token = "body", .value = "var(--cv-text-secondary, var(--cv-text, #e6edf3))" },
     .{ .token = "muted", .value = "var(--cv-muted, #8b949e)" },
     .{ .token = "accent", .value = "var(--cv-accent, #38bdf8)" },
     .{ .token = "accent-fg", .value = "var(--cv-accent-fg, #082f49)" },
+    .{ .token = "accent-soft", .value = "var(--cv-accent-soft, rgba(56, 189, 248, 0.16))" },
+    .{ .token = "wash", .value = "var(--cv-accent-soft, rgba(56, 189, 248, 0.16))" },
     .{ .token = "ok", .value = "var(--cv-ok, #22c55e)" },
     .{ .token = "success", .value = "var(--cv-ok, #22c55e)" },
     .{ .token = "warn", .value = "var(--cv-warn, #f59e0b)" },
     .{ .token = "warning", .value = "var(--cv-warn, #f59e0b)" },
     .{ .token = "danger", .value = "var(--cv-danger, #ef4444)" },
     .{ .token = "destructive", .value = "var(--cv-danger, #ef4444)" },
-    .{ .token = "backdrop", .value = "rgba(8, 11, 16, 0.72)" },
+    .{ .token = "backdrop", .value = "var(--cv-backdrop, rgba(8, 11, 16, 0.72))" },
     .{ .token = "transparent", .value = "transparent" },
     .{ .token = "current", .value = "currentColor" },
     // Standard palette
@@ -205,7 +236,7 @@ const color_tokens = [_]ColorEntry{
 };
 
 fn isSafeArbitrary(val: []const u8) bool {
-    if (val.len == 0 or val.len > 48) return false;
+    if (val.len == 0 or val.len > 96) return false;
     for (val) |ch| {
         const ok = std.ascii.isAlphanumeric(ch) or ch == '#' or ch == '.' or ch == '%' or
             ch == '-' or ch == '_' or ch == ',' or ch == '(' or ch == ')' or ch == '/';
@@ -214,16 +245,21 @@ fn isSafeArbitrary(val: []const u8) bool {
     return true;
 }
 
-fn unwrapArbitrary(raw: []const u8) ?[]const u8 {
+fn unwrapArbitrary(buf: []u8, raw: []const u8) ?[]const u8 {
     if (raw.len >= 3 and raw[0] == '[' and raw[raw.len - 1] == ']') {
         const inner = raw[1 .. raw.len - 1];
-        if (isSafeArbitrary(inner)) return inner;
+        if (!isSafeArbitrary(inner) or inner.len > buf.len) return null;
+        for (inner, 0..) |ch, i| {
+            buf[i] = if (ch == '_') ' ' else ch;
+        }
+        return buf[0..inner.len];
     }
     return null;
 }
 
 fn spacingValue(buf: []u8, raw: []const u8) ?[]const u8 {
-    if (unwrapArbitrary(raw)) |arb| return arb;
+    if (unwrapArbitrary(buf, raw)) |arb| return arb;
+    if (std.mem.eql(u8, raw, "auto")) return "auto";
     if (std.mem.eql(u8, raw, "px")) return "1px";
     if (std.mem.eql(u8, raw, "0.5")) return "0.125rem";
     if (std.mem.eql(u8, raw, "1.5")) return "0.375rem";
@@ -252,8 +288,8 @@ fn pairPropRule(allocator: std.mem.Allocator, class_name: []const u8, prop_a: []
     return std.fmt.allocPrint(allocator, ".{s} {{ {s}: {s}; {s}: {s}; }}", .{ class_name, prop_a, val, prop_b, val });
 }
 
-fn lookupColor(raw: []const u8) ?[]const u8 {
-    if (unwrapArbitrary(raw)) |arb| return arb;
+fn lookupColor(buf: []u8, raw: []const u8) ?[]const u8 {
+    if (unwrapArbitrary(buf, raw)) |arb| return arb;
     for (color_tokens) |entry| {
         if (std.mem.eql(u8, entry.token, raw)) return entry.value;
     }
@@ -261,7 +297,7 @@ fn lookupColor(raw: []const u8) ?[]const u8 {
 }
 
 fn spacingMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
-    var buf: [32]u8 = undefined;
+    var buf: [96]u8 = undefined;
     const pair_specs = [_]struct { prefix: []const u8, a: []const u8, b: []const u8 }{
         .{ .prefix = "px-", .a = "padding-left", .b = "padding-right" },
         .{ .prefix = "py-", .a = "padding-top", .b = "padding-bottom" },
@@ -300,6 +336,7 @@ fn spacingMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
         .{ .prefix = "right-", .prop = "right" },
         .{ .prefix = "bottom-", .prop = "bottom" },
         .{ .prefix = "left-", .prop = "left" },
+        .{ .prefix = "scroll-mt-", .prop = "scroll-margin-top" },
     };
     for (single_specs) |s| {
         if (std.mem.startsWith(u8, name, s.prefix)) {
@@ -311,24 +348,25 @@ fn spacingMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
 }
 
 fn colorMatch(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
+    var buf: [96]u8 = undefined;
     if (std.mem.startsWith(u8, name, "bg-")) {
-        const val = lookupColor(name[3..]) orelse return null;
+        const val = lookupColor(&buf, name[3..]) orelse return null;
         return try singlePropRule(allocator, name, "background-color", val);
     }
     if (std.mem.startsWith(u8, name, "text-")) {
         const rest = name[5..];
-        if (unwrapArbitrary(rest)) |arb| {
+        if (unwrapArbitrary(&buf, rest)) |arb| {
             // `text-[#...]` -> color, `text-[13px]` -> font-size
             if (arb[0] == '#' or std.mem.startsWith(u8, arb, "rgb") or std.mem.startsWith(u8, arb, "var(")) {
                 return try singlePropRule(allocator, name, "color", arb);
             }
             return try singlePropRule(allocator, name, "font-size", arb);
         }
-        const val = lookupColor(rest) orelse return null;
+        const val = lookupColor(&buf, rest) orelse return null;
         return try singlePropRule(allocator, name, "color", val);
     }
     if (std.mem.startsWith(u8, name, "border-")) {
-        const val = lookupColor(name[7..]) orelse return null;
+        const val = lookupColor(&buf, name[7..]) orelse return null;
         return try singlePropRule(allocator, name, "border-color", val);
     }
     return null;
@@ -392,6 +430,14 @@ test "zuno generates semantic tokens, flex/grid, spacing, opacity, and arbitrary
         .{ .in = "w-[260px]", .expect = ".w-[260px] { width: 260px; }" },
         .{ .in = "bg-[#161b22]", .expect = ".bg-[#161b22] { background-color: #161b22; }" },
         .{ .in = "text-[13px]", .expect = ".text-[13px] { font-size: 13px; }" },
+        .{ .in = "ml-auto", .expect = ".ml-auto { margin-left: auto; }" },
+        .{ .in = "mt-auto", .expect = ".mt-auto { margin-top: auto; }" },
+        .{ .in = "h-[calc(100dvh_-_68px)]", .expect = ".h-[calc(100dvh_-_68px)] { height: calc(100dvh - 68px); }" },
+        .{ .in = "scroll-mt-24", .expect = ".scroll-mt-24 { scroll-margin-top: 6rem; }" },
+        .{ .in = "bg-wash", .expect = ".bg-wash { background-color: var(--cv-accent-soft, rgba(56, 189, 248, 0.16)); }" },
+        .{ .in = "text-body", .expect = ".text-body { color: var(--cv-text-secondary, var(--cv-text, #e6edf3)); }" },
+        .{ .in = "underline", .expect = ".underline { text-decoration: underline; }" },
+        .{ .in = "rotate-90", .expect = ".rotate-90 { transform: rotate(90deg); }" },
     };
     for (cases) |c| {
         const out = (try generate(alloc, c.in)).?;

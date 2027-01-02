@@ -1,4 +1,5 @@
 import React from "react";
+import { cx } from "../../../../platform/converged/ui/src/index.sz";
 
 // The diagram is an AST component. Labels and their order are stored in the block.
 fn Tile(props) {
@@ -22,8 +23,8 @@ fn Plate(props) {
 pub fn Layers(props) {
   const { data } = props;
   const colors = ["#74ecc8","#4ce1b3","#37d7aa","#69e7c1","#30d5a5","#20c99d","#52e0b4","#39d9a5","#12c697"];
-  return <figure className="layers">
-    <svg viewBox="0 0 660 310" aria-label={data.title} role="img">
+  return <figure className={cx("docs-layers mt-7 mb-0 border border-line rounded-xl text-ink overflow-hidden")}>
+    <svg className={cx("block w-full max-h-[344px] mt-1 mb-2 mx-auto")} viewBox="0 0 660 310" aria-label={data.title} role="img">
       <defs>
         <radialGradient id="shadow"><stop stopColor="#17413b" stopOpacity=".25"/><stop offset="1" stopColor="#17413b" stopOpacity="0"/></radialGradient>
         <linearGradient id="board"><stop stopColor="#446071"/><stop offset="1" stopColor="#273944"/></linearGradient>
@@ -55,9 +56,13 @@ pub fn Layers(props) {
         <path d="M327 0h58" stroke="#8fada9" strokeDasharray="3 3"/>
         <circle cx="327" cy="0" r="3.2" fill="#09af87"/>
         <text x="400" y="-1" fontWeight="630" fontSize="16" fill="currentColor">{pair[0]}</text>
-        <text x="400" y="20" fontSize="13" fill="var(--muted)">{pair[1]}</text>
+        <text x="400" y="20" fontSize="13" fill="var(--cv-muted)">{pair[1]}</text>
       </g>)}
     </svg>
-    <figcaption>{data.labels.map(fn(pair) => <div key={pair[0]}><b>{pair[0]}</b>{pair[1]}</div>)}</figcaption>
+    <figcaption className={cx("px-4 py-3 gap-1.5 bg-panel border-t border-line text-muted text-[11px]")}>
+      {data.labels.map(fn(pair) => <div key={pair[0]} className={cx("flex justify-between gap-2")}>
+        <b className={cx("text-ink font-semibold")}>{pair[0]}</b>{pair[1]}
+      </div>)}
+    </figcaption>
   </figure>;
 }

@@ -1,0 +1,226 @@
+/// Browser Service Worker virtual filesystem backed by a Converged `site/v1` metablock
+/// and content-addressed BuddyBlocks.
+///
+/// Maps clean human URLs (`/`, `/main.js`, `/converged-core.wasm`, `/docs/...`) to
+/// immutable SHA-256 blocks transparently, caching blocks in Cache API so updates only
+/// fetch changed blocks and pages can swap their root metablock live (e.g. via WebTransport).
+import { createBlockClient, isValidBlockHash } from "./blocks.sz";
+
+pub const SW_MSG_SET_ROOT = "converged:sw:set-root";
+pub const SW_MSG_STATUS = "converged:sw:status";
+
+/// Create the request handler & root controller that runs inside a Service Worker
+/// (also fully testable directly in Bun without a browser runtime).
+pub fn createBlockServiceWorker(config: any = {}) any {
+    const client = config.client orelse createBlockClient({
+        baseUrl: config.blocksBaseUrl orelse "/blocks",
+        cacheName: config.cacheName orelse "converged-blocks-v1",
+        fetchBlock: config.fetchBlock,
+        fetch: config.fetch,
+        caches: config.caches,
+        useCacheApi: config.useCacheApi,
+    });
+    const fetchImpl = config.fetch orelse (if (typeof fetch == "function") fetch else null);
+    const rootUrl = config.rootUrl orelse "/root.json";
+    const passthroughPrefixes = config.passthroughPrefixes orelse ["/api/", "/blocks/", "/wt"];
+
+    var activeRootHash = config.initialRoot orelse "";
+    var activeSite: any = null;
+    var loadingSite: any = null;
+
+    const loadSiteMetablock = async fn(rootHash: string = "") Promise<any> {
+        var targetHash = rootHash;
+        if (not targetHash) {
+            if (activeRootHash) {
+                targetHash = activeRootHash;
+            } else if (fetchImpl) {
+                const res = await fetchImpl(rootUrl, { cache: "no-cache" });
+                if (res.ok) {
+                    const data = await res.json();
+                    targetHash = data.site orelse data.root orelse "";
+                }
+            }
+        }
+        if (not isValidBlockHash(targetHash)) {
+            return null;
+        }
+        if (activeSite and activeRootHash == targetHash) {
+            return activeSite;
+        }
+        const site = await client.getRawJson(targetHash);
+        activeRootHash = targetHash;
+        activeSite = site;
+        return site;
+    };
+
+    const ensureSite = async fn() Promise<any> {
+        if (activeSite) {
+            return activeSite;
+        }
+        if (not loadingSite) {
+            loadingSite = loadSiteMetablock("").finally(fn() {
+                loadingSite = null;
+            });
+        }
+        return loadingSite;
+    };
+
+    const setRoot = async fn(rootHash: string) Promise<any> {
+        if (not isValidBlockHash(rootHash)) {
+            throw new Error(`Invalid site metablock hash: ${rootHash}`);
+        }
+        return loadSiteMetablock(rootHash);
+    };
+
+    const isPassthroughPath = fn(pathname: string) bool {
+        for (prefix in passthroughPrefixes) {
+            if (pathname.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /// Resolve a browser `Request` against the active `site/v1` metablock.
+    /// Returns a `Response` if the path exists in `site.files`, or `null` to fall back to network.
+    const handleRequest = async fn(request: any) Promise<any> {
+        const method = (request.method orelse "GET").toUpperCase();
+        if (method != "GET" and method != "HEAD") {
+            return null;
+        }
+        const url = new URL(request.url, "https://converged.local/");
+        const pathname = url.pathname;
+        if (isPassthroughPath(pathname)) {
+            return null;
+        }
+
+        const site = await ensureSite();
+        if (not site or not site.files) {
+            return null;
+        }
+
+        const entry = site.files[pathname] orelse (
+            if (pathname.endsWith("/")) site.files[`${pathname}index.html`] else null
+        );
+        if (not entry) {
+            return null;
+        }
+
+        const assembled = await client.getBlob(entry, { decompress: true });
+        const headers: any = {
+            "Content-Type": assembled.mime,
+            "X-Converged-Root": activeRootHash,
+            "X-Converged-Blocks": String(entry.blocks.length),
+        };
+        if (assembled.encoding) {
+            headers["Content-Encoding"] = assembled.encoding;
+        }
+        if (method == "HEAD") {
+            headers["Content-Length"] = String(assembled.bytes.length);
+            return new Response(null, { status: 200, headers: headers });
+        }
+        return new Response(assembled.bytes, { status: 200, headers: headers });
+    };
+
+    /// Attach `install`, `activate`, `message`, and `fetch` listeners to a ServiceWorkerGlobalScope (`self`).
+    const attach = fn(scope: any) {
+        scope.addEventListener("install", fn(event: any) {
+            if (typeof scope.skipWaiting == "function") {
+                event.waitUntil(scope.skipWaiting());
+            }
+        });
+        scope.addEventListener("activate", fn(event: any) {
+            if (scope.clients and typeof scope.clients.claim == "function") {
+                event.waitUntil(scope.clients.claim());
+            }
+        });
+        scope.addEventListener("message", fn(event: any) {
+            const msg = event.data;
+            if (not msg or typeof msg != "object") {
+                return;
+            }
+            if (msg.type == SW_MSG_SET_ROOT and msg.root) {
+                const reply = async fn() {
+                    try {
+                        await setRoot(msg.root);
+                        if (event.ports and event.ports[0]) {
+                            event.ports[0].postMessage({ ok: true, root: activeRootHash });
+                        }
+                    } catch |err| {
+                        if (event.ports and event.ports[0]) {
+                            event.ports[0].postMessage({ ok: false, error: err.message orelse String(err) });
+                        }
+                    }
+                };
+                if (typeof event.waitUntil == "function") {
+                    event.waitUntil(reply());
+                } else {
+                    reply();
+                }
+            } else if (msg.type == SW_MSG_STATUS and event.ports and event.ports[0]) {
+                event.ports[0].postMessage({
+                    ok: true,
+                    root: activeRootHash,
+                    files: if (activeSite and activeSite.files) Object.keys(activeSite.files).length else 0,
+                    cache: client.stats(),
+                });
+            }
+        });
+        scope.addEventListener("fetch", fn(event: any) {
+            const req = event.request;
+            const url = new URL(req.url, "https://converged.local/");
+            if (isPassthroughPath(url.pathname)) {
+                return;
+            }
+            event.respondWith((async fn() {
+                const local = await handleRequest(req);
+                if (local) {
+                    return local;
+                }
+                return fetchImpl(req);
+            })());
+        });
+    };
+
+    return {
+        client: client,
+        setRoot: setRoot,
+        getRoot: fn() => activeRootHash,
+        handleRequest: handleRequest,
+        attach: attach,
+    };
+}
+
+/// Page-side helper: register a Converged Block Service Worker and push live root updates
+/// (for example directly from a WASM Effector WebTransport signal channel).
+pub async fn registerBlockServiceWorker(swUrl: string = "./sw.js", opts: any = {}) Promise<any> {
+    if (typeof navigator == "undefined" or not navigator.serviceWorker) {
+        return {
+            supported: false,
+            registration: null,
+            setRoot: async fn() => ({ ok: false, reason: "unsupported" }),
+            getStatus: async fn() => ({ ok: false, reason: "unsupported" }),
+        };
+    }
+
+    const registration = await navigator.serviceWorker.register(swUrl, opts.registerOptions orelse { scope: "./" });
+
+    const sendCommand = async fn(payload: any) Promise<any> {
+        const worker = navigator.serviceWorker.controller orelse registration.active orelse registration.waiting orelse registration.installing;
+        if (not worker) {
+            return { ok: false, reason: "no-worker" };
+        }
+        return new Promise(fn(resolve) {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = fn(e) => resolve(e.data);
+            worker.postMessage(payload, [channel.port2]);
+        });
+    };
+
+    return {
+        supported: true,
+        registration: registration,
+        setRoot: fn(rootHash: string) => sendCommand({ type: SW_MSG_SET_ROOT, root: rootHash }),
+        getStatus: fn() => sendCommand({ type: SW_MSG_STATUS }),
+    };
+}

@@ -307,7 +307,7 @@ fn deliverTarget(target: any, payload: any) {
         return
     }
     if (target.kind == "effect" or typeof target.run == "function") {
-        target.run(payload)
+        Promise.resolve(target.run(payload)).catch(fn() {})
         return
     }
     if (target.kind == "store" or typeof target.set == "function") {
@@ -369,11 +369,18 @@ pub fn createEffect(handler: any) any {
     const fail = createEvent()
     const failData = createEvent()
     const finallyEvent = createEvent()
+    var disposed = false
 
     const run = async fn(params: any = undefined) {
+        if (disposed) {
+            return undefined
+        }
         inFlight.set(inFlight.get() + 1)
         try {
             const result = await handler(params)
+            if (disposed) {
+                return result
+            }
             batch(fn() {
                 inFlight.set(Math.max(0, inFlight.get() - 1))
                 done.emit({ params: params, result: result })
@@ -382,6 +389,9 @@ pub fn createEffect(handler: any) any {
             })
             return result
         } catch |err| {
+            if (disposed) {
+                return undefined
+            }
             const message = if (err and err.message) err.message else String(err)
             batch(fn() {
                 inFlight.set(Math.max(0, inFlight.get() - 1))
@@ -404,6 +414,10 @@ pub fn createEffect(handler: any) any {
         failData: failData,
         finally: finallyEvent,
         dispose: fn() {
+            if (disposed) {
+                return
+            }
+            disposed = true
             pending.dispose()
             inFlight.dispose()
             done.dispose()

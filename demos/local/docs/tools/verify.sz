@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decode, flatten, linkTo } from "../web/blocks.sz";
+import {
+  clearCollectedCSS,
+  cx,
+  getCollectedCSS,
+  initCore,
+  registeredCSSCount,
+} from "../../../../platform/converged/ui/src/index.sz";
+import { signalEmit } from "../../../../platform/converged/core/src/wasm.sz";
+import { decode, flatten, linkTo, parseInternalHref } from "../web/blocks.sz";
+import { createDocsModel } from "../web/model.sz";
 
 const seen = new Set();
 async fn read(dir, hash, kind) {
@@ -39,10 +48,109 @@ for (page in pages) {
 }
 assert.equal(seen.size, index.blocks);
 assert.equal(linkTo("javascript:alert(1)", "test.md"), null);
+assert.deepEqual(parseInternalHref("?page=start.md#sec"), { id: "start.md", hash: "sec" });
+assert.deepEqual(parseInternalHref("./"), { id: "", hash: "" });
+assert.equal(parseInternalHref("https://example.com"), null);
+assert.equal(parseInternalHref("#anchor"), null);
+
 const corrupted = new Uint8Array(await Bun.file("dist/blocks/" + index.root).arrayBuffer());
 corrupted[11] ^= 1;
 await assert.rejects(decode(index.root, corrupted));
 console.log("Verified", pages.length, "documents and", seen.size, "blocks");
+
+// Verify Converged WASM Zuno on-the-fly CSS + WASM Effector SPA navigation & live signal bus
+const wasmBytes = await Bun.file("dist/converged-core.wasm").arrayBuffer();
+await initCore(wasmBytes);
+clearCollectedCSS();
+cx("flex items-center ml-auto bg-wash text-body h-[calc(100dvh_-_68px)] scroll-mt-24 rotate-90 hover:text-accent md:flex");
+const generated = getCollectedCSS();
+assert.ok(generated.includes(".ml-auto { margin-left: auto; }"));
+assert.ok(generated.includes("height: calc(100dvh - 68px);"));
+assert.ok(generated.includes("var(--cv-accent-soft"));
+assert.ok(generated.includes("transform: rotate(90deg);"));
+assert.ok(registeredCSSCount() >= 10);
+
+const pushedUrls: any[] = [];
+const themes: string[] = [];
+var catalogLoads = 0;
+const model = createDocsModel({
+  initialTheme: "light",
+  pushUrl: fn(id, hash, replace) {
+    pushedUrls.push({ id, hash, replace });
+  },
+  onThemeChange: fn(t) {
+    themes.push(t);
+  },
+  loadCatalog: async fn(rootOverride) {
+    catalogLoads += 1;
+    const activeRoot = (rootOverride and rootOverride.root) or (typeof rootOverride == "string" and rootOverride) or index.root;
+    const catalogBlock = await decode(activeRoot, new Uint8Array(await Bun.file("dist/blocks/" + activeRoot).arrayBuffer()));
+    const flat = flatten(catalogBlock.value.tree);
+    return {
+      root: { ...index, root: activeRoot },
+      tree: catalogBlock.value.tree,
+      pages: flat,
+      catalogBlock: catalogBlock,
+      title: catalogBlock.value.title,
+    };
+  },
+  loadDocument: async fn(catalog, requestedId) {
+    const id = requestedId or catalog.pages[0].id;
+    const idx = catalog.pages.findIndex(fn(p) => p.id == id);
+    assert.ok(idx >= 0, "Missing page " + id);
+    const page = catalog.pages[idx];
+    const docBlock = await decode(page.document, new Uint8Array(await Bun.file("dist/blocks/" + page.document).arrayBuffer()));
+    const parts = await Promise.all(docBlock.value.parts.map(async fn(h) => decode(h, new Uint8Array(await Bun.file("dist/blocks/" + h).arrayBuffer()))));
+    return {
+      page,
+      index: idx,
+      nodes: parts.flatMap(fn(p) => p.value.nodes),
+      blocks: [catalog.catalogBlock, docBlock, ...parts],
+    };
+  },
+});
+
+const waitDone = fn(ev) => new Promise(fn(resolve) {
+  const unsub = ev.subscribe(fn(v) {
+    unsub();
+    resolve(v);
+  });
+});
+
+const firstDone = waitDone(model.loadDocumentFx.doneData);
+model.start("", "");
+await firstDone;
+assert.equal(model.$doc.get().page.id, pages[0].id);
+
+// SPA navigation without page reload
+if (pages.length > 1) {
+  const navDone = waitDone(model.loadDocumentFx.doneData);
+  model.navigate(pages[1].id, "top");
+  await navDone;
+  assert.equal(model.$doc.get().page.id, pages[1].id);
+  assert.equal(pushedUrls[pushedUrls.length - 1].id, pages[1].id);
+  assert.equal(pushedUrls[pushedUrls.length - 1].hash, "top");
+
+  // Browser back (popstate)
+  const popDone = waitDone(model.loadDocumentFx.doneData);
+  model.handlePopstate(pages[0].id, "");
+  await popDone;
+  assert.equal(model.$doc.get().page.id, pages[0].id);
+}
+
+// Theme toggle via WASM Effector store
+model.themeToggled.emit(null);
+assert.equal(model.$theme.get(), "dark");
+assert.deepEqual(themes, ["light", "dark"]);
+
+// Live root update via WASM Signal Bus (same path as WebTransport `wt_ingest_frame`)
+const liveDocReload = waitDone(model.loadDocumentFx.doneData);
+signalEmit("docs.root.updated", { root: index.root });
+await liveDocReload;
+assert.equal(catalogLoads, 2);
+
+model.dispose();
+console.log("Verified Converged WASM Zuno CSS, Effector SPA navigation, and live signal bus");
 
 const dir = mkdtempSync(join(tmpdir(), "organic-docs-"));
 try {

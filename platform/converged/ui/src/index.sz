@@ -19,6 +19,16 @@ import {
     resetCSS as _resetCSS,
     sample as _sample,
     visibleRows as _visibleRows,
+    sha256Hex as _sha256Hex,
+    verifyBuddyBlock as _verifyBuddyBlock,
+    decodeFramedGzipBlock as _decodeFramedGzipBlock,
+    assembleBlobFromBlocks as _assembleBlobFromBlocks,
+    createBlockClient as _createBlockClient,
+    createBlockServiceWorker as _createBlockServiceWorker,
+    registerBlockServiceWorker as _registerBlockServiceWorker,
+    parseLocation as _parseLocation,
+    isSpaClickEvent as _isSpaClickEvent,
+    createRouter as _createRouter,
 } from "../../core/src/index.sz"
 import {
     DESIGN_TOKENS_CSS as _DESIGN_TOKENS_CSS,
@@ -55,6 +65,16 @@ pub const createInfinity = _createInfinity
 pub const visibleRows = _visibleRows
 pub const defineSurface = _defineSurface
 pub const createRegistry = _createRegistry
+pub const sha256Hex = _sha256Hex
+pub const verifyBuddyBlock = _verifyBuddyBlock
+pub const decodeFramedGzipBlock = _decodeFramedGzipBlock
+pub const assembleBlobFromBlocks = _assembleBlobFromBlocks
+pub const createBlockClient = _createBlockClient
+pub const createBlockServiceWorker = _createBlockServiceWorker
+pub const registerBlockServiceWorker = _registerBlockServiceWorker
+pub const parseLocation = _parseLocation
+pub const isSpaClickEvent = _isSpaClickEvent
+pub const createRouter = _createRouter
 
 pub const ui = {
     createUI: _createUI,
@@ -83,4 +103,14 @@ pub const ui = {
     visibleRows: _visibleRows,
     defineSurface: _defineSurface,
     createRegistry: _createRegistry,
+    sha256Hex: _sha256Hex,
+    verifyBuddyBlock: _verifyBuddyBlock,
+    decodeFramedGzipBlock: _decodeFramedGzipBlock,
+    assembleBlobFromBlocks: _assembleBlobFromBlocks,
+    createBlockClient: _createBlockClient,
+    createBlockServiceWorker: _createBlockServiceWorker,
+    registerBlockServiceWorker: _registerBlockServiceWorker,
+    parseLocation: _parseLocation,
+    isSpaClickEvent: _isSpaClickEvent,
+    createRouter: _createRouter,
 }

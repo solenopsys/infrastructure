@@ -59,9 +59,21 @@ pub fn build(b) {
         },
     })
 
+    const http_app_mod = b.createModule({
+        name: "detonation-http-app",
+        root: "src/network/http/http_app.nz",
+        target: target,
+        optimize: optimize,
+        imports: {
+            "revolution-abi": rev_abi,
+            rutineset: rutineset,
+        },
+    })
+
     const test_step = b.step("test", "Test the local Detonation services")
     test_step.dependOn(b.test("detonation-control-tests", { root_module: control }))
     test_step.dependOn(b.test("detonation-tests", { root_module: app }))
+    test_step.dependOn(b.test("detonation-http-tests", { root_module: http_app_mod }))
 
     if (b.boolOption("vsr-kv", "Build the VSR and Behemoth integration", false)) {
         const vsr_mod = vsr_dep.module("vsr-core")

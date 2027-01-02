@@ -1,0 +1,139 @@
+/// WASM Effector-backed SPA Router for Converged browser apps.
+///
+/// Keeps location state (`pathname`, `search`, `hash`, `params`) in a WASM Effector store,
+/// handles History API (`pushState` / `replaceState` / `popstate`) without page reloads,
+/// and provides a click interceptor that preserves modifier keys & external links.
+import { createEvent, createStore } from "./state.sz";
+
+pub fn parseLocation(href: string, base: string = "https://converged.local/") any {
+    const url = new URL(href, base);
+    const params: any = {};
+    url.searchParams.forEach(fn(val, key) {
+        params[key] = val;
+    });
+    return {
+        pathname: url.pathname,
+        search: url.search,
+        hash: if (url.hash) decodeURIComponent(url.hash.slice(1)) else "",
+        params: params,
+        href: `${url.pathname}${url.search}${url.hash}`,
+    };
+}
+
+/// Check if a browser link click should be handled by the SPA router instead of a full reload.
+pub fn isSpaClickEvent(event: any) bool {
+    if (not event) {
+        return false;
+    }
+    if (event.defaultPrevented or event.button != 0) {
+        return false;
+    }
+    if (event.metaKey or event.ctrlKey or event.shiftKey or event.altKey) {
+        return false;
+    }
+    return true;
+}
+
+/// Create a reactive WASM Effector SPA router.
+pub fn createRouter(opts: any = {}) any {
+    const origin = opts.origin orelse (
+        if (typeof location != "undefined" and location.origin) location.origin else "https://converged.local"
+    );
+    const initialHref = opts.initialUrl orelse (
+        if (typeof location != "undefined") location.href else `${origin}/`
+    );
+    const pushHistory = opts.pushHistory orelse fn(target: string, replace: bool) {
+        if (typeof history == "undefined" or typeof location == "undefined") {
+            return;
+        }
+        const current = `${location.pathname}${location.search}${location.hash}`;
+        if (current == target) {
+            return;
+        }
+        if (replace) {
+            history.replaceState(null, "", target);
+        } else {
+            history.pushState(null, "", target);
+        }
+    };
+
+    const navigated = createEvent();
+    const popstateOccurred = createEvent();
+    const $location = createStore(parseLocation(initialHref, origin))
+        .on(navigated, fn(_, next) => next)
+        .on(popstateOccurred, fn(_, next) => next);
+
+    const navigate = fn(to: string, navOpts: any = undefined) any {
+        const replace = Boolean(navOpts and navOpts.replace);
+        const current = $location.get();
+        const base = `${origin}${current.pathname}${current.search}`;
+        const next = parseLocation(to, base);
+        pushHistory(next.href, replace);
+        navigated.emit(next);
+        return next;
+    };
+
+    const syncFromUrl = fn(href: string) any {
+        const next = parseLocation(href, origin);
+        popstateOccurred.emit(next);
+        return next;
+    };
+
+    const handleLinkClick = fn(event: any, href: string) bool {
+        if (not href or not isSpaClickEvent(event)) {
+            return false;
+        }
+        if (href.startsWith("#")) {
+            return false;
+        }
+        const current = $location.get();
+        const base = `${origin}${current.pathname}${current.search}`;
+        const resolved = new URL(href, base);
+        if (resolved.origin != origin) {
+            return false;
+        }
+        event.preventDefault();
+        navigate(`${resolved.pathname}${resolved.search}${resolved.hash}`);
+        return true;
+    };
+
+    var unbindWindow: any = null;
+    const bindWindow = fn(win: any = undefined) any {
+        const target = win orelse (if (typeof window != "undefined") window else null);
+        if (not target) {
+            return fn() {};
+        }
+        const onPop = fn() {
+            if (target.location) {
+                syncFromUrl(target.location.href);
+            }
+        };
+        target.addEventListener("popstate", onPop);
+        const unsub = fn() {
+            target.removeEventListener("popstate", onPop);
+        };
+        unbindWindow = unsub;
+        return unsub;
+    };
+
+    const dispose = fn() {
+        if (unbindWindow) {
+            unbindWindow();
+            unbindWindow = null;
+        }
+        $location.dispose();
+        navigated.dispose();
+        popstateOccurred.dispose();
+    };
+
+    return {
+        $location: $location,
+        navigated: navigated,
+        popstateOccurred: popstateOccurred,
+        navigate: navigate,
+        syncFromUrl: syncFromUrl,
+        handleLinkClick: handleLinkClick,
+        bindWindow: bindWindow,
+        dispose: dispose,
+    };
+}

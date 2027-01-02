@@ -1,26 +1,29 @@
-// All three schemas use the same binary envelope and SHA-256 over the padded block.
+// Thin Docs content loader built directly on top of `platform/converged/core`
+// (`createBlockClient` with SHA-256 verification + Memory & browser Cache API).
+import {
+  createBlockClient,
+  decodeFramedGzipBlock,
+} from "../../../../platform/converged/core/src/index.sz";
+
+const defaultClient = createBlockClient({
+  baseUrl: "./blocks",
+  cacheName: "solenopsys-docs-blocks-v1",
+});
+
+pub fn clearBlockCache() {
+  defaultClient.clearMemory();
+}
+
+pub fn getBlockClient() any {
+  return defaultClient;
+}
+
 pub async fn decode(hash: string, data: Uint8Array) {
-  const size = data.length;
-  if (size < 4096 or size > 1048576 or (size & (size - 1)) != 0) { throw new Error("Неверный размер блока"); }
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  const actual = Array.from(new Uint8Array(digest), fn(x) => x.toString(16).padStart(2, "0")).join("");
-  if (actual != hash) { throw new Error("Хеш блока не совпадает с адресом"); }
-  const length = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
-  if (length > size - 4 or data.subarray(4 + length).some(fn(x) => x != 0)) {
-    throw new Error("Повреждён заголовок блока");
-  }
-  const stream = new Blob([data.slice(4, length + 4)]).stream().pipeThrough(new DecompressionStream("gzip"));
-  const source = await new Response(stream).text();
-  return { hash, size, length, value: JSON.parse(source) };
+  return decodeFramedGzipBlock(hash, data);
 }
 
 pub async fn loadBlock(hash: string, kind: string) {
-  if (not new RegExp("^[a-f0-9]{64}$").test(hash)) { throw new Error("Неверный адрес блока"); }
-  const response = await fetch("./blocks/" + hash);
-  if (not response.ok) { throw new Error("Не удалось загрузить блок " + hash.slice(0, 12)); }
-  const block = await decode(hash, new Uint8Array(await response.arrayBuffer()));
-  if (block.value.schema != "docs/" + kind + "-v1") { throw new Error("Неизвестная схема блока"); }
-  return block;
+  return defaultClient.getFramedJson(hash, "docs/" + kind + "-v1");
 }
 
 pub fn flatten(tree: any[], trail = []) {
@@ -32,21 +35,71 @@ pub fn flatten(tree: any[], trail = []) {
   return pages;
 }
 
-pub async fn loadPage() {
-  const info = await fetch("./root.json", { cache: "no-cache" });
-  if (not info.ok) { throw new Error("Нет корня документации"); }
-  const root = await info.json();
-  const catalog = await loadBlock(root.root, "tree");
-  const tree = catalog.value.tree;
+pub fn pageRefFromUrl(href: string) {
+  const url = new URL(href, "https://docs.invalid/");
+  const id = url.searchParams.get("page") or "";
+  const hash = if (url.hash) decodeURIComponent(url.hash.slice(1)) else "";
+  return { id, hash };
+}
+
+pub fn parseInternalHref(href: string) {
+  if (not href) { return null; }
+  if (href == "./") { return { id: "", hash: "" }; }
+  if (href.startsWith("?page=") or href.startsWith("./?page=")) {
+    return pageRefFromUrl(href);
+  }
+  return null;
+}
+
+pub async fn loadCatalog(rootOverride: any = null) {
+  var root: any = null;
+  if (rootOverride and typeof rootOverride == "string") {
+    root = { root: rootOverride, documents: 0, blocks: 0 };
+  } else if (rootOverride and rootOverride.root) {
+    root = rootOverride;
+  } else {
+    const info = await fetch("./root.json", { cache: "no-cache" });
+    if (not info.ok) { throw new Error("Нет корня документации"); }
+    root = await info.json();
+  }
+  const catalogBlock = await loadBlock(root.root, "tree");
+  const tree = catalogBlock.value.tree;
   const pages = flatten(tree);
-  const path = new URL(location.href).searchParams.get("page") or pages[0].id;
-  const index = pages.findIndex(fn(p) => p.id == path);
+  if (not root.documents) {
+    root = { ...root, documents: pages.length };
+  }
+  return {
+    root,
+    tree,
+    pages,
+    catalogBlock,
+    title: catalogBlock.value.title,
+  };
+}
+
+pub async fn loadDocument(catalog: any, requestedId: string = "") {
+  const pages = catalog.pages;
+  if (not pages or not pages.length) { throw new Error("Каталог документации пуст"); }
+  const id = requestedId or pages[0].id;
+  const index = pages.findIndex(fn(p) => p.id == id);
   if (index < 0) { throw new Error("Статья не найдена"); }
   const page = pages[index];
   const doc = await loadBlock(page.document, "document");
   const parts = await Promise.all(doc.value.parts.map(fn(hash) => loadBlock(hash, "ast")));
   const nodes = parts.flatMap(fn(p) => p.value.nodes);
-  return { tree, root, pages, page, index, nodes, blocks: [catalog, doc, ...parts], title: catalog.value.title };
+  return {
+    page,
+    index,
+    nodes,
+    blocks: [catalog.catalogBlock, doc, ...parts],
+  };
+}
+
+pub async fn loadPage() {
+  const catalog = await loadCatalog();
+  const ref = pageRefFromUrl(location.href);
+  const doc = await loadDocument(catalog, ref.id);
+  return { ...catalog, ...doc };
 }
 
 pub fn urlFor(id: string) {

@@ -1,7 +1,7 @@
 // Universal declarative application deployer driven purely by manifest.json + Expansion.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
-import { padBuddy, prepareBlob, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
+import { padBuddy, prepareWebBlob, publishBlocks, rpc, sha256Hex } from "./nrpc.sz";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const DEFAULT_CONFIG = join(ROOT, "tools/organic/infra/topology.json");
@@ -15,10 +15,18 @@ fn mimeFor(filePath: string) string {
   if (ext == ".wasm") { return "application/wasm"; }
   if (ext == ".json") { return "application/json; charset=utf-8"; }
   if (ext == ".svg") { return "image/svg+xml"; }
+  if (ext == ".woff2") { return "font/woff2"; }
   if (ext == ".png") { return "image/png"; }
   if (ext == ".jpg" or ext == ".jpeg") { return "image/jpeg"; }
+  if (ext == ".webp") { return "image/webp"; }
   if (ext == ".txt") { return "text/plain; charset=utf-8"; }
   return "application/octet-stream";
+}
+
+fn isCompressibleWebAsset(filePath: string) bool {
+  const ext = extname(filePath).toLowerCase();
+  return ext == ".html" or ext == ".js" or ext == ".mjs" or ext == ".css" or
+    ext == ".wasm" or ext == ".json" or ext == ".svg" or ext == ".txt" or ext == ".xml";
 }
 
 fn walkFiles(dir: string) string[] {
@@ -117,6 +125,7 @@ async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<
       throw new Error(`static_spa dir not found: ${distDir}`);
     }
     const indexFile = manifest.static_spa.index orelse "index.html";
+    const webEncoding = manifest.static_spa.encoding orelse "br";
     const allFiles = walkFiles(distDir);
     for (absFile in allFiles) {
       const rel = relative(distDir, absFile).split("\\").join("/");
@@ -124,7 +133,7 @@ async fn cmdDeploy(configPath: string, demoArg: string, clusterId: f64) Promise<
       if (raw.length == 0) {
         continue;
       }
-      const prep = prepareBlob(raw);
+      const prep = prepareWebBlob(raw, isCompressibleWebAsset(absFile), webEncoding);
       const hashes = publishBlocks(cluster, prep.items, 1);
       for (h in hashes) {
         announcedHashes.push(h);

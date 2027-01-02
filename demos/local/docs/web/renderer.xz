@@ -1,7 +1,8 @@
 import React from "react";
 import { useState } from "react";
 import { Check, Copy, ArrowRight } from "lucide-react";
-import { linkTo } from "./blocks.sz";
+import { cx, isSpaClickEvent } from "../../../../platform/converged/ui/src/index.sz";
+import { linkTo, parseInternalHref } from "./blocks.sz";
 import { Layers } from "./layers.xz";
 
 pub fn CopyButton(props) {
@@ -11,9 +12,15 @@ pub fn CopyButton(props) {
     catch { set("Не удалось скопировать"); }
     setTimeout(fn() => set(""), 1600);
   };
-  return <button className="copy" title={props.label} aria-label={props.label} onClick={copy}>
+  return <button
+    type="button"
+    className={cx("relative inline-flex items-center justify-center gap-2 cursor-pointer text-muted p-1.5 ml-auto rounded-sm hover:bg-surface hover:text-accent transition")}
+    title={props.label}
+    aria-label={props.label}
+    onClick={copy}
+  >
     {if (state == "Скопировано") <Check size={16}/> else <Copy size={16}/>}
-    {state and <span role="status">{state}</span>}
+    {state and <span role="status" className={cx("absolute right-0 top-[100%] font-sans text-xs rounded-sm px-2.5 py-1.5 bg-ink text-canvas whitespace-nowrap z-10")}>{state}</span>}
   </button>;
 }
 
@@ -25,46 +32,104 @@ pub fn nodeText(node) {
 fn Graph(props) {
   const graph = props.graph;
   const label = fn(id) => graph.nodes.find(fn(n) => n.id == id).label;
-  return <div className="graph">
-    {graph.edges.map(fn(e, i) => <div key={i}>
-      <span>{label(e.from)}</span><ArrowRight size={16}/><span>{label(e.to)}</span>
-      {e.label and <small>{e.label}</small>}
+  return <div className={cx("my-6 border border-line rounded-lg overflow-auto bg-canvas")}>
+    {graph.edges.map(fn(e, i) => <div key={i} className={cx("flex items-center flex-wrap gap-2.5 px-4 py-2.5 text-[13px] border-b border-line last:border-b-0")}>
+      <span>{label(e.from)}</span>
+      <ArrowRight size={16} className={cx("text-accent")}/>
+      <span>{label(e.to)}</span>
+      {e.label and <small className={cx("ml-auto text-muted")}>{e.label}</small>}
     </div>)}
   </div>;
 }
 
-const tags = ["p","ul","li","strong","em","br","hr","del","u","code","blockquote","thead","tbody","tr","th","td","sup","sub","s","mark","kbd"];
+const inlineTags = ["strong","em","br","hr","del","u","code","blockquote","thead","tbody","tr","th","td","sup","sub","s","mark","kbd","p","ul","li"];
+
+fn tagClassName(tag: string, isFirstParagraph: bool) string {
+  if (tag == "p") {
+    return if (isFirstParagraph)
+      cx("mt-0 mb-4 text-base md:text-[18px] leading-relaxed text-body")
+    else
+      cx("my-4");
+  }
+  if (tag == "strong") { return cx("font-semibold text-ink"); }
+  if (tag == "em") { return cx("italic"); }
+  if (tag == "ul") { return cx("my-4 pl-6 list-disc"); }
+  if (tag == "ol") { return cx("my-4 pl-6 list-decimal"); }
+  if (tag == "li") { return cx("my-2"); }
+  if (tag == "code") { return cx("px-1.5 py-0.5 rounded-sm bg-surface font-mono text-[0.88em]"); }
+  if (tag == "blockquote") { return cx("my-6 px-5 py-1 border-l-3 border-accent bg-panel rounded-sm"); }
+  if (tag == "hr") { return cx("my-6 border-0 border-t border-line"); }
+  if (tag == "th") { return cx("px-3.5 py-2.5 min-w-[125px] border-b border-line align-top bg-panel font-semibold text-ink"); }
+  if (tag == "td") { return cx("px-3.5 py-2.5 min-w-[125px] border-b border-line align-top"); }
+  if (tag == "kbd") { return cx("font-sans text-xs border border-line bg-canvas rounded-sm px-1.5 py-0.5"); }
+  return "";
+}
+
 fn NodeView(props) {
-  const { node, path } = props;
+  const { node, path, onNavigate, isFirst } = props;
   if (typeof node == "string") { return node; }
   if (not Array.isArray(node)) { return null; }
   const [tag, attrs] = node;
   if (tag == "pre") {
     const value = nodeText(node);
-    return <div className="snippet"><div>{attrs.language or "text"}<CopyButton label="Скопировать код" value={value}/></div>
-      <pre><code>{value}</code></pre></div>;
+    return <div className={cx("my-6 border border-line rounded-lg overflow-hidden bg-panel")}>
+      <div className={cx("flex items-center pl-4 pr-3 py-1.5 text-xs text-muted border-b border-line")}>
+        <span>{attrs.language or "text"}</span>
+        <CopyButton label="Скопировать код" value={value}/>
+      </div>
+      <pre className={cx("m-0 overflow-auto font-mono text-[13px] leading-relaxed px-5 py-4")}><code>{value}</code></pre>
+    </div>;
   }
   if (tag == "layers") { return <Layers data={attrs}/>; }
   if (tag == "flowchart") { return <Graph graph={attrs}/>; }
-  const children = node.slice(2).map(fn(child, i) => <NodeView key={i} node={child} path={path}/>);
+  const children = node.slice(2).map(fn(child, i) => <NodeView key={i} node={child} path={path} onNavigate={onNavigate} isFirst={false}/>);
   if (tag == "a") {
     const href = linkTo(attrs.href, path);
-    return <a href={href} title={attrs.title}>{children}</a>;
+    const onClick = fn(e) {
+      if (not isSpaClickEvent(e)) { return; }
+      const target = parseInternalHref(href);
+      if (target and onNavigate) {
+        e.preventDefault();
+        onNavigate(target.id, target.hash);
+      }
+    };
+    return <a
+      href={href}
+      title={attrs.title}
+      onClick={onClick}
+      className={cx("text-accent underline underline-offset-4 hover:opacity-80 transition")}
+    >{children}</a>;
   }
   if (tag == "img") {
     if (not attrs.src?.startsWith("https://")) { return attrs.alt or ""; }
-    return <img src={attrs.src} alt={attrs.alt or ""} loading="lazy" referrerPolicy="no-referrer"/>;
+    return <img src={attrs.src} alt={attrs.alt or ""} loading="lazy" referrerPolicy="no-referrer" className={cx("max-w-full rounded-md")}/>;
   }
-  if (tag == "ol") { return <ol start={attrs.start}>{children}</ol>; }
-  if (tag == "table") { return <div className="table"><table>{children}</table></div>; }
+  if (tag == "ol") { return <ol start={attrs.start} className={tagClassName("ol", false)}>{children}</ol>; }
+  if (tag == "table") {
+    return <div className={cx("my-6 border border-line rounded-lg overflow-x-auto")}>
+      <table className={cx("border-collapse w-full text-sm text-left")}>{children}</table>
+    </div>;
+  }
   if (new RegExp("^h[1-6]$").test(tag)) {
-    return React.createElement(tag, { id: attrs.id }, children);
+    const headingCls = if (tag == "h2")
+      cx("scroll-mt-24 text-ink leading-tight mt-10 mb-3 text-2xl md:text-[28px] tracking-tight font-semibold")
+    else
+      cx("scroll-mt-24 text-ink leading-tight mt-8 mb-3 text-lg md:text-[21px] tracking-tight font-semibold");
+    return React.createElement(tag, { id: attrs.id, className: headingCls }, children);
   }
-  if (tag == "br" or tag == "hr") { return React.createElement(tag); }
-  if (tags.includes(tag)) { return React.createElement(tag, null, children); }
+  if (tag == "br" or tag == "hr") {
+    const cls = tagClassName(tag, false);
+    return React.createElement(tag, if (cls) { className: cls } else null);
+  }
+  if (inlineTags.includes(tag)) {
+    const cls = tagClassName(tag, isFirst and tag == "p");
+    return React.createElement(tag, if (cls) { className: cls } else null, children);
+  }
   return children;
 }
 
 pub fn MarkdownRenderer(props) {
-  return <div className="prose">{props.nodes.map(fn(n, i) => <NodeView key={i} node={n} path={props.path}/>)}</div>;
+  return <div className={cx("docs-prose text-[15px] md:text-base leading-loose text-body break-anywhere")}>
+    {props.nodes.map(fn(n, i) => <NodeView key={i} node={n} path={props.path} onNavigate={props.onNavigate} isFirst={i == 0}/>)}
+  </div>;
 }

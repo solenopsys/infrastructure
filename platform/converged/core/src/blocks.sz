@@ -1,0 +1,293 @@
+/// Content-addressed BuddyBlock client for browser & host runtimes.
+///
+/// Supports:
+/// - SHA-256 verification via Web Crypto API (Buddy 4 KiB..1 MiB power-of-two blocks).
+/// - Two-tier content-addressed caching: in-memory Map + persistent browser Cache API.
+/// - Pure metablock-driven blobs (`codec: "raw" | "gzip" | "deflate" | "br"` — zero
+///   per-block headers inside blocks; exact size & encoding live in the metablock).
+/// - Framed gzip JSON blocks (`u32 LE len + gzip + zero padding`, used by Organic docs).
+/// - Pluggable block fetcher (HTTP `/blocks/<sha256>` or Detonation WebTransport NRPC).
+
+const HEX_64 = new RegExp("^[a-f0-9]{64}$");
+pub const MIN_BLOCK_SIZE = 4096;
+pub const MAX_BLOCK_SIZE = 1048576;
+
+pub fn isValidBlockHash(hash: string) bool {
+    return typeof hash == "string" and HEX_64.test(hash);
+}
+
+pub fn isValidBuddySize(size: f64) bool {
+    return size >= MIN_BLOCK_SIZE and size <= MAX_BLOCK_SIZE and (size & (size - 1)) == 0;
+}
+
+pub async fn sha256Hex(data: Uint8Array) Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", data);
+    return Array.from(new Uint8Array(digest), fn(x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+pub async fn verifyBuddyBlock(hash: string, data: Uint8Array) Promise<Uint8Array> {
+    if (not isValidBlockHash(hash)) {
+        throw new Error(`Invalid block hash: ${hash}`);
+    }
+    if (not isValidBuddySize(data.length)) {
+        throw new Error(`Invalid Buddy block size: ${data.length}`);
+    }
+    const actual = await sha256Hex(data);
+    if (actual != hash) {
+        throw new Error(`Block SHA-256 mismatch: expected ${hash.slice(0, 12)}, got ${actual.slice(0, 12)}`);
+    }
+    return data;
+}
+
+/// Decompress bytes using the browser-native `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`).
+pub async fn decompressBytes(data: Uint8Array, format: string) Promise<Uint8Array> {
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream(format));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/// Decode a framed gzip JSON BuddyBlock (`[u32 LE gzip_len][gzip_bytes][zero pad]`).
+pub async fn decodeFramedGzipBlock(hash: string, data: Uint8Array) Promise<any> {
+    await verifyBuddyBlock(hash, data);
+    const size = data.length;
+    const length = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
+    if (length > size - 4 or data.subarray(4 + length).some(fn(x) => x != 0)) {
+        throw new Error("Corrupted block header or non-zero padding");
+    }
+    const raw = await decompressBytes(data.slice(4, length + 4), "gzip");
+    const source = new TextDecoder("utf-8").decode(raw);
+    return { hash: hash, size: size, length: length, value: JSON.parse(source) };
+}
+
+/// Read pure payload bytes from one or more BuddyBlocks described by a metablock entry:
+/// `{ codec?: "raw" | "gzip" | "deflate" | "br", encoding?: string, encoded_size?: number, raw_size?: number, sha256?: string, blocks: string[] }`.
+/// Zero per-block headers are read from inside the blocks; exact byte length comes from the metablock.
+pub async fn assembleBlobFromBlocks(descriptor: any, getBlockBytes: any, opts: any = undefined) Promise<any> {
+    const blocks = descriptor and descriptor.blocks;
+    if (not Array.isArray(blocks) or blocks.length == 0) {
+        throw new Error("Blob descriptor has no blocks");
+    }
+    const encoding = (descriptor.encoding orelse (
+        if (descriptor.codec == "br" or descriptor.codec == "gzip" or descriptor.codec == "deflate")
+            descriptor.codec
+        else
+            ""
+    ));
+    const wireSize = if (encoding)
+        (descriptor.encoded_size orelse descriptor.compressed_size orelse descriptor.size orelse descriptor.raw_size)
+    else
+        (descriptor.raw_size orelse descriptor.size);
+
+    if (typeof wireSize != "number" or wireSize < 0) {
+        throw new Error("Blob descriptor missing valid size");
+    }
+
+    const fetched = await Promise.all(blocks.map(fn(h) => getBlockBytes(h)));
+    const wire = new Uint8Array(wireSize);
+    var offset = 0;
+    for (blk in fetched) {
+        if (offset >= wireSize) {
+            break;
+        }
+        const take = Math.min(blk.length, wireSize - offset);
+        wire.set(blk.subarray(0, take), offset);
+        offset += take;
+    }
+    if (offset != wireSize) {
+        throw new Error(`Truncated blob: expected ${wireSize} bytes, assembled ${offset}`);
+    }
+
+    const shouldDecode = if (opts and opts.decompress != undefined) Boolean(opts.decompress) else true;
+    var payload = wire;
+    var finalEncoding = encoding;
+
+    if (shouldDecode and (encoding == "gzip" or encoding == "deflate")) {
+        payload = await decompressBytes(wire, encoding);
+        finalEncoding = "";
+    }
+
+    if (not finalEncoding and descriptor.sha256 and isValidBlockHash(descriptor.sha256)) {
+        const digest = await sha256Hex(payload);
+        if (digest != descriptor.sha256) {
+            throw new Error(`Assembled blob SHA-256 mismatch: expected ${descriptor.sha256.slice(0, 12)}`);
+        }
+    }
+
+    return {
+        bytes: payload,
+        wireSize: wireSize,
+        encoding: finalEncoding,
+        mime: descriptor.mime orelse "application/octet-stream",
+    };
+}
+
+/// Create a content-addressed block client with two-tier caching (Memory + browser Cache API)
+/// and pluggable transport (HTTP or WebTransport NRPC).
+pub fn createBlockClient(config: any = {}) any {
+    const baseUrl = (config.baseUrl orelse "./blocks").replace(new RegExp("/+$"), "");
+    const cacheName = config.cacheName orelse "converged-blocks-v1";
+    const useCacheApi = if (config.useCacheApi == undefined) true else Boolean(config.useCacheApi);
+    const maxMemoryEntries = config.maxMemoryEntries orelse 256;
+    const customFetch = config.fetchBlock orelse null;
+    const fetchImpl = config.fetch orelse (if (typeof fetch == "function") fetch else null);
+    const cacheStorage = config.caches orelse (if (typeof caches != "undefined") caches else null);
+
+    const memory = new Map();
+    const jsonCache = new Map();
+    const inFlight = new Map();
+    var cachePromise: any = null;
+
+    const openCache = async fn() {
+        if (not useCacheApi or not cacheStorage or typeof cacheStorage.open != "function") {
+            return null;
+        }
+        if (not cachePromise) {
+            cachePromise = cacheStorage.open(cacheName).catch(fn() => null);
+        }
+        return cachePromise;
+    };
+
+    const rememberMemory = fn(key: string, value: any) {
+        if (memory.size >= maxMemoryEntries) {
+            const oldest = memory.keys().next().value;
+            if (oldest != undefined) {
+                memory.delete(oldest);
+            }
+        }
+        memory.set(key, value);
+    };
+
+    const cacheKeyUrl = fn(hash: string) string {
+        return `https://converged.blocks.local/${hash}`;
+    };
+
+    /// Fetch, verify SHA-256, and cache raw BuddyBlock bytes.
+    const getBlock = async fn(hash: string) Promise<Uint8Array> {
+        if (not isValidBlockHash(hash)) {
+            throw new Error(`Invalid block address: ${hash}`);
+        }
+        const hit = memory.get(hash);
+        if (hit) {
+            return hit;
+        }
+        const existing = inFlight.get(hash);
+        if (existing) {
+            return existing;
+        }
+
+        const task = (async fn() {
+            const store = await openCache();
+            if (store) {
+                try {
+                    const cachedRes = await store.match(cacheKeyUrl(hash));
+                    if (cachedRes) {
+                        const bytes = new Uint8Array(await cachedRes.arrayBuffer());
+                        await verifyBuddyBlock(hash, bytes);
+                        rememberMemory(hash, bytes);
+                        return bytes;
+                    }
+                } catch {}
+            }
+
+            var raw: Uint8Array = new Uint8Array(0);
+            if (customFetch) {
+                const res = await customFetch(hash);
+                raw = if (res and res.constructor == Uint8Array) res else new Uint8Array(res);
+            } else {
+                if (not fetchImpl) {
+                    throw new Error("No fetch implementation available for Converged block client");
+                }
+                const response = await fetchImpl(`${baseUrl}/${hash}`);
+                if (not response.ok) {
+                    throw new Error(`Failed to fetch block ${hash.slice(0, 12)}: HTTP ${response.status}`);
+                }
+                raw = new Uint8Array(await response.arrayBuffer());
+            }
+
+            await verifyBuddyBlock(hash, raw);
+            rememberMemory(hash, raw);
+
+            if (store) {
+                try {
+                    await store.put(
+                        cacheKeyUrl(hash),
+                        new Response(raw, {
+                            headers: {
+                                "Content-Type": "application/octet-stream",
+                                "Cache-Control": "public, max-age=31536000, immutable",
+                            },
+                        }),
+                    );
+                } catch {}
+            }
+            return raw;
+        })();
+
+        inFlight.set(hash, task);
+        try {
+            return await task;
+        } finally {
+            inFlight.delete(hash);
+        }
+    };
+
+    /// Fetch and decode a framed gzip JSON block (`u32 len + gzip + zeros`), optionally verifying schema.
+    const getFramedJson = async fn(hash: string, expectedSchema: string = "") Promise<any> {
+        const key = `${expectedSchema}:${hash}`;
+        const hit = jsonCache.get(key);
+        if (hit) {
+            return hit;
+        }
+        const raw = await getBlock(hash);
+        const decoded = await decodeFramedGzipBlock(hash, raw);
+        if (expectedSchema and decoded.value.schema != expectedSchema) {
+            throw new Error(`Unexpected block schema: expected ${expectedSchema}, got ${decoded.value.schema}`);
+        }
+        jsonCache.set(key, decoded);
+        return decoded;
+    };
+
+    /// Fetch and parse a raw UTF-8 JSON BuddyBlock (zero-padded, e.g. `site/v1` metablock).
+    const getRawJson = async fn(hash: string) Promise<any> {
+        const key = `rawjson:${hash}`;
+        const hit = jsonCache.get(key);
+        if (hit) {
+            return hit;
+        }
+        const raw = await getBlock(hash);
+        var end = raw.length;
+        while (end > 0 and raw[end - 1] == 0) {
+            end -= 1;
+        }
+        const text = new TextDecoder("utf-8").decode(raw.subarray(0, end));
+        const parsed = JSON.parse(text);
+        jsonCache.set(key, parsed);
+        return parsed;
+    };
+
+    /// Assemble a file described by a metablock entry (`site/v1` file descriptor).
+    const getBlob = async fn(descriptor: any, opts: any = undefined) Promise<any> {
+        return assembleBlobFromBlocks(descriptor, getBlock, opts);
+    };
+
+    const clearMemory = fn() {
+        memory.clear();
+        jsonCache.clear();
+    };
+
+    const stats = fn() any {
+        return {
+            memoryBlocks: memory.size,
+            decodedBlocks: jsonCache.size,
+            inFlight: inFlight.size,
+        };
+    };
+
+    return {
+        getBlock: getBlock,
+        getFramedJson: getFramedJson,
+        getRawJson: getRawJson,
+        getBlob: getBlob,
+        clearMemory: clearMemory,
+        stats: stats,
+    };
+}

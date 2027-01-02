@@ -173,11 +173,19 @@ fn ensureStyleTag(doc: any, id: string, initialText: string = "") any {
 }
 
 /// Inject Converged Design System CSS variables and base reset once into `<head>`.
-pub fn injectTheme(doc: any = undefined) any {
+/// Optional `extraCss` lets applications extend/override `--cv-*` tokens (e.g. light/dark themes, `@font-face`).
+pub fn injectTheme(doc: any = undefined, extraCss: string = "") any {
     const target = resolveDoc(doc)
     const themeEl = ensureStyleTag(target, "converged-theme", DESIGN_TOKENS_CSS)
+    var extraEl: any = null
+    if (extraCss) {
+        extraEl = ensureStyleTag(target, "converged-theme-extra", extraCss)
+        if (extraEl and extraEl.textContent != extraCss) {
+            extraEl.textContent = extraCss
+        }
+    }
     const zunoEl = ensureStyleTag(target, "converged-zuno", collectedCSS)
-    return { themeEl: themeEl, zunoEl: zunoEl }
+    return { themeEl: themeEl, extraEl: extraEl, zunoEl: zunoEl }
 }
 
 fn flattenPart(part: any, out: string[]) {

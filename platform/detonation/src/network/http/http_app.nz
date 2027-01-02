@@ -44,6 +44,7 @@ pub const ResponseHead = struct {
     status_code: u16,
     content_type: []const u8,
     content_length: usize,
+    content_encoding: ?[]const u8 = null,
     content_disposition: ?[]const u8 = null,
 };
 
@@ -117,8 +118,14 @@ pub const Engine = struct {
     block_count: usize = 0,
     block_idx: usize = 0,
     codec_lz4: bool = true,
+    content_encoding_buf: [16]u8 = undefined,
+    content_encoding_len: usize = 0,
     raw_size: usize = 0,
     bytes_sent: usize = 0,
+
+    fn contentEncoding(self: *const Engine) ?[]const u8 {
+        return if (self.content_encoding_len > 0) self.content_encoding_buf[0..self.content_encoding_len] else null;
+    }
 
     pub fn isBusy(self: *const Engine) bool {
         return self.phase != .idle;
@@ -329,6 +336,7 @@ pub const Engine = struct {
                     .status_code = 200,
                     .content_type = mime,
                     .content_length = self.raw_size,
+                    .content_encoding = self.contentEncoding(),
                     .content_disposition = disp,
                 })) {
                     self.done();
@@ -576,16 +584,47 @@ pub const Engine = struct {
 
     fn loadBlobDescriptor(self: *Engine, entry: std.json.Value) bool {
         if (entry != .object) return false;
-        const raw_size_val = entry.object.get("raw_size") orelse return false;
         const blocks_val = entry.object.get("blocks") orelse return false;
-        if (raw_size_val != .integer or blocks_val != .array) return false;
+        if (blocks_val != .array) return false;
         const items = blocks_val.array.items;
         if (items.len == 0 or items.len > max_blocks_per_blob) return false;
 
+        // Supported block formats in metablock:
+        // - "lz4" (default when omitted): internal LZ4 blocks, decompressed by HTTP routine.
+        // - "raw": uncompressed or already-compressed binary assets (woff2, png, pdf), streamed directly.
+        // - "br" / "gzip" / "deflate" / "zstd": pre-compressed browser payloads stored as pure bytes
+        //   without per-block headers; streamed directly with `Content-Encoding` and zero decompression.
         var is_lz4 = true;
+        var enc: ?[]const u8 = null;
         if (entry.object.get("codec")) |c| {
-            if (c == .string) is_lz4 = std.mem.eql(u8, c.string, "lz4");
+            if (c == .string) {
+                if (std.mem.eql(u8, c.string, "lz4")) {
+                    is_lz4 = true;
+                } else if (std.mem.eql(u8, c.string, "raw")) {
+                    is_lz4 = false;
+                } else if (isAllowedEncoding(c.string)) {
+                    is_lz4 = false;
+                    enc = c.string;
+                } else {
+                    return false;
+                }
+            }
         }
+        if (entry.object.get("encoding")) |e| {
+            if (e == .string and e.string.len > 0) {
+                if (!isAllowedEncoding(e.string)) return false;
+                is_lz4 = false;
+                enc = e.string;
+            }
+        }
+
+        const wire_size_val = if (enc != null)
+            (entry.object.get("encoded_size") orelse entry.object.get("compressed_size") orelse entry.object.get("size") orelse entry.object.get("raw_size"))
+        else
+            (entry.object.get("raw_size") orelse entry.object.get("size"));
+        const size_val = wire_size_val orelse return false;
+        if (size_val != .integer or size_val.integer < 0) return false;
+
         for (items, 0..) |b, i| {
             if (b != .string or b.string.len != 64) return false;
             _ = std.fmt.hexToBytes(&self.block_hashes[i], b.string) catch return false;
@@ -593,7 +632,13 @@ pub const Engine = struct {
         self.block_count = items.len;
         self.block_idx = 0;
         self.codec_lz4 = is_lz4;
-        self.raw_size = @intCast(raw_size_val.integer);
+        if (enc) |e_str| {
+            self.content_encoding_len = e_str.len;
+            @memcpy(self.content_encoding_buf[0..e_str.len], e_str);
+        } else {
+            self.content_encoding_len = 0;
+        }
+        self.raw_size = @intCast(size_val.integer);
         self.bytes_sent = 0;
         return true;
     }
@@ -608,6 +653,7 @@ pub const Engine = struct {
             .status_code = 200,
             .content_type = mime,
             .content_length = self.raw_size,
+            .content_encoding = self.contentEncoding(),
         })) {
             self.done();
             return true;
@@ -657,6 +703,13 @@ pub const Engine = struct {
         self.sendBytes(sink, status, "application/json", w.buffered());
     }
 };
+
+fn isAllowedEncoding(s: []const u8) bool {
+    return std.mem.eql(u8, s, "br") or
+        std.mem.eql(u8, s, "gzip") or
+        std.mem.eql(u8, s, "deflate") or
+        std.mem.eql(u8, s, "zstd");
+}
 
 fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
@@ -805,4 +858,112 @@ test "declarative route matching and script args from site root JSON" {
     defer bparsed.deinit();
     try std.testing.expectEqualStrings("abc123", matchRoute(bparsed.value.object, "GET", "/api/blob/abc123.pdf").?);
     try std.testing.expect(matchRoute(bparsed.value.object, "GET", "/api/blob/abc123.png") == null);
+}
+
+test "site metablock supports br and gzip passthrough without server decompression" {
+    const FakeStore = struct {
+        var block_a: [4096]u8 = @splat(0);
+        var block_b: [4096]u8 = @splat(0);
+        var hash_a: [32]u8 = @splat(0xaa);
+        var hash_b: [32]u8 = @splat(0xbb);
+
+        fn mosaic(_: u64, _: []const u8, arg: []const u8, out: *std.Io.Writer) anyerror!?[]const u8 {
+            if (std.mem.eql(u8, arg, &hash_a)) {
+                try out.writeAll(&block_a);
+                return "";
+            }
+            if (std.mem.eql(u8, arg, &hash_b)) {
+                try out.writeAll(&block_b);
+                return "";
+            }
+            return "not_found";
+        }
+        fn noopSetting(_: []const u8, _: *std.Io.Writer) anyerror!bool {
+            return false;
+        }
+        fn noopScript(_: u64, _: []const u8, _: []const u8, _: []const u8, _: *std.Io.Writer) anyerror!?[]const u8 {
+            return "";
+        }
+        fn noopHw(_: *[storage.min_block_size]u8) anyerror!usize {
+            return 0;
+        }
+        fn noopNode() u8 {
+            return 1;
+        }
+    };
+
+    @memset(&FakeStore.block_a, 0x41);
+    @memset(&FakeStore.block_b, 0x00);
+    @memcpy(FakeStore.block_b[0..5], "HELLO");
+
+    const SinkCapture = struct {
+        status: u16 = 0,
+        content_length: usize = 0,
+        encoding_buf: [16]u8 = undefined,
+        encoding_len: usize = 0,
+        body: [8192]u8 = undefined,
+        body_len: usize = 0,
+        finished: bool = false,
+
+        fn canWrite(_: *anyopaque) bool {
+            return true;
+        }
+        fn sendHeaders(raw: *anyopaque, head: ResponseHead) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.status = head.status_code;
+            self.content_length = head.content_length;
+            if (head.content_encoding) |enc| {
+                self.encoding_len = enc.len;
+                @memcpy(self.encoding_buf[0..enc.len], enc);
+            }
+            return true;
+        }
+        fn sendChunk(raw: *anyopaque, data: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            @memcpy(self.body[self.body_len..][0..data.len], data);
+            self.body_len += data.len;
+            return true;
+        }
+        fn finish(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.finished = true;
+        }
+        fn abort(_: *anyopaque) void {}
+    };
+
+    const br_entry =
+        \\{"mime":"application/wasm","codec":"br","encoded_size":4101,"raw_size":120000,"blocks":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, br_entry, .{});
+    defer parsed.deinit();
+
+    var engine = Engine{
+        .callbacks = .{
+            .read_setting = FakeStore.noopSetting,
+            .mosaic = FakeStore.mosaic,
+            .script = FakeStore.noopScript,
+            .hw = FakeStore.noopHw,
+            .node_number = FakeStore.noopNode,
+            .fresh_nodes = FakeStore.noopNode,
+        },
+    };
+    var cap = SinkCapture{};
+    const sink = Sink{
+        .ctx = &cap,
+        .can_write = SinkCapture.canWrite,
+        .send_headers = SinkCapture.sendHeaders,
+        .send_chunk = SinkCapture.sendChunk,
+        .finish = SinkCapture.finish,
+        .abort = SinkCapture.abort,
+    };
+
+    try std.testing.expect(engine.startStaticFile(parsed.value, sink));
+    try std.testing.expectEqual(@as(u16, 200), cap.status);
+    try std.testing.expectEqual(@as(usize, 4101), cap.content_length);
+    try std.testing.expectEqualStrings("br", cap.encoding_buf[0..cap.encoding_len]);
+    try std.testing.expectEqual(@as(usize, 4101), cap.body_len);
+    try std.testing.expectEqual(@as(u8, 0x41), cap.body[0]);
+    try std.testing.expectEqual(@as(u8, 0x41), cap.body[4095]);
+    try std.testing.expectEqualStrings("HELLO", cap.body[4096..4101]);
+    try std.testing.expect(cap.finished);
 }

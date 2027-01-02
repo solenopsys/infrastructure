@@ -9,12 +9,6 @@ pub fn build(b) {
     const target = "wasm32-freestanding"
     const optimize = "ReleaseSmall"
 
-    const compiler_rt = b.createModule({
-        name: "compiler_rt",
-        root: b.zigLibPath("compiler_rt.nz"),
-        target: target,
-        optimize: optimize,
-    })
     const nrpc_envelope = b.createModule({
         name: "nrpc_envelope",
         root: "../../../../rutines/quic-transport/src/envelope.nz",
@@ -27,7 +21,6 @@ pub fn build(b) {
         target: target,
         optimize: optimize,
         imports: {
-            compiler_rt: compiler_rt,
             nrpc_envelope: nrpc_envelope,
         },
     })

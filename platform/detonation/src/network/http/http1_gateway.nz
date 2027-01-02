@@ -275,18 +275,23 @@ fn statusReason(code: u16) []const u8 {
 fn sinkSendHeaders(raw: *anyopaque, head: app.ResponseHead) bool {
     const ctx: *TcpSinkCtx = @ptrCast(@alignCast(raw));
     const s = ctx.server;
-    const hdr = if (head.content_disposition) |disp|
-        std.fmt.bufPrint(&tx_hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Disposition: {s}\r\nContent-Length: {d}\r\nServer: detonation-wt\r\nConnection: close\r\n\r\n", .{
-            head.status_code, statusReason(head.status_code), head.content_type, disp, head.content_length,
-        }) catch return false
-    else
-        std.fmt.bufPrint(&tx_hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nServer: detonation-wt\r\nConnection: close\r\n\r\n", .{
-            head.status_code, statusReason(head.status_code), head.content_type, head.content_length,
-        }) catch return false;
+    var w = std.Io.Writer.fixed(&tx_hdr_buf);
+    w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\n", .{
+        head.status_code, statusReason(head.status_code), head.content_type,
+    }) catch return false;
+    if (head.content_encoding) |enc| {
+        w.print("Content-Encoding: {s}\r\n", .{enc}) catch return false;
+    }
+    if (head.content_disposition) |disp| {
+        w.print("Content-Disposition: {s}\r\n", .{disp}) catch return false;
+    }
+    w.print("Content-Length: {d}\r\nServer: detonation-wt\r\nConnection: close\r\n\r\n", .{
+        head.content_length,
+    }) catch return false;
 
     // Stage the header until the first chunk so a small response needs
     // only one TCP SEND. HEAD and empty responses flush in sinkFinish.
-    s.header_len = hdr.len;
+    s.header_len = w.buffered().len;
     return true;
 }
 
