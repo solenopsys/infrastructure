@@ -38,8 +38,15 @@ pub fn build(b) {
         target: target,
         optimize: "ReleaseFast",
     })
+    const ptah_keys = b.createModule({
+        name: "ptah-keys",
+        root: "../../platform/detonation/src/cluster/control/ptah_keys.nz",
+        target: target,
+        optimize: "ReleaseFast",
+    })
     const kvm_launcher = b.exe("detonation-kvm", {
         root: "src/kvm/detonation_kvm.nz",
+        imports: { "ptah-keys": ptah_keys },
         target: target,
         optimize: "ReleaseFast",
     })

@@ -1,14 +1,33 @@
 # Detonation
 
-The `-Dvsr-kv=true` guest is being switched to the experimental `vsr-core`.
-Its disk format is different: disks created by the old VSR are rejected, and
-there is no data migration yet. The local Python QEMU launcher and integration
-test harness have been removed. The cluster image can still be built, but this
-repository no longer has a local command to launch and operate that cluster.
+## Pinned KVM builds
 
-A single-node prototype of services built on Revolution, including bootstrap, monitoring, routing, and block placement.
+Build from the repository root. Set `CLUSTER_ID_HEX` and `SIGNER_PUBLIC_KEY_HEX`
+to 64 hex digits each. The second value is the cluster signer's Ed25519 public key.
+Keep the private signing key outside the image.
 
-Run `../../tools/Z/z build . test` for host tests or `../../tools/Z/z build . qemu-test` for the QEMU integration test. The latter requires `qemu-system-aarch64`.
+```sh
+lang/Z/z build tools/organic kvm
+lang/Z/z build platform/detonation vm -Dcluster-pin="${CLUSTER_ID_HEX}${SIGNER_PUBLIC_KEY_HEX}"
+```
+
+Use the same kernel on every replica. A fresh Behemoth volume records the pin.
+Reopening it with another pin or an unpinned kernel fails with `ClusterPinMismatch`.
+Existing unpinned volumes also reject a pinned kernel. There is no in-place migration.
+
+Pinned Gates offer NRPC only. HTTP/3, HTTP/1.1 and NODEHTTP are disabled.
+Application RPCs require a challenge and a proof for an active grant.
+The static token in `management.json` works only on development builds that omit
+`-Dcluster-pin`. The mesh still uses test TLS credentials. Keep it isolated.
+
+For three VMs, rebuild the Organic launcher together with the kernel. It provides
+a public Ptah verification key per sender in the boot handoff. Each sender derives
+separate signing keys for each destination from its own persistent node seed.
+Missing keys stop multi-node startup. Protect the node directory, including the
+seed files and handoffs. Replace previously exposed seeds before relying on them.
+
+Run `lang/Z/z build platform/detonation test` and
+`lang/Z/z build platform/detonation test-vsr-kv -Dvsr-kv=true` for host tests.
 
 ## Source layout
 

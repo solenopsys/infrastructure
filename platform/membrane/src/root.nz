@@ -24,7 +24,7 @@ pub const BlockResolution = union(enum) {
     },
     /// Resolved via Citadel (Expansion): donor cluster NetEndpoints for direct P2P fetch.
     citadel_sources: []const expansion.storage.BlockSource,
-    /// Rejected at Membrane boundary before touching Citadel.
+    /// Rejected before a cache read or donor lookup.
     denied: admission.Decision,
 };
 
@@ -96,7 +96,7 @@ pub const MembraneGate = struct {
     }
 
     /// Resolve a BuddyBlocks request:
-    ///   1. Admission control (auth + rate limit).
+    ///   1. Admission control and current directory visibility, including cache hits.
     ///   2. Local Behemoth MemoryCache hit -> terminates immediately (0 Citadel calls).
     ///   3. Internal Membrane XOR-DHT ring peer lookup (regional edge cache) -> 0 Citadel calls!
     ///   4. Fallback to Citadel (Expansion BlockDirectory) -> returns donor cluster NetEndpoints.
@@ -110,7 +110,14 @@ pub const MembraneGate = struct {
         citadel_orch: *const expansion.orchestrator.Orchestrator,
         out_sources: *std.ArrayList(expansion.storage.BlockSource),
     ) !BlockResolution {
-        const decision = try self.admission.admit(req, now_ms);
+        var decision = try self.admission.admit(req, now_ms);
+        if (decision == .allow) {
+            // Cache entries carry bytes only. Never infer visibility from a hit or
+            // from the caller's is_public_read hint, even if a token was supplied.
+            const record = citadel_dir.blocks.getPtr(hash) orelse return error.BlockNotFound;
+            const account = if (record.visibility == .private_owner) self.admission.verifiedAccount(req) else 0;
+            decision = self.admission.checkVisibility(record.visibility, account, record.owner, self.region, record.origin_region);
+        }
         if (decision != .allow) {
             switch (decision) {
                 .deny_auth => self.stats.rejected_auth += 1,
@@ -260,4 +267,60 @@ test "End-to-end Membrane XOR-DHT ring + Behemoth MemoryCache + Citadel Expansio
     try std.testing.expectEqualSlices(u8, &block_hash, &kv_hit.hash);
     try std.testing.expectEqualSlices(u8, &block_bytes, kv_hit.bytes);
     try std.testing.expectEqual(@as(usize, 4096), gate1.cache.stats().buddy_allocated_bytes);
+}
+
+test "resolveBlock enforces current visibility before local, peer and donor reads" {
+    const allocator = std.testing.allocator;
+    var orch = expansion.orchestrator.Orchestrator.init(allocator);
+    defer orch.deinit();
+    var dir = expansion.storage.BlockDirectory.init(allocator);
+    defer dir.deinit();
+    var sources: std.ArrayList(expansion.storage.BlockSource) = .empty;
+    defer sources.deinit(allocator);
+    const ep: types.NetEndpoint = .{ .ip = .{ 10, 1, 0, 1 }, .port = 4434 };
+    var gate = try MembraneGate.init(allocator, types.deriveGateId("local"), 1, ep, .{}, 64 * 1024);
+    defer gate.deinit();
+    var peer = try MembraneGate.init(allocator, types.deriveGateId("peer"), 1, ep, .{}, 64 * 1024);
+    defer peer.deinit();
+    try gate.ring.registerGate(.{ .id = peer.id, .region = 1, .endpoint = ep, .online = true });
+    const peers = [_]*MembraneGate{&peer};
+    const bytes: [4096]u8 = @splat(0x5a);
+    const hash = behemoth.MemoryCache.computeHash(&bytes);
+    const owner = types.deriveGateId("owner");
+    const other = types.deriveGateId("other");
+    try gate.admission.addAccountToken(owner, 42);
+    try gate.admission.addAccountToken(other, 17);
+    try std.testing.expectError(error.TokenAlreadyBound, gate.admission.addAccountToken(other, 42));
+    const forged: admission.RequestMeta = .{ .client_id = 1, .account = 42, .is_public_read = true };
+    const authorized: admission.RequestMeta = .{ .client_id = 2, .account = 42, .token = owner };
+    try dir.registerBlock(hash, bytes.len, 42, 2, 101, .private_owner, 1);
+    const record = dir.blocks.getPtr(hash).?;
+    const miss = try gate.resolveBlock(forged, hash, 100, &peers, &dir, &orch, &sources);
+    try std.testing.expectEqual(admission.Decision.deny_visibility, miss.denied);
+    try std.testing.expectEqual(@as(usize, 0), record.demand_by_region.count());
+
+    try peer.cacheBlock(hash, &bytes, 100);
+    const wrong = try gate.resolveBlock(.{ .client_id = 3, .account = 42, .token = other }, hash, 101, &peers, &dir, &orch, &sources);
+    try std.testing.expectEqual(admission.Decision.deny_visibility, wrong.denied);
+    try std.testing.expectEqual(@as(u64, 0), gate.stats.ring_cache_hits);
+    const hit = try gate.resolveBlock(authorized, hash, 102, &peers, &dir, &orch, &sources);
+    try std.testing.expect(!hit.cached_block.was_local);
+
+    try gate.cacheBlock(hash, &bytes, 103);
+    try std.testing.expect(gate.admission.revokeToken(owner));
+    const revoked = try gate.resolveBlock(.{ .client_id = 2, .account = 42, .token = owner, .is_public_read = true }, hash, 104, &peers, &dir, &orch, &sources);
+    try std.testing.expectEqual(admission.Decision.deny_visibility, revoked.denied);
+    record.visibility = .regional_only;
+    const remote = try gate.resolveBlock(forged, hash, 105, &peers, &dir, &orch, &sources);
+    try std.testing.expectEqual(admission.Decision.deny_visibility, remote.denied);
+    try std.testing.expectEqual(@as(u64, 0), gate.stats.local_cache_hits);
+    record.origin_region = gate.region;
+    const local = try gate.resolveBlock(forged, hash, 106, &peers, &dir, &orch, &sources);
+    try std.testing.expect(local.cached_block.was_local);
+    try std.testing.expectEqual(@as(u64, 4), gate.stats.rejected_visibility);
+    try std.testing.expectEqual(@as(u64, 0), gate.stats.citadel_forwards);
+
+    var empty = expansion.storage.BlockDirectory.init(allocator);
+    defer empty.deinit();
+    try std.testing.expectError(error.BlockNotFound, gate.resolveBlock(forged, hash, 107, &peers, &empty, &orch, &sources));
 }

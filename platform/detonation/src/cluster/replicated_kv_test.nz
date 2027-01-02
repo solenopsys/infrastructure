@@ -301,8 +301,14 @@ test "VSR commits Behemoth KV with a quorum and a restarted primary recovers" {
         try std.testing.expectEqual(1, records.get("r_items_0").?.object.get("score").?.integer);
         try std.testing.expectEqual(2, records.get("r_items_1").?.object.get("score").?.integer);
     }
-    // Open the application from persisted blocks and its published head, with no replica context.
+    // Recovery must reject both a downgrade and a replacement signing key.
     harness.stop(primary);
+    const original_pin = harness.trust.?;
+    harness.trust = null;
+    try std.testing.expectError(error.ClusterPinMismatch, harness.start(primary, false));
+    harness.trust = .{ .id = original_pin.id, .key = rotated.public_key.toBytes() };
+    try std.testing.expectError(error.ClusterPinMismatch, harness.start(primary, false));
+    harness.trust = original_pin;
     try harness.start(primary, false);
     try std.testing.expectEqualSlices(u8, expected, (try harness.nodes[primary].kv_state.get(temp, rows_root)).?);
     const recovered = (try harness.nodes[primary].kv_state.get(allocator, "k")) orelse return error.MissingValue;

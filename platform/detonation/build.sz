@@ -151,9 +151,10 @@ pub fn build(b) {
     const volumes_opt = b.options("volumes", {
         kv_mib: { type: "u32", value: kv_mib_str },
     })
+    const pin = b.option("cluster-pin", "Hex cluster identity and Ed25519 public key (128 digits)")
     const trust_opt = b.options("trust", {
-        enabled: false,
-        bytes: { type: "[64]u8", value: "@splat(0)" },
+        enabled: pin != null,
+        hex: pin or "",
     })
     const gate_opt = b.options("gate_options", {
         certificate_request: b.option("gate-certificate", "Gate ACME request JSON") or "",

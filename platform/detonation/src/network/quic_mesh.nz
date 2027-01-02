@@ -36,6 +36,8 @@ pub fn accepts(config: *const [48]u8) bool {
         std.mem.eql(u8, mode, "BARM0001"));
 }
 
+// Only NRPC carries the challenge and grant proof required by a pinned cluster.
+const pinned_gate = cluster.enabled and cluster.pinned;
 const port: u16 = 4433;
 const udp_endpoint = 1;
 const replica_endpoint: rt.Endpoint = 10;
@@ -564,12 +566,12 @@ fn replicaHandler(context: rt.Context, message: rt.Message) rt.Error!void {
     }
 }
 
-pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, blocks: ?storage.BlockStore, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
+pub fn init(network: *net.NetworkBus, config: *[48]u8, peer_keys: ?*const [7][32]u8, device: ?SectorDevice, blocks: ?storage.BlockStore, heap: ?[]u8, vcpus: u8, counter: *const fn () u64, images: []const rt.NativeImage) !void {
     cpu_count = vcpus;
     const test_management = std.mem.eql(u8, config[0..8], "MGMTEST1");
     contour_mode = !cluster.enabled and std.mem.eql(u8, config[0..8], "MEMB0001");
     http_enabled = cluster.enabled and std.mem.eql(u8, config[0..8], "NODEHTTP");
-    if (cluster.enabled and cluster.pinned and http_enabled) return error.InsecureTransport;
+    if (pinned_gate and http_enabled) return error.InsecureTransport;
     const standalone_wt = cluster.enabled and (std.mem.eql(u8, config[0..8], "NODE0001") or
         std.mem.eql(u8, config[0..8], "EBSNODE1") or
         std.mem.eql(u8, config[0..8], "BARE0001"));
@@ -589,6 +591,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     if (contour_mode and local == 2) gate_enabled = true;
     if (local > member_count) return error.InvalidGuestAddress;
     if (bus.ticks_per_second == 0) return error.InvalidGuestClock;
+    if (pinned_gate and gate_enabled and std.mem.allEqual(u8, config[8..40], 0)) return error.MissingNodeSeed;
     const key = if (gate_enabled) blk: {
         var hash: [32]u8 = undefined;
         var sha = std.crypto.hash.sha2.Sha256.init(.{});
@@ -597,6 +600,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         sha.final(&hash);
         break :blk std.fmt.bytesToHex(hash, .lower);
     } else undefined;
+    if (cluster.enabled) try cluster.provisionPtah(config[8..40], peer_keys, local - 1, member_count);
     if (gate_enabled) {
         const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(config[8..40].*);
         node_authority_pk = kp.public_key.toBytes();
@@ -611,7 +615,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
     boot_hash.update(config[8..48]);
     boot_hash.final(&boot_seed);
     random = .init(boot_seed);
-    @memset(config[8..40], 0);
+    std.crypto.secureZero(u8, config[8..40]);
     const epoch = std.mem.readInt(i64, config[40..48], .little);
     epoch_seconds = if (cluster.enabled) @divTrunc(epoch, std.time.ns_per_s) else epoch;
     started_ns = wt_monotonic_ns();
@@ -695,7 +699,7 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
         server.* = .init(allocator, .{
             .cert_chain_der = certificate.?.cert_chain_der,
             .private_key_bytes = certificate.?.private_key_bytes,
-            .alpn = if (contour_mode) &.{gates.h3_gateway.alpn_h3} else &gates.alpn,
+            .alpn = if (pinned_gate) &.{gates.rpc_alpn} else if (contour_mode) &.{gates.h3_gateway.alpn_h3} else &gates.alpn,
         }, .{
             .disable_pmtud = true,
             .max_idle_timeout = gates.quic_idle_timeout_ms,
@@ -725,8 +729,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
                 .udp = udp_endpoint,
                 .timer = udp_endpoint,
             },
-            .authorize = if (cluster.enabled and cluster.pinned) cluster.authorize else null,
-            .submit_security = if (cluster.enabled and cluster.pinned) cluster.submitSecurity else null,
+            .authorize = if (pinned_gate) cluster.authorize else null,
+            .submit_security = if (pinned_gate) cluster.submitSecurity else null,
             .entropy = &random,
             .key = key,
             .snapshot = gatewaySnapshot,
@@ -737,10 +741,10 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             .ptah = gatewayPtah,
             .node_state = gatewayNodeState,
             .script = gatewayScripts,
-            .h3 = .{ .engine = &http_engine },
+            .h3 = if (pinned_gate) null else .{ .engine = &http_engine },
         };
         ext_local_ip = ip(local);
-        http1 = .{ .engine = &http_engine };
+        if (!pinned_gate) http1 = .{ .engine = &http_engine };
         gate_routines[0] = .{ .endpoint = gates_endpoint, .handle = gateHandler, .user_data = &gate, .manages_sets = true };
         if (cluster.enabled) {
             if (bare_mode) {
@@ -828,7 +832,8 @@ pub fn init(network: *net.NetworkBus, config: *[48]u8, device: ?SectorDevice, bl
             try ensureClusterInitialized();
             if (gate_enabled) {
                 try ensureScriptsInstalled();
-                std.log.warn("[detonation] GATES + HTTP3 READY port={d} mac={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
+                std.log.warn("[detonation] {s} READY port={d} mac={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
+                    if (pinned_gate) "GATES PINNED NRPC" else "GATES + HTTP3",
                     gates.port,
                     bus.local_mac[0], bus.local_mac[1], bus.local_mac[2],
                     bus.local_mac[3], bus.local_mac[4], bus.local_mac[5],
@@ -862,7 +867,7 @@ pub fn tick() !bool {
         if (gate_enabled) {
             ipc.dispatch(&bus.router, ipc.queue_capacity);
             _ = tcp.poll(bus);
-            http1.poll(bus);
+            if (!pinned_gate) http1.poll(bus);
         }
     }
 

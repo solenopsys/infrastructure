@@ -12,8 +12,17 @@ Membrane implements the business logic of the **Gates ring** shielding the Citad
 - **Boundary admission (`src/admission.nz`)** enforces constant-time token checks, per-client rate limiting, and `VisibilityPolicy` before traffic reaches the Citadel.
 - **RutineSets (`src/rutines.nz`)** expose `membrane_ingress`, `membrane_cache`, and `membrane_citadel_bridge` on Detonation clusters, reusing `behemoth.MemoryCache` and bridging approved control-plane commands to `expansion.rutines`.
 
+## Block visibility
+
+`MembraneGate.resolveBlock` reads the current policy from the local directory
+before looking up cached bytes or donor addresses. A missing record returns
+`BlockNotFound`. Regional reads use the receiving Gate's region. For private
+blocks, register a token with `gate.admission.addAccountToken(token, account)`
+and supply the same account and token on the request. A generic `addToken`
+credential cannot prove ownership.
+
 ## Build & Test
 
 ```bash
-../../tools/Z/z build . test
+../../lang/Z/z build . test
 ```

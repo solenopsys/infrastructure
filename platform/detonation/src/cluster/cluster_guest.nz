@@ -172,7 +172,7 @@ pub fn init(options: struct {
         .base = header_size + protocol_size,
         .size = kv_size,
         .allocator = allocator,
-    }, if (pinned) .{ .id = trust.bytes[0..32].*, .key = trust.bytes[32..].* } else null, fresh);
+    }, cluster_pin, fresh);
     state.service_blocks = options.blocks;
     configuration = .{ .state = &state, .allocator = allocator, .submit = submitConfig };
     mosaic = .{
@@ -216,11 +216,6 @@ pub fn init(options: struct {
     }
     try hw.install(mosaic.store);
     cluster_membership = try membership_mod.ClusterMembership.init(replica_count, index);
-    var ptah_seed: [32]u8 = @splat(0);
-    std.mem.writeInt(u128, ptah_seed[0..16], identity, .little);
-    ptah_seed[16..24].* = "PTAHKEY1".*;
-    ptah_authority = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(ptah_seed) catch unreachable;
-    ptah_public_key = ptah_authority.public_key.toBytes();
     plan_epoch = 0;
     applied_rvs_epoch = 0;
     pending_rvs_count = 0;
@@ -402,8 +397,15 @@ var workload_registry: workload.Registry = workload.Registry.init();
 var cluster_plan: scheduler.ClusterPlan = .{};
 var cluster_router: host_router.ClusterRouter = .{};
 var cluster_membership: membership_mod.ClusterMembership = undefined;
-var ptah_authority: rt.security.PrivateKey = undefined;
-var ptah_public_key: rt.security.PublicKey = @splat(0);
+var ptah_keys: ?control_mod.ptah_keys.Keys = null;
+
+/// Called before the network bootstrap wipes the per-node management seed.
+pub fn provisionPtah(seed: *const [32]u8, roster: ?*const control_mod.ptah_keys.Roster, local: u8, count: u8) !void {
+    ptah_keys = null;
+    if (count <= 1) return;
+    ptah_keys = try .init(seed, roster orelse return error.MissingPtahRoster, local, count);
+}
+
 var plan_epoch: u64 = 0;
 var applied_rvs_epoch: u64 = 0;
 var pending_rvs_entries: [rt.node_state.max_desired_sets]rt.node_state.DesiredEntry = undefined;
@@ -433,7 +435,7 @@ fn readAssignment(key: AssignmentKey) !bool {
 
 pub fn receiveApi(peer: u8, bytes: []const u8) void {
     if (std.mem.startsWith(u8, bytes, "JOB1")) return receiveJob(peer, bytes);
-    if (std.mem.startsWith(u8, bytes, "RVS1")) return receiveRvs1(bytes);
+    if (std.mem.startsWith(u8, bytes, "RVS1")) return receiveRvs1(peer, bytes);
     if (std.mem.startsWith(u8, bytes, "FWD1")) return receiveForward(peer, bytes);
     const decoded = ptah.decode(bytes) catch return;
     if (decoded.kind == .request) {
@@ -444,10 +446,12 @@ pub fn receiveApi(peer: u8, bytes: []const u8) void {
     }
 }
 
-fn receiveRvs1(bytes: []const u8) void {
+fn receiveRvs1(peer: u8, bytes: []const u8) void {
+    const keys = if (ptah_keys) |*keys| keys else return;
+    if (peer >= replica_count or peer == index or node.node.leader != peer or !cluster_membership.isControlPlane(peer)) return;
     var decoded_entries: [rt.node_state.max_desired_sets]rt.node_state.DesiredEntry = undefined;
-    const frame = rt.node_state.decodeApplyState(ptah_public_key, bytes, &decoded_entries) catch return;
-    if (frame.epoch < applied_rvs_epoch) return;
+    const frame = rt.node_state.decodeApplyState(keys.incoming[peer], bytes, &decoded_entries) catch return;
+    if (frame.epoch <= applied_rvs_epoch) return;
     applied_rvs_epoch = frame.epoch;
     pending_rvs_count = frame.entries.len;
     @memcpy(pending_rvs_entries[0..frame.entries.len], frame.entries);
@@ -464,7 +468,7 @@ fn receiveRvs1(bytes: []const u8) void {
 }
 
 fn dispatchRvs1ToPeers(specs: []const workload.WorkloadSpec) void {
-    if (replica_count <= 1) return;
+    const keys = if (ptah_keys) |*keys| keys else return;
     if (!cluster_membership.isControlPlane(index)) return;
     if (node.node.leader != index) return;
     var wire_buf: [rt.node_state.header_size + rt.node_state.max_desired_sets * rt.node_state.entry_wire_size]u8 = undefined;
@@ -474,7 +478,7 @@ fn dispatchRvs1ToPeers(specs: []const workload.WorkloadSpec) void {
             @intCast(peer),
             plan_epoch,
             specs,
-            ptah_authority,
+            keys.outgoing[peer],
             &wire_buf,
         ) catch continue;
         wire_send(@intCast(peer), 2, frame);
@@ -1319,8 +1323,23 @@ fn onScriptReply(token: u128, op: u64) void {
 
 const trust = @import("trust");
 pub const pinned = trust.enabled;
+const cluster_pin: ?rt.security.Principal = if (pinned) blk: {
+    @setEvalBranchQuota(1_000_000);
+    if (trust.hex.len != 128) @compileError("-Dcluster-pin must contain 128 hex digits (id and public key)");
+    var bytes: [64]u8 = undefined;
+    _ = std.fmt.hexToBytes(&bytes, trust.hex) catch @compileError("invalid hex in -Dcluster-pin");
+    const key = bytes[32..].*;
+    if (std.mem.allEqual(u8, bytes[0..32], 0)) @compileError("zero cluster id in -Dcluster-pin");
+    const Ed = std.crypto.sign.Ed25519;
+    _ = Ed.PublicKey.fromBytes(key) catch @compileError("non-canonical Ed25519 key in -Dcluster-pin");
+    const point = Ed.Curve.fromBytes(key) catch @compileError("invalid Ed25519 key in -Dcluster-pin");
+    point.rejectLowOrder() catch @compileError("weak Ed25519 key in -Dcluster-pin");
+    break :blk .{ .id = bytes[0..32].*, .key = key };
+} else null;
 
 pub fn authorize(challenge: rt.security.Key, service: []const u8, method: []const u8, request_id: []const u8, payload: []const u8, auth: []const u8) bool {
+    // Bare nodes may receive traffic before the signed storage startup.
+    if (!registered) return false;
     return kv.security.authorizeRpc(&state, challenge, service, method, request_id, payload, auth, (wall_ns + clock_ns) / std.time.ns_per_s) catch false;
 }
 

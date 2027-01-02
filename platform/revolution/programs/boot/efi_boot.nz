@@ -167,7 +167,7 @@ fn acpiRsdp() u64 {
 }
 
 fn validate(manifest: boot.Manifest) !void {
-    if (!std.mem.eql(u8, &manifest.magic, &boot.magic) or manifest.options.reserved_low != 0 or manifest.options.reserved_high != 0 or
+    if (!std.mem.eql(u8, &manifest.magic, &boot.magic) or manifest.options.has_peer_keys or manifest.options.reserved_low != 0 or manifest.options.reserved_high != 0 or
         manifest.count == 0 or manifest.count > boot.max_images or manifest.kernel_end > boot.address or
         manifest.entry < kernel_base or manifest.entry >= manifest.kernel_end)
         return error.InvalidBootManifest;

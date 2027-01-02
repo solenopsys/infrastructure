@@ -20,7 +20,8 @@ pub const Record = extern struct {
 pub const Options = packed struct(u32) {
     probe_storage: bool = false,
     probe_buddy: bool = false,
-    reserved_low: u6 = 0,
+    has_peer_keys: bool = false,
+    reserved_low: u5 = 0,
     application_heap_mib: u8 = 0,
     reserved_high: u16 = 0,
 };
@@ -51,6 +52,8 @@ pub const Handoff = extern struct {
     network_driver: Image = .{},
     application_config: [48]u8 = @splat(0),
     application_heap: Image = .{},
+    // Optional public verification keys indexed by replica. Keep the original prefix intact.
+    peer_keys: [7][32]u8 = @splat(@splat(0)),
 };
 
 pub const ProgramEntry = abi.rutine.LegacyEntry;

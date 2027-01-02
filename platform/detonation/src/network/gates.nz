@@ -8,7 +8,8 @@ const storage = @import("revolution-abi").storage;
 pub const h3_gateway = @import("http/h3_gateway.nz");
 
 pub const port: u16 = 4434;
-pub const alpn = [_][]const u8{ "solenopsys-rpc/1", h3_gateway.alpn_h3 };
+pub const rpc_alpn = "solenopsys-rpc/1";
+pub const alpn = [_][]const u8{ rpc_alpn, h3_gateway.alpn_h3 };
 pub const max_datagram: usize = 8 * storage.kib;
 
 const max_block_b64: usize = std.base64.standard.Encoder.calcSize(storage.max_block_size);

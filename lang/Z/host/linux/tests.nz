@@ -163,9 +163,10 @@ const Compiler = struct {
     a: std.mem.Allocator,
     exe: Str,
     out: Str,
+    optimize: Str = "-OReleaseSmall",
     fn build(c: Compiler, t: Str, source: Str, entry: ?Str, err: ?Str) !void {
         var args: std.ArrayList(Str) = .empty;
-        try args.appendSlice(c.a, &.{ c.exe, if (entry != null) "build-exe" else "build-obj", "-fno-llvm", "-fno-lld", "-OReleaseSmall", "-target", try std.mem.concat(c.a, u8, &.{ t, "-freestanding" }), try std.mem.concat(c.a, u8, &.{ "-femit-bin=", c.out }) });
+        try args.appendSlice(c.a, &.{ c.exe, if (entry != null) "build-exe" else "build-obj", "-fno-llvm", "-fno-lld", c.optimize, "-target", try std.mem.concat(c.a, u8, &.{ t, "-freestanding" }), try std.mem.concat(c.a, u8, &.{ "-femit-bin=", c.out }) });
         if (std.mem.eql(u8, t, "riscv64")) try args.append(c.a, "-mcpu=generic_rv64+d+m+a+zicsr+v+zbb");
         if (entry) |e| {
             try args.append(c.a, try std.mem.concat(c.a, u8, &.{ "-fentry=", e }));
@@ -174,7 +175,7 @@ const Compiler = struct {
         try args.append(c.a, source);
         _ = try run(c.a, args.items, err);
     }
-    fn probe(c: Compiler, t: Target, source: Str, entry: Str, values: []const [2]u64) !void {
+    fn probe(c: Compiler, t: Target, source: Str, entry: Str, values: []const [3]u64) !void {
         try c.build(t.name, source, entry, null);
         const elf = try cwd.readFileAlloc(io, c.out, c.a, .unlimited);
         const ph = std.mem.readInt(u64, elf[32..40], .little);
@@ -189,9 +190,35 @@ const Compiler = struct {
         const code = try c.a.alloc(u8, skip + img.bytes.len);
         @memset(code[0..skip], 0);
         @memcpy(code[skip..], img.bytes);
-        for (values) |v| try std.testing.expectEqual(v[1], try execute(t, base, img.base + img.entry, code, skip + img.memory, 0, v[0], 0, null));
+        for (values) |v| try std.testing.expectEqual(v[2], try execute(t, base, img.base + img.entry, code, skip + img.memory, 0, v[0], v[1], null));
     }
 };
+test "AArch64 while loop preserves the accumulator and exits for zero iterations" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const source = try std.fs.path.join(a, &.{ dir, "loop.nz" });
+    try cwd.writeFile(io, .{ .sub_path = source, .data =
+        \\export fn check(x: u64, n: u64) u64 {
+        \\    var result = x;
+        \\    var i: u64 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        if (i & 1 == 0) result +%= i else result *%= 3;
+        \\    }
+        \\    return result;
+        \\}
+    });
+    const exe = std.testing.environ.getPosix("ZC") orelse ".zig-cache/host/zc";
+    const out = try std.fs.path.join(a, &.{ dir, "loop" });
+    for ([_]Str{ "-Osmall", "-Ofast", "-Odebug" }) |mode| {
+        const c: Compiler = .{ .a = a, .exe = exe, .out = out, .optimize = mode };
+        try c.probe(targets[1], source, "check", &.{ .{ 42, 7, 1170 }, .{ 19, 12, 14925 }, .{ 2, 0, 2 } });
+    }
+}
+
 test "assembly ABI, compiler runtime, target checks and diagnostics" {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -217,9 +244,9 @@ test "assembly ABI, compiler runtime, target checks and diagnostics" {
         \\}
     });
     for (targets) |t| {
-        try c.probe(t, "examples/asm/main.nz", "increment", &.{ .{ 0, 1 }, .{ 41, 42 }, .{ std.math.maxInt(u64), 0 } });
-        try c.probe(t, branch, "check", &.{ .{ 0, 10 }, .{ 1, 20 } });
-        try c.probe(t, runtime, "absolute", &.{ .{ (1 << 64) - 42, 42 }, .{ 0, 0 }, .{ 123, 123 } });
+        try c.probe(t, "examples/asm/main.nz", "increment", &.{ .{ 0, 0, 1 }, .{ 41, 0, 42 }, .{ std.math.maxInt(u64), 0, 0 } });
+        try c.probe(t, branch, "check", &.{ .{ 0, 0, 10 }, .{ 1, 0, 20 } });
+        try c.probe(t, runtime, "absolute", &.{ .{ (1 << 64) - 42, 0, 42 }, .{ 0, 0, 0 }, .{ 123, 0, 123 } });
     }
     try c.build("wasm32", "examples/asm/main.nz", null, null);
     const header = "//! arch: x86_64\n";
@@ -250,7 +277,7 @@ test "assembly ABI, compiler runtime, target checks and diagnostics" {
     }
     try cwd.writeFile(io, .{ .sub_path = source, .data = header ++ "pub fn run() u64 { return asm (\"leaq (%%rdx), %%rax\\naddq %[v], %%rax\" : [_] \"={rax}\" (-> u64) : [v] \"r\" (@as(u64, 5)), [_] \"{rdx}\" (@as(u64, 2)) : .{ .cc = true }); }\n" });
     try cwd.writeFile(io, .{ .sub_path = caller, .data = "export fn probe() u64 { return @import(\"probe.az\").run(); }\n" });
-    try c.probe(targets[0], caller, "probe", &.{.{ 0, 7 }});
+    try c.probe(targets[0], caller, "probe", &.{.{ 0, 0, 7 }});
     try cwd.writeFile(io, .{ .sub_path = caller, .data = "export fn probe() void { _ = @cImport({}); }\n" });
     try c.build("x86_64", caller, null, "invalid builtin function");
     for ([_]Str{ "cc", "translate-c" }) |op| _ = try run(a, &.{ c.exe, op }, "unknown command");

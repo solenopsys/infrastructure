@@ -25,10 +25,12 @@ const RateWindow = struct {
     count: u32 = 0,
 };
 
+const Credential = struct { token: t.AuthToken, account: t.AccountId };
+
 pub const AdmissionController = struct {
     allocator: std.mem.Allocator,
     policy: t.GatePolicy,
-    valid_tokens: std.ArrayList(t.AuthToken) = .empty,
+    valid_tokens: std.ArrayList(Credential) = .empty,
     windows: std.AutoHashMapUnmanaged(t.ClientId, RateWindow) = .empty,
     admitted: u64 = 0,
     rejected_auth: u64 = 0,
@@ -49,15 +51,21 @@ pub const AdmissionController = struct {
     }
 
     pub fn addToken(self: *AdmissionController, token: t.AuthToken) !void {
-        for (self.valid_tokens.items) |existing| {
-            if (std.crypto.timing_safe.eql(t.AuthToken, existing, token)) return;
+        try self.addAccountToken(token, 0);
+    }
+
+    /// Only a token explicitly bound to an account can prove block ownership.
+    pub fn addAccountToken(self: *AdmissionController, token: t.AuthToken, account: t.AccountId) !void {
+        if (self.tokenAccount(token)) |bound| {
+            if (bound != account) return error.TokenAlreadyBound;
+            return;
         }
-        try self.valid_tokens.append(self.allocator, token);
+        try self.valid_tokens.append(self.allocator, .{ .token = token, .account = account });
     }
 
     pub fn revokeToken(self: *AdmissionController, token: t.AuthToken) bool {
         for (self.valid_tokens.items, 0..) |existing, i| {
-            if (std.crypto.timing_safe.eql(t.AuthToken, existing, token)) {
+            if (std.crypto.timing_safe.eql(t.AuthToken, existing.token, token)) {
                 _ = self.valid_tokens.swapRemove(i);
                 return true;
             }
@@ -66,13 +74,22 @@ pub const AdmissionController = struct {
     }
 
     pub fn isTokenValid(self: *const AdmissionController, token: t.AuthToken) bool {
-        var matched = false;
+        return self.tokenAccount(token) != null;
+    }
+
+    fn tokenAccount(self: *const AdmissionController, token: t.AuthToken) ?t.AccountId {
+        var matched: ?t.AccountId = null;
         for (self.valid_tokens.items) |existing| {
-            if (std.crypto.timing_safe.eql(t.AuthToken, existing, token)) {
-                matched = true;
+            if (std.crypto.timing_safe.eql(t.AuthToken, existing.token, token)) {
+                matched = existing.account;
             }
         }
         return matched;
+    }
+
+    pub fn verifiedAccount(self: *const AdmissionController, req: RequestMeta) t.AccountId {
+        const bound = self.tokenAccount(req.token orelse return 0) orelse return 0;
+        return if (bound == req.account) bound else 0;
     }
 
     pub fn checkVisibility(

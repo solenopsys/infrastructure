@@ -304,7 +304,8 @@ test "Ptah (control_plane) dispatches signed RVS1 wire frames to bare Revolution
         }
     };
 
-    const ptah_key = rt.security.PrivateKey.generate(t.io);
+    const sender_seed: [32]u8 = @splat(0x51);
+    const ptah_key = try control.ptah_keys.signingKey(&sender_seed, 1);
 
     // 2. Stand up a BARE Revolution worker node (node 1, storage role — NO VSR, NO Ptah, NO Detonation!).
     var w_buddy = WorkerBuddy{};
@@ -371,6 +372,13 @@ test "Ptah (control_plane) dispatches signed RVS1 wire frames to bare Revolution
     const put_c = try ns.encodePutBlock(&wire_buf, 10, code_hash, &code_page, ptah_key);
     try deliver(wt_ctx, &w_rt, wire_buf[0..put_c.len], 2);
     try t.expectEqual(@backingInt(ns.StatusCode.ok), w_app.last_status);
+
+    // A valid signature for another destination must not start this worker.
+    const other_key = try control.ptah_keys.signingKey(&sender_seed, 2);
+    const misdirected = try plan.encodeNodeStateFrame(1, 10, specs, other_key, &wire_buf);
+    try deliver(wt_ctx, &w_rt, wire_buf[0..misdirected.len], 6);
+    try t.expectEqual(@backingInt(ns.StatusCode.access_denied), w_app.last_status);
+    try t.expect(!w_rt.isRunning(50));
 
     const apply_frame = try plan.encodeNodeStateFrame(1, 10, specs, ptah_key, &wire_buf);
     try deliver(wt_ctx, &w_rt, wire_buf[0..apply_frame.len], 3);

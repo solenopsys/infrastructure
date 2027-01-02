@@ -1244,7 +1244,8 @@ fn runNetworkApplication(config: *[48]u8, handoff: ?*const disk_boot.Handoff, im
         if (network_bus.link_ready) {
             if (!initialized) {
                 hal.print("[microcore] network application driver ready\r\n");
-                boot_rutines.network_app.init(&network_bus, config, device, blocks, heap, hal.core_count, readCounter, images) catch |err| {
+                const peer_keys = if (handoff != null and handoff.?.options.has_peer_keys) &handoff.?.peer_keys else null;
+                boot_rutines.network_app.init(&network_bus, config, peer_keys, device, blocks, heap, hal.core_count, readCounter, images) catch |err| {
                     printGuestError(err);
                     hal.systemOff();
                 };

@@ -7,6 +7,7 @@
 //!   - `membership`: VSR `DynamicMembership` (3..7 control_plane quorum) + 255 worker registry
 pub const monitor = @import("monitor.nz");
 pub const workload = @import("workload.nz");
+pub const ptah_keys = @import("ptah_keys.nz");
 pub const ptah = @import("scheduler.nz");
 pub const scheduler = ptah;
 pub const host_router = @import("host_router.nz");
@@ -17,6 +18,7 @@ test {
     _ = monitor;
     _ = workload;
     _ = ptah;
+    _ = ptah_keys;
     _ = host_router;
     _ = block_directory;
     _ = membership;
